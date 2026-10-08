@@ -1,0 +1,35 @@
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for kotone-mygo/excel-rs (via `gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Using the default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (root `GLOSSARY.md` + `docs/adr/`). See `docs/agents/domain.md`.
+
+## Commit Conventions
+
+All commit messages must follow the Conventional Commits spec.
+
+Format: `<type>[optional scope]: <description>`
+
+- `type`: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
+- `scope` (optional): area affected, e.g. `parser`, `cli`, `deps`. Omit when the change is repo-wide.
+- `description`: imperative, lowercase, no trailing period, max ~72 chars. e.g. `add xlsx cell reader`, not `Added...`.
+- Body (optional): `WHAT` and `WHY`, wrapped at ~72 chars. Explain motivation, not mechanics.
+- Footer (optional): `BREAKING CHANGE: <migration>`, `Refs #<n>`, `Fixes #<n>`.
+- Breaking changes: append `!` after type/scope, e.g. `feat(api)!: drop sync reader`, plus a `BREAKING CHANGE:` footer.
+- One logical change per commit. Don't mix `feat` + unrelated `fix` or reformatting.
+- Never amend shared history; use a new commit or `revert: <original subject>`.
+
+Examples:
+
+- `feat(parser): support merged cells in xlsx`
+- `fix(cli): handle missing sheet name gracefully`
+- `docs: update usage in README`
+- `refactor(api)!: return Result from Workbook::open`
