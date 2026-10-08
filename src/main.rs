@@ -1,10 +1,12 @@
 // PROTOTYPE — throwaway. Answers: 「grid 長什麼樣子 / Vim 操作什麼感覺」.
 // Scope: 唯讀 grid 渲染 + 移動 + 簡單 Insert 編輯 + toggle 示意.
 // Out: 公式重算、xlsx 落盤、/ 搜尋、y/d/p 實作（僅 stub 訊息）.
+// rev2: gg 兩鍵、i/a 游標差異、Insert 文字游標、vim-off Enter 修 bug、viewport 自適應。
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
     Terminal,
 };
@@ -12,6 +14,7 @@ use std::io;
 
 const ROWS: usize = 30;
 const COLS: usize = 12;
+const CELL_W: u16 = 12;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
@@ -27,10 +30,14 @@ struct App {
     col: usize,
     top: usize,
     left: usize,
+    vis_rows: usize,
+    vis_cols: usize,
     mode: Mode,
     vim: bool,
     anchor: (usize, usize),
-    edit: String,
+    pending_g: bool,
+    edit: Vec<char>,
+    edit_cur: usize,
     cmd: String,
     msg: String,
 }
@@ -51,12 +58,16 @@ impl App {
             col: 0,
             top: 0,
             left: 0,
+            vis_rows: 15,
+            vis_cols: 6,
             mode: Mode::Normal,
             vim: true,
             anchor: (0, 0),
-            edit: String::new(),
+            pending_g: false,
+            edit: Vec::new(),
+            edit_cur: 0,
             cmd: String::new(),
-            msg: "hjkl 移動 i 編輯 v 選取 : 命令 Ctrl-Alt-O 切 Vim".into(),
+            msg: "hjkl 移動 i/a 編輯 v 選取 : 命令 Ctrl-Alt-O 切 Vim".into(),
         }
     }
 
@@ -71,18 +82,19 @@ impl App {
     }
 
     fn keep_visible(&mut self) {
-        // 假設可見 15 列 x 6 欄；真實 viewport 由渲染算，這裡只保證游標不丟失。
+        let vr = self.vis_rows.max(1);
+        let vc = self.vis_cols.max(1);
         if self.row < self.top {
             self.top = self.row;
         }
-        if self.row >= self.top + 15 {
-            self.top = self.row - 14;
+        if self.row >= self.top + vr {
+            self.top = self.row + 1 - vr;
         }
         if self.col < self.left {
             self.left = self.col;
         }
-        if self.col >= self.left + 6 {
-            self.left = self.col - 5;
+        if self.col >= self.left + vc {
+            self.left = self.col + 1 - vc;
         }
     }
 
@@ -93,6 +105,41 @@ impl App {
         let (r1, r2) = (self.anchor.0.min(self.row), self.anchor.0.max(self.row));
         let (c1, c2) = (self.anchor.1.min(self.col), self.anchor.1.max(self.col));
         r >= r1 && r <= r2 && c >= c1 && c <= c2
+    }
+
+    fn enter_insert(&mut self, at_end: bool) {
+        self.edit = self.grid[self.row][self.col].chars().collect();
+        self.edit_cur = if at_end { self.edit.len() } else { 0 };
+        self.mode = Mode::Insert;
+    }
+
+    fn confirm_edit(&mut self) {
+        self.grid[self.row][self.col] = self.edit.iter().collect();
+    }
+
+    /// Insert-mode 文字游標渲染：游標處反白。
+    fn edit_line(&self) -> Line<'static> {
+        let mut spans = Vec::new();
+        let before: String = self.edit[..self.edit_cur].iter().collect();
+        if !before.is_empty() {
+            spans.push(Span::raw(before));
+        }
+        if self.edit_cur < self.edit.len() {
+            spans.push(Span::styled(
+                self.edit[self.edit_cur].to_string(),
+                Style::default().bg(Color::White).fg(Color::Black),
+            ));
+            let after: String = self.edit[self.edit_cur + 1..].iter().collect();
+            if !after.is_empty() {
+                spans.push(Span::raw(after));
+            }
+        } else {
+            spans.push(Span::styled(
+                " ".to_string(),
+                Style::default().bg(Color::White),
+            ));
+        }
+        Line::from(spans)
     }
 
     fn exec_cmd(&mut self) -> bool {
@@ -120,6 +167,43 @@ impl App {
         false
     }
 
+    fn key_insert(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.confirm_edit();
+                self.mode = Mode::Normal;
+                self.msg = format!("{} 確認", self.addr());
+            }
+            KeyCode::Enter => {
+                self.confirm_edit();
+                self.mode = Mode::Normal;
+                self.move_to(1, 0);
+            }
+            KeyCode::Tab => {
+                self.confirm_edit();
+                self.mode = Mode::Normal;
+                self.move_to(0, 1);
+            }
+            KeyCode::Left => {
+                self.edit_cur = self.edit_cur.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.edit_cur = (self.edit_cur + 1).min(self.edit.len());
+            }
+            KeyCode::Char(ch) => {
+                self.edit.insert(self.edit_cur, ch);
+                self.edit_cur += 1;
+            }
+            KeyCode::Backspace => {
+                if self.edit_cur > 0 {
+                    self.edit_cur -= 1;
+                    self.edit.remove(self.edit_cur);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// returns true = quit
     fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         if code == KeyCode::Char('o')
@@ -131,61 +215,72 @@ impl App {
             self.msg = format!("Vim {}", if self.vim { "開啟" } else { "關閉" });
             return false;
         }
+        // Insert 按鍵不分 vim 開關（修：vim-off Enter 卡死 bug）。
+        if self.mode == Mode::Insert {
+            self.key_insert(code);
+            return false;
+        }
         if !self.vim {
             match code {
                 KeyCode::Up => self.move_to(-1, 0),
                 KeyCode::Down => self.move_to(1, 0),
                 KeyCode::Left => self.move_to(0, -1),
                 KeyCode::Right => self.move_to(0, 1),
-                KeyCode::Enter => {
-                    self.mode = Mode::Insert;
-                    self.edit = self.grid[self.row][self.col].clone();
-                }
+                KeyCode::Enter => self.enter_insert(true),
                 KeyCode::Esc => self.msg = "Vim 關閉中：無 modal".into(),
                 _ => {}
             }
             return false;
         }
         match self.mode {
-            Mode::Normal => match code {
-                KeyCode::Char('h') | KeyCode::Left => self.move_to(0, -1),
-                KeyCode::Char('j') | KeyCode::Down => self.move_to(1, 0),
-                KeyCode::Char('k') | KeyCode::Up => self.move_to(-1, 0),
-                KeyCode::Char('l') | KeyCode::Right => self.move_to(0, 1),
-                KeyCode::Char('G') => {
-                    self.row = ROWS - 1;
-                    self.keep_visible();
+            Mode::Normal => {
+                if code != KeyCode::Char('g') {
+                    self.pending_g = false;
                 }
-                KeyCode::Char('g') => {
-                    self.row = 0;
-                    self.top = 0;
-                } // 原型簡化：單 g 即 gg
-                KeyCode::Char('0') => {
-                    self.col = 0;
-                    self.left = 0;
+                match code {
+                    KeyCode::Char('h') | KeyCode::Left => self.move_to(0, -1),
+                    KeyCode::Char('j') | KeyCode::Down => self.move_to(1, 0),
+                    KeyCode::Char('k') | KeyCode::Up => self.move_to(-1, 0),
+                    KeyCode::Char('l') | KeyCode::Right => self.move_to(0, 1),
+                    KeyCode::Char('G') => {
+                        self.row = ROWS - 1;
+                        self.keep_visible();
+                    }
+                    KeyCode::Char('g') => {
+                        if self.pending_g {
+                            self.pending_g = false;
+                            self.row = 0;
+                            self.top = 0;
+                        } else {
+                            self.pending_g = true;
+                            self.msg = "g…（再按 g 到頂）".into();
+                        }
+                    }
+                    KeyCode::Char('0') => {
+                        self.col = 0;
+                        self.left = 0;
+                    }
+                    KeyCode::Char('$') => {
+                        self.col = COLS - 1;
+                        self.keep_visible();
+                    }
+                    KeyCode::Char('i') => self.enter_insert(false),
+                    KeyCode::Char('a') => self.enter_insert(true),
+                    KeyCode::Char('v') => {
+                        self.mode = Mode::Visual;
+                        self.anchor = (self.row, self.col);
+                    }
+                    KeyCode::Char(':') => {
+                        self.mode = Mode::CmdLine;
+                        self.cmd.clear();
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('d') | KeyCode::Char('p') => {
+                        self.msg = "y/d/p 原型未實作（範圍外）".into()
+                    }
+                    KeyCode::Char('u') => self.msg = "undo 原型未實作（範圍外）".into(),
+                    _ => {}
                 }
-                KeyCode::Char('$') => {
-                    self.col = COLS - 1;
-                    self.keep_visible();
-                }
-                KeyCode::Char('i') | KeyCode::Char('a') => {
-                    self.mode = Mode::Insert;
-                    self.edit = self.grid[self.row][self.col].clone();
-                }
-                KeyCode::Char('v') => {
-                    self.mode = Mode::Visual;
-                    self.anchor = (self.row, self.col);
-                }
-                KeyCode::Char(':') => {
-                    self.mode = Mode::CmdLine;
-                    self.cmd.clear();
-                }
-                KeyCode::Char('y') | KeyCode::Char('d') | KeyCode::Char('p') => {
-                    self.msg = "y/d/p 原型未實作（範圍外）".into()
-                }
-                KeyCode::Char('u') => self.msg = "undo 原型未實作（範圍外）".into(),
-                _ => {}
-            },
+            }
             Mode::Visual => match code {
                 KeyCode::Char('h') | KeyCode::Left => self.move_to(0, -1),
                 KeyCode::Char('j') | KeyCode::Down => self.move_to(1, 0),
@@ -205,28 +300,7 @@ impl App {
                 }
                 _ => {}
             },
-            Mode::Insert => match code {
-                KeyCode::Esc => {
-                    self.grid[self.row][self.col] = self.edit.clone();
-                    self.mode = Mode::Normal;
-                    self.msg = format!("{} 確認", self.addr());
-                }
-                KeyCode::Enter => {
-                    self.grid[self.row][self.col] = self.edit.clone();
-                    self.mode = Mode::Normal;
-                    self.move_to(1, 0);
-                }
-                KeyCode::Tab => {
-                    self.grid[self.row][self.col] = self.edit.clone();
-                    self.mode = Mode::Normal;
-                    self.move_to(0, 1);
-                }
-                KeyCode::Char(ch) => self.edit.push(ch),
-                KeyCode::Backspace => {
-                    self.edit.pop();
-                }
-                _ => {}
-            },
+            Mode::Insert => unreachable!("insert handled above"),
             Mode::CmdLine => match code {
                 KeyCode::Enter => {
                     if self.exec_cmd() {
@@ -275,8 +349,12 @@ fn main() -> io::Result<()> {
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(3), Constraint::Length(3)])
                 .split(area);
-            let end_r = (app.top + 15).min(ROWS);
-            let end_c = (app.left + 6).min(COLS);
+            // viewport 自適應：扣掉邊框與表頭。
+            app.vis_rows = (rows[0].height.saturating_sub(3)) as usize;
+            app.vis_cols = (rows[0].width.saturating_sub(7) / (CELL_W + 1)) as usize;
+            app.keep_visible();
+            let end_r = (app.top + app.vis_rows.max(1)).min(ROWS);
+            let end_c = (app.left + app.vis_cols.max(1)).min(COLS);
             let mut header = vec![Cell::from("")];
             for c in app.left..end_c {
                 header.push(Cell::from(col_name(c)));
@@ -291,19 +369,17 @@ fn main() -> io::Result<()> {
                     } else if app.in_visual(r, c) {
                         st = st.bg(Color::DarkGray);
                     }
-                    let text = if app.mode == Mode::Insert && r == app.row && c == app.col {
-                        app.edit.clone()
+                    let cellw = if app.mode == Mode::Insert && r == app.row && c == app.col {
+                        Cell::from(app.edit_line())
                     } else {
-                        app.grid[r][c].clone()
+                        Cell::from(app.grid[r][c].clone())
                     };
-                    cells.push(Cell::from(text).style(st));
+                    cells.push(cellw.style(st));
                 }
                 trs.push(Row::new(cells));
             }
-            let widths: Vec<Constraint> =
-                std::iter::once(Constraint::Length(5))
-                    .chain((0..6).map(|_| Constraint::Length(12)))
-                    .collect();
+            let mut widths = vec![Constraint::Length(5)];
+            widths.extend((app.left..end_c).map(|_| Constraint::Length(CELL_W)));
             let mut state = TableState::default();
             f.render_stateful_widget(
                 Table::new(trs, widths)
@@ -364,7 +440,7 @@ mod tests {
             a.key(KeyCode::Char(ch), KeyModifiers::empty());
         }
         a.key(KeyCode::Enter, KeyModifiers::empty());
-        assert_eq!(a.grid[0][0], "R1CA".to_string() + "XY");
+        assert_eq!(a.grid[0][0], "XYR1CA"); // i 從文首進入，XY 插在前面
         assert_eq!((a.row, a.col), (1, 0));
     }
 
@@ -377,5 +453,38 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         );
         assert!(!a.vim);
+    }
+
+    #[test]
+    fn gg_goes_top_single_g_pends() {
+        let mut a = App::new();
+        a.row = 10;
+        a.key(KeyCode::Char('g'), KeyModifiers::empty());
+        assert_eq!(a.row, 10); // 單 g 只 pend，不跳
+        assert!(a.pending_g);
+        a.key(KeyCode::Char('g'), KeyModifiers::empty());
+        assert_eq!(a.row, 0);
+    }
+
+    #[test]
+    fn i_starts_at_head_a_at_tail() {
+        let mut a = App::new(); // [0][0] = "R1CA"
+        a.key(KeyCode::Char('i'), KeyModifiers::empty());
+        assert_eq!(a.edit_cur, 0);
+        a.key(KeyCode::Esc, KeyModifiers::empty());
+        a.key(KeyCode::Char('a'), KeyModifiers::empty());
+        assert_eq!(a.edit_cur, 4);
+    }
+
+    #[test]
+    fn vim_off_enter_edits_and_esc_confirms() {
+        let mut a = App::new();
+        a.vim = false;
+        a.key(KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(a.mode, Mode::Insert);
+        a.key(KeyCode::Char('Z'), KeyModifiers::empty());
+        a.key(KeyCode::Esc, KeyModifiers::empty());
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.grid[0][0].ends_with('Z'));
     }
 }
