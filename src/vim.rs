@@ -30,28 +30,100 @@ impl Mode {
     }
 }
 
+/// Normal 模式導覽命令（#12：grid 渲染與 Normal 導覽）。
+///
+/// `vim_enabled == false` 時僅方向鍵有效；其餘一律 `None`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalAction {
+    /// 相對移動 `(drow, dcol)`（`hjkl` + 方向鍵）。
+    Move(isize, isize),
+    /// 首個 `g`（等第二個 `g` 成 `gg` 到頂）。
+    FirstG,
+    /// `G` 到底（末列）。
+    GoBottom,
+    /// `0` 行首（首欄）。
+    RowStart,
+    /// `$` 行末（末欄）。
+    RowEnd,
+    /// `w` 下個詞首（同列下個非空連段起點，無則行末）。
+    WordNext,
+    /// `b` 上個詞首（同列上個非空連段起點，無則行首）。
+    WordPrev,
+    /// `Ctrl-U` 上半頁。
+    HalfUp,
+    /// `Ctrl-D` 下半頁。
+    HalfDown,
+}
+
+/// 將 Normal 按鍵譯為導覽命令（`None` = 非導覽鍵，交後續票處理）。
+///
+/// - 方向鍵：`vim_enabled` 無關皆可移動。
+/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b`：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
+/// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
+/// - 非 Normal 模式：一律 `None`。
+pub fn translate_normal(
+    mode: Mode,
+    vim_enabled: bool,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> Option<NormalAction> {
+    if mode != Mode::Normal {
+        return None;
+    }
+    // 方向鍵：vim 開關無關（無 modal 模式仍可用）。
+    match code {
+        KeyCode::Left => return Some(NormalAction::Move(0, -1)),
+        KeyCode::Right => return Some(NormalAction::Move(0, 1)),
+        KeyCode::Up => return Some(NormalAction::Move(-1, 0)),
+        KeyCode::Down => return Some(NormalAction::Move(1, 0)),
+        _ => {}
+    }
+    if !vim_enabled {
+        return None;
+    }
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let alt = mods.contains(KeyModifiers::ALT);
+    // Ctrl-U / Ctrl-D 半頁（只認 CONTROL，不可混 ALT）。
+    if ctrl && !alt {
+        match code {
+            KeyCode::Char('u') | KeyCode::Char('U') => return Some(NormalAction::HalfUp),
+            KeyCode::Char('d') | KeyCode::Char('D') => return Some(NormalAction::HalfDown),
+            _ => {}
+        }
+    }
+    // 其餘 vim 鍵：不可帶 CONTROL / ALT（避免誤觸）。
+    if ctrl || alt {
+        return None;
+    }
+    match code {
+        KeyCode::Char('h') => Some(NormalAction::Move(0, -1)),
+        KeyCode::Char('l') => Some(NormalAction::Move(0, 1)),
+        KeyCode::Char('k') => Some(NormalAction::Move(-1, 0)),
+        KeyCode::Char('j') => Some(NormalAction::Move(1, 0)),
+        KeyCode::Char('g') => Some(NormalAction::FirstG),
+        KeyCode::Char('G') => Some(NormalAction::GoBottom),
+        KeyCode::Char('0') => Some(NormalAction::RowStart),
+        KeyCode::Char('$') => Some(NormalAction::RowEnd),
+        KeyCode::Char('w') => Some(NormalAction::WordNext),
+        KeyCode::Char('b') => Some(NormalAction::WordPrev),
+        _ => None,
+    }
+}
+
 /// 將按鍵譯為移動（`None` = 非移動鍵，交後續票處理）。
 ///
 /// - `vim_enabled == true`：`hjkl` + 方向鍵皆可移動。
 /// - `vim_enabled == false`：僅方向鍵可移動（無 modal）。
+///
+/// 註：#12 起以 [`translate_normal`] 為真相源；本函數保留作相容墊片。
 pub fn translate_move(
     mode: Mode,
     vim_enabled: bool,
     code: KeyCode,
-    _mods: KeyModifiers,
+    mods: KeyModifiers,
 ) -> Option<(isize, isize)> {
-    if mode != Mode::Normal {
-        return None;
-    }
-    match code {
-        KeyCode::Left => Some((0, -1)),
-        KeyCode::Right => Some((0, 1)),
-        KeyCode::Up => Some((-1, 0)),
-        KeyCode::Down => Some((1, 0)),
-        KeyCode::Char('h') if vim_enabled => Some((0, -1)),
-        KeyCode::Char('l') if vim_enabled => Some((0, 1)),
-        KeyCode::Char('k') if vim_enabled => Some((-1, 0)),
-        KeyCode::Char('j') if vim_enabled => Some((1, 0)),
+    match translate_normal(mode, vim_enabled, code, mods) {
+        Some(NormalAction::Move(dr, dc)) => Some((dr, dc)),
         _ => None,
     }
 }
@@ -91,6 +163,96 @@ mod tests {
         assert_eq!(
             translate_move(Mode::Normal, false, KeyCode::Left, m),
             Some((0, -1))
+        );
+    }
+
+    #[test]
+    fn normal_extended_motions_need_vim_on_and_no_ctrl_alt() {
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('g'), m),
+            Some(A::FirstG)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('G'), m),
+            Some(A::GoBottom)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('0'), m),
+            Some(A::RowStart)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('$'), m),
+            Some(A::RowEnd)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('w'), m),
+            Some(A::WordNext)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('b'), m),
+            Some(A::WordPrev)
+        );
+        // vim 關閉：全部 None。
+        for code in [
+            KeyCode::Char('g'),
+            KeyCode::Char('G'),
+            KeyCode::Char('0'),
+            KeyCode::Char('$'),
+            KeyCode::Char('w'),
+            KeyCode::Char('b'),
+        ] {
+            assert_eq!(translate_normal(Mode::Normal, false, code, m), None);
+        }
+        // 帶 CONTROL/ALT 的 vim 鍵不觸發（避免誤觸）。
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('g'), ctrl),
+            None
+        );
+        // 非 Normal 不觸發。
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('w'), m),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_u_d_are_halfpage_only_with_ctrl_and_vim_on() {
+        use NormalAction as A;
+        let ctrl = KeyModifiers::CONTROL;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('u'), ctrl),
+            Some(A::HalfUp)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('d'), ctrl),
+            Some(A::HalfDown)
+        );
+        // 無 CONTROL 的 u/d 不是半頁（留給 undo/剪下票）。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('u'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('d'), m),
+            None
+        );
+        // vim 關閉或混 ALT 皆不觸發。
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('u'), ctrl),
+            None
+        );
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            None
         );
     }
 }

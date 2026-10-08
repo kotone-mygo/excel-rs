@@ -7,10 +7,10 @@
 //! 由 `app` 組出 [`RenderState`] 後呼叫 [`draw`]（單向 `app → ui`）。
 
 use ratatui::{
+    Frame,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Cell as CellWidget, Paragraph, Row, Table, TableState},
-    Frame,
 };
 
 use crate::model::{Cell as ModelCell, Workbook, col_name};
@@ -101,18 +101,36 @@ pub fn viewport_origin(
     (top, left)
 }
 
+/// 由整幅 `Frame` 面積推可見列欄數（含垂直切分，扣狀態列）。
+///
+/// 與 [`draw`] 內切分一致：全高扣 3 列狀態列後為 grid 高，再扣
+/// 表頭/邊框 3 列得 `vis_rows`；全寬扣行首欄 7 列後按欄寬得 `vis_cols`。
+/// `app` 於每幀先以此同步 `vis_*` 與視窗原點，保證縮放終端機後
+/// 可見範圍跟著變（原型已驗證做法）。
+/// 將整幅面積切為 grid 區與狀態列區（與原型一致：下 3 列為狀態列）。
+fn split_areas(area: ratatui::layout::Rect) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(area);
+    (rows[0], rows[1])
+}
+
+pub fn vis_from_area(area: ratatui::layout::Rect) -> (usize, usize) {
+    let (grid, _) = split_areas(area);
+    (visible_rows(grid.height), visible_cols(grid.width))
+}
+
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
 pub fn draw(frame: &mut Frame, state: &RenderState) {
     use crate::model::Address;
 
     let area = frame.area();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(3)])
-        .split(area);
-
-    let vis_rows = visible_rows(rows[0].height);
-    let vis_cols = visible_cols(rows[0].width);
+    let (grid_area, status_area) = split_areas(area);
+    let (vis_rows, vis_cols) = (
+        visible_rows(grid_area.height),
+        visible_cols(grid_area.width),
+    );
     let (top, left) = viewport_origin(
         state.cursor_row,
         state.cursor_col,
@@ -150,7 +168,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         Table::new(table_rows, widths)
             .block(Block::default().borders(Borders::ALL).title("excel-rs"))
             .column_spacing(1),
-        rows[0],
+        grid_area,
         &mut table_state,
     );
 
@@ -162,5 +180,5 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         cursor,
         state.status.unwrap_or_default()
     );
-    frame.render_widget(Paragraph::new(status), rows[1]);
+    frame.render_widget(Paragraph::new(status), status_area);
 }
