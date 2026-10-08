@@ -1,0 +1,166 @@
+//! 終端機渲染：grid 視窗 + 狀態列。
+//!
+//! 每幀全量重繪視窗可見區（只渲染視窗切片，大表可看不卡由 `app`
+//! 的 viewport 切片保證）。
+//!
+//! 依賴方向：`ui` 只依 `model` / `vim`（型別層），不依 `app`；
+//! 由 `app` 組出 [`RenderState`] 後呼叫 [`draw`]（單向 `app → ui`）。
+
+use ratatui::{
+    layout::{Constraint, Direction, Layout},
+    style::{Color, Modifier, Style},
+    widgets::{Block, Borders, Cell as CellWidget, Paragraph, Row, Table, TableState},
+    Frame,
+};
+
+use crate::model::{Cell as ModelCell, Workbook, col_name};
+use crate::vim::Mode;
+
+/// 儲存格寬（字元列數）。
+pub const CELL_W: u16 = 12;
+
+/// 視窗：當前顯示中的列欄區間（渲染層，非領域核心）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    /// 頂列。
+    pub top: usize,
+    /// 左欄。
+    pub left: usize,
+    /// 可見列數。
+    pub rows: usize,
+    /// 可見欄數。
+    pub cols: usize,
+}
+
+/// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
+pub struct RenderState<'a> {
+    /// 活頁簿。
+    pub workbook: &'a Workbook,
+    /// 作用中工作表。
+    pub sheet: usize,
+    /// 游標列。
+    pub cursor_row: usize,
+    /// 游標欄。
+    pub cursor_col: usize,
+    /// 模式。
+    pub mode: Mode,
+    /// Vim 開關。
+    pub vim_enabled: bool,
+    /// 狀態列訊息。
+    pub status: Option<&'a str>,
+    /// 視窗原點（列）。
+    pub viewport_top: usize,
+    /// 視窗原點（欄）。
+    pub viewport_left: usize,
+}
+
+/// 儲存格顯示文字（渲染層擁有；`model` 只存公式原文 + 值）。
+pub fn cell_text(cell: &ModelCell) -> String {
+    if let Some(f) = &cell.formula {
+        if crate::model::Formula::is_formula_str(f.as_str()) {
+            return cell.value.to_string();
+        }
+        return f.to_string();
+    }
+    cell.value.to_string()
+}
+
+/// 由可用高度推可見列數（扣邊框/表頭/狀態列）。
+pub fn visible_rows(area_height: u16) -> usize {
+    (area_height.saturating_sub(3) as usize).max(1)
+}
+
+/// 由可用寬度推可見欄數。
+pub fn visible_cols(area_width: u16) -> usize {
+    ((area_width.saturating_sub(7) / (CELL_W + 1)) as usize).max(1)
+}
+
+/// 視窗原點（保證游標可見）。
+pub fn viewport_origin(
+    cursor_row: usize,
+    cursor_col: usize,
+    viewport_top: usize,
+    viewport_left: usize,
+    vis_rows: usize,
+    vis_cols: usize,
+) -> (usize, usize) {
+    let mut top = viewport_top;
+    let mut left = viewport_left;
+    if cursor_row < top {
+        top = cursor_row;
+    }
+    if cursor_row >= top + vis_rows {
+        top = cursor_row + 1 - vis_rows;
+    }
+    if cursor_col < left {
+        left = cursor_col;
+    }
+    if cursor_col >= left + vis_cols {
+        left = cursor_col + 1 - vis_cols;
+    }
+    (top, left)
+}
+
+/// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
+pub fn draw(frame: &mut Frame, state: &RenderState) {
+    use crate::model::Address;
+
+    let area = frame.area();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(area);
+
+    let vis_rows = visible_rows(rows[0].height);
+    let vis_cols = visible_cols(rows[0].width);
+    let (top, left) = viewport_origin(
+        state.cursor_row,
+        state.cursor_col,
+        state.viewport_top,
+        state.viewport_left,
+        vis_rows,
+        vis_cols,
+    );
+    let end_row = (top + vis_rows).min(crate::model::MAX_ROWS);
+    let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
+
+    let mut header = vec![CellWidget::from("")];
+    for c in left..end_col {
+        header.push(CellWidget::from(col_name(c)));
+    }
+    let mut table_rows: Vec<Row> = vec![Row::new(header)];
+    for r in top..end_row {
+        let mut cells = vec![CellWidget::from((r + 1).to_string())];
+        for c in left..end_col {
+            let text = state.workbook.sheets[state.sheet].get(r, c);
+            let text = cell_text(&text);
+            let mut style = Style::default();
+            if r == state.cursor_row && c == state.cursor_col {
+                style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
+            }
+            cells.push(CellWidget::from(text).style(style));
+        }
+        table_rows.push(Row::new(cells));
+    }
+
+    let mut widths = vec![Constraint::Length(5)];
+    widths.extend((left..end_col).map(|_| Constraint::Length(CELL_W)));
+    let mut table_state = TableState::default();
+    frame.render_stateful_widget(
+        Table::new(table_rows, widths)
+            .block(Block::default().borders(Borders::ALL).title("excel-rs"))
+            .column_spacing(1),
+        rows[0],
+        &mut table_state,
+    );
+
+    let cursor = Address::new(state.sheet, state.cursor_row, state.cursor_col).to_a1();
+    let status = format!(
+        "[{}][vim:{}] {}  {}",
+        state.mode.short(),
+        if state.vim_enabled { "on" } else { "off" },
+        cursor,
+        state.status.unwrap_or_default()
+    );
+    frame.render_widget(Paragraph::new(status), rows[1]);
+}
