@@ -30,7 +30,7 @@ impl Mode {
     }
 }
 
-/// Normal 模式導覽命令（#12：grid 渲染與 Normal 導覽）。
+/// Normal 模式導覽命令（#12：grid 渲染與 Normal 導覽；#14：Visual/剪貼/列欄）。
 ///
 /// `vim_enabled == false` 時僅方向鍵有效；其餘一律 `None`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,26 @@ pub enum NormalAction {
     EnterInsertHead,
     /// `a` 文尾進入 Insert（#13）。
     EnterInsertTail,
+    /// `v` 進入 Visual（#14，錨點為當前格）。
+    EnterVisual,
+    /// `y` 複製（#14；Visual 為範圍，Normal 為單格）。
+    Yank,
+    /// `d` 剪下（#14；來源清空，Normal 為單格）。
+    Cut,
+    /// `p` 貼上（#14；左上對齊游標，公式偏移）。
+    Paste,
+    /// 首個 `r`（等 `i`/`o`/`d` 成列插入/刪除，#14）。
+    FirstR,
+    /// 首個 `c`（等 `i`/`o`/`d` 成欄插入/刪除，#14）。
+    FirstC,
+    /// `>` 加寬游標欄（#14）。
+    WidenCol,
+    /// `<` 收窄游標欄（#14）。
+    NarrowCol,
+    /// `+` 加高游標列（#14）。
+    TallerRow,
+    /// `-` 降低游標列（#14）。
+    ShorterRow,
 }
 
 /// Insert 模式編輯命令（#13）。
@@ -142,16 +162,20 @@ pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertActio
 /// 將 Normal 按鍵譯為導覽命令（`None` = 非導覽鍵，交後續票處理）。
 ///
 /// - 方向鍵：`vim_enabled` 無關皆可移動。
-/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a`：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
+/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `v` / `y` / `d` / `p`
+///   / `r` / `c` / `>` / `<` / `+` / `-`：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
-/// - 非 Normal 模式：一律 `None`。
+/// - 非 Normal/Visual 模式：一律 `None`（Visual 由 `app` 借用 Normal 映射，見註）。
+///
+/// 註：Visual 展開沿用同一映射（`app` 以 `Mode::Normal` 重呼叫本函數，
+/// `v` 視為退出、`i`/`a` 在 Visual 忽略），故本函數接受 Normal 與 Visual。
 pub fn translate_normal(
     mode: Mode,
     vim_enabled: bool,
     code: KeyCode,
     mods: KeyModifiers,
 ) -> Option<NormalAction> {
-    if mode != Mode::Normal {
+    if mode != Mode::Normal && mode != Mode::Visual {
         return None;
     }
     // 方向鍵：vim 開關無關（無 modal 模式仍可用）。
@@ -192,6 +216,16 @@ pub fn translate_normal(
         KeyCode::Char('b') => Some(NormalAction::WordPrev),
         KeyCode::Char('i') => Some(NormalAction::EnterInsertHead),
         KeyCode::Char('a') => Some(NormalAction::EnterInsertTail),
+        KeyCode::Char('v') | KeyCode::Char('V') => Some(NormalAction::EnterVisual),
+        KeyCode::Char('y') | KeyCode::Char('Y') => Some(NormalAction::Yank),
+        KeyCode::Char('d') | KeyCode::Char('D') => Some(NormalAction::Cut),
+        KeyCode::Char('p') | KeyCode::Char('P') => Some(NormalAction::Paste),
+        KeyCode::Char('r') => Some(NormalAction::FirstR),
+        KeyCode::Char('c') => Some(NormalAction::FirstC),
+        KeyCode::Char('>') => Some(NormalAction::WidenCol),
+        KeyCode::Char('<') => Some(NormalAction::NarrowCol),
+        KeyCode::Char('+') => Some(NormalAction::TallerRow),
+        KeyCode::Char('-') => Some(NormalAction::ShorterRow),
         _ => None,
     }
 }
@@ -317,14 +351,14 @@ mod tests {
             translate_normal(Mode::Normal, true, KeyCode::Char('d'), ctrl),
             Some(A::HalfDown)
         );
-        // 無 CONTROL 的 u/d 不是半頁（留給 undo/剪下票）。
+        // 無 CONTROL 的 u 不是半頁（留給 undo 票）；d 則為剪下（#14）。
         assert_eq!(
             translate_normal(Mode::Normal, true, KeyCode::Char('u'), m),
             None
         );
         assert_eq!(
             translate_normal(Mode::Normal, true, KeyCode::Char('d'), m),
-            None
+            Some(A::Cut)
         );
         // vim 關閉或混 ALT 皆不觸發。
         assert_eq!(
@@ -426,6 +460,60 @@ mod tests {
         );
         assert_eq!(
             translate_insert(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::ALT),
+            None
+        );
+    }
+
+    #[test]
+    fn visual_clipboard_struct_keys_need_vim_on_and_no_ctrl_alt() {
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        for (ch, expect) in [
+            ('v', A::EnterVisual),
+            ('y', A::Yank),
+            ('d', A::Cut),
+            ('p', A::Paste),
+            ('r', A::FirstR),
+            ('c', A::FirstC),
+            ('>', A::WidenCol),
+            ('<', A::NarrowCol),
+            ('+', A::TallerRow),
+            ('-', A::ShorterRow),
+        ] {
+            assert_eq!(
+                translate_normal(Mode::Normal, true, KeyCode::Char(ch), m),
+                Some(expect),
+                "key {ch} must map"
+            );
+            // Visual 借用同一映射（展開用）。
+            assert_eq!(
+                translate_normal(Mode::Visual, true, KeyCode::Char(ch), m),
+                Some(expect),
+                "visual key {ch} must map"
+            );
+            // vim 關閉一律 None（方向鍵除外，另測）。
+            assert_eq!(
+                translate_normal(Mode::Normal, false, KeyCode::Char(ch), m),
+                None,
+                "vim off key {ch} must be None"
+            );
+        }
+        // 大小寫：v/y/p 皆認；帶 Ctrl/Alt 不觸發。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('V'), m),
+            Some(A::EnterVisual)
+        );
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('v'), m),
             None
         );
     }

@@ -42,6 +42,8 @@ pub struct RenderState<'a> {
     pub cursor_row: usize,
     /// 游標欄。
     pub cursor_col: usize,
+    /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
+    pub anchor: Option<(usize, usize)>,
     /// 模式。
     pub mode: Mode,
     /// Vim 開關。
@@ -173,6 +175,21 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     );
     let end_row = (top + vis_rows).min(crate::model::MAX_ROWS);
     let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
+    // Visual 矩形（含錨點 + 作用格，#14）。
+    let sel: Option<(usize, usize, usize, usize)> = state.anchor.map(|(ar, ac)| {
+        (
+            ar.min(state.cursor_row),
+            ac.min(state.cursor_col),
+            ar.max(state.cursor_row),
+            ac.max(state.cursor_col),
+        )
+    });
+    let in_sel = |r: usize, c: usize| -> bool {
+        match sel {
+            Some((t, l, b, rr)) => r >= t && r <= b && c >= l && c <= rr,
+            None => false,
+        }
+    };
 
     let mut header = vec![CellWidget::from("")];
     for c in left..end_col {
@@ -183,13 +200,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for c in left..end_col {
             let mut style = Style::default();
-            if r == state.cursor_row && c == state.cursor_col {
+            let is_cursor = r == state.cursor_row && c == state.cursor_col;
+            if is_cursor {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
+            } else if in_sel(r, c) {
+                style = style.bg(Color::Yellow).fg(Color::Black);
             }
             // Insert 中游標格顯示編輯緩衝 + 文字游標。
             if state.mode == Mode::Insert
-                && r == state.cursor_row
-                && c == state.cursor_col
+                && is_cursor
                 && let Some(buf) = state.edit_buffer
             {
                 let line = edit_line(buf, state.edit_cursor);
@@ -200,11 +219,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             let text = cell_text(&text);
             cells.push(CellWidget::from(text).style(style));
         }
-        table_rows.push(Row::new(cells));
+        // 列高（#14 調高，預設 1）。
+        let h = state.workbook.sheets[state.sheet].row_height(r);
+        table_rows.push(Row::new(cells).height(h));
     }
 
     let mut widths = vec![Constraint::Length(5)];
-    widths.extend((left..end_col).map(|_| Constraint::Length(CELL_W)));
+    widths.extend((left..end_col).map(|c| {
+        Constraint::Length(state.workbook.sheets[state.sheet].col_width(c))
+    }));
     let mut table_state = TableState::default();
     frame.render_stateful_widget(
         Table::new(table_rows, widths)
@@ -214,7 +237,22 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         &mut table_state,
     );
 
-    let cursor = Address::new(state.sheet, state.cursor_row, state.cursor_col).to_a1();
+    // 狀態列：Visual 顯示範圍 `A1:B2`，否則單格。
+    let cursor = match state.anchor {
+        Some((ar, ac)) => {
+            // 正規化顯示（左上:右下）以穩定斷言。
+            let (t, l, bb, rr) = (
+                ar.min(state.cursor_row),
+                ac.min(state.cursor_col),
+                ar.max(state.cursor_row),
+                ac.max(state.cursor_col),
+            );
+            let nt = Address::new(state.sheet, t, l).to_a1();
+            let nb = Address::new(state.sheet, bb, rr).to_a1();
+            format!("{nt}:{nb}")
+        }
+        None => Address::new(state.sheet, state.cursor_row, state.cursor_col).to_a1(),
+    };
     let status = format!(
         "[{}][vim:{}] {}  {}",
         state.mode.short(),

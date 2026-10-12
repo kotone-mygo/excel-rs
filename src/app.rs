@@ -9,7 +9,9 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
 use crate::config::Config;
-use crate::model::{Address, Cell as ModelCell, MAX_COLS, MAX_ROWS, Workbook};
+use crate::model::{
+    Address, Cell as ModelCell, Clipboard, MAX_COLS, MAX_ROWS, Selection, Workbook,
+};
 use crate::vim::{InsertAction, Mode, NormalAction, translate_insert, translate_normal};
 
 /// Undo 深度（沿 spec：100 步環形丟棄，骨架只記筆數）。
@@ -48,6 +50,14 @@ pub struct AppState {
     pub undo_stack: Vec<UndoEntry>,
     /// `g` 前綴等待（`gg` 到頂；原型已驗證做法）。
     pub pending_g: bool,
+    /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作，#14）。
+    pub pending_r: bool,
+    /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作，#14）。
+    pub pending_c: bool,
+    /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
+    pub anchor: Option<(usize, usize)>,
+    /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
+    pub clipboard: Option<Clipboard>,
     /// 上次已知可見列數（draw 時自適應更新；半頁以此為步長）。
     pub vis_rows: usize,
     /// 上次已知可見欄數。
@@ -74,6 +84,10 @@ impl AppState {
             dirty: HashSet::new(),
             undo_stack: Vec::new(),
             pending_g: false,
+            pending_r: false,
+            pending_c: false,
+            anchor: None,
+            clipboard: None,
             vis_rows: 20,
             vis_cols: 8,
             edit_buffer: Vec::new(),
@@ -161,35 +175,35 @@ impl AppState {
         let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
         self.cursor_row = r;
         self.cursor_col = c;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
     /// `gg` 到頂（保持欄不變）。
     pub fn go_top(&mut self) {
         self.cursor_row = 0;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
     /// `G` 到底（保持欄不變，夾取於 10,000 列邊界）。
     pub fn go_bottom(&mut self) {
         self.cursor_row = self.row_count() - 1;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
     /// `0` 行首。
     pub fn row_start(&mut self) {
         self.cursor_col = 0;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
     /// `$` 行末（末欄 256 欄邊界）。
     pub fn row_end(&mut self) {
         self.cursor_col = self.col_count() - 1;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
@@ -207,7 +221,7 @@ impl AppState {
             }
         }
         self.cursor_col = target;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
@@ -242,7 +256,7 @@ impl AppState {
             target = 0;
         }
         self.cursor_col = target;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
@@ -251,7 +265,7 @@ impl AppState {
         let step = (self.vis_rows.max(1) / 2).max(1) as isize;
         let r = ((self.cursor_row as isize + step).min(self.row_count() as isize - 1)) as usize;
         self.cursor_row = r;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
     }
 
@@ -260,8 +274,372 @@ impl AppState {
         let step = (self.vis_rows.max(1) / 2).max(1) as isize;
         let r = (self.cursor_row as isize - step).max(0) as usize;
         self.cursor_row = r;
-        self.pending_g = false;
+        self.clear_pending();
         self.keep_visible();
+    }
+
+    /// 清所有前綴等待（`g`/`r`/`c`）。
+    fn clear_pending(&mut self) {
+        self.pending_g = false;
+        self.pending_r = false;
+        self.pending_c = false;
+    }
+
+    /// 當前選取（Visual 有錨點，否則單格）。
+    pub fn selection(&self) -> Selection {
+        Selection {
+            sheet: self.sheet,
+            row: self.cursor_row,
+            col: self.cursor_col,
+            anchor: self.anchor,
+        }
+    }
+
+    /// 正規化選取範圍 `(top, left, bottom, right)`。
+    pub fn selected_bounds(&self) -> (usize, usize, usize, usize) {
+        match self.anchor {
+            Some((ar, ac)) => {
+                let (t, b) = (ar.min(self.cursor_row), ar.max(self.cursor_row));
+                let (l, r) = (ac.min(self.cursor_col), ac.max(self.cursor_col));
+                (t, l, b, r)
+            }
+            None => (
+                self.cursor_row,
+                self.cursor_col,
+                self.cursor_row,
+                self.cursor_col,
+            ),
+        }
+    }
+
+    /// 進入 Visual（錨點為當前格）。
+    pub fn enter_visual(&mut self) {
+        self.anchor = Some((self.cursor_row, self.cursor_col));
+        self.mode = Mode::Visual;
+        self.clear_pending();
+    }
+
+    /// 退出 Visual 回 Normal（錨點復位，無殘留）。
+    pub fn exit_visual(&mut self) {
+        self.anchor = None;
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+        }
+        self.clear_pending();
+    }
+
+    /// 是否為 Visual。
+    pub fn is_visual(&self) -> bool {
+        self.mode == Mode::Visual && self.anchor.is_some()
+    }
+
+    /// `y` 複製：範圍（Visual）或單格（Normal）進內部剪貼簿，後復位為 Normal。
+    pub fn yank(&mut self) {
+        let (t, l, b, r) = self.selected_bounds();
+        let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
+        let (rows, cols) = (clip.rows, clip.cols);
+        self.clipboard = Some(clip);
+        self.status_message = Some(format!("已複製 {rows}x{cols}"));
+        // 複製後復位（錨點/模式無殘留，游標停留作用格）。
+        self.exit_visual();
+        self.mode = Mode::Normal;
+    }
+
+    /// `d` 剪下：複製後清空來源，後復位。
+    pub fn cut(&mut self) {
+        let (t, l, b, r) = self.selected_bounds();
+        let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
+        let (rows, cols) = (clip.rows, clip.cols);
+        self.clipboard = Some(clip);
+        self.workbook.sheets[self.sheet].clear_range(t, l, b, r);
+        for row in t..=b {
+            for col in l..=r {
+                self.mark_dirty(Address::new(self.sheet, row, col));
+            }
+        }
+        self.status_message = Some(format!("已剪下 {rows}x{cols}"));
+        self.exit_visual();
+        self.mode = Mode::Normal;
+    }
+
+    /// `p` 貼上：剪貼簿左上對齊游標，公式依 Excel 規則偏移；空剪貼簿則提示。
+    pub fn paste(&mut self) {
+        let clip = match &self.clipboard {
+            Some(c) if !c.is_empty() => c.clone(),
+            _ => {
+                self.status_message = Some("剪貼簿為空".to_string());
+                self.exit_visual();
+                self.mode = Mode::Normal;
+                return;
+            }
+        };
+        let (dr, dc) = (self.cursor_row, self.cursor_col);
+        match self.workbook.sheets[self.sheet].paste_clipboard(dr, dc, &clip) {
+            Ok(pasted) => {
+                for (row, col) in pasted.clone() {
+                    self.mark_dirty(Address::new(self.sheet, row, col));
+                }
+                self.status_message =
+                    Some(format!("已貼上 {} 格", pasted.len()));
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+            }
+        }
+        self.exit_visual();
+        self.mode = Mode::Normal;
+    }
+
+    fn remap_dirty_for_insert_row(&mut self, at: usize) {
+        // 結構後 `Worksheet` 已標 cell 旗 dirty；此處僅 remap `app.dirty` 集
+        // （#15 增量重算以 cell 旗為準時足夠）。
+        let mut next: HashSet<Address> = HashSet::new();
+        for a in self.dirty.drain() {
+            if a.sheet != self.sheet {
+                next.insert(a);
+                continue;
+            }
+            if a.row >= at {
+                if a.row + 1 < MAX_ROWS {
+                    next.insert(Address::new(a.sheet, a.row + 1, a.col));
+                }
+            } else {
+                next.insert(a);
+            }
+        }
+        self.dirty = next;
+    }
+
+    fn remap_dirty_for_delete_row(&mut self, at: usize) {
+        let mut next: HashSet<Address> = HashSet::new();
+        for a in self.dirty.drain() {
+            if a.sheet != self.sheet {
+                next.insert(a);
+                continue;
+            }
+            if a.row == at {
+                continue;
+            }
+            if a.row > at {
+                next.insert(Address::new(a.sheet, a.row - 1, a.col));
+            } else {
+                next.insert(a);
+            }
+        }
+        self.dirty = next;
+    }
+
+    fn remap_dirty_for_insert_col(&mut self, at: usize) {
+        let mut next: HashSet<Address> = HashSet::new();
+        for a in self.dirty.drain() {
+            if a.sheet != self.sheet {
+                next.insert(a);
+                continue;
+            }
+            if a.col >= at {
+                if a.col + 1 < MAX_COLS {
+                    next.insert(Address::new(a.sheet, a.row, a.col + 1));
+                }
+            } else {
+                next.insert(a);
+            }
+        }
+        self.dirty = next;
+    }
+
+    fn remap_dirty_for_delete_col(&mut self, at: usize) {
+        let mut next: HashSet<Address> = HashSet::new();
+        for a in self.dirty.drain() {
+            if a.sheet != self.sheet {
+                next.insert(a);
+                continue;
+            }
+            if a.col == at {
+                continue;
+            }
+            if a.col > at {
+                next.insert(Address::new(a.sheet, a.row, a.col - 1));
+            } else {
+                next.insert(a);
+            }
+        }
+        self.dirty = next;
+    }
+
+    /// 在 `at` 列前插入一列（含 dirty remap + 狀態列）。
+    pub fn insert_row_at(&mut self, at: usize) {
+        match self.workbook.sheets[self.sheet].insert_row(at) {
+            Ok(()) => {
+                self.remap_dirty_for_insert_row(at);
+                // 游標若在插入點下須跟著下移一位址連貫。
+                if self.cursor_row >= at {
+                    self.cursor_row += 1;
+                    if let Some((ar, ac)) = self.anchor {
+                        if ar >= at {
+                            self.anchor = Some((ar + 1, ac));
+                        }
+                    }
+                }
+                self.status_message = Some("已插入一列".to_string());
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+            }
+        }
+        // 結構操作後復位 Visual（無殘留），留 Normal。
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+    }
+
+    /// 刪除 `at` 列。
+    pub fn delete_row_at(&mut self, at: usize) {
+        match self.workbook.sheets[self.sheet].delete_row(at) {
+            Ok(()) => {
+                self.remap_dirty_for_delete_row(at);
+                if self.cursor_row > at {
+                    self.cursor_row -= 1;
+                }
+                // 游標夾取（刪末列時不超界）。
+                if self.cursor_row >= MAX_ROWS {
+                    self.cursor_row = MAX_ROWS - 1;
+                }
+                self.status_message = Some("已刪除一列".to_string());
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+            }
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+    }
+
+    /// 在 `at` 欄前插入一欄。
+    pub fn insert_col_at(&mut self, at: usize) {
+        match self.workbook.sheets[self.sheet].insert_col(at) {
+            Ok(()) => {
+                self.remap_dirty_for_insert_col(at);
+                if self.cursor_col >= at {
+                    self.cursor_col += 1;
+                    if let Some((ar, ac)) = self.anchor {
+                        if ac >= at {
+                            self.anchor = Some((ar, ac + 1));
+                        }
+                    }
+                }
+                self.status_message = Some("已插入一欄".to_string());
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+            }
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+    }
+
+    /// 刪除 `at` 欄。
+    pub fn delete_col_at(&mut self, at: usize) {
+        match self.workbook.sheets[self.sheet].delete_col(at) {
+            Ok(()) => {
+                self.remap_dirty_for_delete_col(at);
+                if self.cursor_col > at {
+                    self.cursor_col -= 1;
+                }
+                self.status_message = Some("已刪除一欄".to_string());
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+            }
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+    }
+
+    /// 加寬游標欄。
+    pub fn widen_col(&mut self) {
+        let c = self.cursor_col;
+        match self.workbook.sheets[self.sheet].adjust_col_width(c, 1) {
+            Ok(w) => self.status_message = Some(format!("欄寬 {w}")),
+            Err(e) => self.status_message = Some(e.to_string()),
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// 收窄游標欄。
+    pub fn narrow_col(&mut self) {
+        let c = self.cursor_col;
+        match self.workbook.sheets[self.sheet].adjust_col_width(c, -1) {
+            Ok(w) => self.status_message = Some(format!("欄寬 {w}")),
+            Err(e) => self.status_message = Some(e.to_string()),
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// 加高游標列。
+    pub fn taller_row(&mut self) {
+        let r = self.cursor_row;
+        match self.workbook.sheets[self.sheet].adjust_row_height(r, 1) {
+            Ok(h) => self.status_message = Some(format!("列高 {h}")),
+            Err(e) => self.status_message = Some(e.to_string()),
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// 降低游標列。
+    pub fn shorter_row(&mut self) {
+        let r = self.cursor_row;
+        match self.workbook.sheets[self.sheet].adjust_row_height(r, -1) {
+            Ok(h) => self.status_message = Some(format!("列高 {h}")),
+            Err(e) => self.status_message = Some(e.to_string()),
+        }
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+        }
     }
 
     /// 標 dirty（後續票由編輯路徑呼叫；骨架先立形狀）。
@@ -277,7 +655,7 @@ impl AppState {
         self.edit_buffer = text.chars().collect();
         self.edit_cursor = if at_end { self.edit_buffer.len() } else { 0 };
         self.mode = Mode::Insert;
-        self.pending_g = false;
+        self.clear_pending();
     }
 
     /// Insert 緩衝文字。
@@ -302,7 +680,7 @@ impl AppState {
         if drow != 0 || dcol != 0 {
             self.move_cursor(drow, dcol);
         } else {
-            self.pending_g = false;
+            self.clear_pending();
         }
     }
 
@@ -311,7 +689,7 @@ impl AppState {
         self.mode = Mode::Normal;
         self.edit_buffer.clear();
         self.edit_cursor = 0;
-        self.pending_g = false;
+        self.clear_pending();
     }
 
     /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。
@@ -346,33 +724,194 @@ impl AppState {
         }
     }
 
-    /// 處理單鍵；回傳 `true` 表示離開主迴圈（骨架：`q` / `Ctrl-C`）。
+    /// 處理單鍵；回傳 `true` 表示離開主迴圈（`q` / `Ctrl-C`，完整 `:q` 見 #18）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
         if self.mode == Mode::Insert {
             self.handle_insert_key(code, mods);
             return false;
         }
-        // Normal 下 Ctrl-C（大小寫皆可，不混 Alt）離開。
-        if mods.contains(KeyModifiers::CONTROL)
-            && !mods.contains(KeyModifiers::ALT)
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let no_ctrl_alt = !ctrl && !alt;
+        // Ctrl-C：Normal 離開，Visual 退出選取（避免誤關）。
+        if ctrl
+            && !alt
             && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
+            if self.mode == Mode::Visual {
+                self.exit_visual();
+                return false;
+            }
             return true;
         }
-        // `gg` 前綴：上鍵為 `g` 且本鍵仍是無修飾 `g` 即到頂；
-        // 否則清除前綴後繼續解本鍵（本鍵為 `g` 則重新進入前綴）。
-        if self.pending_g
-            && self.mode == Mode::Normal
-            && self.vim_enabled
-            && code == KeyCode::Char('g')
-            && !mods.contains(KeyModifiers::CONTROL)
-            && !mods.contains(KeyModifiers::ALT)
-        {
-            self.go_top();
+        // Esc：Visual 退出，Normal 清前綴。
+        if code == KeyCode::Esc && !ctrl && !alt {
+            if self.mode == Mode::Visual {
+                self.exit_visual();
+                return false;
+            }
+            self.clear_pending();
             return false;
         }
-        self.pending_g = false;
+        // 前綴第二鍵（Normal/Visual 共用，錨點保留由各 op 處理）。
+        if (self.pending_g || self.pending_r || self.pending_c) && self.vim_enabled {
+            // `gg` 到頂（保留錨點即展開）。
+            if self.pending_g && no_ctrl_alt && code == KeyCode::Char('g') {
+                self.go_top();
+                return false;
+            }
+            // `gt`/`gT` 保留給 #16 切表，此處僅清前綴不誤觸。
+            if self.pending_g
+                && no_ctrl_alt
+                && matches!(code, KeyCode::Char('t') | KeyCode::Char('T'))
+            {
+                self.clear_pending();
+                return false;
+            }
+            // 列操作：`ri` 上插、`ro` 下插、`rd` 刪。
+            if self.pending_r && no_ctrl_alt {
+                match code {
+                    KeyCode::Char('i') | KeyCode::Char('I') => {
+                        let at = self.cursor_row;
+                        self.insert_row_at(at);
+                        return false;
+                    }
+                    KeyCode::Char('o') | KeyCode::Char('O') => {
+                        let at = self.cursor_row + 1;
+                        self.insert_row_at(at);
+                        return false;
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        let at = self.cursor_row;
+                        self.delete_row_at(at);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            // 欄操作：`ci` 左插、`co` 右插、`cd` 刪。
+            if self.pending_c && no_ctrl_alt {
+                match code {
+                    KeyCode::Char('i') | KeyCode::Char('I') => {
+                        let at = self.cursor_col;
+                        self.insert_col_at(at);
+                        return false;
+                    }
+                    KeyCode::Char('o') | KeyCode::Char('O') => {
+                        let at = self.cursor_col + 1;
+                        self.insert_col_at(at);
+                        return false;
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        let at = self.cursor_col;
+                        self.delete_col_at(at);
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            // 前綴未命中第二鍵：清掉後繼續解本鍵（本鍵若為 g/r/c 會重進前綴）。
+            self.clear_pending();
+        } else if self.pending_g || self.pending_r || self.pending_c {
+            self.clear_pending();
+        }
+        // Visual 借用 Normal 映射（`translate_normal` 已接受 Visual）。
+        // `v` 在 Visual 為退出，`i`/`a` 在 Visual 忽略，`q` 在 Visual 為退出非離開。
+        if self.mode == Mode::Visual {
+            // `q` 在 Visual 僅退出，不離開。
+            if no_ctrl_alt && matches!(code, KeyCode::Char('q')) {
+                self.exit_visual();
+                return false;
+            }
+            match translate_normal(self.mode, self.vim_enabled, code, mods) {
+                Some(NormalAction::Move(dr, dc)) => {
+                    self.move_cursor(dr, dc);
+                    return false;
+                }
+                Some(NormalAction::FirstG) => {
+                    self.pending_g = true;
+                    return false;
+                }
+                Some(NormalAction::FirstR) => {
+                    self.pending_r = true;
+                    return false;
+                }
+                Some(NormalAction::FirstC) => {
+                    self.pending_c = true;
+                    return false;
+                }
+                Some(NormalAction::GoBottom) => {
+                    self.go_bottom();
+                    return false;
+                }
+                Some(NormalAction::RowStart) => {
+                    self.row_start();
+                    return false;
+                }
+                Some(NormalAction::RowEnd) => {
+                    self.row_end();
+                    return false;
+                }
+                Some(NormalAction::WordNext) => {
+                    self.word_forward();
+                    return false;
+                }
+                Some(NormalAction::WordPrev) => {
+                    self.word_backward();
+                    return false;
+                }
+                Some(NormalAction::HalfUp) => {
+                    self.half_page_up();
+                    return false;
+                }
+                Some(NormalAction::HalfDown) => {
+                    self.half_page_down();
+                    return false;
+                }
+                Some(NormalAction::EnterVisual) => {
+                    self.exit_visual();
+                    return false;
+                }
+                Some(NormalAction::Yank) => {
+                    self.yank();
+                    return false;
+                }
+                Some(NormalAction::Cut) => {
+                    self.cut();
+                    return false;
+                }
+                Some(NormalAction::Paste) => {
+                    self.paste();
+                    return false;
+                }
+                Some(NormalAction::WidenCol) => {
+                    self.widen_col();
+                    return false;
+                }
+                Some(NormalAction::NarrowCol) => {
+                    self.narrow_col();
+                    return false;
+                }
+                Some(NormalAction::TallerRow) => {
+                    self.taller_row();
+                    return false;
+                }
+                Some(NormalAction::ShorterRow) => {
+                    self.shorter_row();
+                    return false;
+                }
+                Some(NormalAction::EnterInsertHead)
+                | Some(NormalAction::EnterInsertTail) => {
+                    // Visual 不直接進 Insert。
+                    return false;
+                }
+                None => {}
+            }
+            // 方向鍵在 vim 關閉時仍可展開（`translate_normal` 已處理）；
+            // 其餘未映射鍵忽略。
+            return false;
+        }
         match translate_normal(self.mode, self.vim_enabled, code, mods) {
             Some(NormalAction::Move(dr, dc)) => {
                 self.move_cursor(dr, dc);
@@ -380,6 +919,14 @@ impl AppState {
             }
             Some(NormalAction::FirstG) => {
                 self.pending_g = true;
+                return false;
+            }
+            Some(NormalAction::FirstR) => {
+                self.pending_r = true;
+                return false;
+            }
+            Some(NormalAction::FirstC) => {
+                self.pending_c = true;
                 return false;
             }
             Some(NormalAction::GoBottom) => {
@@ -418,6 +965,38 @@ impl AppState {
                 self.enter_insert(true);
                 return false;
             }
+            Some(NormalAction::EnterVisual) => {
+                self.enter_visual();
+                return false;
+            }
+            Some(NormalAction::Yank) => {
+                self.yank();
+                return false;
+            }
+            Some(NormalAction::Cut) => {
+                self.cut();
+                return false;
+            }
+            Some(NormalAction::Paste) => {
+                self.paste();
+                return false;
+            }
+            Some(NormalAction::WidenCol) => {
+                self.widen_col();
+                return false;
+            }
+            Some(NormalAction::NarrowCol) => {
+                self.narrow_col();
+                return false;
+            }
+            Some(NormalAction::TallerRow) => {
+                self.taller_row();
+                return false;
+            }
+            Some(NormalAction::ShorterRow) => {
+                self.shorter_row();
+                return false;
+            }
             None => {}
         }
         // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
@@ -454,6 +1033,7 @@ impl AppState {
             sheet: self.sheet,
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
+            anchor: self.anchor,
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
@@ -1092,5 +1672,257 @@ mod tests {
         let mut h2 = Harness::new(80, 20);
         let quit3 = h2.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(quit3);
+    }
+
+    fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
+        use crate::model::Cell;
+        h.state.workbook.sheets[h.state.sheet]
+            .set(row, col, Cell::from_input(s))
+            .expect("in-bounds put");
+    }
+
+    #[test]
+    fn visual_enter_expand_and_esc_resets() {
+        use crate::vim::Mode;
+        let mut h = Harness::new(80, 20);
+        assert_eq!(h.state.mode, Mode::Normal);
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, Some((0, 0)));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+        assert_eq!(h.state.selection().normalized_bounds(), (0, 0, 1, 1));
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("[V]"), "must show Visual:\n{text}");
+        assert!(
+            text.contains("A1:B2"),
+            "status must show range A1:B2, got:\n{text}"
+        );
+        // Esc 回 Normal 且錨點清除。
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert_eq!(h.state.selected_bounds(), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn yank_paste_block_shifts_values_and_formula_refs() {
+        // harness：框選→複製→貼上，值與公式參照偏移正確（#14 主驗收）。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "1");
+        put_cell(&mut h, 0, 1, "=A1");
+        put_cell(&mut h, 1, 0, "2");
+        put_cell(&mut h, 1, 1, "=A2");
+        // v 框 A1:B2。
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+        h.press(KeyCode::Char('y'));
+        // 複製後復位 Normal 無殘留。
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert!(h.state.clipboard.is_some());
+        // 移到 C3 貼上（delta +2,+2）。
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 2;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.cell_display(2, 2), "1");
+        assert_eq!(h.state.cell_display(3, 2), "2");
+        // 公式偏移：C3 格為 =C3？驗原文（B1(=A1)→D2(=C2)? 算 delta）。
+        // 來源左上 A1(0,0) → 貼上左上 C3(2,2)，delta (2,2)：
+        // B1(=A1)→D3(=C3)，B2(=A2)→D4(=C4)。
+        let f1 = h.state.workbook.sheets[0].get(2, 3);
+        assert_eq!(f1.formula.unwrap().as_str(), "=C3");
+        let f2 = h.state.workbook.sheets[0].get(3, 3);
+        assert_eq!(f2.formula.unwrap().as_str(), "=C4");
+        // 貼後仍 Normal 無錨點，剪貼簿保留可連貼。
+        assert_eq!(h.state.anchor, None);
+        assert!(h.state.clipboard.is_some());
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("1"), "pasted value must render:\n{text}");
+    }
+
+    #[test]
+    fn cut_clears_source_and_paste_keeps_clipboard() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "x");
+        put_cell(&mut h, 0, 1, "y");
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('d'));
+        // 來源清空。
+        assert_eq!(h.state.cell_display(0, 0), "");
+        assert_eq!(h.state.cell_display(0, 1), "");
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        // 貼到次列。
+        h.state.cursor_row = 1;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.cell_display(1, 0), "x");
+        assert_eq!(h.state.cell_display(1, 1), "y");
+    }
+
+    #[test]
+    fn single_cell_yank_cut_paste_without_visual() {
+        // Normal 下 y/d/p 對單格生效。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "solo");
+        h.press(KeyCode::Char('y'));
+        assert!(h.state.clipboard.is_some());
+        h.state.cursor_col = 2;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.cell_display(0, 2), "solo");
+        // d 剪下單格。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 2;
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.cell_display(0, 2), "");
+        h.state.cursor_col = 3;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.cell_display(0, 3), "solo");
+    }
+
+    #[test]
+    fn row_insert_delete_keeps_addresses_coherent() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "R1");
+        put_cell(&mut h, 1, 0, "R2");
+        put_cell(&mut h, 2, 0, "=A1");
+        // `ri` 在第 2 列前插入（游標先到 (1,0)）。
+        h.state.cursor_row = 1;
+        h.press(KeyCode::Char('r'));
+        assert!(h.state.pending_r);
+        h.press(KeyCode::Char('i'));
+        assert!(!h.state.pending_r);
+        assert_eq!(h.state.cell_display(0, 0), "R1");
+        assert_eq!(h.state.cell_display(1, 0), "");
+        assert_eq!(h.state.cell_display(2, 0), "R2");
+        // 公式 =A1 在插入後應為 =A1？原 (2,0)=A1 參照 (0,0)，插入點 1 在參照後？
+        // 原 A3(=A1)：參照列 0 < 插入點 1 不移，格本身 2→3，故 (3,0) 仍 =A1。
+        let f = h.state.workbook.sheets[0].get(3, 0);
+        assert_eq!(f.formula.unwrap().as_str(), "=A1");
+        // `rd` 刪剛插入的空列，位址回連貫。
+        h.state.cursor_row = 1;
+        h.press(KeyCode::Char('r'));
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.cell_display(1, 0), "R2");
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+    }
+
+    #[test]
+    fn col_insert_delete_and_resize_via_keys() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "C1");
+        put_cell(&mut h, 0, 1, "C2");
+        // `ci` 在第 2 欄前插入。
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('c'));
+        assert!(h.state.pending_c);
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.cell_display(0, 0), "C1");
+        assert_eq!(h.state.cell_display(0, 1), "");
+        assert_eq!(h.state.cell_display(0, 2), "C2");
+        // `cd` 刪空欄回連貫。
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('c'));
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.cell_display(0, 1), "C2");
+        // 調寬高：`>`/`<`/`+`/`-`。
+        let w0 = h.state.workbook.sheets[0].col_width(1);
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('>'));
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), w0 + 1);
+        h.press(KeyCode::Char('<'));
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), w0);
+        let h0 = h.state.workbook.sheets[0].row_height(0);
+        h.state.cursor_row = 0;
+        h.press(KeyCode::Char('+'));
+        assert_eq!(h.state.workbook.sheets[0].row_height(0), h0 + 1);
+        h.press(KeyCode::Char('-'));
+        assert_eq!(h.state.workbook.sheets[0].row_height(0), h0);
+        // 連續操作無殘留。
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert!(!h.state.pending_r && !h.state.pending_c && !h.state.pending_g);
+    }
+
+    #[test]
+    fn multiple_ops_leave_no_anchor_or_mode_residue() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "a");
+        // v→y→移→p→d→p 連續。
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('y'));
+        assert_eq!(h.state.anchor, None);
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.anchor, None);
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.anchor, None);
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert!(!h.state.pending_g && !h.state.pending_r && !h.state.pending_c);
+        // r 前綴被他鍵取消不殘留。
+        h.press(KeyCode::Char('r'));
+        assert!(h.state.pending_r);
+        h.press(KeyCode::Char('j'));
+        assert!(!h.state.pending_r);
+        assert_eq!(h.state.cursor_row, 1);
+    }
+
+    #[test]
+    fn row_col_insert_below_right_via_ro_co() {
+        // `ro` 下插、`co` 右插（與 `ri`/`ci` 對稱，補驗收）。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "R1");
+        put_cell(&mut h, 1, 0, "R2");
+        h.state.cursor_row = 0;
+        h.press(KeyCode::Char('r'));
+        h.press(KeyCode::Char('o'));
+        assert_eq!(h.state.cell_display(0, 0), "R1");
+        assert_eq!(h.state.cell_display(1, 0), "");
+        assert_eq!(h.state.cell_display(2, 0), "R2");
+        put_cell(&mut h, 0, 0, "C1");
+        // 清表重測欄：回到單列情境。
+        let mut h2 = Harness::new(80, 20);
+        put_cell(&mut h2, 0, 0, "C1");
+        put_cell(&mut h2, 0, 1, "C2");
+        h2.state.cursor_col = 0;
+        h2.press(KeyCode::Char('c'));
+        h2.press(KeyCode::Char('o'));
+        assert_eq!(h2.state.cell_display(0, 0), "C1");
+        assert_eq!(h2.state.cell_display(0, 1), "");
+        assert_eq!(h2.state.cell_display(0, 2), "C2");
+        assert_eq!(h2.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h2.state.anchor, None);
+    }
+
+    #[test]
+    fn visual_motions_beyond_hjkl_expand_and_vim_off_blocks_visual() {
+        // Visual 下 gg/G/0/$ 亦展開（hjkl 外）。
+        let mut h = Harness::new(80, 20);
+        h.state.cursor_row = 5;
+        h.state.cursor_col = 5;
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('g'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 5));
+        assert_eq!(h.state.selected_bounds(), (0, 5, 5, 5));
+        h.press(KeyCode::Esc);
+        // vim 關閉時 v 不進 Visual。
+        h.state.vim_enabled = false;
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
     }
 }

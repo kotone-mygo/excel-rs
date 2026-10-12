@@ -12,6 +12,18 @@ pub const MAX_ROWS: usize = 10_000;
 pub const MAX_COLS: usize = 256;
 /// 每簿至多 32 個工作表。
 pub const MAX_SHEETS: usize = 32;
+/// 預設欄寬（字元數，沿 `ui::CELL_W`）。
+pub const DEFAULT_COL_WIDTH: u16 = 12;
+/// 欄寬下限。
+pub const MIN_COL_WIDTH: u16 = 4;
+/// 欄寬上限。
+pub const MAX_COL_WIDTH: u16 = 40;
+/// 預設列高（終端列數）。
+pub const DEFAULT_ROW_HEIGHT: u16 = 1;
+/// 列高下限。
+pub const MIN_ROW_HEIGHT: u16 = 1;
+/// 列高上限。
+pub const MAX_ROW_HEIGHT: u16 = 8;
 
 /// 位址：一格在簿中的唯一位置（表、列、欄，0-based）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -317,6 +329,10 @@ pub struct Worksheet {
     pub name: String,
     /// 稀疏儲存格 `(row, col) -> Cell`。
     cells: HashMap<(usize, usize), Cell>,
+    /// 欄寬覆寫（缺省為 [`DEFAULT_COL_WIDTH`]）。
+    col_widths: HashMap<usize, u16>,
+    /// 列高覆寫（缺省為 [`DEFAULT_ROW_HEIGHT`]）。
+    row_heights: HashMap<usize, u16>,
 }
 
 impl Worksheet {
@@ -325,6 +341,8 @@ impl Worksheet {
         Self {
             name: name.into(),
             cells: HashMap::new(),
+            col_widths: HashMap::new(),
+            row_heights: HashMap::new(),
         }
     }
 
@@ -344,6 +362,379 @@ impl Worksheet {
             self.cells.insert((row, col), cell);
         }
         Ok(())
+    }
+
+    /// 欄寬（缺省 [`DEFAULT_COL_WIDTH`]）。
+    pub fn col_width(&self, col: usize) -> u16 {
+        self.col_widths.get(&col).copied().unwrap_or(DEFAULT_COL_WIDTH)
+    }
+
+    /// 列高（缺省 [`DEFAULT_ROW_HEIGHT`]）。
+    pub fn row_height(&self, row: usize) -> u16 {
+        self.row_heights.get(&row).copied().unwrap_or(DEFAULT_ROW_HEIGHT)
+    }
+
+    /// 設欄寬（含夾取至 [`MIN_COL_WIDTH`]..=[`MAX_COL_WIDTH`]，超界欄回 `Err`）。
+    pub fn set_col_width(&mut self, col: usize, width: u16) -> Result<(), ModelError> {
+        if col >= MAX_COLS {
+            return Err(ModelError::OutOfBounds { row: 0, col });
+        }
+        let w = width.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+        if w == DEFAULT_COL_WIDTH {
+            self.col_widths.remove(&col);
+        } else {
+            self.col_widths.insert(col, w);
+        }
+        Ok(())
+    }
+
+    /// 設列高（含夾取，超界列回 `Err`）。
+    pub fn set_row_height(&mut self, row: usize, height: u16) -> Result<(), ModelError> {
+        if row >= MAX_ROWS {
+            return Err(ModelError::OutOfBounds { row, col: 0 });
+        }
+        let h = height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
+        if h == DEFAULT_ROW_HEIGHT {
+            self.row_heights.remove(&row);
+        } else {
+            self.row_heights.insert(row, h);
+        }
+        Ok(())
+    }
+
+    /// 調欄寬（`delta` 可負，夾取，超界欄回 `Err`，回傳新寬）。
+    pub fn adjust_col_width(&mut self, col: usize, delta: isize) -> Result<u16, ModelError> {
+        if col >= MAX_COLS {
+            return Err(ModelError::OutOfBounds { row: 0, col });
+        }
+        let cur = self.col_width(col) as isize;
+        let next = (cur + delta).clamp(MIN_COL_WIDTH as isize, MAX_COL_WIDTH as isize) as u16;
+        let _ = self.set_col_width(col, next);
+        Ok(next)
+    }
+
+    /// 調列高（回傳新高）。
+    pub fn adjust_row_height(&mut self, row: usize, delta: isize) -> Result<u16, ModelError> {
+        if row >= MAX_ROWS {
+            return Err(ModelError::OutOfBounds { row, col: 0 });
+        }
+        let cur = self.row_height(row) as isize;
+        let next = (cur + delta).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16;
+        let _ = self.set_row_height(row, next);
+        Ok(next)
+    }
+
+    /// 在 `at` 列前插入一列（`at` 上既有列下移；末列有格則拒絕防丟失）。
+    pub fn insert_row(&mut self, at: usize) -> Result<(), ModelError> {
+        if at >= MAX_ROWS {
+            return Err(ModelError::OutOfBounds { row: at, col: 0 });
+        }
+        if self.cells.keys().any(|(r, _)| *r == MAX_ROWS - 1 && *r >= at) {
+            return Err(ModelError::OutOfBounds {
+                row: MAX_ROWS - 1,
+                col: 0,
+            });
+        }
+        let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
+        for ((r, c), cell) in self.cells.iter() {
+            if *r >= at {
+                moved.push(((*r, *c), cell.clone()));
+            }
+        }
+        for ((r, c), _) in moved.clone() {
+            self.cells.remove(&(r, c));
+        }
+        for ((r, c), cell) in moved {
+            // 已預檢不超界。
+            self.cells.insert((r + 1, c), cell);
+        }
+        // 列高跟著下移（末列高度丟棄，化妝性不報錯）。
+        let mut h_moved: Vec<(usize, u16)> = Vec::new();
+        for (r, h) in self.row_heights.iter() {
+            if *r >= at {
+                h_moved.push((*r, *h));
+            }
+        }
+        for (r, _) in &h_moved {
+            self.row_heights.remove(r);
+        }
+        for (r, h) in h_moved {
+            if r + 1 < MAX_ROWS {
+                // 預設值不存，保持稀疏。
+                if h != DEFAULT_ROW_HEIGHT {
+                    self.row_heights.insert(r + 1, h);
+                }
+            }
+        }
+        self.adjust_formulas_for_insert_row(at);
+        self.mark_all_formulas_dirty();
+        Ok(())
+    }
+
+    /// 刪除 `at` 列（下方位址上移連貫；公式同表參照跟著調）。
+    pub fn delete_row(&mut self, at: usize) -> Result<(), ModelError> {
+        if at >= MAX_ROWS {
+            return Err(ModelError::OutOfBounds { row: at, col: 0 });
+        }
+        let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
+        let mut to_remove: Vec<(usize, usize)> = Vec::new();
+        for ((r, c), cell) in self.cells.iter() {
+            if *r == at {
+                to_remove.push((*r, *c));
+            } else if *r > at {
+                moved.push(((*r, *c), cell.clone()));
+            }
+        }
+        for k in to_remove {
+            self.cells.remove(&k);
+        }
+        for ((r, c), _) in moved.clone() {
+            self.cells.remove(&(r, c));
+        }
+        for ((r, c), cell) in moved {
+            self.cells.insert((r - 1, c), cell);
+        }
+        self.row_heights.remove(&at);
+        let mut h_moved: Vec<(usize, u16)> = Vec::new();
+        for (r, h) in self.row_heights.iter() {
+            if *r > at {
+                h_moved.push((*r, *h));
+            }
+        }
+        for (r, _) in &h_moved {
+            self.row_heights.remove(r);
+        }
+        for (r, h) in h_moved {
+            if h != DEFAULT_ROW_HEIGHT {
+                self.row_heights.insert(r - 1, h);
+            }
+        }
+        self.adjust_formulas_for_delete_row(at);
+        self.mark_all_formulas_dirty();
+        Ok(())
+    }
+
+    /// 在 `at` 欄前插入一欄。
+    pub fn insert_col(&mut self, at: usize) -> Result<(), ModelError> {
+        if at >= MAX_COLS {
+            return Err(ModelError::OutOfBounds { row: 0, col: at });
+        }
+        if self.cells.keys().any(|(_, c)| *c == MAX_COLS - 1 && *c >= at) {
+            return Err(ModelError::OutOfBounds {
+                row: 0,
+                col: MAX_COLS - 1,
+            });
+        }
+        let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
+        for ((r, c), cell) in self.cells.iter() {
+            if *c >= at {
+                moved.push(((*r, *c), cell.clone()));
+            }
+        }
+        for ((r, c), _) in moved.clone() {
+            self.cells.remove(&(r, c));
+        }
+        for ((r, c), cell) in moved {
+            self.cells.insert((r, c + 1), cell);
+        }
+        let mut w_moved: Vec<(usize, u16)> = Vec::new();
+        for (c, w) in self.col_widths.iter() {
+            if *c >= at {
+                w_moved.push((*c, *w));
+            }
+        }
+        for (c, _) in &w_moved {
+            self.col_widths.remove(c);
+        }
+        for (c, w) in w_moved {
+            if c + 1 < MAX_COLS && w != DEFAULT_COL_WIDTH {
+                self.col_widths.insert(c + 1, w);
+            }
+        }
+        self.adjust_formulas_for_insert_col(at);
+        self.mark_all_formulas_dirty();
+        Ok(())
+    }
+
+    /// 刪除 `at` 欄。
+    pub fn delete_col(&mut self, at: usize) -> Result<(), ModelError> {
+        if at >= MAX_COLS {
+            return Err(ModelError::OutOfBounds { row: 0, col: at });
+        }
+        let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
+        let mut to_remove: Vec<(usize, usize)> = Vec::new();
+        for ((r, c), cell) in self.cells.iter() {
+            if *c == at {
+                to_remove.push((*r, *c));
+            } else if *c > at {
+                moved.push(((*r, *c), cell.clone()));
+            }
+        }
+        for k in to_remove {
+            self.cells.remove(&k);
+        }
+        for ((r, c), _) in moved.clone() {
+            self.cells.remove(&(r, c));
+        }
+        for ((r, c), cell) in moved {
+            self.cells.insert((r, c - 1), cell);
+        }
+        self.col_widths.remove(&at);
+        let mut w_moved: Vec<(usize, u16)> = Vec::new();
+        for (c, w) in self.col_widths.iter() {
+            if *c > at {
+                w_moved.push((*c, *w));
+            }
+        }
+        for (c, _) in &w_moved {
+            self.col_widths.remove(c);
+        }
+        for (c, w) in w_moved {
+            if w != DEFAULT_COL_WIDTH {
+                self.col_widths.insert(c - 1, w);
+            }
+        }
+        self.adjust_formulas_for_delete_col(at);
+        self.mark_all_formulas_dirty();
+        Ok(())
+    }
+
+    /// 複製矩形（含空位，`top..=bottom`，`left..=right`）。
+    pub fn copy_range(
+        &self,
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+    ) -> Clipboard {
+        let (t, b) = (top.min(bottom), top.max(bottom));
+        let (l, r) = (left.min(right), left.max(right));
+        let mut cells: Vec<Vec<Cell>> = Vec::new();
+        for row in t..=b {
+            let mut line: Vec<Cell> = Vec::new();
+            for col in l..=r {
+                line.push(self.get(row, col));
+            }
+            cells.push(line);
+        }
+        Clipboard {
+            src_row: t,
+            src_col: l,
+            rows: b - t + 1,
+            cols: r - l + 1,
+            cells,
+        }
+    }
+
+    /// 清空矩形（剪下後來源清空用）。
+    pub fn clear_range(&mut self, top: usize, left: usize, bottom: usize, right: usize) {
+        let (t, b) = (top.min(bottom), top.max(bottom));
+        let (l, r) = (left.min(right), left.max(right));
+        for row in t..=b {
+            for col in l..=r {
+                let _ = self.set(row, col, Cell::default());
+            }
+        }
+    }
+
+    /// 貼上剪貼簿（左上對齊 `dst`；公式依 Excel 規則偏移；超界格跳過）。
+    ///
+    /// 回傳實際落格 `(row, col)` 供 `app` 標 dirty。
+    pub fn paste_clipboard(
+        &mut self,
+        dst_row: usize,
+        dst_col: usize,
+        clip: &Clipboard,
+    ) -> Result<Vec<(usize, usize)>, ModelError> {
+        if dst_row >= MAX_ROWS || dst_col >= MAX_COLS {
+            return Err(ModelError::OutOfBounds {
+                row: dst_row,
+                col: dst_col,
+            });
+        }
+        if clip.is_empty() {
+            return Ok(Vec::new());
+        }
+        let drow = dst_row as isize - clip.src_row as isize;
+        let dcol = dst_col as isize - clip.src_col as isize;
+        let mut pasted: Vec<(usize, usize)> = Vec::new();
+        for r in 0..clip.rows {
+            for c in 0..clip.cols {
+                let tr = dst_row + r;
+                let tc = dst_col + c;
+                if tr >= MAX_ROWS || tc >= MAX_COLS {
+                    continue;
+                }
+                let mut cell = clip.cells[r][c].clone();
+                if let Some(f) = &cell.formula {
+                    if Formula::is_formula_str(f.as_str()) {
+                        let shifted = shift_formula(f.as_str(), drow, dcol);
+                        cell.formula = Some(Formula::new(shifted));
+                        cell.value = Value::Empty;
+                        cell.dirty = true;
+                    }
+                }
+                let _ = self.set(tr, tc, cell);
+                pasted.push((tr, tc));
+            }
+        }
+        Ok(pasted)
+    }
+
+    fn mark_all_formulas_dirty(&mut self) {
+        for cell in self.cells.values_mut() {
+            if cell.is_formula() {
+                cell.dirty = true;
+            }
+        }
+    }
+
+    fn adjust_formulas_for_insert_row(&mut self, at: usize) {
+        let own = self.name.clone();
+        for cell in self.cells.values_mut() {
+            if let Some(f) = &cell.formula {
+                if Formula::is_formula_str(f.as_str()) {
+                    let next = adjust_formula_for_insert_row(f.as_str(), at, &own);
+                    cell.formula = Some(Formula::new(next));
+                }
+            }
+        }
+    }
+
+    fn adjust_formulas_for_delete_row(&mut self, at: usize) {
+        let own = self.name.clone();
+        for cell in self.cells.values_mut() {
+            if let Some(f) = &cell.formula {
+                if Formula::is_formula_str(f.as_str()) {
+                    let next = adjust_formula_for_delete_row(f.as_str(), at, &own);
+                    cell.formula = Some(Formula::new(next));
+                }
+            }
+        }
+    }
+
+    fn adjust_formulas_for_insert_col(&mut self, at: usize) {
+        let own = self.name.clone();
+        for cell in self.cells.values_mut() {
+            if let Some(f) = &cell.formula {
+                if Formula::is_formula_str(f.as_str()) {
+                    let next = adjust_formula_for_insert_col(f.as_str(), at, &own);
+                    cell.formula = Some(Formula::new(next));
+                }
+            }
+        }
+    }
+
+    fn adjust_formulas_for_delete_col(&mut self, at: usize) {
+        let own = self.name.clone();
+        for cell in self.cells.values_mut() {
+            if let Some(f) = &cell.formula {
+                if Formula::is_formula_str(f.as_str()) {
+                    let next = adjust_formula_for_delete_col(f.as_str(), at, &own);
+                    cell.formula = Some(Formula::new(next));
+                }
+            }
+        }
     }
 }
 
@@ -378,7 +769,7 @@ pub struct Range {
 }
 
 impl Range {
-    /// 建立範圍（保留原始對角順序；用 [`Range::normalized`] 取正規化區間）。
+    /// 建立範圍（保留原始對角順序；用 [`Range::normalized`] 取正規化範圍）。
     pub fn new(a: Address, b: Address) -> Self {
         Self { start: a, end: b }
     }
@@ -420,6 +811,359 @@ impl Selection {
             anchor: None,
         }
     }
+
+    /// 是否為 Visual 矩形選取。
+    pub fn is_visual(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    /// 當前範圍（錨點缺省為單格）。
+    pub fn range(&self) -> Range {
+        match self.anchor {
+            Some((ar, ac)) => Range::new(
+                Address::new(self.sheet, ar, ac),
+                Address::new(self.sheet, self.row, self.col),
+            ),
+            None => Range::new(
+                Address::new(self.sheet, self.row, self.col),
+                Address::new(self.sheet, self.row, self.col),
+            ),
+        }
+    }
+
+    /// 正規化範圍。
+    pub fn normalized_bounds(&self) -> (usize, usize, usize, usize) {
+        self.range().normalized()
+    }
+}
+
+/// 內部剪貼簿：矩形值 + 公式原文 + 來源左上（供參照偏移）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Clipboard {
+    /// 來源左上列。
+    pub src_row: usize,
+    /// 來源左上欄。
+    pub src_col: usize,
+    /// 列數。
+    pub rows: usize,
+    /// 欄數。
+    pub cols: usize,
+    /// 列主序格（含空位）。
+    pub cells: Vec<Vec<Cell>>,
+}
+
+impl Clipboard {
+    /// 是否為空（無內容不可貼）。
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0 || self.cols == 0 || self.cells.is_empty()
+    }
+}
+
+/// 欄字母（大小寫無關）→ 索引，失敗回 `None`。
+fn col_letters_to_index(letters: &str) -> Option<usize> {
+    if letters.is_empty() || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let upper = letters.to_ascii_uppercase();
+    col_index(&upper)
+}
+
+/// 表前綴（含 `!`）是否指向 `own` 表（無前綴視為同表，由呼叫端先分流）。
+fn sheet_prefix_matches(prefix_with_bang: &str, own: &str) -> bool {
+    let inner = prefix_with_bang.strip_suffix('!').unwrap_or(prefix_with_bang);
+    let unquoted = if inner.len() >= 2 && inner.starts_with('\'') && inner.ends_with('\'') {
+        // `'O''Brien'` → `O'Brien`（`''` 為跳脫）。
+        inner[1..inner.len() - 1].replace("''", "'")
+    } else {
+        inner.to_string()
+    };
+    unquoted.eq_ignore_ascii_case(own)
+}
+
+/// 對公式中每個 A1 參照呼叫 `f` 並重組字串。
+///
+/// - 跳過 `"..."` 字串字面量（含 `""` 跳脫）。
+/// - `f` 收 `(sheet_prefix（含 `!`，無則 `None`), col_abs, col, row_abs, row)`，
+///   回 `Some((new_col, new_row))` 為新位址，`None` 為 `#REF!`。
+/// - 前後邊界不合（長名一部分）則不視為參照，原樣保留。
+fn map_formula_refs(
+    formula: &str,
+    f: &mut dyn FnMut(Option<String>, bool, usize, bool, usize) -> Option<(usize, usize)>,
+) -> String {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                let cc = chars[i];
+                out.push(cc);
+                i += 1;
+                if cc == '"' {
+                    if i < chars.len() && chars[i] == '"' {
+                        out.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        match try_map_one_ref(&chars, i, f) {
+            Some((consumed, replacement)) => {
+                out.push_str(&replacement);
+                i += consumed;
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 在 `start` 處試解析單一參照並經 `f` 映射；成功回 `(消耗字元數, 替換字串)`。
+fn try_map_one_ref(
+    chars: &[char],
+    start: usize,
+    f: &mut dyn FnMut(Option<String>, bool, usize, bool, usize) -> Option<(usize, usize)>,
+) -> Option<(usize, String)> {
+    // 前邊界：長 token 內部不視為參照。
+    if start > 0 {
+        let p = chars[start - 1];
+        if p.is_ascii_alphanumeric() || p == '_' || p == '.' || p == '$' {
+            return None;
+        }
+    }
+    let mut pos = start;
+    let mut sheet: Option<String> = None;
+    // 表前綴。
+    if pos < chars.len() && chars[pos] == '\'' {
+        //  quoted：`'...'`（`''` 跳脫）後須接 `!`。
+        let mut j = pos + 1;
+        let mut closed: Option<usize> = None;
+        while j < chars.len() {
+            if chars[j] == '\'' {
+                if j + 1 < chars.len() && chars[j + 1] == '\'' {
+                    j += 2;
+                    continue;
+                } else {
+                    closed = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let end_quote = closed?;
+        if end_quote + 1 >= chars.len() || chars[end_quote + 1] != '!' {
+            return None;
+        }
+        let s: String = chars[pos..=end_quote + 1].iter().collect();
+        sheet = Some(s);
+        pos = end_quote + 2;
+    } else {
+        // 非引號：向前看 `alnum/_/.` + `!`。
+        let mut k = pos;
+        while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.') {
+            k += 1;
+        }
+        if k > pos && k < chars.len() && chars[k] == '!' {
+            let s: String = chars[pos..=k].iter().collect();
+            sheet = Some(s);
+            pos = k + 1;
+        }
+    }
+    // `$` + 欄字母 + `$` + 列數字。
+    let mut col_abs = false;
+    if pos < chars.len() && chars[pos] == '$' {
+        col_abs = true;
+        pos += 1;
+    }
+    let col_start = pos;
+    while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
+        pos += 1;
+    }
+    if col_start == pos {
+        return None;
+    }
+    let col_letters: String = chars[col_start..pos].iter().collect();
+    let mut row_abs = false;
+    if pos < chars.len() && chars[pos] == '$' {
+        row_abs = true;
+        pos += 1;
+    }
+    let row_start = pos;
+    while pos < chars.len() && chars[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if row_start == pos {
+        return None;
+    }
+    // 後邊界：後接 `alnum/_/./$` 視為長名，不 shift。
+    if pos < chars.len() {
+        let n = chars[pos];
+        if n.is_ascii_alphanumeric() || n == '_' || n == '.' || n == '$' {
+            return None;
+        }
+    }
+    let col = col_letters_to_index(&col_letters)?;
+    let row_num: usize = chars[row_start..pos].iter().collect::<String>().parse().ok()?;
+    if row_num == 0 {
+        return None;
+    }
+    let row = row_num - 1;
+    match f(sheet.clone(), col_abs, col, row_abs, row) {
+        Some((nc, nr)) => {
+            let mut s = String::new();
+            if let Some(p) = sheet {
+                s.push_str(&p);
+            }
+            if col_abs {
+                s.push('$');
+            }
+            s.push_str(&col_name(nc));
+            if row_abs {
+                s.push('$');
+            }
+            s.push_str(&(nr + 1).to_string());
+            Some((pos - start, s))
+        }
+        None => {
+            let mut s = String::new();
+            if let Some(p) = sheet {
+                s.push_str(&p);
+            }
+            s.push_str("#REF!");
+            Some((pos - start, s))
+        }
+    }
+}
+
+/// 複製貼上參照偏移（Excel 規則：相對分量跟 `delta` 走，絕對 `$` 不動）。
+///
+/// 超界（`<0` 或 `>=MAX`）轉 `#REF!`（保留表前綴）；字串字面量內不動。
+pub fn shift_formula(formula: &str, drow: isize, dcol: isize) -> String {
+    if drow == 0 && dcol == 0 {
+        return formula.to_string();
+    }
+    map_formula_refs(formula, &mut |_sheet, col_abs, col, row_abs, row| {
+        let nc = if col_abs {
+            Some(col as isize)
+        } else {
+            Some(col as isize + dcol)
+        };
+        let nr = if row_abs {
+            Some(row as isize)
+        } else {
+            Some(row as isize + drow)
+        };
+        let (nc, nr) = (nc?, nr?);
+        if nc < 0 || nr < 0 || nc >= MAX_COLS as isize || nr >= MAX_ROWS as isize {
+            return None;
+        }
+        Some((nc as usize, nr as usize))
+    })
+}
+
+/// 列插入公式調整（同表參照無視 `$` 一律跟著移；`at` 列上參照後移）。
+pub fn adjust_formula_for_insert_row(formula: &str, at: usize, own_sheet: &str) -> String {
+    map_formula_refs(
+        formula,
+        &mut |sheet, _col_abs, col, _row_abs, row| {
+            let same = match &sheet {
+                None => true,
+                Some(p) => sheet_prefix_matches(p, own_sheet),
+            };
+            if !same {
+                return Some((col, row));
+            }
+            if row >= at {
+                if row + 1 >= MAX_ROWS {
+                    return None;
+                }
+                Some((col, row + 1))
+            } else {
+                Some((col, row))
+            }
+        },
+    )
+}
+
+/// 列刪除公式調整（命中刪除列轉 `#REF!`，之後前移）。
+pub fn adjust_formula_for_delete_row(formula: &str, at: usize, own_sheet: &str) -> String {
+    map_formula_refs(
+        formula,
+        &mut |sheet, _col_abs, col, _row_abs, row| {
+            let same = match &sheet {
+                None => true,
+                Some(p) => sheet_prefix_matches(p, own_sheet),
+            };
+            if !same {
+                return Some((col, row));
+            }
+            if row == at {
+                return None;
+            }
+            if row > at {
+                Some((col, row - 1))
+            } else {
+                Some((col, row))
+            }
+        },
+    )
+}
+
+/// 欄插入公式調整。
+pub fn adjust_formula_for_insert_col(formula: &str, at: usize, own_sheet: &str) -> String {
+    map_formula_refs(
+        formula,
+        &mut |sheet, _col_abs, col, _row_abs, row| {
+            let same = match &sheet {
+                None => true,
+                Some(p) => sheet_prefix_matches(p, own_sheet),
+            };
+            if !same {
+                return Some((col, row));
+            }
+            if col >= at {
+                if col + 1 >= MAX_COLS {
+                    return None;
+                }
+                Some((col + 1, row))
+            } else {
+                Some((col, row))
+            }
+        },
+    )
+}
+
+/// 欄刪除公式調整。
+pub fn adjust_formula_for_delete_col(formula: &str, at: usize, own_sheet: &str) -> String {
+    map_formula_refs(
+        formula,
+        &mut |sheet, _col_abs, col, _row_abs, row| {
+            let same = match &sheet {
+                None => true,
+                Some(p) => sheet_prefix_matches(p, own_sheet),
+            };
+            if !same {
+                return Some((col, row));
+            }
+            if col == at {
+                return None;
+            }
+            if col > at {
+                Some((col - 1, row))
+            } else {
+                Some((col, row))
+            }
+        },
+    )
 }
 
 /// 領域錯誤（邊界 `thiserror` 風格，此處手寫以避開外部依賴）。
@@ -601,5 +1345,114 @@ mod tests {
         };
         assert_eq!(c.editable_text(), "TRUE");
         assert_eq!(Cell::default().editable_text(), "");
+    }
+
+    #[test]
+    fn shift_formula_respects_absolute_markers() {
+        // 相對全移，絕對全留，混合各留其一（獨立字面量）。
+        assert_eq!(shift_formula("=A1", 1, 1), "=B2");
+        assert_eq!(shift_formula("=$A$1", 1, 1), "=$A$1");
+        assert_eq!(shift_formula("=$A1", 1, 1), "=$A2");
+        assert_eq!(shift_formula("=A$1", 1, 1), "=B$1");
+        assert_eq!(shift_formula("=A1+B2", 0, 1), "=B1+C2");
+        assert_eq!(shift_formula("=SUM(A1:B2)", 1, 0), "=SUM(A2:B3)");
+    }
+
+    #[test]
+    fn shift_formula_skips_strings_and_handles_sheets_and_ref_error() {
+        // 字串字面量內不動；跨表相對仍移；超界轉 #REF!。
+        assert_eq!(shift_formula("=\"A1\"&A1", 1, 0), "=\"A1\"&A2");
+        assert_eq!(shift_formula("=Sheet2!A1", 1, 1), "=Sheet2!B2");
+        assert_eq!(shift_formula("='My Sheet'!A1", 1, 0), "='My Sheet'!A2");
+        assert_eq!(shift_formula("=$A$1+B$2", 5, 5), "=$A$1+G$2");
+        // A1 左移超界 → #REF!（保留表前綴版本亦測）。
+        assert_eq!(shift_formula("=A1", 0, -1), "=#REF!");
+        assert_eq!(shift_formula("=S!A1", 0, -1), "=S!#REF!");
+        // 零位移原樣。
+        assert_eq!(shift_formula("=A1+$B$2", 0, 0), "=A1+$B$2");
+        // 長名一部分不視為參照。
+        assert_eq!(shift_formula("=A1B+A1", 1, 0), "=A1B+A2");
+    }
+
+    #[test]
+    fn insert_delete_row_shifts_cells_and_formulas() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(0, 0, Cell::from_input("top")).unwrap();
+        ws.set(1, 0, Cell::from_input("=A1")).unwrap();
+        ws.insert_row(0).unwrap();
+        // 原 A1→A2，原 A2(=A1)→A3(=A2)。
+        assert_eq!(ws.get(1, 0).value, Value::Text("top".to_string()));
+        assert_eq!(ws.get(2, 0).formula, Some(Formula::new("=A2".to_string())));
+        ws.delete_row(0).unwrap();
+        assert_eq!(ws.get(0, 0).value, Value::Text("top".to_string()));
+        assert_eq!(ws.get(1, 0).formula, Some(Formula::new("=A1".to_string())));
+        // 刪命中列轉 #REF!（參照列被刪，公式格本身下移）。
+        let mut ws2 = Worksheet::new("Sheet1");
+        ws2.set(1, 1, Cell::from_input("=A1")).unwrap();
+        ws2.delete_row(0).unwrap();
+        assert_eq!(
+            ws2.get(0, 1).formula,
+            Some(Formula::new("=#REF!".to_string()))
+        );
+    }
+
+    #[test]
+    fn insert_delete_col_shifts_cells_and_widths() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(0, 0, Cell::from_input("L")).unwrap();
+        ws.set(0, 1, Cell::from_input("=A1")).unwrap();
+        ws.set_col_width(1, 20).unwrap();
+        ws.insert_col(0).unwrap();
+        assert_eq!(ws.get(0, 1).value, Value::Text("L".to_string()));
+        assert_eq!(ws.get(0, 2).formula, Some(Formula::new("=B1".to_string())));
+        assert_eq!(ws.col_width(2), 20);
+        ws.delete_col(0).unwrap();
+        assert_eq!(ws.get(0, 0).value, Value::Text("L".to_string()));
+        assert_eq!(ws.col_width(1), 20);
+    }
+
+    #[test]
+    fn col_row_sizes_default_clamp_and_oob() {
+        let mut ws = Worksheet::new("S");
+        assert_eq!(ws.col_width(0), DEFAULT_COL_WIDTH);
+        assert_eq!(ws.row_height(0), DEFAULT_ROW_HEIGHT);
+        assert_eq!(ws.adjust_col_width(0, 1).unwrap(), DEFAULT_COL_WIDTH + 1);
+        assert_eq!(ws.adjust_col_width(0, -100).unwrap(), MIN_COL_WIDTH);
+        assert_eq!(ws.adjust_col_width(0, 100).unwrap(), MAX_COL_WIDTH);
+        assert_eq!(ws.adjust_row_height(0, 1).unwrap(), DEFAULT_ROW_HEIGHT + 1);
+        assert!(ws.set_col_width(MAX_COLS, 10).is_err());
+        assert!(ws.set_row_height(MAX_ROWS, 2).is_err());
+        assert!(ws.insert_row(MAX_ROWS).is_err());
+        assert!(ws.delete_col(MAX_COLS).is_err());
+    }
+
+    #[test]
+    fn copy_paste_shifts_formulas_per_block_delta() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(0, 0, Cell::from_input("1")).unwrap();
+        ws.set(0, 1, Cell::from_input("=A1")).unwrap();
+        let clip = ws.copy_range(0, 0, 0, 1);
+        assert_eq!((clip.rows, clip.cols), (1, 2));
+        let pasted = ws.paste_clipboard(2, 2, &clip).unwrap();
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(ws.get(2, 2).value, Value::Number(1.0));
+        // B1(=A1) 右下 2 格 → D3(=C3)。
+        assert_eq!(ws.get(2, 3).formula, Some(Formula::new("=C3".to_string())));
+        assert!(ws.get(2, 3).dirty);
+    }
+
+    #[test]
+    fn selection_range_helpers() {
+        let s = Selection::cell(0, 1, 1);
+        assert!(!s.is_visual());
+        assert_eq!(s.normalized_bounds(), (1, 1, 1, 1));
+        let v = Selection {
+            sheet: 0,
+            row: 2,
+            col: 3,
+            anchor: Some((0, 1)),
+        };
+        assert!(v.is_visual());
+        assert_eq!(v.normalized_bounds(), (0, 1, 2, 3));
     }
 }
