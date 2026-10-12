@@ -194,6 +194,120 @@ impl Cell {
             .as_ref()
             .is_some_and(|s| Formula::is_formula_str(s.as_str()))
     }
+
+    /// 由使用者輸入字串建儲存格（#13 資料型別）。
+    ///
+    /// - 空白（`trim` 後空）→ 空儲存格（寫入時刪除）。
+    /// - `=` 起頭 → 公式格（原文存 `trim` 後字串，值空，`dirty` 待 #15 重算）。
+    /// - `TRUE`/`FALSE`（大小寫無關）→ 布林。
+    /// - 有限 `f64`（拒 `NaN`/`inf` 系）→ 數字。
+    /// - `YYYY-MM-DD` 有效日期 → 日期（無時區）。
+    /// - 其餘 → 字串（保留原文，不 `trim`）。
+    pub fn from_input(s: &str) -> Self {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Self::default();
+        }
+        if Formula::is_formula_str(trimmed) {
+            return Self {
+                formula: Some(Formula::new(trimmed.to_string())),
+                value: Value::Empty,
+                dirty: true,
+            };
+        }
+        if trimmed.eq_ignore_ascii_case("true") {
+            return Self {
+                formula: None,
+                value: Value::Bool(true),
+                dirty: false,
+            };
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return Self {
+                formula: None,
+                value: Value::Bool(false),
+                dirty: false,
+            };
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+        ) {
+            if let Ok(n) = trimmed.parse::<f64>() {
+                if n.is_finite() {
+                    return Self {
+                        formula: None,
+                        value: Value::Number(n),
+                        dirty: false,
+                    };
+                }
+            }
+        }
+        if is_valid_date(trimmed) {
+            return Self {
+                formula: None,
+                value: Value::Date(trimmed.to_string()),
+                dirty: false,
+            };
+        }
+        Self {
+            formula: None,
+            value: Value::Text(s.to_string()),
+            dirty: false,
+        }
+    }
+
+    /// 進入 Insert 時的編輯初始文字：公式格用公式原文，其餘用值的顯示形式。
+    pub fn editable_text(&self) -> String {
+        if let Some(f) = &self.formula {
+            return f.to_string();
+        }
+        self.value.to_string()
+    }
+}
+
+/// `YYYY-MM-DD` 有效日期（無時區，含閏年日數檢查）。
+pub fn is_valid_date(s: &str) -> bool {
+    if s.len() != 10 {
+        return false;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    for (i, c) in s.chars().enumerate() {
+        if i == 4 || i == 7 {
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            return false;
+        }
+    }
+    let year: u32 = match s[0..4].parse() {
+        Ok(y) => y,
+        Err(_) => return false,
+    };
+    let month: u32 = match s[5..7].parse() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let day: u32 = match s[8..10].parse() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    if month < 1 || month > 12 || day < 1 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
 }
 
 /// 工作表：一張 grid（稀疏存放）。
@@ -384,5 +498,108 @@ mod tests {
                 "model.rs must not declare sibling `{sibling}`"
             );
         }
+    }
+
+    #[test]
+    fn from_input_parses_four_types_and_empty() {
+        // string / number / bool / date + empty，獨立字面量斷言。
+        assert_eq!(
+            Cell::from_input("hello"),
+            Cell {
+                formula: None,
+                value: Value::Text("hello".to_string()),
+                dirty: false,
+            }
+        );
+        assert_eq!(
+            Cell::from_input("42"),
+            Cell {
+                formula: None,
+                value: Value::Number(42.0),
+                dirty: false,
+            }
+        );
+        assert_eq!(
+            Cell::from_input("3.14"),
+            Cell {
+                formula: None,
+                value: Value::Number(3.14),
+                dirty: false,
+            }
+        );
+        assert_eq!(
+            Cell::from_input("TRUE"),
+            Cell {
+                formula: None,
+                value: Value::Bool(true),
+                dirty: false,
+            }
+        );
+        assert_eq!(
+            Cell::from_input("false"),
+            Cell {
+                formula: None,
+                value: Value::Bool(false),
+                dirty: false,
+            }
+        );
+        assert_eq!(
+            Cell::from_input("2024-01-02"),
+            Cell {
+                formula: None,
+                value: Value::Date("2024-01-02".to_string()),
+                dirty: false,
+            }
+        );
+        assert_eq!(Cell::from_input(""), Cell::default());
+        assert_eq!(Cell::from_input("   "), Cell::default());
+    }
+
+    #[test]
+    fn from_input_rejects_bad_date_and_nan_inf_as_text() {
+        // 無效日期與 NaN/inf 視為字串（非日期/數字）。
+        assert_eq!(
+            Cell::from_input("2023-02-29").value,
+            Value::Text("2023-02-29".to_string())
+        );
+        assert_eq!(
+            Cell::from_input("2024-13-01").value,
+            Value::Text("2024-13-01".to_string())
+        );
+        assert_eq!(
+            Cell::from_input("NaN").value,
+            Value::Text("NaN".to_string())
+        );
+        assert_eq!(
+            Cell::from_input("inf").value,
+            Value::Text("inf".to_string())
+        );
+        // 公式以 = 起頭：存原文 + dirty 待重算（#15 求值）。
+        let f = Cell::from_input("=1+1");
+        assert_eq!(f.formula, Some(Formula::new("=1+1")));
+        assert!(f.dirty);
+    }
+
+    #[test]
+    fn editable_text_prefers_formula_then_display() {
+        let mut c = Cell {
+            formula: Some(Formula::new("=1+1")),
+            value: Value::Number(2.0),
+            dirty: false,
+        };
+        assert_eq!(c.editable_text(), "=1+1");
+        c = Cell {
+            formula: None,
+            value: Value::Number(42.0),
+            dirty: false,
+        };
+        assert_eq!(c.editable_text(), "42");
+        c = Cell {
+            formula: None,
+            value: Value::Bool(true),
+            dirty: false,
+        };
+        assert_eq!(c.editable_text(), "TRUE");
+        assert_eq!(Cell::default().editable_text(), "");
     }
 }

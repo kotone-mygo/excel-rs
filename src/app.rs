@@ -10,7 +10,7 @@ use ratatui::{Terminal, backend::TestBackend};
 
 use crate::config::Config;
 use crate::model::{Address, Cell as ModelCell, MAX_COLS, MAX_ROWS, Workbook};
-use crate::vim::{Mode, NormalAction, translate_normal};
+use crate::vim::{InsertAction, Mode, NormalAction, translate_insert, translate_normal};
 
 /// Undo 深度（沿 spec：100 步環形丟棄，骨架只記筆數）。
 pub const UNDO_DEPTH: usize = 100;
@@ -52,6 +52,10 @@ pub struct AppState {
     pub vis_rows: usize,
     /// 上次已知可見欄數。
     pub vis_cols: usize,
+    /// Insert 編輯緩衝（字元列，`mode == Insert` 時有效）。
+    pub edit_buffer: Vec<char>,
+    /// Insert 文字游標（字元索引 `0..=len`）。
+    pub edit_cursor: usize,
 }
 
 impl AppState {
@@ -72,6 +76,8 @@ impl AppState {
             pending_g: false,
             vis_rows: 20,
             vis_cols: 8,
+            edit_buffer: Vec::new(),
+            edit_cursor: 0,
         }
     }
 
@@ -263,9 +269,95 @@ impl AppState {
         self.dirty.insert(addr);
     }
 
+    /// 進入 Insert：取當前格可編輯文字為緩衝；`at_end` 決定文首/文尾。
+    pub fn enter_insert(&mut self, at_end: bool) {
+        let text = self.workbook.sheets[self.sheet]
+            .get(self.cursor_row, self.cursor_col)
+            .editable_text();
+        self.edit_buffer = text.chars().collect();
+        self.edit_cursor = if at_end { self.edit_buffer.len() } else { 0 };
+        self.mode = Mode::Insert;
+        self.pending_g = false;
+    }
+
+    /// Insert 緩衝文字。
+    pub fn edit_text(&self) -> String {
+        self.edit_buffer.iter().collect()
+    }
+
+    /// 確認編輯：解析落格 + 標 dirty + 回 Normal + 依參數移格。
+    pub fn confirm_edit(&mut self, drow: isize, dcol: isize) {
+        let text: String = self.edit_buffer.iter().collect();
+        let cell = ModelCell::from_input(&text);
+        let addr = Address::new(self.sheet, self.cursor_row, self.cursor_col);
+        let _ = self.workbook.sheets[self.sheet].set(
+            self.cursor_row,
+            self.cursor_col,
+            cell,
+        );
+        self.mark_dirty(addr);
+        self.mode = Mode::Normal;
+        self.edit_buffer.clear();
+        self.edit_cursor = 0;
+        if drow != 0 || dcol != 0 {
+            self.move_cursor(drow, dcol);
+        } else {
+            self.pending_g = false;
+        }
+    }
+
+    /// 取消編輯：丟棄緩衝、原文保留（模型未動）、回 Normal 停留。
+    pub fn cancel_edit(&mut self) {
+        self.mode = Mode::Normal;
+        self.edit_buffer.clear();
+        self.edit_cursor = 0;
+        self.pending_g = false;
+    }
+
+    /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。
+    fn handle_insert_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        match translate_insert(code, mods) {
+            Some(InsertAction::Type(ch)) => {
+                self.edit_buffer.insert(self.edit_cursor, ch);
+                self.edit_cursor += 1;
+            }
+            Some(InsertAction::MoveLeft) => {
+                self.edit_cursor = self.edit_cursor.saturating_sub(1);
+            }
+            Some(InsertAction::MoveRight) => {
+                self.edit_cursor = (self.edit_cursor + 1).min(self.edit_buffer.len());
+            }
+            Some(InsertAction::Backspace) => {
+                if self.edit_cursor > 0 {
+                    self.edit_cursor -= 1;
+                    self.edit_buffer.remove(self.edit_cursor);
+                }
+            }
+            Some(InsertAction::Delete) => {
+                if self.edit_cursor < self.edit_buffer.len() {
+                    self.edit_buffer.remove(self.edit_cursor);
+                }
+            }
+            Some(InsertAction::ConfirmStay) => self.confirm_edit(0, 0),
+            Some(InsertAction::ConfirmDown) => self.confirm_edit(1, 0),
+            Some(InsertAction::ConfirmRight) => self.confirm_edit(0, 1),
+            Some(InsertAction::Cancel) => self.cancel_edit(),
+            None => {}
+        }
+    }
+
     /// 處理單鍵；回傳 `true` 表示離開主迴圈（骨架：`q` / `Ctrl-C`）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+        // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
+        if self.mode == Mode::Insert {
+            self.handle_insert_key(code, mods);
+            return false;
+        }
+        // Normal 下 Ctrl-C（大小寫皆可，不混 Alt）離開。
+        if mods.contains(KeyModifiers::CONTROL)
+            && !mods.contains(KeyModifiers::ALT)
+            && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
             return true;
         }
         // `gg` 前綴：上鍵為 `g` 且本鍵仍是無修飾 `g` 即到頂；
@@ -318,7 +410,25 @@ impl AppState {
                 self.half_page_down();
                 return false;
             }
+            Some(NormalAction::EnterInsertHead) => {
+                self.enter_insert(false);
+                return false;
+            }
+            Some(NormalAction::EnterInsertTail) => {
+                self.enter_insert(true);
+                return false;
+            }
             None => {}
+        }
+        // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
+        if !self.vim_enabled
+            && self.mode == Mode::Normal
+            && code == KeyCode::Enter
+            && !mods.contains(KeyModifiers::CONTROL)
+            && !mods.contains(KeyModifiers::ALT)
+        {
+            self.enter_insert(true);
+            return false;
         }
         // 骨架最小命令：Normal 下無修飾 `q` 離開（完整 `:q` 見 #18）。
         if self.mode == Mode::Normal
@@ -334,6 +444,11 @@ impl AppState {
     /// 繪製到給定 `Frame`（先同步視窗自適應，再組 `RenderState` 轉交 `ui`）。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.sync_to_area(frame.area());
+        let edit_buffer = if self.mode == Mode::Insert {
+            Some(self.edit_buffer.as_slice())
+        } else {
+            None
+        };
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -344,6 +459,8 @@ impl AppState {
             status: self.status_message.as_deref(),
             viewport_top: self.viewport_top,
             viewport_left: self.viewport_left,
+            edit_buffer,
+            edit_cursor: self.edit_cursor,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -744,5 +861,236 @@ mod tests {
             compact.contains("預設"),
             "status bar must surface config warning, got:\n{text}"
         );
+    }
+
+    fn type_str(h: &mut Harness, s: &str) {
+        for ch in s.chars() {
+            h.press(KeyCode::Char(ch));
+        }
+    }
+
+    #[test]
+    fn i_enters_at_head_a_at_tail() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "Hi");
+        // `i` 文首。
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.edit_cursor, 0);
+        assert_eq!(h.state.edit_text(), "Hi");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        // `a` 文尾。
+        h.press(KeyCode::Char('a'));
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.edit_cursor, 2);
+        assert_eq!(h.state.edit_text(), "Hi");
+        h.press(KeyCode::Esc);
+    }
+
+    #[test]
+    fn insert_arrows_move_text_cursor_and_typing_inserts() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "Hi");
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.edit_cursor, 0);
+        h.press(KeyCode::Right);
+        assert_eq!(h.state.edit_cursor, 1);
+        h.press(KeyCode::Char('X'));
+        assert_eq!(h.state.edit_text(), "HXi");
+        h.press(KeyCode::Left);
+        h.press(KeyCode::Left);
+        assert_eq!(h.state.edit_cursor, 0);
+        // 左界夾取不 panic。
+        h.press(KeyCode::Left);
+        assert_eq!(h.state.edit_cursor, 0);
+        h.press(KeyCode::Backspace);
+        assert_eq!(h.state.edit_text(), "HXi");
+        // 右界夾取。
+        h.press(KeyCode::Right);
+        h.press(KeyCode::Right);
+        h.press(KeyCode::Right);
+        h.press(KeyCode::Right);
+        assert_eq!(h.state.edit_cursor, 3);
+        h.press(KeyCode::Backspace);
+        assert_eq!(h.state.edit_text(), "HX");
+        h.press(KeyCode::Esc);
+    }
+
+    #[test]
+    fn insert_confirm_lands_value_and_moves_per_key() {
+        use crate::model::Value;
+        // Enter 確認下移。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "hello");
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Text("hello".to_string())
+        );
+        assert_eq!(h.state.cell_display(0, 0), "hello");
+        // Tab 確認右移。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "X");
+        // 緩衝已有 hello，i 從文首進入故為 Xhello。
+        h.press(KeyCode::Tab);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 1));
+        assert_eq!(h.state.cell_display(0, 0), "Xhello");
+        // Esc 確認停留。
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "Z");
+        let (r, c) = (h.state.cursor_row, h.state.cursor_col);
+        h.press(KeyCode::Esc);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
+        assert_eq!(h.state.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn four_types_end_to_end_display_and_memory() {
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        // string。
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "hello");
+        h.press(KeyCode::Esc);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Text("hello".to_string())
+        );
+        assert_eq!(h.state.cell_display(0, 0), "hello");
+        // number。
+        h.state.cursor_row = 1;
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "42");
+        h.press(KeyCode::Esc);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(1, 0).value,
+            Value::Number(42.0)
+        );
+        assert_eq!(h.state.cell_display(1, 0), "42");
+        // bool。
+        h.state.cursor_row = 2;
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "TRUE");
+        h.press(KeyCode::Esc);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(2, 0).value,
+            Value::Bool(true)
+        );
+        assert_eq!(h.state.cell_display(2, 0), "TRUE");
+        // date。
+        h.state.cursor_row = 3;
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "2024-01-02");
+        h.press(KeyCode::Esc);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(3, 0).value,
+            Value::Date("2024-01-02".to_string())
+        );
+        assert_eq!(h.state.cell_display(3, 0), "2024-01-02");
+        // 重開仍在：以記憶體態為準（clone 後一致）。
+        let wb = h.state.workbook.clone();
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Text("hello".to_string()));
+        assert_eq!(wb.sheets[0].get(1, 0).value, Value::Number(42.0));
+        // 渲染含四值 + Insert 標。
+        h.state.cursor_row = 0;
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("hello"), "must show text:\n{text}");
+        assert!(text.contains("42"), "must show number:\n{text}");
+        assert!(text.contains("TRUE"), "must show bool:\n{text}");
+        assert!(text.contains("2024-01-02"), "must show date:\n{text}");
+    }
+
+    #[test]
+    fn ctrl_c_cancels_and_restores_original() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "orig");
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "XXX");
+        assert_eq!(h.state.edit_text(), "XXXorig");
+        let quit = h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!quit, "Ctrl-C in Insert must not quit");
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert_eq!(h.state.cell_display(0, 0), "orig");
+        // dirty 未標（取消不落格）。
+        assert!(h.state.dirty.is_empty());
+    }
+
+    #[test]
+    fn insert_marks_dirty_and_esc_stays_enter_down_tab_right() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "v");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert_eq!(h.state.dirty.len(), 1);
+        // Enter 下移。
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::Enter);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+        // Tab 右移。
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::Tab);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    }
+
+    #[test]
+    fn vim_off_enter_edits_and_esc_confirms_ctrl_c_cancels() {
+        let mut h = Harness::new(80, 20);
+        h.state.vim_enabled = false;
+        put_text(&mut h, 0, 0, "AB");
+        // vim 關閉時 i/a 不進 Insert。
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.mode, Mode::Normal);
+        h.press(KeyCode::Char('a'));
+        assert_eq!(h.state.mode, Mode::Normal);
+        // Enter 文尾進入。
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.edit_cursor, 2);
+        h.press(KeyCode::Char('Z'));
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cell_display(0, 0), "ABZ");
+        // Ctrl-C 取消。
+        h.press(KeyCode::Enter);
+        type_str(&mut h, "Q");
+        h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(h.state.cell_display(0, 0), "ABZ");
+    }
+
+    #[test]
+    fn insert_shows_mode_and_edit_buffer_in_backend() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "Hi");
+        h.press(KeyCode::Char('a'));
+        h.press(KeyCode::Char('!'));
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("[I]"), "must show Insert mode:\n{text}");
+        assert!(text.contains("Hi!"), "must show edit buffer:\n{text}");
+    }
+
+    #[test]
+    fn insert_q_types_not_quit_and_normal_ctrl_c_quits() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        let quit = h.press(KeyCode::Char('q'));
+        assert!(!quit);
+        assert_eq!(h.state.edit_text(), "q");
+        h.press(KeyCode::Esc);
+        let quit2 = h.press(KeyCode::Char('q'));
+        assert!(quit2, "q in Normal quits (skeleton `:q` 前)");
+        let mut h2 = Harness::new(80, 20);
+        let quit3 = h2.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(quit3);
     }
 }

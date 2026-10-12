@@ -52,6 +52,38 @@ pub struct RenderState<'a> {
     pub viewport_top: usize,
     /// 視窗原點（欄）。
     pub viewport_left: usize,
+    /// Insert 編輯緩衝（`mode == Insert` 時 `Some`，否則 `None`）。
+    pub edit_buffer: Option<&'a [char]>,
+    /// Insert 文字游標（字元索引）。
+    pub edit_cursor: usize,
+}
+
+/// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
+pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span};
+    let cursor = cursor.min(chars.len());
+    let mut spans = Vec::new();
+    let before: String = chars[..cursor].iter().collect();
+    if !before.is_empty() {
+        spans.push(Span::raw(before));
+    }
+    if cursor < chars.len() {
+        spans.push(Span::styled(
+            chars[cursor].to_string(),
+            Style::default().bg(Color::White).fg(Color::Black),
+        ));
+        let after: String = chars[cursor + 1..].iter().collect();
+        if !after.is_empty() {
+            spans.push(Span::raw(after));
+        }
+    } else {
+        spans.push(Span::styled(
+            " ".to_string(),
+            Style::default().bg(Color::White),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// 儲存格顯示文字（渲染層擁有；`model` 只存公式原文 + 值）。
@@ -150,12 +182,22 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     for r in top..end_row {
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for c in left..end_col {
-            let text = state.workbook.sheets[state.sheet].get(r, c);
-            let text = cell_text(&text);
             let mut style = Style::default();
             if r == state.cursor_row && c == state.cursor_col {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
             }
+            // Insert 中游標格顯示編輯緩衝 + 文字游標。
+            if state.mode == Mode::Insert
+                && r == state.cursor_row
+                && c == state.cursor_col
+                && let Some(buf) = state.edit_buffer
+            {
+                let line = edit_line(buf, state.edit_cursor);
+                cells.push(CellWidget::from(line).style(style));
+                continue;
+            }
+            let text = state.workbook.sheets[state.sheet].get(r, c);
+            let text = cell_text(&text);
             cells.push(CellWidget::from(text).style(style));
         }
         table_rows.push(Row::new(cells));

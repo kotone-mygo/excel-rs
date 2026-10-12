@@ -53,12 +53,96 @@ pub enum NormalAction {
     HalfUp,
     /// `Ctrl-D` 下半頁。
     HalfDown,
+    /// `i` 文首進入 Insert（#13）。
+    EnterInsertHead,
+    /// `a` 文尾進入 Insert（#13）。
+    EnterInsertTail,
+}
+
+/// Insert 模式編輯命令（#13）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertAction {
+    /// 輸入一字。
+    Type(char),
+    /// 文字游標左移。
+    MoveLeft,
+    /// 文字游標右移。
+    MoveRight,
+    /// 刪游標前一字。
+    Backspace,
+    /// 刪游標處一字。
+    Delete,
+    /// `Esc` 確認停留。
+    ConfirmStay,
+    /// `Enter` 確認下移。
+    ConfirmDown,
+    /// `Tab` 確認右移。
+    ConfirmRight,
+    /// `Ctrl-C` 取消還原。
+    Cancel,
+}
+
+/// 將 Insert 按鍵譯為編輯命令（`None` = 忽略）。
+///
+/// - `Esc`/`Enter`：無修飾亦認（`vim` 開關無關）。
+/// - `Tab`/`Left`/`Right`：需無 `CONTROL`/`ALT`（`SHIFT` 可，`←→` 只移文字游標）。
+/// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
+/// - 其餘 `Char`：需無 `CONTROL`/`ALT`（`SHIFT` 可）才視為輸入。
+/// - `Up`/`Down` 等：`None`（Insert 內不移格，只 `←→` 移文字游標）。
+pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertAction> {
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let alt = mods.contains(KeyModifiers::ALT);
+    match code {
+        KeyCode::Esc => return Some(InsertAction::ConfirmStay),
+        KeyCode::Enter => return Some(InsertAction::ConfirmDown),
+        KeyCode::Tab => {
+            if !ctrl && !alt {
+                return Some(InsertAction::ConfirmRight);
+            }
+            return None;
+        }
+        KeyCode::Left => {
+            if !ctrl && !alt {
+                return Some(InsertAction::MoveLeft);
+            }
+            return None;
+        }
+        KeyCode::Right => {
+            if !ctrl && !alt {
+                return Some(InsertAction::MoveRight);
+            }
+            return None;
+        }
+        KeyCode::Backspace => {
+            if !ctrl && !alt {
+                return Some(InsertAction::Backspace);
+            }
+            return None;
+        }
+        KeyCode::Delete => {
+            if !ctrl && !alt {
+                return Some(InsertAction::Delete);
+            }
+            return None;
+        }
+        _ => {}
+    }
+    if let KeyCode::Char(ch) = code {
+        if ctrl && !alt && (ch == 'c' || ch == 'C') {
+            return Some(InsertAction::Cancel);
+        }
+        if ctrl || alt {
+            return None;
+        }
+        return Some(InsertAction::Type(ch));
+    }
+    None
 }
 
 /// 將 Normal 按鍵譯為導覽命令（`None` = 非導覽鍵，交後續票處理）。
 ///
 /// - 方向鍵：`vim_enabled` 無關皆可移動。
-/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b`：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
+/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a`：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
 /// - 非 Normal 模式：一律 `None`。
 pub fn translate_normal(
@@ -106,6 +190,8 @@ pub fn translate_normal(
         KeyCode::Char('$') => Some(NormalAction::RowEnd),
         KeyCode::Char('w') => Some(NormalAction::WordNext),
         KeyCode::Char('b') => Some(NormalAction::WordPrev),
+        KeyCode::Char('i') => Some(NormalAction::EnterInsertHead),
+        KeyCode::Char('a') => Some(NormalAction::EnterInsertTail),
         _ => None,
     }
 }
@@ -252,6 +338,94 @@ mod tests {
                 KeyCode::Char('u'),
                 KeyModifiers::CONTROL | KeyModifiers::ALT
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn i_a_enter_insert_head_tail_only_with_vim_on() {
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('i'), m),
+            Some(A::EnterInsertHead)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('a'), m),
+            Some(A::EnterInsertTail)
+        );
+        // vim 關閉：i/a 不觸發（Enter 另行進編輯）。
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('i'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('a'), m),
+            None
+        );
+        // 帶 CONTROL/ALT 不觸發；非 Normal 不觸發。
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('i'),
+                KeyModifiers::CONTROL
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('i'), m),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_keys_map_to_edit_actions() {
+        use InsertAction as I;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_insert(KeyCode::Esc, m),
+            Some(I::ConfirmStay)
+        );
+        assert_eq!(
+            translate_insert(KeyCode::Enter, m),
+            Some(I::ConfirmDown)
+        );
+        assert_eq!(translate_insert(KeyCode::Tab, m), Some(I::ConfirmRight));
+        assert_eq!(translate_insert(KeyCode::Left, m), Some(I::MoveLeft));
+        assert_eq!(translate_insert(KeyCode::Right, m), Some(I::MoveRight));
+        assert_eq!(
+            translate_insert(KeyCode::Backspace, m),
+            Some(I::Backspace)
+        );
+        assert_eq!(translate_insert(KeyCode::Delete, m), Some(I::Delete));
+        assert_eq!(
+            translate_insert(KeyCode::Char('x'), m),
+            Some(I::Type('x'))
+        );
+        // Ctrl-C 取消（大小寫皆可），不當輸入。
+        assert_eq!(
+            translate_insert(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(I::Cancel)
+        );
+        assert_eq!(
+            translate_insert(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            Some(I::Cancel)
+        );
+        // 帶 Ctrl 的一般字不輸入；Up/Down 在 Insert 忽略。
+        assert_eq!(
+            translate_insert(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            None
+        );
+        assert_eq!(translate_insert(KeyCode::Up, m), None);
+        assert_eq!(translate_insert(KeyCode::Down, m), None);
+        // Ctrl/Alt + ←→ 不移文字游標（與 Normal 無 Ctrl/Alt 規則一致）。
+        assert_eq!(
+            translate_insert(KeyCode::Left, KeyModifiers::CONTROL),
+            None
+        );
+        assert_eq!(
+            translate_insert(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::ALT),
             None
         );
     }
