@@ -351,6 +351,11 @@ impl Worksheet {
         self.cells.get(&(row, col)).cloned().unwrap_or_default()
     }
 
+    /// 稀疏格遍歷（供公式引擎建依賴圖；`((row, col), &Cell)`）。
+    pub fn iter_cells(&self) -> impl Iterator<Item = ((usize, usize), &Cell)> {
+        self.cells.iter().map(|(k, v)| (*k, v))
+    }
+
     /// 寫格（含邊界檢查，超限回 `Err`）。
     pub fn set(&mut self, row: usize, col: usize, cell: Cell) -> Result<(), ModelError> {
         if row >= MAX_ROWS || col >= MAX_COLS {

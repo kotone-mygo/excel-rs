@@ -357,6 +357,7 @@ impl AppState {
                 self.mark_dirty(Address::new(self.sheet, row, col));
             }
         }
+        self.recalc();
         self.status_message = Some(format!("已剪下 {rows}x{cols}"));
         self.exit_visual();
         self.mode = Mode::Normal;
@@ -379,6 +380,7 @@ impl AppState {
                 for (row, col) in pasted.clone() {
                     self.mark_dirty(Address::new(self.sheet, row, col));
                 }
+                self.recalc();
                 self.status_message =
                     Some(format!("已貼上 {} 格", pasted.len()));
             }
@@ -471,6 +473,7 @@ impl AppState {
         match self.workbook.sheets[self.sheet].insert_row(at) {
             Ok(()) => {
                 self.remap_dirty_for_insert_row(at);
+                self.recalc();
                 // 游標若在插入點下須跟著下移一位址連貫。
                 if self.cursor_row >= at {
                     self.cursor_row += 1;
@@ -501,6 +504,7 @@ impl AppState {
         match self.workbook.sheets[self.sheet].delete_row(at) {
             Ok(()) => {
                 self.remap_dirty_for_delete_row(at);
+                self.recalc();
                 if self.cursor_row > at {
                     self.cursor_row -= 1;
                 }
@@ -528,6 +532,7 @@ impl AppState {
         match self.workbook.sheets[self.sheet].insert_col(at) {
             Ok(()) => {
                 self.remap_dirty_for_insert_col(at);
+                self.recalc();
                 if self.cursor_col >= at {
                     self.cursor_col += 1;
                     if let Some((ar, ac)) = self.anchor {
@@ -556,6 +561,7 @@ impl AppState {
         match self.workbook.sheets[self.sheet].delete_col(at) {
             Ok(()) => {
                 self.remap_dirty_for_delete_col(at);
+                self.recalc();
                 if self.cursor_col > at {
                     self.cursor_col -= 1;
                 }
@@ -647,6 +653,11 @@ impl AppState {
         self.dirty.insert(addr);
     }
 
+    /// 重算 dirty 閉包（#15 增量；回傳實算公式格數供可觀測斷言）。
+    pub fn recalc(&mut self) -> usize {
+        crate::formula::recalc(&mut self.workbook, &mut self.dirty).evaluated
+    }
+
     /// 進入 Insert：取當前格可編輯文字為緩衝；`at_end` 決定文首/文尾。
     pub fn enter_insert(&mut self, at_end: bool) {
         let text = self.workbook.sheets[self.sheet]
@@ -663,7 +674,7 @@ impl AppState {
         self.edit_buffer.iter().collect()
     }
 
-    /// 確認編輯：解析落格 + 標 dirty + 回 Normal + 依參數移格。
+    /// 確認編輯：解析落格 + 標 dirty + 重算閉包 + 回 Normal + 依參數移格。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) {
         let text: String = self.edit_buffer.iter().collect();
         let cell = ModelCell::from_input(&text);
@@ -674,6 +685,7 @@ impl AppState {
             cell,
         );
         self.mark_dirty(addr);
+        self.recalc();
         self.mode = Mode::Normal;
         self.edit_buffer.clear();
         self.edit_cursor = 0;
@@ -1611,7 +1623,9 @@ mod tests {
         h.press(KeyCode::Esc);
         assert_eq!(h.state.mode, Mode::Normal);
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
-        assert_eq!(h.state.dirty.len(), 1);
+        // #15 增量重算後 dirty 已清（落格即算，非公式無需重算）。
+        assert!(h.state.dirty.is_empty());
+        assert_eq!(h.state.cell_display(0, 0), "v");
         // Enter 下移。
         h.press(KeyCode::Char('i'));
         h.press(KeyCode::Enter);
@@ -1620,6 +1634,56 @@ mod tests {
         h.press(KeyCode::Char('i'));
         h.press(KeyCode::Tab);
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    }
+
+    #[test]
+    fn formula_edit_recalcs_and_shows_values_in_harness() {
+        // Seam 2 經 harness：公式落格即算、改源格連動、dirty 清空。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "1");
+        put_cell(&mut h, 0, 1, "=A1+1");
+        let n = h.state.recalc();
+        assert!(n >= 1, "must eval at least B1, got {n}");
+        assert_eq!(h.state.cell_display(0, 1), "2");
+        // 改 A1=10（`a` 文尾進，緩衝 "1" + "0" = "10"）。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('a'));
+        h.press(KeyCode::Char('0'));
+        h.press(KeyCode::Esc);
+        assert!(h.state.dirty.is_empty(), "recalc must drain dirty");
+        assert_eq!(h.state.cell_display(0, 1), "11");
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("11"), "grid must show recalced 11:\n{text}");
+    }
+
+    #[test]
+    fn harness_incremental_does_not_degrade_to_full() {
+        // 50 無關公式 + 2 格鏈：改鏈頭只算閉包（計數可觀測不退化全量）。
+        use crate::model::{Address, Cell};
+        let mut h = Harness::new(80, 20);
+        for i in 0..50 {
+            h.state.workbook.sheets[0]
+                .set(i, 5, Cell::from_input(&format!("={}+1", i + 1000)))
+                .expect("in-bounds");
+        }
+        put_cell(&mut h, 0, 0, "1");
+        put_cell(&mut h, 1, 0, "=A1+1");
+        put_cell(&mut h, 2, 0, "=A2+1");
+        let full = h.state.recalc();
+        assert!(full >= 52, "full must cover all, got {full}");
+        // 改 A1=10：經 mark + recalc 只算 A2/A3 鏈。
+        h.state.workbook.sheets[0]
+            .set(0, 0, Cell::from_input("10"))
+            .expect("in-bounds");
+        h.state.mark_dirty(Address::new(0, 0, 0));
+        let inc = h.state.recalc();
+        assert_eq!(h.state.cell_display(2, 0), "12");
+        assert!(
+            inc <= 2,
+            "incremental must be <=2 (A2/A3), got {inc} (full {full})"
+        );
     }
 
     #[test]
