@@ -762,6 +762,124 @@ impl Workbook {
     pub fn sheet_count(&self) -> usize {
         self.sheets.len()
     }
+
+    /// 表名 → 索引（大小寫無關；失配回 `None`）。
+    pub fn sheet_index(&self, name: &str) -> Option<usize> {
+        let lower = name.to_lowercase();
+        self.sheets
+            .iter()
+            .position(|s| s.name.to_lowercase() == lower)
+    }
+
+    /// 新增工作表（名須合法且大小寫無關唯一；超 [`MAX_SHEETS`] 拒絕）。
+    ///
+    /// 回傳新表索引（尾端追加）。
+    pub fn add_sheet(&mut self, name: impl Into<String>) -> Result<usize, ModelError> {
+        if self.sheets.len() >= MAX_SHEETS {
+            return Err(ModelError::TooManySheets);
+        }
+        let name = name.into();
+        validate_sheet_name(&name)?;
+        if self.sheet_index(&name).is_some() {
+            return Err(ModelError::BadSheetName(name));
+        }
+        self.sheets.push(Worksheet::new(name));
+        Ok(self.sheets.len() - 1)
+    }
+
+    /// 工作表改名（Excel 規則；跨表公式前綴跟著改，全表公式標 dirty）。
+    pub fn rename_sheet(
+        &mut self,
+        index: usize,
+        new_name: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        if index >= self.sheets.len() {
+            return Err(ModelError::OutOfBounds {
+                row: index,
+                col: 0,
+            });
+        }
+        let new_name = new_name.into();
+        validate_sheet_name(&new_name)?;
+        let lower = new_name.to_lowercase();
+        if self
+            .sheets
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != index && s.name.to_lowercase() == lower)
+        {
+            return Err(ModelError::BadSheetName(new_name));
+        }
+        let old = self.sheets[index].name.clone();
+        if old == new_name {
+            return Ok(());
+        }
+        // 大小寫僅差異：只換名，不改公式（求值大小寫無關），仍標 dirty。
+        if old.to_lowercase() == lower {
+            self.sheets[index].name = new_name;
+            for ws in &mut self.sheets {
+                ws.mark_all_formulas_dirty();
+            }
+            return Ok(());
+        }
+        for ws in &mut self.sheets {
+            // 同模組可直存稀疏格。
+            let keys: Vec<(usize, usize)> = ws.cells.keys().cloned().collect();
+            for k in keys {
+                if let Some(cell) = ws.cells.get(&k)
+                    && let Some(f) = &cell.formula
+                    && Formula::is_formula_str(f.as_str())
+                {
+                    let next = rename_sheet_in_formula(f.as_str(), &old, &new_name);
+                    if next != *f.as_str()
+                        && let Some(c) = ws.cells.get_mut(&k)
+                    {
+                        c.formula = Some(Formula::new(next));
+                    }
+                }
+            }
+        }
+        self.sheets[index].name = new_name;
+        for ws in &mut self.sheets {
+            ws.mark_all_formulas_dirty();
+        }
+        Ok(())
+    }
+
+    /// 刪除工作表（末表不可刪；殘留公式待求值轉 `#REF!`，此處僅標 dirty）。
+    pub fn remove_sheet(&mut self, index: usize) -> Result<(), ModelError> {
+        if index >= self.sheets.len() {
+            return Err(ModelError::OutOfBounds {
+                row: index,
+                col: 0,
+            });
+        }
+        if self.sheets.len() <= 1 {
+            return Err(ModelError::LastSheet);
+        }
+        self.sheets.remove(index);
+        for ws in &mut self.sheets {
+            ws.mark_all_formulas_dirty();
+        }
+        Ok(())
+    }
+
+    /// 工作表重排（`from` 移到 `to`；公式以表名參照故不改串，僅調序）。
+    pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<(), ModelError> {
+        let len = self.sheets.len();
+        if from >= len {
+            return Err(ModelError::OutOfBounds { row: from, col: 0 });
+        }
+        if to >= len {
+            return Err(ModelError::OutOfBounds { row: to, col: 0 });
+        }
+        if from == to {
+            return Ok(());
+        }
+        let ws = self.sheets.remove(from);
+        self.sheets.insert(to, ws);
+        Ok(())
+    }
 }
 
 /// 範圍：由對角兩格決定的矩形格集合。
@@ -873,6 +991,33 @@ fn col_letters_to_index(letters: &str) -> Option<usize> {
     col_index(&upper)
 }
 
+/// 表名是否合法（Excel 規則：非空、禁 `[]:*?/\`）。
+pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
+    if name.is_empty() {
+        return Err(ModelError::BadSheetName(name.to_string()));
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\'))
+    {
+        return Err(ModelError::BadSheetName(name.to_string()));
+    }
+    Ok(())
+}
+
+/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
+fn format_sheet_prefix(name: &str) -> String {
+    let simple = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    if simple {
+        format!("{name}!")
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
+    }
+}
+
 /// 表前綴（含 `!`）是否指向 `own` 表（無前綴視為同表，由呼叫端先分流）。
 fn sheet_prefix_matches(prefix_with_bang: &str, own: &str) -> bool {
     let inner = prefix_with_bang.strip_suffix('!').unwrap_or(prefix_with_bang);
@@ -882,7 +1027,146 @@ fn sheet_prefix_matches(prefix_with_bang: &str, own: &str) -> bool {
     } else {
         inner.to_string()
     };
-    unquoted.eq_ignore_ascii_case(own)
+    unquoted.to_lowercase() == own.to_lowercase()
+}
+
+/// 公式中指向 `old` 表的顯式前綴改寫為 `new` 表（大小寫無關，含引號形式）。
+///
+/// - 跳過 `"..."` 字串字面量（含 `""` 跳脫）。
+/// - 無前綴參照不動（與公式同表，改名後仍同表）。
+/// - 顯式前綴大小寫無關命中 `old` 才改寫為 [`format_sheet_prefix`] 形式；
+///   欄列原文（含 `$` 與大小寫）原樣保留。
+/// - 前後邊界不合（長名一部分）則不視為參照，原樣保留。
+pub fn rename_sheet_in_formula(formula: &str, old: &str, new: &str) -> String {
+    let new_prefix = format_sheet_prefix(new);
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                let cc = chars[i];
+                out.push(cc);
+                i += 1;
+                if cc == '"' {
+                    if i < chars.len() && chars[i] == '"' {
+                        out.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        match try_rewrite_one_sheet_prefix(&chars, i, old, &new_prefix) {
+            Some((consumed, replacement)) => {
+                out.push_str(&replacement);
+                i += consumed;
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 在 `start` 處試解析單一參照並改寫表前綴；成功回 `(消耗字元數, 替換字串)`。
+///
+/// - 非參照（前後邊界不合、欄列缺失）回 `None`。
+/// - 參照必回 `Some`：命中 `old` 則換 `new_prefix`，否則原樣保留。
+fn try_rewrite_one_sheet_prefix(
+    chars: &[char],
+    start: usize,
+    old: &str,
+    new_prefix: &str,
+) -> Option<(usize, String)> {
+    if start > 0 {
+        let p = chars[start - 1];
+        if p.is_ascii_alphanumeric() || p == '_' || p == '.' || p == '$' {
+            return None;
+        }
+    }
+    let mut pos = start;
+    let mut sheet: Option<String> = None;
+    if pos < chars.len() && chars[pos] == '\'' {
+        let mut j = pos + 1;
+        let mut closed: Option<usize> = None;
+        while j < chars.len() {
+            if chars[j] == '\'' {
+                if j + 1 < chars.len() && chars[j + 1] == '\'' {
+                    j += 2;
+                    continue;
+                } else {
+                    closed = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let end_quote = closed?;
+        if end_quote + 1 >= chars.len() || chars[end_quote + 1] != '!' {
+            return None;
+        }
+        let s: String = chars[pos..=end_quote + 1].iter().collect();
+        sheet = Some(s);
+        pos = end_quote + 2;
+    } else {
+        let mut k = pos;
+        while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.')
+        {
+            k += 1;
+        }
+        if k > pos && k < chars.len() && chars[k] == '!' {
+            let s: String = chars[pos..=k].iter().collect();
+            sheet = Some(s);
+            pos = k + 1;
+        }
+    }
+    let a1_start = pos;
+    if pos < chars.len() && chars[pos] == '$' {
+        pos += 1;
+    }
+    let col_start = pos;
+    while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
+        pos += 1;
+    }
+    if col_start == pos {
+        return None;
+    }
+    if pos < chars.len() && chars[pos] == '$' {
+        pos += 1;
+    }
+    let row_start = pos;
+    while pos < chars.len() && chars[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if row_start == pos {
+        return None;
+    }
+    if pos < chars.len() {
+        let n = chars[pos];
+        if n.is_ascii_alphanumeric() || n == '_' || n == '.' || n == '$' {
+            return None;
+        }
+    }
+    let col_letters: String = chars[col_start..pos.min(chars.len())].iter().collect();
+    // 欄字母有效性不足則非參照（與 `try_map_one_ref` 一致放行檢查）。
+    let _ = col_letters;
+    let end = pos;
+    let original: String = chars[start..end].iter().collect();
+    match sheet {
+        Some(p) if sheet_prefix_matches(&p, old) => {
+            let a1_part: String = chars[a1_start..end].iter().collect();
+            Some((end - start, format!("{new_prefix}{a1_part}")))
+        }
+        _ => Some((end - start, original)),
+    }
 }
 
 /// 對公式中每個 A1 參照呼叫 `f` 並重組字串。
@@ -1180,6 +1464,8 @@ pub enum ModelError {
     TooManySheets,
     /// 非法表名。
     BadSheetName(String),
+    /// 不可刪除最後一個工作表。
+    LastSheet,
 }
 
 impl fmt::Display for ModelError {
@@ -1188,6 +1474,7 @@ impl fmt::Display for ModelError {
             Self::OutOfBounds { row, col } => write!(f, "位址超出範圍：列 {row} 欄 {col}"),
             Self::TooManySheets => write!(f, "工作表超過上限 {MAX_SHEETS}"),
             Self::BadSheetName(n) => write!(f, "非法工作表名：{n}"),
+            Self::LastSheet => write!(f, "不可刪除最後一個工作表"),
         }
     }
 }
@@ -1459,5 +1746,112 @@ mod tests {
         };
         assert!(v.is_visual());
         assert_eq!(v.normalized_bounds(), (0, 1, 2, 3));
+    }
+
+    #[test]
+    fn sheet_name_validation_rejects_empty_forbidden_and_duplicates() {
+        assert!(validate_sheet_name("Data").is_ok());
+        assert!(validate_sheet_name("My Sheet").is_ok());
+        assert!(validate_sheet_name("O'Brien").is_ok());
+        // 空名拒絕。
+        assert_eq!(
+            validate_sheet_name(""),
+            Err(ModelError::BadSheetName("".to_string()))
+        );
+        // 禁字元 `[]:*?/\` 皆拒絕。
+        for bad in ["A[B", "A]B", "A:B", "A*B", "A?B", "A/B", "A\\B"] {
+            assert!(
+                validate_sheet_name(bad).is_err(),
+                "forbidden name {bad} must be rejected"
+            );
+        }
+        // 大小寫無關唯一（add / rename 皆拒絕）。
+        let mut wb = Workbook::new();
+        assert!(wb.add_sheet("Data").is_ok());
+        assert_eq!(
+            wb.add_sheet("data"),
+            Err(ModelError::BadSheetName("data".to_string()))
+        );
+        assert_eq!(
+            wb.add_sheet(""),
+            Err(ModelError::BadSheetName("".to_string()))
+        );
+        assert!(wb.add_sheet("A:B").is_err());
+        assert!(wb.rename_sheet(0, "DATA").is_err());
+        assert!(wb.rename_sheet(0, "").is_err());
+        assert!(wb.rename_sheet(0, "x/y").is_err());
+    }
+
+    #[test]
+    fn add_sheet_enforces_32_limit() {
+        let mut wb = Workbook::new();
+        for i in 2..=MAX_SHEETS {
+            wb.add_sheet(format!("S{i}")).expect("within limit");
+        }
+        assert_eq!(wb.sheet_count(), MAX_SHEETS);
+        assert_eq!(wb.add_sheet("Overflow"), Err(ModelError::TooManySheets));
+    }
+
+    #[test]
+    fn rename_sheet_rewrites_cross_refs() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        // Sheet1!A1=10，Data!A1==Sheet1!A1。
+        wb.sheets[0].set(0, 0, Cell::from_input("10")).unwrap();
+        wb.sheets[1]
+            .set(0, 0, Cell::from_input("=Sheet1!A1"))
+            .unwrap();
+        wb.rename_sheet(0, "Main").unwrap();
+        assert_eq!(wb.sheets[0].name, "Main");
+        assert_eq!(
+            wb.sheets[1].get(0, 0).formula,
+            Some(Formula::new("=Main!A1".to_string()))
+        );
+        // 大小寫無關命中 + 字串字面量內不動。
+        assert_eq!(
+            rename_sheet_in_formula("='sheet1'!A1+\"Sheet1!A1\"", "Sheet1", "Main"),
+            "=Main!A1+\"Sheet1!A1\""
+        );
+        assert_eq!(
+            rename_sheet_in_formula("=sheet1!A1+B2", "Sheet1", "Main"),
+            "=Main!A1+B2"
+        );
+        // 含空格新名自動加引號。
+        assert_eq!(
+            rename_sheet_in_formula("=Old!A1", "Old", "My Sheet"),
+            "='My Sheet'!A1"
+        );
+        // 無前綴同表參照不動。
+        assert_eq!(rename_sheet_in_formula("=A1+B2", "Sheet1", "Main"), "=A1+B2");
+        // 範圍首前綴改寫後尾端繼承（求值仍歸新表，見 formula 跨表範圍測）。
+        assert_eq!(
+            rename_sheet_in_formula("=SUM(Data!A1:B2)", "Data", "Nums"),
+            "=SUM(Nums!A1:B2)"
+        );
+        assert_eq!(
+            rename_sheet_in_formula("=SUM(Data!A1:Data!B2)", "Data", "Nums"),
+            "=SUM(Nums!A1:Nums!B2)"
+        );
+    }
+
+    #[test]
+    fn remove_and_move_sheets_keep_invariants() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("B").unwrap();
+        wb.add_sheet("C").unwrap();
+        assert_eq!(wb.sheet_count(), 3);
+        // 重排：0→2 後順序 B,C,Sheet1。
+        wb.move_sheet(0, 2).unwrap();
+        assert_eq!(
+            wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+            vec!["B".to_string(), "C".to_string(), "Sheet1".to_string()]
+        );
+        assert!(wb.move_sheet(0, 3).is_err());
+        // 刪到剩一表後再刪拒絕。
+        wb.remove_sheet(0).unwrap();
+        wb.remove_sheet(0).unwrap();
+        assert_eq!(wb.sheet_count(), 1);
+        assert_eq!(wb.remove_sheet(0), Err(ModelError::LastSheet));
+        assert!(wb.remove_sheet(5).is_err());
     }
 }

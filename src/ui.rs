@@ -175,6 +175,17 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     );
     let end_row = (top + vis_rows).min(crate::model::MAX_ROWS);
     let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
+    // 防禦：越界表索引夾取（`app` 已保證有效，此處兜底不 panic）。
+    let si = state
+        .sheet
+        .min(state.workbook.sheets.len().saturating_sub(1));
+    let sheet_total = state.workbook.sheet_count();
+    let sheet_name: &str = state
+        .workbook
+        .sheets
+        .get(si)
+        .map(|s| s.name.as_str())
+        .unwrap_or("?");
     // Visual 矩形（含錨點 + 作用格，#14）。
     let sel: Option<(usize, usize, usize, usize)> = state.anchor.map(|(ar, ac)| {
         (
@@ -215,18 +226,18 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 cells.push(CellWidget::from(line).style(style));
                 continue;
             }
-            let text = state.workbook.sheets[state.sheet].get(r, c);
+            let text = state.workbook.sheets[si].get(r, c);
             let text = cell_text(&text);
             cells.push(CellWidget::from(text).style(style));
         }
         // 列高（#14 調高，預設 1）。
-        let h = state.workbook.sheets[state.sheet].row_height(r);
+        let h = state.workbook.sheets[si].row_height(r);
         table_rows.push(Row::new(cells).height(h));
     }
 
     let mut widths = vec![Constraint::Length(5)];
     widths.extend((left..end_col).map(|c| {
-        Constraint::Length(state.workbook.sheets[state.sheet].col_width(c))
+        Constraint::Length(state.workbook.sheets[si].col_width(c))
     }));
     let mut table_state = TableState::default();
     frame.render_stateful_widget(
@@ -237,7 +248,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         &mut table_state,
     );
 
-    // 狀態列：Visual 顯示範圍 `A1:B2`，否則單格。
+    // 狀態列：Visual 顯示範圍 `A1:B2`，否則單格；前綴表名與 `i/n` 供多表斷言。
     let cursor = match state.anchor {
         Some((ar, ac)) => {
             // 正規化顯示（左上:右下）以穩定斷言。
@@ -247,17 +258,22 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 ar.max(state.cursor_row),
                 ac.max(state.cursor_col),
             );
-            let nt = Address::new(state.sheet, t, l).to_a1();
-            let nb = Address::new(state.sheet, bb, rr).to_a1();
-            format!("{nt}:{nb}")
+            let nt = Address::new(si, t, l).to_a1();
+            let nb = Address::new(si, bb, rr).to_a1();
+            format!("{sheet_name}!{nt}:{nb}")
         }
-        None => Address::new(state.sheet, state.cursor_row, state.cursor_col).to_a1(),
+        None => {
+            let a1 = Address::new(si, state.cursor_row, state.cursor_col).to_a1();
+            format!("{sheet_name}!{a1}")
+        }
     };
     let status = format!(
-        "[{}][vim:{}] {}  {}",
+        "[{}][vim:{}] {} [{}/{}]  {}",
         state.mode.short(),
         if state.vim_enabled { "on" } else { "off" },
         cursor,
+        si + 1,
+        sheet_total.max(1),
         state.status.unwrap_or_default()
     );
     frame.render_widget(Paragraph::new(status), status_area);

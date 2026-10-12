@@ -658,6 +658,207 @@ impl AppState {
         crate::formula::recalc(&mut self.workbook, &mut self.dirty).evaluated
     }
 
+    /// 保證作用中工作表索引有效（刪表後夾取，空簿兜底 0）。
+    fn ensure_sheet_valid(&mut self) {
+        let n = self.workbook.sheet_count();
+        if n == 0 {
+            self.sheet = 0;
+            return;
+        }
+        if self.sheet >= n {
+            self.sheet = n - 1;
+        }
+    }
+
+    /// 切到指定工作表（越界則狀態列報錯不切）。
+    pub fn switch_to_sheet(&mut self, index: usize) {
+        let n = self.workbook.sheet_count();
+        if index >= n {
+            self.status_message = Some(format!("工作表 {index} 不存在"));
+            self.clear_pending();
+            return;
+        }
+        self.sheet = index;
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+        let name = self.workbook.sheets[self.sheet].name.clone();
+        self.status_message = Some(format!("工作表 {name}"));
+        self.keep_visible();
+    }
+
+    /// `gt` 下一張工作表（含環繞）。
+    pub fn next_sheet(&mut self) {
+        let n = self.workbook.sheet_count();
+        if n == 0 {
+            self.clear_pending();
+            return;
+        }
+        let next = (self.sheet + 1) % n;
+        self.switch_to_sheet(next);
+    }
+
+    /// `gT` 上一張工作表（含環繞）。
+    pub fn prev_sheet(&mut self) {
+        let n = self.workbook.sheet_count();
+        if n == 0 {
+            self.clear_pending();
+            return;
+        }
+        let prev = (self.sheet + n - 1) % n;
+        self.switch_to_sheet(prev);
+    }
+
+    /// 新增工作表並切過去（名須合法唯一；超限/違規則狀態列報錯）。
+    pub fn add_sheet(&mut self, name: impl Into<String>) {
+        let name_str = name.into();
+        match self.workbook.add_sheet(name_str.clone()) {
+            Ok(idx) => {
+                self.sheet = idx;
+                if self.mode == Mode::Visual {
+                    self.exit_visual();
+                } else {
+                    self.clear_pending();
+                }
+                self.mode = Mode::Normal;
+                self.status_message = Some(format!("工作表 {name_str}"));
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+                self.clear_pending();
+            }
+        }
+    }
+
+    /// 工作表改名（跨表公式跟著改並重算；違規則報錯）。
+    pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) {
+        let new_str = new_name.into();
+        match self.workbook.rename_sheet(index, new_str.clone()) {
+            Ok(()) => {
+                self.recalc();
+                self.status_message = Some(format!("工作表 {new_str}"));
+                self.clear_pending();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+                self.clear_pending();
+            }
+        }
+    }
+
+    /// 作用中工作表改名（`rename_sheet` 的便捷封裝）。
+    pub fn rename_active_sheet(&mut self, new_name: impl Into<String>) {
+        let idx = self.sheet;
+        self.rename_sheet(idx, new_name);
+    }
+
+    fn remap_dirty_for_remove_sheet(&mut self, idx: usize) {
+        let mut next: HashSet<Address> = HashSet::new();
+        for a in self.dirty.drain() {
+            if a.sheet == idx {
+                continue;
+            }
+            if a.sheet > idx {
+                next.insert(Address::new(a.sheet - 1, a.row, a.col));
+            } else {
+                next.insert(a);
+            }
+        }
+        self.dirty = next;
+    }
+
+    fn remap_dirty_for_move_sheet(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let mut next: HashSet<Address> = HashSet::new();
+        for a in self.dirty.drain() {
+            let s = if a.sheet == from {
+                to
+            } else if from < to && a.sheet > from && a.sheet <= to {
+                a.sheet - 1
+            } else if from > to && a.sheet >= to && a.sheet < from {
+                a.sheet + 1
+            } else {
+                a.sheet
+            };
+            next.insert(Address::new(s, a.row, a.col));
+        }
+        self.dirty = next;
+    }
+
+    fn remap_active_for_move_sheet(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        if self.sheet == from {
+            self.sheet = to;
+        } else if from < to && self.sheet > from && self.sheet <= to {
+            self.sheet -= 1;
+        } else if from > to && self.sheet >= to && self.sheet < from {
+            self.sheet += 1;
+        }
+    }
+
+    /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
+    pub fn delete_sheet(&mut self, index: usize) {
+        match self.workbook.remove_sheet(index) {
+            Ok(()) => {
+                self.remap_dirty_for_remove_sheet(index);
+                if self.sheet == index {
+                    // 刪作用中：停在同索引（已滑入下一表）或末表。
+                    if self.sheet >= self.workbook.sheet_count() {
+                        self.sheet = self.workbook.sheet_count().saturating_sub(1);
+                    }
+                } else if self.sheet > index {
+                    self.sheet -= 1;
+                }
+                self.ensure_sheet_valid();
+                self.recalc();
+                if self.mode == Mode::Visual {
+                    self.exit_visual();
+                } else {
+                    self.clear_pending();
+                }
+                self.mode = Mode::Normal;
+                let name = self
+                    .workbook
+                    .sheets
+                    .get(self.sheet)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                self.status_message = Some(format!("工作表 {name}"));
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+                self.clear_pending();
+            }
+        }
+    }
+
+    /// 工作表重排（`from` 移到 `to`；作用中與 dirty 跟著 remap）。
+    pub fn move_sheet(&mut self, from: usize, to: usize) {
+        match self.workbook.move_sheet(from, to) {
+            Ok(()) => {
+                self.remap_dirty_for_move_sheet(from, to);
+                self.remap_active_for_move_sheet(from, to);
+                self.ensure_sheet_valid();
+                self.status_message = Some(format!("工作表 {from}->{to}"));
+                self.clear_pending();
+                self.keep_visible();
+            }
+            Err(e) => {
+                self.status_message = Some(e.to_string());
+                self.clear_pending();
+            }
+        }
+    }
+
     /// 進入 Insert：取當前格可編輯文字為緩衝；`at_end` 決定文首/文尾。
     pub fn enter_insert(&mut self, at_end: bool) {
         let text = self.workbook.sheets[self.sheet]
@@ -773,12 +974,13 @@ impl AppState {
                 self.go_top();
                 return false;
             }
-            // `gt`/`gT` 保留給 #16 切表，此處僅清前綴不誤觸。
-            if self.pending_g
-                && no_ctrl_alt
-                && matches!(code, KeyCode::Char('t') | KeyCode::Char('T'))
-            {
-                self.clear_pending();
+            // `gt` 下一表 / `gT` 上一表（含環繞，切表退 Visual）。
+            if self.pending_g && no_ctrl_alt && code == KeyCode::Char('t') {
+                self.next_sheet();
+                return false;
+            }
+            if self.pending_g && no_ctrl_alt && code == KeyCode::Char('T') {
+                self.prev_sheet();
                 return false;
             }
             // 列操作：`ri` 上插、`ro` 下插、`rd` 刪。
@@ -1034,6 +1236,7 @@ impl AppState {
 
     /// 繪製到給定 `Frame`（先同步視窗自適應，再組 `RenderState` 轉交 `ui`）。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
+        self.ensure_sheet_valid();
         self.sync_to_area(frame.area());
         let edit_buffer = if self.mode == Mode::Insert {
             Some(self.edit_buffer.as_slice())
@@ -1988,5 +2191,192 @@ mod tests {
         h.press(KeyCode::Char('v'));
         assert_eq!(h.state.mode, crate::vim::Mode::Normal);
         assert_eq!(h.state.anchor, None);
+    }
+
+    #[test]
+    fn sheets_e2e_create_rename_switch_cross_formula() {
+        // #16 主驗收：建表→改名→切表→跨表公式求值端到端。
+        use crate::model::Cell;
+        let mut h = Harness::new(80, 20);
+        assert_eq!(h.state.workbook.sheet_count(), 1);
+        // 建表 Data 並切過去。
+        h.state.add_sheet("Data");
+        assert_eq!(h.state.workbook.sheet_count(), 2);
+        assert_eq!(h.state.sheet, 1);
+        h.state.workbook.sheets[1]
+            .set(0, 0, Cell::from_input("10"))
+            .unwrap();
+        // 改名 Data→Nums（跨表前綴跟著改）。
+        h.state.rename_sheet(1, "Nums");
+        assert_eq!(h.state.workbook.sheets[1].name, "Nums");
+        // 切回首表，跨表公式求值。
+        h.state.switch_to_sheet(0);
+        assert_eq!(h.state.sheet, 0);
+        h.state.workbook.sheets[0]
+            .set(0, 1, Cell::from_input("=Nums!A1*2"))
+            .unwrap();
+        h.state
+            .mark_dirty(crate::model::Address::new(0, 0, 1));
+        let n = h.state.recalc();
+        assert!(n >= 1, "cross-sheet must eval, got {n}");
+        assert_eq!(h.state.cell_display(0, 1), "20");
+        // `gt` 下一表（含切表狀態可見）。
+        h.press(KeyCode::Char('g'));
+        assert!(h.state.pending_g);
+        h.press(KeyCode::Char('t'));
+        assert_eq!(h.state.sheet, 1);
+        assert!(!h.state.pending_g);
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("Nums"), "buffer must show sheet Nums:\n{text}");
+        assert!(text.contains("[1/2]") || text.contains("2/2") || text.contains("Nums!"),
+            "buffer must show sheet position:\n{text}");
+        // `gT` 上一表回首表。
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('T'));
+        assert_eq!(h.state.sheet, 0);
+        h.render();
+        let text2 = h.buffer_text();
+        assert!(text2.contains("Sheet1"), "buffer must show Sheet1:\n{text2}");
+        assert!(text2.contains("20"), "grid must show cross value 20:\n{text2}");
+    }
+
+    #[test]
+    fn gt_gT_wrap_and_vim_off_and_visual_exit() {
+        let mut h = Harness::new(80, 20);
+        h.state.add_sheet("B");
+        h.state.add_sheet("C");
+        assert_eq!(h.state.workbook.sheet_count(), 3);
+        h.state.switch_to_sheet(2);
+        // 末表 `gt` 環繞到首表。
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('t'));
+        assert_eq!(h.state.sheet, 0);
+        // 首表 `gT` 環繞到末表。
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('T'));
+        assert_eq!(h.state.sheet, 2);
+        // Visual 中切表退 Visual 回 Normal。
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.mode, crate::vim::Mode::Visual);
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('t'));
+        assert_eq!(h.state.sheet, 0);
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        // vim 關閉時 `g` 不進前綴，`gt` 不切表。
+        h.state.vim_enabled = false;
+        h.state.switch_to_sheet(0);
+        h.press(KeyCode::Char('g'));
+        assert!(!h.state.pending_g);
+        h.press(KeyCode::Char('t'));
+        assert_eq!(h.state.sheet, 0);
+    }
+
+    #[test]
+    fn sheet_name_violations_report_via_status() {
+        let mut h = Harness::new(80, 20);
+        h.state.add_sheet("Data");
+        // 空名 / 禁字元 / 重名大小寫不同皆拒絕並報錯。
+        h.state.add_sheet("");
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert_eq!(h.state.workbook.sheet_count(), 2);
+        h.state.add_sheet("A:B");
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        h.state.add_sheet("data");
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        h.state.rename_sheet(0, "");
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert_eq!(h.state.workbook.sheets[0].name, "Sheet1");
+        h.state.rename_sheet(0, "x/y");
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        h.state.rename_sheet(0, "DATA");
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        // 越界切表報錯不切。
+        h.state.switch_to_sheet(9);
+        assert_eq!(h.state.sheet, 1);
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("不存在")));
+    }
+
+    #[test]
+    fn sheet_limit_and_delete_ref_to_error_without_panic() {
+        use crate::model::{Cell, MAX_SHEETS};
+        let mut h = Harness::new(80, 20);
+        for i in 2..=MAX_SHEETS {
+            h.state.add_sheet(format!("S{i}"));
+        }
+        assert_eq!(h.state.workbook.sheet_count(), MAX_SHEETS);
+        h.state.add_sheet("Overflow");
+        assert!(h
+            .state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("超過上限") || s.contains("32")));
+        assert_eq!(h.state.workbook.sheet_count(), MAX_SHEETS);
+        // 跨表參照後刪表轉 `#REF!` 不 panic（含重繪）。
+        let mut h2 = Harness::new(80, 20);
+        h2.state.add_sheet("Data");
+        h2.state.workbook.sheets[1]
+            .set(0, 0, Cell::from_input("5"))
+            .unwrap();
+        h2.state.switch_to_sheet(0);
+        h2.state.workbook.sheets[0]
+            .set(0, 1, Cell::from_input("=Data!A1"))
+            .unwrap();
+        h2.state
+            .mark_dirty(crate::model::Address::new(0, 0, 1));
+        h2.state.recalc();
+        assert_eq!(h2.state.cell_display(0, 1), "5");
+        h2.state.delete_sheet(1);
+        assert_eq!(h2.state.workbook.sheet_count(), 1);
+        assert_eq!(h2.state.sheet, 0);
+        assert_eq!(h2.state.cell_display(0, 1), "#REF!");
+        h2.render();
+        let text = h2.buffer_text();
+        assert!(text.contains("#REF!"), "deleted ref must render #REF!:\n{text}");
+        // 末表不可刪。
+        h2.state.delete_sheet(0);
+        assert_eq!(h2.state.workbook.sheet_count(), 1);
+        assert!(h2
+            .state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("最後") || s.contains("不可")));
+        h2.render();
+    }
+
+    #[test]
+    fn move_sheet_remaps_active_and_keeps_values() {
+        use crate::model::Cell;
+        let mut h = Harness::new(80, 20);
+        h.state.add_sheet("B");
+        h.state.add_sheet("C");
+        h.state.workbook.sheets[0]
+            .set(0, 0, Cell::from_input("a"))
+            .unwrap();
+        h.state.workbook.sheets[1]
+            .set(0, 0, Cell::from_input("b"))
+            .unwrap();
+        h.state.workbook.sheets[2]
+            .set(0, 0, Cell::from_input("c"))
+            .unwrap();
+        h.state.switch_to_sheet(0);
+        h.state.move_sheet(0, 2);
+        assert_eq!(
+            h.state
+                .workbook
+                .sheets
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["B".to_string(), "C".to_string(), "Sheet1".to_string()]
+        );
+        // 作用中跟著被搬的表走（0→2）。
+        assert_eq!(h.state.sheet, 2);
+        assert_eq!(h.state.workbook.sheets[2].get(0, 0).value.to_string(), "a");
+        // 越界重排報錯。
+        h.state.move_sheet(0, 9);
+        assert!(h.state.status_message.as_deref().is_some_and(|s| !s.is_empty()));
+        h.render();
     }
 }

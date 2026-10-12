@@ -1408,4 +1408,51 @@ mod tests {
         assert_eq!(value_at(&wb, "A2"), Value::Error(CellError::Ref));
         assert_eq!(value_at(&wb, "A3"), Value::Error(CellError::Value));
     }
+
+    #[test]
+    fn deleted_sheet_ref_becomes_ref_without_panic() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").expect("add");
+        wb.sheets[1].set(0, 0, Cell::from_input("5")).unwrap();
+        wb.sheets[0]
+            .set(0, 1, Cell::from_input("=Data!A1"))
+            .unwrap();
+        recalc_all(&mut wb);
+        assert_eq!(
+            wb.sheets[0].get(0, 1).value,
+            Value::Number(5.0),
+            "cross-sheet must evaluate before delete"
+        );
+        wb.remove_sheet(1).expect("remove Data");
+        // 殘留公式求值轉 `#REF!`，不斷言 panic。
+        recalc_all(&mut wb);
+        assert_eq!(
+            wb.sheets[0].get(0, 1).value,
+            Value::Error(CellError::Ref),
+            "dangling cross-sheet must be #REF!"
+        );
+    }
+
+    #[test]
+    fn cross_sheet_range_and_rename_stay_correct() {
+        // 跨表範圍求值 + 改名後範圍首前綴改寫仍歸新表。
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").expect("add");
+        wb.sheets[1].set(0, 0, Cell::from_input("1")).unwrap();
+        wb.sheets[1].set(1, 0, Cell::from_input("2")).unwrap();
+        wb.sheets[1].set(2, 0, Cell::from_input("3")).unwrap();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("=SUM(Data!A1:A3)"))
+            .unwrap();
+        recalc_all(&mut wb);
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(6.0));
+        wb.rename_sheet(1, "Nums").expect("rename");
+        // 改名改寫為 `Nums!A1:A3`（尾端繼承），求值仍 6。
+        assert_eq!(
+            wb.sheets[0].get(0, 0).formula,
+            Some(crate::model::Formula::new("=SUM(Nums!A1:A3)"))
+        );
+        recalc_all(&mut wb);
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(6.0));
+    }
 }
