@@ -64,6 +64,8 @@ pub struct RenderState<'a> {
     pub cmd_cursor: usize,
     /// 未存檔變更（狀態列尾 ` [+]` 標記）。
     pub file_dirty: bool,
+    /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
+    pub help_visible: bool,
 }
 
 /// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
@@ -164,6 +166,12 @@ pub fn vis_from_area(area: ratatui::layout::Rect) -> (usize, usize) {
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
 pub fn draw(frame: &mut Frame, state: &RenderState) {
     use crate::model::Address;
+
+    // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
+    if state.help_visible {
+        draw_help(frame);
+        return;
+    }
 
     let area = frame.area();
     let (grid_area, status_area) = split_areas(area);
@@ -299,4 +307,24 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         return;
     }
     frame.render_widget(Paragraph::new(status), status_area);
+}
+
+/// 按鍵綁定一覽覆蓋（#21 最小：Normal 導覽子集，全螢幕唯讀）。
+///
+/// 排版只讀 [`crate::vim::help_entries`] 文案，不擁有文案（#22 方向）；
+/// 三欄 `按鍵 | 動作 | 說明`，`|` 分隔供畫面斷言。
+pub fn draw_help(frame: &mut Frame) {
+    use ratatui::text::Line;
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from("按鍵綁定一覽 (Esc/?/q 關閉)"));
+    lines.push(Line::from("按鍵 | 動作 | 說明"));
+    lines.push(Line::from("Normal 導覽"));
+    for e in crate::vim::help_entries() {
+        lines.push(Line::from(format!("{} | {} | {}", e.key, e.action, e.desc)));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("按鍵綁定")),
+        frame.area(),
+    );
 }

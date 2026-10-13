@@ -364,6 +364,100 @@ pub fn translate_move(
     }
 }
 
+/// 按鍵綁定一覽條目（#20 真相源方向：集中定義，渲染層只排版）。
+///
+/// 用語統一為 `Keybinding（按鍵綁定）`（見 GLOSSARY）。
+/// 轉譯語義仍以 `translate_*` 為準，本目錄只擁有顯示文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeybindingEntry {
+    /// 分群（如 `Normal 導覽`；#22 補齊六群）。
+    pub group: &'static str,
+    /// 按鍵標籤（如 `hjkl`、`gg`、`Ctrl-D`；組合鍵以序列呈現）。
+    pub key: &'static str,
+    /// 動作（如 `移動`、`到頂`）。
+    pub action: &'static str,
+    /// 說明（如 `左下上右一格`）。
+    pub desc: &'static str,
+    /// 是否需要 Vim 開啟（`false` 表示開關無關，如方向鍵）。
+    pub needs_vim: bool,
+}
+
+/// 最小按鍵綁定目錄（#21：Normal 導覽子集；#22 補齊全量分群）。
+pub fn help_entries() -> &'static [KeybindingEntry] {
+    &[
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "hjkl",
+            action: "移動",
+            desc: "左下上右一格",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "方向鍵",
+            action: "移動",
+            desc: "上下左右一格",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "gg",
+            action: "到頂",
+            desc: "首列保持欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "G",
+            action: "到底",
+            desc: "末列保持欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "0",
+            action: "行首",
+            desc: "首欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "$",
+            action: "行末",
+            desc: "末欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "w",
+            action: "下個詞首",
+            desc: "同列下個非空起點",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "b",
+            action: "上個詞首",
+            desc: "同列上個非空起點",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "Ctrl-U",
+            action: "上半頁",
+            desc: "上移半屏",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "Ctrl-D",
+            action: "下半頁",
+            desc: "下移半屏",
+            needs_vim: true,
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

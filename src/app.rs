@@ -139,6 +139,14 @@ pub struct AppState {
     pub cmd_cursor: usize,
     /// 上次搜尋字串（`n`/`N` 走訪依據，作用中工作表即時重算）。
     pub search_query: Option<String>,
+    /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
+    pub help_visible: bool,
+    /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
+    pub help_return_mode: Mode,
+    /// 開啟一覽前的游標（關閉後原位返回；一覽內不改游標）。
+    pub help_return_cursor: (usize, usize),
+    /// 開啟一覽前的選取錨點（`Visual` 保留，關閉後還原）。
+    pub help_return_anchor: Option<(usize, usize)>,
 }
 
 impl AppState {
@@ -174,6 +182,10 @@ impl AppState {
             cmd_buffer: Vec::new(),
             cmd_cursor: 0,
             search_query: None,
+            help_visible: false,
+            help_return_mode: Mode::Normal,
+            help_return_cursor: (0, 0),
+            help_return_anchor: None,
         }
     }
 
@@ -413,6 +425,47 @@ impl AppState {
     /// 是否為 Visual。
     pub fn is_visual(&self) -> bool {
         self.mode == Mode::Visual && self.anchor.is_some()
+    }
+
+    /// 是否可顯示按鍵綁定一覽（僅 `Normal`/`Visual`）。
+    fn can_show_help(&self) -> bool {
+        matches!(self.mode, Mode::Normal | Mode::Visual)
+    }
+
+    /// 開啟按鍵綁定一覽（#21 全螢幕唯讀覆蓋）。
+    ///
+    /// 僅 `Normal`/`Visual` 可開（Vim 開關無關）；記住返回前模式、
+    /// 游標與錨點，清空 `g`/`r`/`c` 待定前綴；不改活頁簿、工作表、
+    /// 游標、錨點與未存檔旗標。
+    pub fn open_help(&mut self) {
+        if self.help_visible {
+            return;
+        }
+        if !self.can_show_help() {
+            return;
+        }
+        self.help_return_mode = self.mode;
+        self.help_return_cursor = (self.cursor_row, self.cursor_col);
+        self.help_return_anchor = self.anchor;
+        self.clear_pending();
+        self.help_visible = true;
+    }
+
+    /// 關閉按鍵綁定一覽並回到原游標與原模式（`Esc`/`?`/`q` 共用）。
+    ///
+    /// 唯讀還原：游標與錨點寫回開啟前快照（期間本就不改，兜底），
+    /// 清前綴殘留；不改活頁簿、工作表與未存檔旗標，永不離開主迴圈。
+    pub fn close_help(&mut self) {
+        if !self.help_visible {
+            return;
+        }
+        self.help_visible = false;
+        self.cursor_row = self.help_return_cursor.0;
+        self.cursor_col = self.help_return_cursor.1;
+        self.anchor = self.help_return_anchor;
+        self.mode = self.help_return_mode;
+        self.clear_pending();
+        self.keep_visible();
     }
 
     /// 切換 Vim 開關（`Ctrl-Alt-O` / `:set vim on|off` 共用）。
@@ -1495,6 +1548,30 @@ impl AppState {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
+        // 按鍵綁定一覽覆蓋（#21 全螢幕唯讀）：開著時 `Esc`/`?`/`q` 關閉
+        // 且不離開主迴圈；其餘鍵（含 `Ctrl-C`）一律忽略，不改簿/表/游標/
+        // 錨點與未存檔旗標，避免查鍵時誤觸或誤離開。
+        if self.help_visible {
+            if code == KeyCode::Esc && !ctrl && !alt {
+                self.close_help();
+                return false;
+            }
+            if no_ctrl_alt && matches!(code, KeyCode::Char('?')) {
+                self.close_help();
+                return false;
+            }
+            if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
+                self.close_help();
+                return false;
+            }
+            return false;
+        }
+        // `?` 開啟一覽：僅 Normal/Visual，無 Ctrl/Alt 修飾（Shift 可，
+        // `?` 本就需 Shift），Vim 開關無關（逃生口語義）。
+        if self.can_show_help() && no_ctrl_alt && matches!(code, KeyCode::Char('?')) {
+            self.open_help();
+            return false;
+        }
         // Ctrl-C：Normal 離開，Visual 退出選取（避免誤關）。
         if ctrl && !alt && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
             if self.mode == Mode::Visual {
@@ -1865,6 +1942,7 @@ impl AppState {
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             file_dirty: self.file_dirty,
+            help_visible: self.help_visible,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -3729,5 +3807,131 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_overlay_opens_in_normal_with_header_and_nav_entries() {
+        // #21：Normal 下 `?` 開啟一覽，畫面含三欄標頭與 hjkl/gg/G。
+        let mut h = Harness::new(80, 20);
+        assert!(!h.state.help_visible);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible, "Normal ? must open help overlay");
+        h.render();
+        let text = h.buffer_text();
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        for want in ["按鍵", "動作", "說明"] {
+            assert!(
+                compact.contains(want),
+                "help must show header {want}:\n{text}"
+            );
+        }
+        assert!(text.contains("hjkl"), "help must list hjkl:\n{text}");
+        assert!(text.contains("gg"), "help must list gg:\n{text}");
+        assert!(text.contains('G'), "help must list G:\n{text}");
+        assert!(
+            text.contains('|'),
+            "help must render three-col separator |:\n{text}"
+        );
+        // 全螢幕覆蓋：底層狀態列標記被遮住。
+        assert!(
+            !text.contains("[N]") && !text.contains("[V]"),
+            "help must cover grid status line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn help_overlay_opens_in_visual_and_closes_back_to_cursor_without_quit() {
+        // #21：Visual 下 `?` 也能開啟；Esc/?/q 皆關閉且回到原游標，q 不離開主迴圈。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        let anchor = h.state.anchor;
+        assert_eq!(anchor, Some((0, 0)));
+
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible, "Visual ? must open help");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible, "Esc must close help");
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(h.state.anchor, anchor);
+
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.press(KeyCode::Char('?'));
+        assert!(!h.state.help_visible, "? must close help");
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(h.state.anchor, anchor);
+
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        let quit = h.press(KeyCode::Char('q'));
+        assert!(!quit, "q closing help must not quit main loop");
+        assert!(!h.state.help_visible, "q must close help");
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(h.state.anchor, anchor);
+
+        // Normal 下 q 關閉同樣不離開，且游標原位。
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        h.state.cursor_row = 4;
+        h.state.cursor_col = 2;
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        let quit2 = h.press(KeyCode::Char('q'));
+        assert!(!quit2, "q closing help in Normal must not quit");
+        assert!(!h.state.help_visible);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 2));
+    }
+
+    #[test]
+    fn help_overlay_toggle_is_readonly() {
+        // #21：一覽唯讀，不改活頁簿、工作表、游標、錨點與未存檔旗標。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "v");
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 3;
+        h.state.file_dirty = true;
+        let wb = h.state.workbook.clone();
+        let sheet = h.state.sheet;
+        let anchor = h.state.anchor;
+        let undo_len = h.state.undo_stack.len();
+
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        // 一覽內移動鍵不動游標（其餘鍵忽略）。
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("hjkl"), "help must render while open:\n{text}");
+
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        assert_eq!(h.state.workbook, wb, "help must not mutate workbook");
+        assert_eq!(h.state.sheet, sheet, "help must not switch sheet");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
+        assert_eq!(h.state.anchor, anchor);
+        assert!(h.state.file_dirty, "help must not clear dirty flag");
+        assert_eq!(h.state.undo_stack.len(), undo_len);
+        assert_eq!(h.state.cell_display(0, 0), "v");
+
+        // 乾淨態開關不誤設髒。
+        let mut h2 = Harness::new(80, 20);
+        assert!(!h2.state.file_dirty);
+        h2.press(KeyCode::Char('?'));
+        assert!(h2.state.help_visible);
+        h2.press(KeyCode::Char('q'));
+        assert!(!h2.state.help_visible);
+        assert!(!h2.state.file_dirty, "help must not dirty a clean buffer");
     }
 }
