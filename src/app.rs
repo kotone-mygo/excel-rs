@@ -18,14 +18,71 @@ use crate::vim::{
     translate_normal,
 };
 
-/// Undo 深度（沿 spec：100 步環形丟棄，骨架只記筆數）。
+/// Undo 深度（沿 spec：100 步環形丟棄）。
 pub const UNDO_DEPTH: usize = 100;
 
-/// Undo 佔位（#19 實作 command pattern 前後快照）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標 + 存檔旗）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    /// 活頁簿全量（稀疏，100 步內可接受）。
+    pub workbook: Workbook,
+    /// 作用中工作表。
+    pub sheet: usize,
+    /// 游標列。
+    pub cursor_row: usize,
+    /// 游標欄。
+    pub cursor_col: usize,
+    /// 未存檔旗。
+    pub file_dirty: bool,
+}
+
+/// Undo 條目：command pattern 前後快照 + 標籤（#19）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct UndoEntry {
-    /// 操作標籤。
+    /// 操作標籤（狀態列可見，如 `編輯 A1`）。
     pub label: String,
+    /// 操作前快照。
+    pub before: Snapshot,
+    /// 操作後快照。
+    pub after: Snapshot,
+}
+
+/// 日誌檔路徑：`~/.local/share/excel-rs/excel-rs.log`
+///（`XDG_DATA_HOME` 有設則用之）。
+pub fn log_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("excel-rs").join("excel-rs.log");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("excel-rs")
+        .join("excel-rs.log")
+}
+
+/// 附加一行日誌（最佳努力，永不 panic；供錯誤可見性）。
+pub fn append_log_line(line: &str) {
+    let path = log_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write as _;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + dirty 集）。
@@ -50,8 +107,10 @@ pub struct AppState {
     pub viewport_left: usize,
     /// 待重算 dirty 集。
     pub dirty: HashSet<Address>,
-    /// Undo 棧。
+    /// Undo 棧（前後快照，至多 [`UNDO_DEPTH`] 步，環形丟棄最早）。
     pub undo_stack: Vec<UndoEntry>,
+    /// Redo 棧（undo 後可重做；新操作清空）。
+    pub redo_stack: Vec<UndoEntry>,
     /// `g` 前綴等待（`gg` 到頂；原型已驗證做法）。
     pub pending_g: bool,
     /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作，#14）。
@@ -85,6 +144,9 @@ pub struct AppState {
 impl AppState {
     /// 由設定建立（含可選警告訊息）。
     pub fn new(config: &Config, status_message: Option<String>) -> Self {
+        if let Some(ref w) = status_message {
+            append_log_line(&format!("WARN {w}"));
+        }
         Self {
             workbook: Workbook::new(),
             sheet: 0,
@@ -97,6 +159,7 @@ impl AppState {
             viewport_left: 0,
             dirty: HashSet::new(),
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             pending_g: false,
             pending_r: false,
             pending_c: false,
@@ -367,7 +430,7 @@ impl AppState {
         } else {
             self.clear_pending();
         }
-        self.status_message = Some(
+        self.set_status(
             if enabled {
                 "Vim 已開啟"
             } else {
@@ -383,7 +446,7 @@ impl AppState {
         let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
         self.clipboard = Some(clip);
-        self.status_message = Some(format!("已複製 {rows}x{cols}"));
+        self.set_status(format!("已複製 {rows}x{cols}"));
         // 複製後復位（錨點/模式無殘留，游標停留作用格）。
         self.exit_visual();
         self.mode = Mode::Normal;
@@ -391,6 +454,7 @@ impl AppState {
 
     /// `d` 剪下：複製後清空來源，後復位。
     pub fn cut(&mut self) {
+        let before = self.snapshot();
         let (t, l, b, r) = self.selected_bounds();
         let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
@@ -403,7 +467,8 @@ impl AppState {
             }
         }
         self.recalc();
-        self.status_message = Some(format!("已剪下 {rows}x{cols}"));
+        self.push_history(format!("剪下 {rows}x{cols}"), before);
+        self.set_status(format!("已剪下 {rows}x{cols}"));
         self.exit_visual();
         self.mode = Mode::Normal;
     }
@@ -413,12 +478,13 @@ impl AppState {
         let clip = match &self.clipboard {
             Some(c) if !c.is_empty() => c.clone(),
             _ => {
-                self.status_message = Some("剪貼簿為空".to_string());
+                self.report_error("剪貼簿為空".to_string());
                 self.exit_visual();
                 self.mode = Mode::Normal;
                 return;
             }
         };
+        let before = self.snapshot();
         let (dr, dc) = (self.cursor_row, self.cursor_col);
         match self.workbook.sheets[self.sheet].paste_clipboard(dr, dc, &clip) {
             Ok(pasted) => {
@@ -429,11 +495,12 @@ impl AppState {
                     self.mark_dirty(Address::new(self.sheet, row, col));
                 }
                 self.recalc();
-                self.status_message =
-                    Some(format!("已貼上 {} 格", pasted.len()));
+                // 空貼上（全超界）仍視成功但不入棧（push_history 內 no-op 過濾）。
+                self.push_history(format!("貼上 {} 格", pasted.len()), before);
+                self.set_status(format!("已貼上 {} 格", pasted.len()));
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
             }
         }
         self.exit_visual();
@@ -518,6 +585,7 @@ impl AppState {
 
     /// 在 `at` 列前插入一列（含 dirty remap + 狀態列）。
     pub fn insert_row_at(&mut self, at: usize) {
+        let before = self.snapshot();
         match self.workbook.sheets[self.sheet].insert_row(at) {
             Ok(()) => {
                 self.file_dirty = true;
@@ -532,11 +600,12 @@ impl AppState {
                         }
                     }
                 }
-                self.status_message = Some("已插入一列".to_string());
+                self.push_history("插入一列", before);
+                self.set_status("已插入一列".to_string());
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
             }
         }
         // 結構操作後復位 Visual（無殘留），留 Normal。
@@ -550,6 +619,7 @@ impl AppState {
 
     /// 刪除 `at` 列。
     pub fn delete_row_at(&mut self, at: usize) {
+        let before = self.snapshot();
         match self.workbook.sheets[self.sheet].delete_row(at) {
             Ok(()) => {
                 self.file_dirty = true;
@@ -562,11 +632,12 @@ impl AppState {
                 if self.cursor_row >= MAX_ROWS {
                     self.cursor_row = MAX_ROWS - 1;
                 }
-                self.status_message = Some("已刪除一列".to_string());
+                self.push_history("刪除一列", before);
+                self.set_status("已刪除一列".to_string());
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
             }
         }
         if self.mode == Mode::Visual {
@@ -579,6 +650,7 @@ impl AppState {
 
     /// 在 `at` 欄前插入一欄。
     pub fn insert_col_at(&mut self, at: usize) {
+        let before = self.snapshot();
         match self.workbook.sheets[self.sheet].insert_col(at) {
             Ok(()) => {
                 self.file_dirty = true;
@@ -592,11 +664,12 @@ impl AppState {
                         }
                     }
                 }
-                self.status_message = Some("已插入一欄".to_string());
+                self.push_history("插入一欄", before);
+                self.set_status("已插入一欄".to_string());
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
             }
         }
         if self.mode == Mode::Visual {
@@ -609,6 +682,7 @@ impl AppState {
 
     /// 刪除 `at` 欄。
     pub fn delete_col_at(&mut self, at: usize) {
+        let before = self.snapshot();
         match self.workbook.sheets[self.sheet].delete_col(at) {
             Ok(()) => {
                 self.file_dirty = true;
@@ -617,11 +691,12 @@ impl AppState {
                 if self.cursor_col > at {
                     self.cursor_col -= 1;
                 }
-                self.status_message = Some("已刪除一欄".to_string());
+                self.push_history("刪除一欄", before);
+                self.set_status("已刪除一欄".to_string());
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
             }
         }
         if self.mode == Mode::Visual {
@@ -634,10 +709,14 @@ impl AppState {
 
     /// 加寬游標欄。
     pub fn widen_col(&mut self) {
+        let before = self.snapshot();
         let c = self.cursor_col;
         match self.workbook.sheets[self.sheet].adjust_col_width(c, 1) {
-            Ok(w) => self.status_message = Some(format!("欄寬 {w}")),
-            Err(e) => self.status_message = Some(e.to_string()),
+            Ok(w) => {
+                self.push_history(format!("欄寬 {w}"), before);
+                self.set_status(format!("欄寬 {w}"));
+            }
+            Err(e) => self.report_error(e.to_string()),
         }
         if self.mode == Mode::Visual {
             self.exit_visual();
@@ -651,10 +730,14 @@ impl AppState {
 
     /// 收窄游標欄。
     pub fn narrow_col(&mut self) {
+        let before = self.snapshot();
         let c = self.cursor_col;
         match self.workbook.sheets[self.sheet].adjust_col_width(c, -1) {
-            Ok(w) => self.status_message = Some(format!("欄寬 {w}")),
-            Err(e) => self.status_message = Some(e.to_string()),
+            Ok(w) => {
+                self.push_history(format!("欄寬 {w}"), before);
+                self.set_status(format!("欄寬 {w}"));
+            }
+            Err(e) => self.report_error(e.to_string()),
         }
         if self.mode == Mode::Visual {
             self.exit_visual();
@@ -668,10 +751,14 @@ impl AppState {
 
     /// 加高游標列。
     pub fn taller_row(&mut self) {
+        let before = self.snapshot();
         let r = self.cursor_row;
         match self.workbook.sheets[self.sheet].adjust_row_height(r, 1) {
-            Ok(h) => self.status_message = Some(format!("列高 {h}")),
-            Err(e) => self.status_message = Some(e.to_string()),
+            Ok(h) => {
+                self.push_history(format!("列高 {h}"), before);
+                self.set_status(format!("列高 {h}"));
+            }
+            Err(e) => self.report_error(e.to_string()),
         }
         if self.mode == Mode::Visual {
             self.exit_visual();
@@ -685,10 +772,14 @@ impl AppState {
 
     /// 降低游標列。
     pub fn shorter_row(&mut self) {
+        let before = self.snapshot();
         let r = self.cursor_row;
         match self.workbook.sheets[self.sheet].adjust_row_height(r, -1) {
-            Ok(h) => self.status_message = Some(format!("列高 {h}")),
-            Err(e) => self.status_message = Some(e.to_string()),
+            Ok(h) => {
+                self.push_history(format!("列高 {h}"), before);
+                self.set_status(format!("列高 {h}"));
+            }
+            Err(e) => self.report_error(e.to_string()),
         }
         if self.mode == Mode::Visual {
             self.exit_visual();
@@ -698,6 +789,110 @@ impl AppState {
         if self.mode == Mode::Visual {
             self.mode = Mode::Normal;
         }
+    }
+
+    /// 目前狀態快照（command pattern 前快照）。
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            workbook: self.workbook.clone(),
+            sheet: self.sheet,
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            file_dirty: self.file_dirty,
+        }
+    }
+
+    /// 由快照還原（undo/redo 共用；清空 dirty、退 Visual、跟隨視窗）。
+    fn restore(&mut self, snap: &Snapshot) {
+        self.workbook = snap.workbook.clone();
+        self.sheet = snap.sheet;
+        self.cursor_row = snap.cursor_row;
+        self.cursor_col = snap.cursor_col;
+        self.file_dirty = snap.file_dirty;
+        self.dirty.clear();
+        self.ensure_sheet_valid();
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+        self.keep_visible();
+    }
+
+    /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
+    fn push_history(&mut self, label: impl Into<String>, before: Snapshot) {
+        let after = self.snapshot();
+        // 無變化的 no-op 不入棧（避免空步數）。
+        if before == after {
+            return;
+        }
+        let entry = UndoEntry {
+            label: label.into(),
+            before,
+            after,
+        };
+        self.undo_stack.push(entry);
+        if self.undo_stack.len() > UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    /// 使用者可見錯誤一律狀態列一行 + 寫 log 檔（#19）。
+    fn report_error(&mut self, msg: String) {
+        self.status_message = Some(msg.clone());
+        append_log_line(&format!("ERROR {msg}"));
+    }
+
+    /// 一般狀態（成功/提示，不寫 log）。
+    fn set_status(&mut self, msg: String) {
+        self.status_message = Some(msg);
+    }
+
+    /// 復原一步（`u`；空棧則報錯可見）。
+    pub fn undo(&mut self) {
+        let entry = match self.undo_stack.pop() {
+            Some(e) => e,
+            None => {
+                self.report_error("無可復原".to_string());
+                if self.mode == Mode::Visual {
+                    self.exit_visual();
+                } else {
+                    self.clear_pending();
+                }
+                self.mode = Mode::Normal;
+                return;
+            }
+        };
+        let label = entry.label.clone();
+        self.restore(&entry.before);
+        self.redo_stack.push(entry);
+        self.set_status(format!("已復原 {label}"));
+    }
+
+    /// 重做一步（`Ctrl-R`；空棧則報錯可見）。
+    pub fn redo(&mut self) {
+        let entry = match self.redo_stack.pop() {
+            Some(e) => e,
+            None => {
+                self.report_error("無可重做".to_string());
+                if self.mode == Mode::Visual {
+                    self.exit_visual();
+                } else {
+                    self.clear_pending();
+                }
+                self.mode = Mode::Normal;
+                return;
+            }
+        };
+        let label = entry.label.clone();
+        self.restore(&entry.after);
+        self.undo_stack.push(entry);
+        if self.undo_stack.len() > UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.set_status(format!("已重做 {label}"));
     }
 
     /// 標 dirty（後續票由編輯路徑呼叫；骨架先立形狀）。
@@ -726,7 +921,7 @@ impl AppState {
     pub fn switch_to_sheet(&mut self, index: usize) {
         let n = self.workbook.sheet_count();
         if index >= n {
-            self.status_message = Some(format!("工作表 {index} 不存在"));
+            self.report_error(format!("工作表 {index} 不存在"));
             self.clear_pending();
             return;
         }
@@ -738,7 +933,7 @@ impl AppState {
         }
         self.mode = Mode::Normal;
         let name = self.workbook.sheets[self.sheet].name.clone();
-        self.status_message = Some(format!("工作表 {name}"));
+        self.set_status(format!("工作表 {name}"));
         self.keep_visible();
     }
 
@@ -767,6 +962,7 @@ impl AppState {
     /// 新增工作表並切過去（名須合法唯一；超限/違規則狀態列報錯）。
     pub fn add_sheet(&mut self, name: impl Into<String>) {
         let name_str = name.into();
+        let before = self.snapshot();
         match self.workbook.add_sheet(name_str.clone()) {
             Ok(idx) => {
                 self.file_dirty = true;
@@ -777,11 +973,12 @@ impl AppState {
                     self.clear_pending();
                 }
                 self.mode = Mode::Normal;
-                self.status_message = Some(format!("工作表 {name_str}"));
+                self.push_history(format!("新增工作表 {name_str}"), before);
+                self.set_status(format!("工作表 {name_str}"));
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
                 self.clear_pending();
             }
         }
@@ -790,18 +987,25 @@ impl AppState {
     /// 工作表改名（跨表公式跟著改並重算；違規則報錯）。
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) {
         let new_str = new_name.into();
-        let changed = self.workbook.sheets.get(index).is_some_and(|s| s.name != new_str);
+        let before = self.snapshot();
+        let changed = self
+            .workbook
+            .sheets
+            .get(index)
+            .is_some_and(|s| s.name != new_str);
         match self.workbook.rename_sheet(index, new_str.clone()) {
             Ok(()) => {
                 if changed {
                     self.file_dirty = true;
                 }
                 self.recalc();
-                self.status_message = Some(format!("工作表 {new_str}"));
+                // 大小寫僅差異等 no-op 不入棧（push_history 內比對過濾）。
+                self.push_history(format!("改名工作表 {new_str}"), before);
+                self.set_status(format!("工作表 {new_str}"));
                 self.clear_pending();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
                 self.clear_pending();
             }
         }
@@ -863,6 +1067,7 @@ impl AppState {
 
     /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
     pub fn delete_sheet(&mut self, index: usize) {
+        let before = self.snapshot();
         match self.workbook.remove_sheet(index) {
             Ok(()) => {
                 self.file_dirty = true;
@@ -889,11 +1094,12 @@ impl AppState {
                     .get(self.sheet)
                     .map(|s| s.name.clone())
                     .unwrap_or_default();
-                self.status_message = Some(format!("工作表 {name}"));
+                self.push_history(format!("刪除工作表 {index}"), before);
+                self.set_status(format!("工作表 {name}"));
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
                 self.clear_pending();
             }
         }
@@ -901,6 +1107,7 @@ impl AppState {
 
     /// 工作表重排（`from` 移到 `to`；作用中與 dirty 跟著 remap）。
     pub fn move_sheet(&mut self, from: usize, to: usize) {
+        let before = self.snapshot();
         match self.workbook.move_sheet(from, to) {
             Ok(()) => {
                 if from != to {
@@ -909,12 +1116,13 @@ impl AppState {
                 self.remap_dirty_for_move_sheet(from, to);
                 self.remap_active_for_move_sheet(from, to);
                 self.ensure_sheet_valid();
-                self.status_message = Some(format!("工作表 {from}->{to}"));
+                self.push_history(format!("移動工作表 {from}->{to}"), before);
+                self.set_status(format!("工作表 {from}->{to}"));
                 self.clear_pending();
                 self.keep_visible();
             }
             Err(e) => {
-                self.status_message = Some(e.to_string());
+                self.report_error(e.to_string());
                 self.clear_pending();
             }
         }
@@ -938,23 +1146,38 @@ impl AppState {
 
     /// 確認編輯：解析落格 + 標 dirty + 重算閉包 + 回 Normal + 依參數移格。
     ///
-    /// 內容真變才標 `file_dirty`（空格確認等 no-op 不擋 `:q`）。
+    /// 內容真變才標 `file_dirty`（空格確認等 no-op 不擋 `:q`）與入 undo 棧
+    ///（輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) {
         let text: String = self.edit_buffer.iter().collect();
         let cell = ModelCell::from_input(&text);
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
         let changed = old != cell;
-        let addr = Address::new(self.sheet, self.cursor_row, self.cursor_col);
-        let _ = self.workbook.sheets[self.sheet].set(
-            self.cursor_row,
-            self.cursor_col,
-            cell,
-        );
-        if changed {
-            self.file_dirty = true;
+        // no-op 不入棧（仍需清緩衝回 Normal，游標可按鍵移動）。
+        if !changed {
+            self.mode = Mode::Normal;
+            self.edit_buffer.clear();
+            self.edit_cursor = 0;
+            if drow != 0 || dcol != 0 {
+                self.move_cursor(drow, dcol);
+            } else {
+                self.clear_pending();
+            }
+            return;
         }
+        let before = self.snapshot();
+        let addr = Address::new(self.sheet, self.cursor_row, self.cursor_col);
+        let a1 = addr.to_a1();
+        let _ = self.workbook.sheets[self.sheet].set(self.cursor_row, self.cursor_col, cell);
+        self.file_dirty = true;
         self.mark_dirty(addr);
         self.recalc();
+        self.push_history(format!("編輯 {a1}"), before);
+        // 壞公式可見性：錯誤值一律狀態列一行 + log 檔。
+        let cur = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
+        if let crate::model::Value::Error(e) = &cur.value {
+            self.report_error(format!("公式錯誤 {e}"));
+        }
         self.mode = Mode::Normal;
         self.edit_buffer.clear();
         self.edit_cursor = 0;
@@ -1055,7 +1278,7 @@ impl AppState {
         let hits = self.search_matches(&q);
         if hits.is_empty() {
             self.search_query = Some(q.clone());
-            self.status_message = Some(format!("無命中：{q}"));
+            self.set_status(format!("無命中：{q}"));
             return false;
         }
         let (cr, cc) = (self.cursor_row, self.cursor_col);
@@ -1067,7 +1290,7 @@ impl AppState {
         self.cursor_row = nr;
         self.cursor_col = nc;
         self.search_query = Some(q.clone());
-        self.status_message = Some(format!("搜尋「{q}」 {}/{}", pos + 1, hits.len()));
+        self.set_status(format!("搜尋「{q}」 {}/{}", pos + 1, hits.len()));
         self.keep_visible();
         false
     }
@@ -1082,13 +1305,13 @@ impl AppState {
         let q = match &self.search_query {
             Some(q) => q.clone(),
             None => {
-                self.status_message = Some("無搜尋，先用 / 搜尋".to_string());
+                self.set_status("無搜尋，先用 / 搜尋".to_string());
                 return;
             }
         };
         let hits = self.search_matches(&q);
         if hits.is_empty() {
-            self.status_message = Some(format!("無命中：{q}"));
+            self.set_status(format!("無命中：{q}"));
             return;
         }
         let len = hits.len();
@@ -1112,7 +1335,7 @@ impl AppState {
         let (nr, nc) = hits[next];
         self.cursor_row = nr;
         self.cursor_col = nc;
-        self.status_message = Some(format!("搜尋「{q}」 {}/{}", next + 1, len));
+        self.set_status(format!("搜尋「{q}」 {}/{}", next + 1, len));
         self.keep_visible();
     }
 
@@ -1136,13 +1359,14 @@ impl AppState {
 
     /// 存檔到 `file_path`（`:w` 真存檔；成功清 `file_dirty`）。
     pub fn save(&mut self) -> Result<(), String> {
-        let path = self.file_path.clone().ok_or_else(|| {
-            "未指定檔名，用 :w <路徑> 存檔".to_string()
-        })?;
+        let path = self
+            .file_path
+            .clone()
+            .ok_or_else(|| "未指定檔名，用 :w <路徑> 存檔".to_string())?;
         crate::io::save_workbook_and_clear_autosave(&self.workbook, &path)
             .map_err(|e| e.to_string())?;
         self.file_dirty = false;
-        self.status_message = Some(format!("已存檔 {}", path.display()));
+        self.set_status(format!("已存檔 {}", path.display()));
         Ok(())
     }
 
@@ -1152,7 +1376,7 @@ impl AppState {
             ["vim", "on"] => self.set_vim(true),
             ["vim", "off"] => self.set_vim(false),
             _ => {
-                self.status_message = Some("用法：:set vim on|off".to_string());
+                self.report_error("用法：:set vim on|off".to_string());
             }
         }
     }
@@ -1179,16 +1403,14 @@ impl AppState {
                 match self.save() {
                     Ok(()) => false,
                     Err(e) => {
-                        self.status_message = Some(e);
+                        self.report_error(e);
                         false
                     }
                 }
             }
             "q" => {
                 if self.file_dirty {
-                    self.status_message = Some(
-                        "未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string(),
-                    );
+                    self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
                     false
                 } else {
                     true
@@ -1202,13 +1424,13 @@ impl AppState {
                 match self.save() {
                     Ok(()) => true,
                     Err(e) => {
-                        self.status_message = Some(e);
+                        self.report_error(e);
                         false
                     }
                 }
             }
             "help" => {
-                self.status_message = Some(
+                self.set_status(
                     ":w [路徑] 存檔 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
                      Ctrl-Alt-O 切換 | :help 說明"
@@ -1221,7 +1443,7 @@ impl AppState {
                 false
             }
             _ => {
-                self.status_message = Some(format!("未知命令：{cmd}"));
+                self.report_error(format!("未知命令：{cmd}"));
                 false
             }
         }
@@ -1274,10 +1496,7 @@ impl AppState {
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
         // Ctrl-C：Normal 離開，Visual 退出選取（避免誤關）。
-        if ctrl
-            && !alt
-            && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
-        {
+        if ctrl && !alt && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
             if self.mode == Mode::Visual {
                 self.exit_visual();
                 return false;
@@ -1465,12 +1684,19 @@ impl AppState {
                     self.search_step(-1);
                     return false;
                 }
+                Some(NormalAction::Undo) => {
+                    self.undo();
+                    return false;
+                }
+                Some(NormalAction::Redo) => {
+                    self.redo();
+                    return false;
+                }
                 // 開關已於主幹預攔，此處僅為窮舉。
                 Some(NormalAction::ToggleVim) => {
                     return false;
                 }
-                Some(NormalAction::EnterInsertHead)
-                | Some(NormalAction::EnterInsertTail) => {
+                Some(NormalAction::EnterInsertHead) | Some(NormalAction::EnterInsertTail) => {
                     // Visual 不直接進 Insert。
                     return false;
                 }
@@ -1581,6 +1807,14 @@ impl AppState {
                 self.search_step(-1);
                 return false;
             }
+            Some(NormalAction::Undo) => {
+                self.undo();
+                return false;
+            }
+            Some(NormalAction::Redo) => {
+                self.redo();
+                return false;
+            }
             // 開關已於主幹預攔，此處僅為窮舉。
             Some(NormalAction::ToggleVim) => {
                 return false;
@@ -1610,12 +1844,11 @@ impl AppState {
         } else {
             None
         };
-        let cmd_buffer =
-            if self.mode.is_cmd_input() {
-                Some(self.cmd_buffer.as_slice())
-            } else {
-                None
-            };
+        let cmd_buffer = if self.mode.is_cmd_input() {
+            Some(self.cmd_buffer.as_slice())
+        } else {
+            None
+        };
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -2166,7 +2399,10 @@ mod tests {
         assert_eq!(h.state.cell_display(3, 0), "2024-01-02");
         // 重開仍在：以記憶體態為準（clone 後一致）。
         let wb = h.state.workbook.clone();
-        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Text("hello".to_string()));
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Text("hello".to_string())
+        );
         assert_eq!(wb.sheets[0].get(1, 0).value, Value::Number(42.0));
         // 渲染含四值 + Insert 標。
         h.state.cursor_row = 0;
@@ -2343,17 +2579,32 @@ mod tests {
         assert!(!type_cmd(&mut h, "set vim off"));
         assert!(!h.state.vim_enabled);
         assert_eq!(h.state.mode, Mode::Normal);
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains('關')));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains('關'))
+        );
         // 關閉後 `:` 仍可進（重開逃生口）。
         assert!(!type_cmd(&mut h, "set vim on"));
         assert!(h.state.vim_enabled);
         // 壞參數：報錯不切。
         assert!(!type_cmd(&mut h, "set vim foo"));
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("用法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("用法"))
+        );
         assert!(h.state.vim_enabled);
         // 未知命令：報錯回 Normal。
         assert!(!type_cmd(&mut h, "zzz"));
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("未知")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("未知"))
+        );
         assert_eq!(h.state.mode, Mode::Normal);
     }
 
@@ -2391,14 +2642,24 @@ mod tests {
         h.press(KeyCode::Esc);
         assert!(h.state.file_dirty);
         assert!(!type_cmd(&mut h, "w"));
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("檔名")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("檔名"))
+        );
         assert!(h.state.file_dirty, "failed save must stay dirty");
         // `:w <path>` 落盤，讀回值一致（Excel 可開 = calamine 可讀）。
         let path = tmp_xlsx("save.xlsx");
         let arg = format!("w {}", path.display());
         assert!(!type_cmd(&mut h, &arg));
         assert!(!h.state.file_dirty);
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("已存檔")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("已存檔"))
+        );
         let back = crate::io::load_workbook(&path).expect("saved file must load");
         assert_eq!(
             back.sheets[0].get(0, 0).value.to_string(),
@@ -2415,7 +2676,12 @@ mod tests {
         h2.press(KeyCode::Esc);
         assert!(!type_cmd(&mut h2, "q"));
         assert_eq!(h2.state.mode, Mode::Normal);
-        assert!(h2.state.status_message.as_deref().is_some_and(|s| s.contains(":w")));
+        assert!(
+            h2.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains(":w"))
+        );
         // `:wq` 存檔離開，落盤為新值。
         assert!(type_cmd(&mut h2, "wq"));
         let back2 = crate::io::load_workbook(&path).expect("wq must save");
@@ -2715,8 +2981,7 @@ mod tests {
         h.state.workbook.sheets[0]
             .set(0, 1, Cell::from_input("=Nums!A1*2"))
             .unwrap();
-        h.state
-            .mark_dirty(crate::model::Address::new(0, 0, 1));
+        h.state.mark_dirty(crate::model::Address::new(0, 0, 1));
         let n = h.state.recalc();
         assert!(n >= 1, "cross-sheet must eval, got {n}");
         assert_eq!(h.state.cell_display(0, 1), "20");
@@ -2728,17 +2993,28 @@ mod tests {
         assert!(!h.state.pending_g);
         h.render();
         let text = h.buffer_text();
-        assert!(text.contains("Nums"), "buffer must show sheet Nums:\n{text}");
-        assert!(text.contains("[1/2]") || text.contains("2/2") || text.contains("Nums!"),
-            "buffer must show sheet position:\n{text}");
+        assert!(
+            text.contains("Nums"),
+            "buffer must show sheet Nums:\n{text}"
+        );
+        assert!(
+            text.contains("[1/2]") || text.contains("2/2") || text.contains("Nums!"),
+            "buffer must show sheet position:\n{text}"
+        );
         // `gT` 上一表回首表。
         h.press(KeyCode::Char('g'));
         h.press(KeyCode::Char('T'));
         assert_eq!(h.state.sheet, 0);
         h.render();
         let text2 = h.buffer_text();
-        assert!(text2.contains("Sheet1"), "buffer must show Sheet1:\n{text2}");
-        assert!(text2.contains("20"), "grid must show cross value 20:\n{text2}");
+        assert!(
+            text2.contains("Sheet1"),
+            "buffer must show Sheet1:\n{text2}"
+        );
+        assert!(
+            text2.contains("20"),
+            "grid must show cross value 20:\n{text2}"
+        );
     }
 
     #[test]
@@ -2779,23 +3055,58 @@ mod tests {
         h.state.add_sheet("Data");
         // 空名 / 禁字元 / 重名大小寫不同皆拒絕並報錯。
         h.state.add_sheet("");
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("非法"))
+        );
         assert_eq!(h.state.workbook.sheet_count(), 2);
         h.state.add_sheet("A:B");
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("非法"))
+        );
         h.state.add_sheet("data");
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("非法"))
+        );
         h.state.rename_sheet(0, "");
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("非法"))
+        );
         assert_eq!(h.state.workbook.sheets[0].name, "Sheet1");
         h.state.rename_sheet(0, "x/y");
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("非法"))
+        );
         h.state.rename_sheet(0, "DATA");
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("非法")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("非法"))
+        );
         // 越界切表報錯不切。
         h.state.switch_to_sheet(9);
         assert_eq!(h.state.sheet, 1);
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("不存在")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("不存在"))
+        );
     }
 
     #[test]
@@ -2807,11 +3118,12 @@ mod tests {
         }
         assert_eq!(h.state.workbook.sheet_count(), MAX_SHEETS);
         h.state.add_sheet("Overflow");
-        assert!(h
-            .state
-            .status_message
-            .as_deref()
-            .is_some_and(|s| s.contains("超過上限") || s.contains("32")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("超過上限") || s.contains("32"))
+        );
         assert_eq!(h.state.workbook.sheet_count(), MAX_SHEETS);
         // 跨表參照後刪表轉 `#REF!` 不 panic（含重繪）。
         let mut h2 = Harness::new(80, 20);
@@ -2823,8 +3135,7 @@ mod tests {
         h2.state.workbook.sheets[0]
             .set(0, 1, Cell::from_input("=Data!A1"))
             .unwrap();
-        h2.state
-            .mark_dirty(crate::model::Address::new(0, 0, 1));
+        h2.state.mark_dirty(crate::model::Address::new(0, 0, 1));
         h2.state.recalc();
         assert_eq!(h2.state.cell_display(0, 1), "5");
         h2.state.delete_sheet(1);
@@ -2833,15 +3144,19 @@ mod tests {
         assert_eq!(h2.state.cell_display(0, 1), "#REF!");
         h2.render();
         let text = h2.buffer_text();
-        assert!(text.contains("#REF!"), "deleted ref must render #REF!:\n{text}");
+        assert!(
+            text.contains("#REF!"),
+            "deleted ref must render #REF!:\n{text}"
+        );
         // 末表不可刪。
         h2.state.delete_sheet(0);
         assert_eq!(h2.state.workbook.sheet_count(), 1);
-        assert!(h2
-            .state
-            .status_message
-            .as_deref()
-            .is_some_and(|s| s.contains("最後") || s.contains("不可")));
+        assert!(
+            h2.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("最後") || s.contains("不可"))
+        );
         h2.render();
     }
 
@@ -2876,7 +3191,12 @@ mod tests {
         assert_eq!(h.state.workbook.sheets[2].get(0, 0).value.to_string(), "a");
         // 越界重排報錯。
         h.state.move_sheet(0, 9);
-        assert!(h.state.status_message.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        );
         h.render();
     }
 
@@ -2897,10 +3217,18 @@ mod tests {
         let quit = h.press_with_mods(KeyCode::Char('o'), both);
         assert!(!quit);
         assert!(!h.state.vim_enabled);
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains('關')));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains('關'))
+        );
         h.render();
         let off_text = h.buffer_text();
-        assert!(off_text.contains("vim:off"), "status must show vim:off:\n{off_text}");
+        assert!(
+            off_text.contains("vim:off"),
+            "status must show vim:off:\n{off_text}"
+        );
 
         // 關閉後整組翻轉：vim 鍵一律無動作。
         let (r, c) = (h.state.cursor_row, h.state.cursor_col);
@@ -2939,12 +3267,20 @@ mod tests {
         // Ctrl-Alt-O 重開：語義翻回。
         h.press_with_mods(KeyCode::Char('o'), both);
         assert!(h.state.vim_enabled);
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains('開')));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains('開'))
+        );
         h.press(KeyCode::Char('h'));
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
         h.render();
         let on_text = h.buffer_text();
-        assert!(on_text.contains("vim:on"), "status must show vim:on:\n{on_text}");
+        assert!(
+            on_text.contains("vim:on"),
+            "status must show vim:on:\n{on_text}"
+        );
         // Visual 中關閉：退回 Normal 無殘留（無 modal 保證）。
         h.press(KeyCode::Char('v'));
         assert_eq!(h.state.mode, crate::vim::Mode::Visual);
@@ -2977,7 +3313,12 @@ mod tests {
         h.state.cursor_col = 1; // 從 B1 往後找，首命中應為 C1。
         type_search(&mut h, "apple");
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 2));
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("2/3")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("2/3"))
+        );
         // `n` 前走：B2 → 繞回 A1。
         h.press(KeyCode::Char('n'));
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
@@ -2998,12 +3339,22 @@ mod tests {
         // 無命中：提示不跳。
         type_search(&mut h, "zzz");
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
-        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("無命中")));
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("無命中"))
+        );
         // 無查詢 `n`：提示不跳。
         let mut h2 = Harness::new(80, 20);
         h2.press(KeyCode::Char('n'));
         assert_eq!((h2.state.cursor_row, h2.state.cursor_col), (0, 0));
-        assert!(h2.state.status_message.as_deref().is_some_and(|s| s.contains("無搜尋")));
+        assert!(
+            h2.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("無搜尋"))
+        );
         // vim 關閉：`/` 與 `n` 皆無動作。
         h2.state.vim_enabled = false;
         h2.press(KeyCode::Char('/'));
@@ -3050,17 +3401,333 @@ mod tests {
     fn dirty_marker_shows_until_saved() {
         let mut h = Harness::new(80, 20);
         h.render();
-        assert!(!h.buffer_text().contains("[+]"), "clean buffer must not mark");
+        assert!(
+            !h.buffer_text().contains("[+]"),
+            "clean buffer must not mark"
+        );
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "x");
         h.press(KeyCode::Esc);
         h.render();
-        assert!(h.buffer_text().contains("[+]"), "dirty buffer must mark [+]");
+        assert!(
+            h.buffer_text().contains("[+]"),
+            "dirty buffer must mark [+]"
+        );
         let path = tmp_xlsx("marker.xlsx");
         h.state.file_path = Some(path.clone());
         assert!(!type_cmd(&mut h, "w"));
         h.render();
-        assert!(!h.buffer_text().contains("[+]"), "saved buffer must clear mark");
+        assert!(
+            !h.buffer_text().contains("[+]"),
+            "saved buffer must clear mark"
+        );
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ── #19 Undo/Redo 與錯誤呈現（Seam 1 harness 主驗收） ──
+
+    #[test]
+    fn edit_undo_redo_roundtrip_via_u_ctrl_r() {
+        // 編輯→undo→值還原→redo→值回來（含 `u` / `Ctrl-R` 鍵）。
+        let mut h = Harness::new(80, 20);
+        assert!(h.state.undo_stack.is_empty());
+        assert!(h.state.redo_stack.is_empty());
+        // 編輯 A1=hello（`i` 文首進，`Esc` 確認停留）。
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "hello");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cell_display(0, 0), "hello");
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert!(h.state.redo_stack.is_empty());
+        // `u` 復原：值還原為空。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 0), "");
+        assert!(h.state.undo_stack.is_empty());
+        assert_eq!(h.state.redo_stack.len(), 1);
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("復原"))
+        );
+        h.render();
+        let undo_text = h.buffer_text();
+        let undo_compact: String = undo_text.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            undo_compact.contains("復原"),
+            "status must show undo:\n{undo_text}"
+        );
+        // `Ctrl-R` 重做：值回來。
+        h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(h.state.cell_display(0, 0), "hello");
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert!(h.state.redo_stack.is_empty());
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("重做"))
+        );
+        // 新操作清空 redo：undo 後再編輯，redo 棧清空。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.redo_stack.len(), 1);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "new");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cell_display(0, 0), "new");
+        assert!(h.state.redo_stack.is_empty(), "new op must clear redo");
+        // 空棧 undo/redo 報錯可見（不 panic）。
+        let mut h2 = Harness::new(80, 20);
+        h2.press(KeyCode::Char('u'));
+        assert!(
+            h2.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("無可復原"))
+        );
+        h2.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(
+            h2.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("無可重做"))
+        );
+    }
+
+    #[test]
+    fn typing_mid_input_does_not_push_until_confirm() {
+        // 輸入中途不入棧：Insert 內打字不推，取消不留步，確認才一步。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.mode, Mode::Insert);
+        type_str(&mut h, "AB");
+        assert!(h.state.undo_stack.is_empty(), "typing must not push");
+        // Insert 內 `u` 為輸入字非復原。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.edit_text(), "ABu");
+        assert!(h.state.undo_stack.is_empty());
+        // Ctrl-C 取消：原文保留且不入棧。
+        h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cell_display(0, 0), "");
+        assert!(h.state.undo_stack.is_empty(), "cancel must not push");
+        assert!(h.state.dirty.is_empty());
+        // 確認才一步：兩次確認兩步。
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "x");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.undo_stack.len(), 1);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "y");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cell_display(0, 0), "yx");
+        assert_eq!(h.state.undo_stack.len(), 2);
+        // no-op 確認不入棧（同值再確認）。
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.undo_stack.len(), 2, "no-op must not push");
+    }
+
+    #[test]
+    fn undo_ring_drops_oldest_beyond_100() {
+        // 100 步環形：105 步後最早丟棄，undo 100 步回到第 5 步態。
+        let mut h = Harness::new(80, 20);
+        for i in 0..105 {
+            h.state.cursor_row = 0;
+            h.state.cursor_col = 0;
+            h.state.enter_insert(true);
+            h.state.edit_buffer = format!("v{i}").chars().collect();
+            h.state.edit_cursor = h.state.edit_buffer.len();
+            h.state.confirm_edit(0, 0);
+        }
+        assert_eq!(h.state.undo_stack.len(), super::UNDO_DEPTH);
+        assert_eq!(h.state.cell_display(0, 0), "v104");
+        // undo 100 步：回到 v4（前 5 步已丟棄，v0..v4 不可回）。
+        for _ in 0..100 {
+            h.state.undo();
+        }
+        assert_eq!(h.state.cell_display(0, 0), "v4");
+        assert!(h.state.undo_stack.is_empty());
+        assert_eq!(h.state.redo_stack.len(), 100);
+        // 再 undo 報錯（已到底）。
+        h.state.undo();
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("無可復原"))
+        );
+        // redo 100 步回到 v104。
+        for _ in 0..100 {
+            h.state.redo();
+        }
+        assert_eq!(h.state.cell_display(0, 0), "v104");
+    }
+
+    #[test]
+    fn structural_and_formula_undo_keep_addresses_coherent() {
+        // 結構操作（增刪列欄/表）與公式變更皆可 undo 不錯位。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "1");
+        put_cell(&mut h, 0, 1, "=A1+1");
+        h.state.mark_dirty(crate::model::Address::new(0, 0, 1));
+        h.state.recalc();
+        assert_eq!(h.state.cell_display(0, 1), "2");
+        // 清歷史，以公式變更為第一步（避免 setup 污染）。
+        h.state.undo_stack.clear();
+        h.state.redo_stack.clear();
+        // 公式源變更：A1 1→10，B1 2→11。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('a'));
+        h.press(KeyCode::Char('0'));
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cell_display(0, 0), "10");
+        assert_eq!(h.state.cell_display(0, 1), "11");
+        // undo：兩格同回，不錯位。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 0), "1");
+        assert_eq!(h.state.cell_display(0, 1), "2");
+        h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(h.state.cell_display(0, 1), "11");
+        // 列插入 undo：上方插入使公式跟著移，undo 不錯位回來。
+        // `ri` 在第 1 列前插入（游標先到 (0,0)）。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('r'));
+        h.press(KeyCode::Char('i'));
+        // 插入後：舊 A1(10)→A2，舊 B1(=A1+1)→B2(=A2+1)=11。
+        assert_eq!(h.state.cell_display(0, 0), "");
+        assert_eq!(h.state.cell_display(1, 0), "10");
+        assert_eq!(h.state.cell_display(1, 1), "11");
+        let f_shifted = h.state.workbook.sheets[0].get(1, 1);
+        assert_eq!(f_shifted.formula.unwrap().as_str(), "=A2+1");
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 0), "10");
+        assert_eq!(h.state.cell_display(0, 1), "11");
+        let f_back = h.state.workbook.sheets[0].get(0, 1);
+        assert_eq!(f_back.formula.unwrap().as_str(), "=A1+1");
+        // 欄刪除 undo。
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('c'));
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.cell_display(0, 1), "");
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 1), "11");
+        // 加表 undo：表數回來。
+        let n0 = h.state.workbook.sheet_count();
+        h.state.add_sheet("Tmp");
+        assert_eq!(h.state.workbook.sheet_count(), n0 + 1);
+        h.state.undo();
+        assert_eq!(h.state.workbook.sheet_count(), n0);
+        h.state.redo();
+        assert_eq!(h.state.workbook.sheet_count(), n0 + 1);
+        // 改名 undo：名與跨表公式同回。
+        h.state.workbook.sheets[0]
+            .set(2, 0, crate::model::Cell::from_input("=Tmp!A1"))
+            .unwrap();
+        h.state.mark_dirty(crate::model::Address::new(0, 2, 0));
+        h.state.recalc();
+        h.state.undo_stack.clear();
+        h.state.redo_stack.clear();
+        h.state.rename_sheet(n0, "Renamed");
+        assert_eq!(h.state.workbook.sheets[n0].name, "Renamed");
+        h.state.undo();
+        assert_eq!(h.state.workbook.sheets[n0].name, "Tmp");
+        // 刪表 undo：表與值同回。
+        h.state.delete_sheet(n0);
+        assert_eq!(h.state.workbook.sheet_count(), n0);
+        h.state.undo();
+        assert_eq!(h.state.workbook.sheet_count(), n0 + 1);
+        assert_eq!(h.state.workbook.sheets[n0].name, "Tmp");
+        // 剪下/貼上 undo。
+        h.state.switch_to_sheet(0);
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.cell_display(0, 0), "");
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 0), "10");
+    }
+
+    #[test]
+    fn user_errors_surface_in_status_and_log() {
+        // 錯誤一律 status bar 一行 + log 檔：壞公式、IO 失敗、命名違規。
+        let dir = std::env::temp_dir().join(format!(
+            "excel-rs-log-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var("XDG_DATA_HOME").ok();
+        // SAFETY: 單測行程內設 env；並行他測僅多寫幾行 log，不影響斷言。
+        unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
+        let log_p = super::log_path();
+        // 壞公式：`=1/0` 落格即 status + log。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "=1/0");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cell_display(0, 0), "#DIV/0!");
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("公式錯誤") && msg.contains("#DIV/0!"),
+            "bad formula must surface, got: {msg}"
+        );
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("#DIV/0!"), "grid must show #DIV/0!:\n{text}");
+        // IO 失敗：`:w` 無檔名報錯。
+        assert!(!type_cmd(&mut h, "w"));
+        let msg2 = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg2.contains("檔名"),
+            "io failure must surface, got: {msg2}"
+        );
+        // IO 失敗：存到不可寫路徑亦報錯。
+        h.state.file_path = Some(dir.join("no-such-dir").join("x.xlsx"));
+        let save_res = h.state.save();
+        assert!(save_res.is_err());
+        h.state.report_error(save_res.unwrap_err());
+        // 命名違規：空名/禁字元。
+        h.state.add_sheet("");
+        let msg3 = h.state.status_message.clone().unwrap_or_default();
+        assert!(msg3.contains("非法"), "bad name must surface, got: {msg3}");
+        h.state.add_sheet("a/b");
+        let msg4 = h.state.status_message.clone().unwrap_or_default();
+        assert!(msg4.contains("非法"), "bad name must surface, got: {msg4}");
+        // log 檔含三類錯誤各一行以上。
+        let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+        assert!(
+            log_text.contains("#DIV/0!"),
+            "log must contain bad formula, got:\n{log_text}"
+        );
+        assert!(
+            log_text.contains("檔名") || log_text.contains("失敗"),
+            "log must contain io failure, got:\n{log_text}"
+        );
+        assert!(
+            log_text.contains("非法"),
+            "log must contain bad name, got:\n{log_text}"
+        );
+        // 狀態列渲染含錯誤（一行）。
+        h.render();
+        let rendered = h.buffer_text();
+        let compact: String = rendered.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains("非法"),
+            "status bar must render error:\n{rendered}"
+        );
+        // 還原 env。
+        unsafe {
+            if let Some(v) = prev {
+                std::env::set_var("XDG_DATA_HOME", v);
+            } else {
+                std::env::remove_var("XDG_DATA_HOME");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

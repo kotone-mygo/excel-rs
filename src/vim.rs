@@ -95,6 +95,10 @@ pub enum NormalAction {
     SearchPrev,
     /// `Ctrl-Alt-O` 切換 Vim 開關（#18；vim 開關無關）。
     ToggleVim,
+    /// `u` 復原（#19；vim 開關無關，Visual 先退選取）。
+    Undo,
+    /// `Ctrl-R` 重做（#19；vim 開關無關）。
+    Redo,
 }
 
 /// Insert 模式編輯命令（#13）。
@@ -245,6 +249,7 @@ pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<Cmdlin
 /// - 方向鍵：`vim_enabled` 無關皆可移動。
 /// - `:` 進命令列與 `Ctrl-Alt-O` 切換開關：`vim_enabled` 無關
 ///   （關閉後的重開逃生口）。
+/// - `u` 復原與 `Ctrl-R` 重做（#19）：`vim_enabled` 無關，保證永遠可回。
 /// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `v` / `y` / `d` / `p`
 ///   / `r` / `c` / `>` / `<` / `+` / `-` / `/` / `n` / `N`：需 `vim_enabled`
 ///   且無 `CONTROL`/`ALT`。
@@ -272,6 +277,7 @@ pub fn translate_normal(
     }
     // `:` 進命令列：vim 開關無關（關閉後的重開逃生口）。
     // `Ctrl-Alt-O` 切換開關：vim 開關無關。
+    // `u` 復原 / `Ctrl-R` 重做（#19）：vim 開關無關，保證永遠可回。
     {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -285,6 +291,12 @@ pub fn translate_normal(
         }
         if !ctrl && !alt && matches!(code, KeyCode::Char(':')) {
             return Some(NormalAction::EnterCommand);
+        }
+        if !ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
+            return Some(NormalAction::Undo);
+        }
+        if ctrl && !alt && matches!(code, KeyCode::Char('r') | KeyCode::Char('R')) {
+            return Some(NormalAction::Redo);
         }
     }
     if !vim_enabled {
@@ -455,14 +467,19 @@ mod tests {
             translate_normal(Mode::Normal, true, KeyCode::Char('d'), ctrl),
             Some(A::HalfDown)
         );
-        // 無 CONTROL 的 u 不是半頁（留給 undo 票）；d 則為剪下（#14）。
+        // 無 CONTROL 的 u 是復原（#19），非半頁；d 則為剪下（#14）。
         assert_eq!(
             translate_normal(Mode::Normal, true, KeyCode::Char('u'), m),
-            None
+            Some(A::Undo)
         );
         assert_eq!(
             translate_normal(Mode::Normal, true, KeyCode::Char('d'), m),
             Some(A::Cut)
+        );
+        // vim 關閉：Ctrl-U 半頁不觸發，但 `u` 復原仍可用（#19 永遠可回）。
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('u'), m),
+            Some(A::Undo)
         );
         // vim 關閉或混 ALT 皆不觸發。
         assert_eq!(
@@ -521,26 +538,14 @@ mod tests {
     fn insert_keys_map_to_edit_actions() {
         use InsertAction as I;
         let m = KeyModifiers::empty();
-        assert_eq!(
-            translate_insert(KeyCode::Esc, m),
-            Some(I::ConfirmStay)
-        );
-        assert_eq!(
-            translate_insert(KeyCode::Enter, m),
-            Some(I::ConfirmDown)
-        );
+        assert_eq!(translate_insert(KeyCode::Esc, m), Some(I::ConfirmStay));
+        assert_eq!(translate_insert(KeyCode::Enter, m), Some(I::ConfirmDown));
         assert_eq!(translate_insert(KeyCode::Tab, m), Some(I::ConfirmRight));
         assert_eq!(translate_insert(KeyCode::Left, m), Some(I::MoveLeft));
         assert_eq!(translate_insert(KeyCode::Right, m), Some(I::MoveRight));
-        assert_eq!(
-            translate_insert(KeyCode::Backspace, m),
-            Some(I::Backspace)
-        );
+        assert_eq!(translate_insert(KeyCode::Backspace, m), Some(I::Backspace));
         assert_eq!(translate_insert(KeyCode::Delete, m), Some(I::Delete));
-        assert_eq!(
-            translate_insert(KeyCode::Char('x'), m),
-            Some(I::Type('x'))
-        );
+        assert_eq!(translate_insert(KeyCode::Char('x'), m), Some(I::Type('x')));
         // Ctrl-C 取消（大小寫皆可），不當輸入。
         assert_eq!(
             translate_insert(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -558,10 +563,7 @@ mod tests {
         assert_eq!(translate_insert(KeyCode::Up, m), None);
         assert_eq!(translate_insert(KeyCode::Down, m), None);
         // Ctrl/Alt + ←→ 不移文字游標（與 Normal 無 Ctrl/Alt 規則一致）。
-        assert_eq!(
-            translate_insert(KeyCode::Left, KeyModifiers::CONTROL),
-            None
-        );
+        assert_eq!(translate_insert(KeyCode::Left, KeyModifiers::CONTROL), None);
         assert_eq!(
             translate_insert(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::ALT),
             None
@@ -673,11 +675,7 @@ mod tests {
             Some(A::SearchPrev)
         );
         // vim 關閉一律 None（開關翻轉含搜尋鍵）。
-        for code in [
-            KeyCode::Char('/'),
-            KeyCode::Char('n'),
-            KeyCode::Char('N'),
-        ] {
+        for code in [KeyCode::Char('/'), KeyCode::Char('n'), KeyCode::Char('N')] {
             assert_eq!(translate_normal(Mode::Normal, false, code, m), None);
         }
         // 帶 Ctrl/Alt 不觸發；Insert 不觸發。
@@ -738,6 +736,65 @@ mod tests {
     }
 
     #[test]
+    fn undo_redo_available_regardless_of_vim_switch() {
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        let ctrl = KeyModifiers::CONTROL;
+        // `u` 復原：開/關皆可（含大寫 U，Visual 亦可）。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('u'), m),
+            Some(A::Undo)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('u'), m),
+            Some(A::Undo)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('U'), m),
+            Some(A::Undo)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('u'), m),
+            Some(A::Undo)
+        );
+        // `Ctrl-R` 重做：開/關皆可（含大寫 R）。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('r'), ctrl),
+            Some(A::Redo)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('r'), ctrl),
+            Some(A::Redo)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('R'), ctrl),
+            Some(A::Redo)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('r'), ctrl),
+            Some(A::Redo)
+        );
+        // 混 ALT 不觸發；Insert 不觸發；裸 `r` 仍為欄前綴（需 vim 開）。
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('u'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('r'), m),
+            Some(A::FirstR)
+        );
+    }
+
+    #[test]
     fn cjk_ignored_in_normal_but_typed_in_insert_and_cmdline() {
         let m = KeyModifiers::empty();
         // 非 Insert 一律英文鍵義：中文在 Normal 無映射。
@@ -771,10 +828,7 @@ mod tests {
             Some(C::Backspace)
         );
         assert_eq!(translate_commandline(KeyCode::Left, m), Some(C::MoveLeft));
-        assert_eq!(
-            translate_commandline(KeyCode::Right, m),
-            Some(C::MoveRight)
-        );
+        assert_eq!(translate_commandline(KeyCode::Right, m), Some(C::MoveRight));
         assert_eq!(
             translate_commandline(KeyCode::Char('w'), m),
             Some(C::Type('w'))
