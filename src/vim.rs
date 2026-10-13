@@ -364,15 +364,38 @@ pub fn translate_move(
     }
 }
 
+/// 按鍵綁定一覽文案常數（#22 真相源：渲染層只排版，不擁有文案）。
+///
+/// 用語統一為 `Keybinding（按鍵綁定）`（見 GLOSSARY）；`快捷鍵` 僅口語別名。
+/// 轉譯語義仍以 `translate_*` 為準，本目錄只擁有顯示文案。
+pub const HELP_TITLE: &str = "按鍵綁定一覽 (Esc/?/q 關閉)";
+/// 三欄標頭 + Vim 標註欄（沿 #21 `|` 分隔供畫面斷言）。
+pub const HELP_COLUMNS: &str = "按鍵 | 動作 | 說明 | Vim";
+/// 覆蓋框標題。
+pub const HELP_BLOCK_TITLE: &str = "按鍵綁定";
+/// 六群順序（#22 全量分群）。
+pub const HELP_GROUPS: [&str; 6] = [
+    "Normal 導覽",
+    "Visual 與剪貼結構",
+    "Insert",
+    "命令列與搜尋輸入",
+    "全域",
+    "命令區",
+];
+/// Vim 標註：需 Vim 開啟。
+pub const VIM_REQUIRED: &str = "需 Vim 開啟";
+/// Vim 標註：開關無關。
+pub const VIM_ANY: &str = "開關無關";
+
 /// 按鍵綁定一覽條目（#20 真相源方向：集中定義，渲染層只排版）。
 ///
 /// 用語統一為 `Keybinding（按鍵綁定）`（見 GLOSSARY）。
 /// 轉譯語義仍以 `translate_*` 為準，本目錄只擁有顯示文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeybindingEntry {
-    /// 分群（如 `Normal 導覽`；#22 補齊六群）。
+    /// 分群（限 [`HELP_GROUPS`] 六群之一）。
     pub group: &'static str,
-    /// 按鍵標籤（如 `hjkl`、`gg`、`Ctrl-D`；組合鍵以序列呈現）。
+    /// 按鍵標籤（如 `hjkl`、`gg`、`Ctrl-D`；組合鍵以兩鍵序列呈現）。
     pub key: &'static str,
     /// 動作（如 `移動`、`到頂`）。
     pub action: &'static str,
@@ -382,7 +405,18 @@ pub struct KeybindingEntry {
     pub needs_vim: bool,
 }
 
-/// 最小按鍵綁定目錄（#21：Normal 導覽子集；#22 補齊全量分群）。
+impl KeybindingEntry {
+    /// Vim 標註文案（`需 Vim 開啟` / `開關無關`）。
+    pub fn vim_label(&self) -> &'static str {
+        if self.needs_vim {
+            VIM_REQUIRED
+        } else {
+            VIM_ANY
+        }
+    }
+}
+
+/// 集中式按鍵綁定目錄（#22 全量六群真相源；渲染層只排版）。
 pub fn help_entries() -> &'static [KeybindingEntry] {
     &[
         KeybindingEntry {
@@ -453,6 +487,377 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "Ctrl-D",
             action: "下半頁",
             desc: "下移半屏",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "gt",
+            action: "下一張工作表",
+            desc: "環繞切表",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "gT",
+            action: "上一張工作表",
+            desc: "環繞切表",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "v",
+            action: "進入/退出 Visual",
+            desc: "錨點為當前格",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "y",
+            action: "複製",
+            desc: "範圍或單格到剪貼簿",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "d",
+            action: "剪下",
+            desc: "複製後清空來源",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "p",
+            action: "貼上",
+            desc: "左上對齊游標",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "ri",
+            action: "列上插",
+            desc: "游標列前插入一列",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "ro",
+            action: "列下插",
+            desc: "游標列後插入一列",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "rd",
+            action: "刪列",
+            desc: "刪除游標列",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "ci",
+            action: "欄左插",
+            desc: "游標欄前插入一欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "co",
+            action: "欄右插",
+            desc: "游標欄後插入一欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "cd",
+            action: "刪欄",
+            desc: "刪除游標欄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: ">",
+            action: "加寬",
+            desc: "游標欄加寬",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "<",
+            action: "收窄",
+            desc: "游標欄收窄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "+",
+            action: "加高",
+            desc: "游標列加高",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "-",
+            action: "降低",
+            desc: "游標列降低",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "i",
+            action: "進入 Insert",
+            desc: "文首編輯",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "a",
+            action: "進入 Insert",
+            desc: "文尾編輯",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "字元",
+            action: "輸入",
+            desc: "插入一字",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "←",
+            action: "游標左移",
+            desc: "文字游標左移",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "→",
+            action: "游標右移",
+            desc: "文字游標右移",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Backspace",
+            action: "刪除前字",
+            desc: "刪游標前一字",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Delete",
+            action: "刪除當字",
+            desc: "刪游標處一字",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Esc",
+            action: "確認停留",
+            desc: "落格停留原位",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Enter",
+            action: "確認下移",
+            desc: "落格下移一格",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Tab",
+            action: "確認右移",
+            desc: "落格右移一格",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Ctrl-C",
+            action: "取消",
+            desc: "丟棄緩衝還原",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "字元（含 ?）",
+            action: "輸入",
+            desc: "插入一字問號即文字",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "Backspace",
+            action: "刪除前字",
+            desc: "刪游標前一字",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "←",
+            action: "游標左移",
+            desc: "文字游標左移",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "→",
+            action: "游標右移",
+            desc: "文字游標右移",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "Enter",
+            action: "執行",
+            desc: "執行命令或搜尋",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "Esc",
+            action: "取消",
+            desc: "丟棄回 Normal",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令列與搜尋輸入",
+            key: "Ctrl-C",
+            action: "取消",
+            desc: "丟棄回 Normal",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: ":",
+            action: "進入命令列",
+            desc: "輸入命令",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "Ctrl-Alt-O",
+            action: "切換 Vim 開關",
+            desc: "開關切換",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "u",
+            action: "復原",
+            desc: "復原一步",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "Ctrl-R",
+            action: "重做",
+            desc: "重做一步",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "?",
+            action: "按鍵綁定一覽",
+            desc: "開啟或關閉覆蓋",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "Esc",
+            action: "關閉或退出或清除",
+            desc: "一覽關閉 Visual退出 前綴清除",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "q",
+            action: "關閉一覽或退出選取",
+            desc: "一覽內關閉不離開 Visual退出",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "Ctrl-C",
+            action: "離開或取消",
+            desc: "Normal離開 Visual退出 輸入取消 一覽內忽略",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
+            key: "Enter",
+            action: "進入 Insert",
+            desc: "Vim關閉時文尾編輯",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":w [路徑]",
+            action: "存檔",
+            desc: "落盤清未存檔旗",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":q",
+            action: "離開",
+            desc: "髒則擋",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":q!",
+            action: "強制離開",
+            desc: "捨棄未存檔",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":wq [路徑]",
+            action: "存檔離開",
+            desc: "存檔後離開",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":set vim on",
+            action: "開啟 Vim",
+            desc: "切換開關",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":set vim off",
+            action: "關閉 Vim",
+            desc: "切換開關",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":help",
+            action: "命令提示",
+            desc: "狀態列說明",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: "/",
+            action: "搜尋",
+            desc: "進入搜尋輸入",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: "n",
+            action: "下個命中",
+            desc: "搜尋走訪",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: "N",
+            action: "上個命中",
+            desc: "搜尋走訪",
             needs_vim: true,
         },
     ]
@@ -939,5 +1344,177 @@ mod tests {
         );
         assert_eq!(translate_commandline(KeyCode::Up, m), None);
         assert_eq!(translate_commandline(KeyCode::Down, m), None);
+    }
+
+    #[test]
+    fn help_directory_covers_all_variants_and_combos() {
+        // #22 次切面：目錄真相源覆蓋測試。遍歷所有 Normal / Insert /
+        // 命令列動作變體與組合鍵第二鍵，缺寫即失敗，防目錄與轉譯漂移。
+        // 轉譯語義仍以 translate_* 為準，本測試只鎖目錄有對應條目。
+        let entries = help_entries();
+        let has = |key: &str| entries.iter().any(|e| e.key == key);
+
+        // 六群全量（#22 分群名即真相源）。
+        for g in HELP_GROUPS {
+            assert!(
+                entries.iter().any(|e| e.group == g),
+                "help directory must contain group {g}"
+            );
+        }
+        // 組合鍵以兩鍵序列呈現（#22 驗收：gg/gt/ri/ro/rd/ci/co/cd）。
+        for k in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
+            assert!(has(k), "help directory must contain combo {k}");
+        }
+        // 組合鍵第二鍵皆有對應條目（g/t/i/o/d；大小寫 T 另計切表反向）。
+        for k in ["gg", "gt", "gT", "ri", "ro", "rd", "ci", "co", "cd"] {
+            assert!(has(k), "help directory must cover second-key combo {k}");
+        }
+
+        // Normal 全變體：窮舉 match，新增變體即編譯失敗，強制補目錄。
+        fn normal_covered(a: NormalAction, entries: &[KeybindingEntry]) -> bool {
+            let has = |key: &str| entries.iter().any(|e| e.key == key);
+            match a {
+                NormalAction::Move(_, _) => has("hjkl") && has("方向鍵"),
+                NormalAction::FirstG => has("gg") && has("gt") && has("gT"),
+                NormalAction::GoBottom => has("G"),
+                NormalAction::RowStart => has("0"),
+                NormalAction::RowEnd => has("$"),
+                NormalAction::WordNext => has("w"),
+                NormalAction::WordPrev => has("b"),
+                NormalAction::HalfUp => has("Ctrl-U"),
+                NormalAction::HalfDown => has("Ctrl-D"),
+                NormalAction::EnterInsertHead => has("i"),
+                NormalAction::EnterInsertTail => has("a"),
+                NormalAction::EnterVisual => has("v"),
+                NormalAction::Yank => has("y"),
+                NormalAction::Cut => has("d"),
+                NormalAction::Paste => has("p"),
+                NormalAction::FirstR => has("ri") && has("ro") && has("rd"),
+                NormalAction::FirstC => has("ci") && has("co") && has("cd"),
+                NormalAction::WidenCol => has(">"),
+                NormalAction::NarrowCol => has("<"),
+                NormalAction::TallerRow => has("+"),
+                NormalAction::ShorterRow => has("-"),
+                NormalAction::EnterCommand => has(":"),
+                NormalAction::EnterSearch => has("/"),
+                NormalAction::SearchNext => has("n"),
+                NormalAction::SearchPrev => has("N"),
+                NormalAction::ToggleVim => has("Ctrl-Alt-O"),
+                NormalAction::Undo => has("u"),
+                NormalAction::Redo => has("Ctrl-R"),
+            }
+        }
+        for a in [
+            NormalAction::Move(0, 1),
+            NormalAction::FirstG,
+            NormalAction::GoBottom,
+            NormalAction::RowStart,
+            NormalAction::RowEnd,
+            NormalAction::WordNext,
+            NormalAction::WordPrev,
+            NormalAction::HalfUp,
+            NormalAction::HalfDown,
+            NormalAction::EnterInsertHead,
+            NormalAction::EnterInsertTail,
+            NormalAction::EnterVisual,
+            NormalAction::Yank,
+            NormalAction::Cut,
+            NormalAction::Paste,
+            NormalAction::FirstR,
+            NormalAction::FirstC,
+            NormalAction::WidenCol,
+            NormalAction::NarrowCol,
+            NormalAction::TallerRow,
+            NormalAction::ShorterRow,
+            NormalAction::EnterCommand,
+            NormalAction::EnterSearch,
+            NormalAction::SearchNext,
+            NormalAction::SearchPrev,
+            NormalAction::ToggleVim,
+            NormalAction::Undo,
+            NormalAction::Redo,
+        ] {
+            assert!(
+                normal_covered(a, entries),
+                "Normal {a:?} must have help directory entry"
+            );
+        }
+
+        // Insert 全變體（窮舉，Type 帶字面量代表）。
+        fn insert_covered(a: InsertAction, entries: &[KeybindingEntry]) -> bool {
+            let has = |key: &str| entries.iter().any(|e| e.key == key);
+            match a {
+                InsertAction::Type(_) => has("字元"),
+                InsertAction::MoveLeft => has("←"),
+                InsertAction::MoveRight => has("→"),
+                InsertAction::Backspace => has("Backspace"),
+                InsertAction::Delete => has("Delete"),
+                InsertAction::ConfirmStay => has("Esc"),
+                InsertAction::ConfirmDown => has("Enter"),
+                InsertAction::ConfirmRight => has("Tab"),
+                InsertAction::Cancel => has("Ctrl-C"),
+            }
+        }
+        for a in [
+            InsertAction::Type('x'),
+            InsertAction::MoveLeft,
+            InsertAction::MoveRight,
+            InsertAction::Backspace,
+            InsertAction::Delete,
+            InsertAction::ConfirmStay,
+            InsertAction::ConfirmDown,
+            InsertAction::ConfirmRight,
+            InsertAction::Cancel,
+        ] {
+            assert!(
+                insert_covered(a, entries),
+                "Insert {a:?} must have help directory entry"
+            );
+        }
+
+        // 命令列全變體（窮舉；Cancel 以 Esc 與 Ctrl-C 雙鍵呈現）。
+        fn cmdline_covered(a: CmdlineAction, entries: &[KeybindingEntry]) -> bool {
+            let has = |key: &str| entries.iter().any(|e| e.key == key);
+            match a {
+                CmdlineAction::Type(_) => {
+                    has("字元") || entries.iter().any(|e| e.key.contains("字元"))
+                }
+                CmdlineAction::Backspace => has("Backspace"),
+                CmdlineAction::MoveLeft => has("←"),
+                CmdlineAction::MoveRight => has("→"),
+                CmdlineAction::Confirm => has("Enter"),
+                CmdlineAction::Cancel => has("Esc") && has("Ctrl-C"),
+            }
+        }
+        for a in [
+            CmdlineAction::Type('w'),
+            CmdlineAction::Backspace,
+            CmdlineAction::MoveLeft,
+            CmdlineAction::MoveRight,
+            CmdlineAction::Confirm,
+            CmdlineAction::Cancel,
+        ] {
+            assert!(
+                cmdline_covered(a, entries),
+                "Cmdline {a:?} must have help directory entry"
+            );
+        }
+
+        // 每條皆標 Vim 開啟或開關無關（兩種標註皆須出現）。
+        assert!(
+            entries.iter().any(|e| e.needs_vim),
+            "directory must contain 需 Vim 開啟 entries"
+        );
+        assert!(
+            entries.iter().any(|e| !e.needs_vim),
+            "directory must contain 開關無關 entries"
+        );
+        for e in entries {
+            let label = e.vim_label();
+            assert!(
+                label == VIM_REQUIRED || label == VIM_ANY,
+                "vim label must be 需 Vim 開啟 or 開關無關, got {label}"
+            );
+        }
     }
 }

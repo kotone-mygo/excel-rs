@@ -3934,4 +3934,59 @@ mod tests {
         assert!(!h2.state.help_visible);
         assert!(!h2.state.file_dirty, "help must not dirty a clean buffer");
     }
+
+    #[test]
+    fn help_overlay_shows_six_groups_combos_and_vim_markers() {
+        // #22 主切面：一覽呈現六群全量條目，含組合鍵與 Vim 標註。
+        // 高終端機容納全量（捲動為 #23，小高度截斷屬預期）。
+        let mut h = Harness::new(100, 80);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        // 三欄標頭（沿 #21 手法，去空白後比對寬字元）。
+        for want in ["按鍵", "動作", "說明"] {
+            assert!(
+                compact.contains(want),
+                "help must show header {want}:\n{text}"
+            );
+        }
+        // 六群標題全量。
+        for g in [
+            "Normal 導覽",
+            "Visual 與剪貼結構",
+            "Insert",
+            "命令列與搜尋輸入",
+            "全域",
+            "命令區",
+        ] {
+            let nospace: String = g.chars().filter(|c| *c != ' ').collect();
+            assert!(
+                text.contains(g) || compact.contains(nospace.as_str()),
+                "help must show group {g}:\n{text}"
+            );
+        }
+        // 組合鍵兩鍵序列。
+        for k in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
+            assert!(text.contains(k), "help must list combo {k}:\n{text}");
+        }
+        // Vim 標註代表字串（兩種皆須出現；寬字元佔 2 欄，去空白後比對）。
+        assert!(
+            text.contains("需 Vim") || compact.contains("需Vim"),
+            "help must mark 需 Vim 開啟:\n{text}"
+        );
+        assert!(
+            compact.contains("開關無關"),
+            "help must mark 開關無關:\n{text}"
+        );
+        // 命令區代表條目。
+        for k in [":w", ":q", ":wq", "set vim", "/"] {
+            assert!(text.contains(k), "help command zone must list {k}:\n{text}");
+        }
+        assert!(
+            text.contains('|'),
+            "help must render col separator |:\n{text}"
+        );
+    }
 }

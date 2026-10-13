@@ -309,22 +309,38 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(status), status_area);
 }
 
-/// 按鍵綁定一覽覆蓋（#21 最小：Normal 導覽子集，全螢幕唯讀）。
+/// 按鍵綁定一覽覆蓋（#22 全量六群，唯讀）。
 ///
-/// 排版只讀 [`crate::vim::help_entries`] 文案，不擁有文案（#22 方向）；
-/// 三欄 `按鍵 | 動作 | 說明`，`|` 分隔供畫面斷言。
+/// 只排版：標題、分群順序、欄標頭與每列文案全取自
+/// [`crate::vim`] 目錄真相源（`HELP_*` 常數 + [`crate::vim::help_entries`]），
+/// 本層不擁有按鍵文案；`|` 分隔供畫面斷言。
 pub fn draw_help(frame: &mut Frame) {
     use ratatui::text::Line;
 
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from("按鍵綁定一覽 (Esc/?/q 關閉)"));
-    lines.push(Line::from("按鍵 | 動作 | 說明"));
-    lines.push(Line::from("Normal 導覽"));
-    for e in crate::vim::help_entries() {
-        lines.push(Line::from(format!("{} | {} | {}", e.key, e.action, e.desc)));
+    lines.push(Line::from(crate::vim::HELP_TITLE));
+    lines.push(Line::from(crate::vim::HELP_COLUMNS));
+    for group in crate::vim::HELP_GROUPS {
+        lines.push(Line::from(group));
+        for e in crate::vim::help_entries()
+            .iter()
+            .filter(|e| e.group == group)
+        {
+            lines.push(Line::from(format!(
+                "{} | {} | {} | {}",
+                e.key,
+                e.action,
+                e.desc,
+                e.vim_label()
+            )));
+        }
     }
     frame.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("按鍵綁定")),
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(crate::vim::HELP_BLOCK_TITLE),
+        ),
         frame.area(),
     );
 }
