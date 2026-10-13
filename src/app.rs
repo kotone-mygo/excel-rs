@@ -4,6 +4,7 @@
 //! 跨層只許 `app` 調度；`model` 不依賴兄弟。
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -12,7 +13,10 @@ use crate::config::Config;
 use crate::model::{
     Address, Cell as ModelCell, Clipboard, MAX_COLS, MAX_ROWS, Selection, Workbook,
 };
-use crate::vim::{InsertAction, Mode, NormalAction, translate_insert, translate_normal};
+use crate::vim::{
+    CmdlineAction, InsertAction, Mode, NormalAction, translate_commandline, translate_insert,
+    translate_normal,
+};
 
 /// Undo 深度（沿 spec：100 步環形丟棄，骨架只記筆數）。
 pub const UNDO_DEPTH: usize = 100;
@@ -66,6 +70,16 @@ pub struct AppState {
     pub edit_buffer: Vec<char>,
     /// Insert 文字游標（字元索引 `0..=len`）。
     pub edit_cursor: usize,
+    /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
+    pub file_path: Option<PathBuf>,
+    /// 未存檔變更（`:q` 擋離依據；`:w` 成功後清）。
+    pub file_dirty: bool,
+    /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時有效）。
+    pub cmd_buffer: Vec<char>,
+    /// 命令列 / 搜尋文字游標（字元索引 `0..=len`）。
+    pub cmd_cursor: usize,
+    /// 上次搜尋字串（`n`/`N` 走訪依據，作用中工作表即時重算）。
+    pub search_query: Option<String>,
 }
 
 impl AppState {
@@ -92,6 +106,11 @@ impl AppState {
             vis_cols: 8,
             edit_buffer: Vec::new(),
             edit_cursor: 0,
+            file_path: None,
+            file_dirty: false,
+            cmd_buffer: Vec::new(),
+            cmd_cursor: 0,
+            search_query: None,
         }
     }
 
@@ -333,6 +352,31 @@ impl AppState {
         self.mode == Mode::Visual && self.anchor.is_some()
     }
 
+    /// 切換 Vim 開關（`Ctrl-Alt-O` / `:set vim on|off` 共用）。
+    ///
+    /// 關閉時若在 Visual 則退回 Normal（無 modal 不留選取）。
+    pub fn toggle_vim(&mut self) {
+        self.set_vim(!self.vim_enabled);
+    }
+
+    /// 設定 Vim 開關（冪等；狀態列明示開/關）。
+    pub fn set_vim(&mut self, enabled: bool) {
+        self.vim_enabled = enabled;
+        if !enabled && self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.status_message = Some(
+            if enabled {
+                "Vim 已開啟"
+            } else {
+                "Vim 已關閉"
+            }
+            .to_string(),
+        );
+    }
+
     /// `y` 複製：範圍（Visual）或單格（Normal）進內部剪貼簿，後復位為 Normal。
     pub fn yank(&mut self) {
         let (t, l, b, r) = self.selected_bounds();
@@ -352,6 +396,7 @@ impl AppState {
         let (rows, cols) = (clip.rows, clip.cols);
         self.clipboard = Some(clip);
         self.workbook.sheets[self.sheet].clear_range(t, l, b, r);
+        self.file_dirty = true;
         for row in t..=b {
             for col in l..=r {
                 self.mark_dirty(Address::new(self.sheet, row, col));
@@ -377,6 +422,9 @@ impl AppState {
         let (dr, dc) = (self.cursor_row, self.cursor_col);
         match self.workbook.sheets[self.sheet].paste_clipboard(dr, dc, &clip) {
             Ok(pasted) => {
+                if !pasted.is_empty() {
+                    self.file_dirty = true;
+                }
                 for (row, col) in pasted.clone() {
                     self.mark_dirty(Address::new(self.sheet, row, col));
                 }
@@ -472,6 +520,7 @@ impl AppState {
     pub fn insert_row_at(&mut self, at: usize) {
         match self.workbook.sheets[self.sheet].insert_row(at) {
             Ok(()) => {
+                self.file_dirty = true;
                 self.remap_dirty_for_insert_row(at);
                 self.recalc();
                 // 游標若在插入點下須跟著下移一位址連貫。
@@ -503,6 +552,7 @@ impl AppState {
     pub fn delete_row_at(&mut self, at: usize) {
         match self.workbook.sheets[self.sheet].delete_row(at) {
             Ok(()) => {
+                self.file_dirty = true;
                 self.remap_dirty_for_delete_row(at);
                 self.recalc();
                 if self.cursor_row > at {
@@ -531,6 +581,7 @@ impl AppState {
     pub fn insert_col_at(&mut self, at: usize) {
         match self.workbook.sheets[self.sheet].insert_col(at) {
             Ok(()) => {
+                self.file_dirty = true;
                 self.remap_dirty_for_insert_col(at);
                 self.recalc();
                 if self.cursor_col >= at {
@@ -560,6 +611,7 @@ impl AppState {
     pub fn delete_col_at(&mut self, at: usize) {
         match self.workbook.sheets[self.sheet].delete_col(at) {
             Ok(()) => {
+                self.file_dirty = true;
                 self.remap_dirty_for_delete_col(at);
                 self.recalc();
                 if self.cursor_col > at {
@@ -717,6 +769,7 @@ impl AppState {
         let name_str = name.into();
         match self.workbook.add_sheet(name_str.clone()) {
             Ok(idx) => {
+                self.file_dirty = true;
                 self.sheet = idx;
                 if self.mode == Mode::Visual {
                     self.exit_visual();
@@ -737,8 +790,12 @@ impl AppState {
     /// 工作表改名（跨表公式跟著改並重算；違規則報錯）。
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) {
         let new_str = new_name.into();
+        let changed = self.workbook.sheets.get(index).is_some_and(|s| s.name != new_str);
         match self.workbook.rename_sheet(index, new_str.clone()) {
             Ok(()) => {
+                if changed {
+                    self.file_dirty = true;
+                }
                 self.recalc();
                 self.status_message = Some(format!("工作表 {new_str}"));
                 self.clear_pending();
@@ -808,6 +865,7 @@ impl AppState {
     pub fn delete_sheet(&mut self, index: usize) {
         match self.workbook.remove_sheet(index) {
             Ok(()) => {
+                self.file_dirty = true;
                 self.remap_dirty_for_remove_sheet(index);
                 if self.sheet == index {
                     // 刪作用中：停在同索引（已滑入下一表）或末表。
@@ -845,6 +903,9 @@ impl AppState {
     pub fn move_sheet(&mut self, from: usize, to: usize) {
         match self.workbook.move_sheet(from, to) {
             Ok(()) => {
+                if from != to {
+                    self.file_dirty = true;
+                }
                 self.remap_dirty_for_move_sheet(from, to);
                 self.remap_active_for_move_sheet(from, to);
                 self.ensure_sheet_valid();
@@ -876,15 +937,22 @@ impl AppState {
     }
 
     /// 確認編輯：解析落格 + 標 dirty + 重算閉包 + 回 Normal + 依參數移格。
+    ///
+    /// 內容真變才標 `file_dirty`（空格確認等 no-op 不擋 `:q`）。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) {
         let text: String = self.edit_buffer.iter().collect();
         let cell = ModelCell::from_input(&text);
+        let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
+        let changed = old != cell;
         let addr = Address::new(self.sheet, self.cursor_row, self.cursor_col);
         let _ = self.workbook.sheets[self.sheet].set(
             self.cursor_row,
             self.cursor_col,
             cell,
         );
+        if changed {
+            self.file_dirty = true;
+        }
         self.mark_dirty(addr);
         self.recalc();
         self.mode = Mode::Normal;
@@ -937,12 +1005,270 @@ impl AppState {
         }
     }
 
-    /// 處理單鍵；回傳 `true` 表示離開主迴圈（`q` / `Ctrl-C`，完整 `:q` 見 #18）。
+    /// 進入命令列 / 搜尋輸入（Visual 先退選取；緩衝清空）。
+    fn enter_cmd_input(&mut self, mode: Mode) {
+        debug_assert!(mode.is_cmd_input());
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = mode;
+        self.cmd_buffer.clear();
+        self.cmd_cursor = 0;
+    }
+
+    /// 進入搜尋輸入（`/`）。
+    pub fn enter_search(&mut self) {
+        self.enter_cmd_input(Mode::Search);
+    }
+
+    /// 當前工作表的值命中（列主序；空查詢回空）。
+    fn search_matches(&self, query: &str) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if query.is_empty() {
+            return out;
+        }
+        let ws = match self.workbook.sheets.get(self.sheet) {
+            Some(ws) => ws,
+            None => return out,
+        };
+        for ((row, col), cell) in ws.iter_cells() {
+            if crate::ui::cell_text(cell).contains(query) {
+                out.push((row, col));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// 執行搜尋（`Enter`）：首命中跳轉（含游標後繞回），無命中提示不跳。
+    fn run_search(&mut self, query: &str) -> bool {
+        let q = query.to_string();
+        self.cmd_buffer.clear();
+        self.cmd_cursor = 0;
+        self.mode = Mode::Normal;
+        self.clear_pending();
+        if q.is_empty() {
+            return false;
+        }
+        let hits = self.search_matches(&q);
+        if hits.is_empty() {
+            self.search_query = Some(q.clone());
+            self.status_message = Some(format!("無命中：{q}"));
+            return false;
+        }
+        let (cr, cc) = (self.cursor_row, self.cursor_col);
+        let pos = hits
+            .iter()
+            .position(|(r, c)| (*r, *c) >= (cr, cc))
+            .unwrap_or(0);
+        let (nr, nc) = hits[pos];
+        self.cursor_row = nr;
+        self.cursor_col = nc;
+        self.search_query = Some(q.clone());
+        self.status_message = Some(format!("搜尋「{q}」 {}/{}", pos + 1, hits.len()));
+        self.keep_visible();
+        false
+    }
+
+    /// `n`/`N` 走訪（`dir = +1/-1`，含繞回；游標不在命中上則就近接續）。
+    pub fn search_step(&mut self, dir: isize) {
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        let q = match &self.search_query {
+            Some(q) => q.clone(),
+            None => {
+                self.status_message = Some("無搜尋，先用 / 搜尋".to_string());
+                return;
+            }
+        };
+        let hits = self.search_matches(&q);
+        if hits.is_empty() {
+            self.status_message = Some(format!("無命中：{q}"));
+            return;
+        }
+        let len = hits.len();
+        let next = match hits
+            .iter()
+            .position(|(r, c)| (*r, *c) == (self.cursor_row, self.cursor_col))
+        {
+            Some(i) => (i as isize + dir).rem_euclid(len as isize) as usize,
+            None => {
+                if dir >= 0 {
+                    hits.iter()
+                        .position(|(r, c)| (*r, *c) > (self.cursor_row, self.cursor_col))
+                        .unwrap_or(0)
+                } else {
+                    hits.iter()
+                        .rposition(|(r, c)| (*r, *c) < (self.cursor_row, self.cursor_col))
+                        .unwrap_or(len - 1)
+                }
+            }
+        };
+        let (nr, nc) = hits[next];
+        self.cursor_row = nr;
+        self.cursor_col = nc;
+        self.status_message = Some(format!("搜尋「{q}」 {}/{}", next + 1, len));
+        self.keep_visible();
+    }
+
+    /// 進入命令列（`:`）。
+    pub fn enter_command(&mut self) {
+        self.enter_cmd_input(Mode::CommandLine);
+    }
+
+    /// 命令列 / 搜尋輸入緩衝文字。
+    pub fn cmd_text(&self) -> String {
+        self.cmd_buffer.iter().collect()
+    }
+
+    /// 取消命令列 / 搜尋輸入（緩衝丟棄，回 Normal 停留）。
+    fn cancel_cmdline(&mut self) {
+        self.cmd_buffer.clear();
+        self.cmd_cursor = 0;
+        self.mode = Mode::Normal;
+        self.clear_pending();
+    }
+
+    /// 存檔到 `file_path`（`:w` 真存檔；成功清 `file_dirty`）。
+    pub fn save(&mut self) -> Result<(), String> {
+        let path = self.file_path.clone().ok_or_else(|| {
+            "未指定檔名，用 :w <路徑> 存檔".to_string()
+        })?;
+        crate::io::save_workbook_and_clear_autosave(&self.workbook, &path)
+            .map_err(|e| e.to_string())?;
+        self.file_dirty = false;
+        self.status_message = Some(format!("已存檔 {}", path.display()));
+        Ok(())
+    }
+
+    /// `:set` 子命令（MVP 只認 `vim on|off`，空白寬容）。
+    fn exec_set(&mut self, rest: &str) {
+        match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["vim", "on"] => self.set_vim(true),
+            ["vim", "off"] => self.set_vim(false),
+            _ => {
+                self.status_message = Some("用法：:set vim on|off".to_string());
+            }
+        }
+    }
+
+    /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
+    fn exec_command(&mut self, raw: &str) -> bool {
+        let cmd = raw.trim().to_string();
+        self.cmd_buffer.clear();
+        self.cmd_cursor = 0;
+        self.mode = Mode::Normal;
+        self.clear_pending();
+        if cmd.is_empty() {
+            return false;
+        }
+        let (head, rest) = match cmd.split_once(char::is_whitespace) {
+            Some((h, r)) => (h.to_string(), r.trim().to_string()),
+            None => (cmd.clone(), String::new()),
+        };
+        match head.as_str() {
+            "w" => {
+                if !rest.is_empty() {
+                    self.file_path = Some(PathBuf::from(&rest));
+                }
+                match self.save() {
+                    Ok(()) => false,
+                    Err(e) => {
+                        self.status_message = Some(e);
+                        false
+                    }
+                }
+            }
+            "q" => {
+                if self.file_dirty {
+                    self.status_message = Some(
+                        "未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string(),
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
+            "q!" => true,
+            "wq" => {
+                if !rest.is_empty() {
+                    self.file_path = Some(PathBuf::from(&rest));
+                }
+                match self.save() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.status_message = Some(e);
+                        false
+                    }
+                }
+            }
+            "help" => {
+                self.status_message = Some(
+                    ":w [路徑] 存檔 | :q 離開 | :wq [路徑] 存檔離開 | \
+                     :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
+                     Ctrl-Alt-O 切換 | :help 說明"
+                        .to_string(),
+                );
+                false
+            }
+            "set" => {
+                self.exec_set(&rest);
+                false
+            }
+            _ => {
+                self.status_message = Some(format!("未知命令：{cmd}"));
+                false
+            }
+        }
+    }
+
+    /// 命令列單鍵（`Enter` 執行回傳是否離開，其餘永不離開）。
+    fn handle_cmdline_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        match translate_commandline(code, mods) {
+            Some(CmdlineAction::Type(ch)) => {
+                self.cmd_buffer.insert(self.cmd_cursor, ch);
+                self.cmd_cursor += 1;
+            }
+            Some(CmdlineAction::Backspace) => {
+                if self.cmd_cursor > 0 {
+                    self.cmd_cursor -= 1;
+                    self.cmd_buffer.remove(self.cmd_cursor);
+                }
+            }
+            Some(CmdlineAction::MoveLeft) => {
+                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+            }
+            Some(CmdlineAction::MoveRight) => {
+                self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_buffer.len());
+            }
+            Some(CmdlineAction::Confirm) => {
+                let text: String = self.cmd_buffer.iter().collect();
+                if self.mode == Mode::Search {
+                    return self.run_search(&text);
+                }
+                return self.exec_command(&text);
+            }
+            Some(CmdlineAction::Cancel) => self.cancel_cmdline(),
+            None => {}
+        }
+        false
+    }
+
+    /// 處理單鍵；回傳 `true` 表示離開主迴圈（`:q`/`:wq`/`Ctrl-C`，裸 `q` 無動作）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
         if self.mode == Mode::Insert {
             self.handle_insert_key(code, mods);
             return false;
+        }
+        // 命令列 / 搜尋輸入（`Enter` 執行可離開，`Esc`/`Ctrl-C` 取消）。
+        if self.mode.is_cmd_input() {
+            return self.handle_cmdline_key(code, mods);
         }
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -957,6 +1283,14 @@ impl AppState {
                 return false;
             }
             return true;
+        }
+        // `Ctrl-Alt-O` 切換 Vim 開關（Normal/Visual，開關無關；#18）。
+        if (self.mode == Mode::Normal || self.mode == Mode::Visual)
+            && let Some(NormalAction::ToggleVim) =
+                translate_normal(self.mode, self.vim_enabled, code, mods)
+        {
+            self.toggle_vim();
+            return false;
         }
         // Esc：Visual 退出，Normal 清前綴。
         if code == KeyCode::Esc && !ctrl && !alt {
@@ -1115,6 +1449,26 @@ impl AppState {
                     self.shorter_row();
                     return false;
                 }
+                Some(NormalAction::EnterCommand) => {
+                    self.enter_command();
+                    return false;
+                }
+                Some(NormalAction::EnterSearch) => {
+                    self.enter_search();
+                    return false;
+                }
+                Some(NormalAction::SearchNext) => {
+                    self.search_step(1);
+                    return false;
+                }
+                Some(NormalAction::SearchPrev) => {
+                    self.search_step(-1);
+                    return false;
+                }
+                // 開關已於主幹預攔，此處僅為窮舉。
+                Some(NormalAction::ToggleVim) => {
+                    return false;
+                }
                 Some(NormalAction::EnterInsertHead)
                 | Some(NormalAction::EnterInsertTail) => {
                     // Visual 不直接進 Insert。
@@ -1211,6 +1565,26 @@ impl AppState {
                 self.shorter_row();
                 return false;
             }
+            Some(NormalAction::EnterCommand) => {
+                self.enter_command();
+                return false;
+            }
+            Some(NormalAction::EnterSearch) => {
+                self.enter_search();
+                return false;
+            }
+            Some(NormalAction::SearchNext) => {
+                self.search_step(1);
+                return false;
+            }
+            Some(NormalAction::SearchPrev) => {
+                self.search_step(-1);
+                return false;
+            }
+            // 開關已於主幹預攔，此處僅為窮舉。
+            Some(NormalAction::ToggleVim) => {
+                return false;
+            }
             None => {}
         }
         // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
@@ -1223,14 +1597,7 @@ impl AppState {
             self.enter_insert(true);
             return false;
         }
-        // 骨架最小命令：Normal 下無修飾 `q` 離開（完整 `:q` 見 #18）。
-        if self.mode == Mode::Normal
-            && code == KeyCode::Char('q')
-            && !mods.contains(KeyModifiers::CONTROL)
-            && !mods.contains(KeyModifiers::ALT)
-        {
-            return true;
-        }
+        // #18 起 Normal 下裸 `q` 無動作（離開改走 `:q`/`:wq`，`Ctrl-C` 仍可離開）。
         false
     }
 
@@ -1243,6 +1610,12 @@ impl AppState {
         } else {
             None
         };
+        let cmd_buffer =
+            if self.mode.is_cmd_input() {
+                Some(self.cmd_buffer.as_slice())
+            } else {
+                None
+            };
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -1256,6 +1629,9 @@ impl AppState {
             viewport_left: self.viewport_left,
             edit_buffer,
             edit_cursor: self.edit_cursor,
+            cmd_buffer,
+            cmd_cursor: self.cmd_cursor,
+            file_dirty: self.file_dirty,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -1934,11 +2310,135 @@ mod tests {
         assert!(!quit);
         assert_eq!(h.state.edit_text(), "q");
         h.press(KeyCode::Esc);
+        // #18 起 Normal 下 `q` 不再離開（改走 `:q`，dirty 則擋）。
         let quit2 = h.press(KeyCode::Char('q'));
-        assert!(quit2, "q in Normal quits (skeleton `:q` 前)");
+        assert!(!quit2, "plain q must not quit after #18");
         let mut h2 = Harness::new(80, 20);
         let quit3 = h2.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(quit3);
+    }
+
+    fn type_cmd(h: &mut Harness, s: &str) -> bool {
+        // 前導 `:` 進命令列，逐字輸入，`Enter` 執行；回傳是否離開。
+        h.press(KeyCode::Char(':'));
+        assert_eq!(h.state.mode, Mode::CommandLine);
+        for ch in s.chars() {
+            h.press(KeyCode::Char(ch));
+        }
+        h.press(KeyCode::Enter)
+    }
+
+    fn tmp_xlsx(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("excel-rs-18-{nanos}-{name}"))
+    }
+
+    #[test]
+    fn colon_set_vim_switches_with_status_and_rejects_bad_arg() {
+        let mut h = Harness::new(80, 20);
+        assert!(h.state.vim_enabled);
+        assert!(!type_cmd(&mut h, "set vim off"));
+        assert!(!h.state.vim_enabled);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains('關')));
+        // 關閉後 `:` 仍可進（重開逃生口）。
+        assert!(!type_cmd(&mut h, "set vim on"));
+        assert!(h.state.vim_enabled);
+        // 壞參數：報錯不切。
+        assert!(!type_cmd(&mut h, "set vim foo"));
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("用法")));
+        assert!(h.state.vim_enabled);
+        // 未知命令：報錯回 Normal。
+        assert!(!type_cmd(&mut h, "zzz"));
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("未知")));
+        assert_eq!(h.state.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn colon_esc_cancels_and_backspace_edits_buffer() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char(':'));
+        h.press(KeyCode::Char('q'));
+        assert_eq!(h.state.cmd_text(), "q");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cmd_text(), "");
+        // Backspace 刪字：`wq` 刪成 `w`，執行後存檔不斷手（不離開）。
+        let path = tmp_xlsx("cancel.xlsx");
+        h.state.file_path = Some(path.clone());
+        h.press(KeyCode::Char(':'));
+        for ch in ['w', 'q'] {
+            h.press(KeyCode::Char(ch));
+        }
+        h.press(KeyCode::Backspace);
+        assert_eq!(h.state.cmd_text(), "w");
+        let quit = h.press(KeyCode::Enter);
+        assert!(!quit);
+        assert!(path.exists(), ":w must save even after backspace edit");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn colon_w_saves_and_q_guards_dirty_wq_quits() {
+        // Seam 1 + Seam 3：`:w` 落盤可用 Excel 開（讀回驗值），`:q` dirty 擋。
+        let mut h = Harness::new(80, 20);
+        // 無檔名 `:w` 報錯不存。
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "hello");
+        h.press(KeyCode::Esc);
+        assert!(h.state.file_dirty);
+        assert!(!type_cmd(&mut h, "w"));
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("檔名")));
+        assert!(h.state.file_dirty, "failed save must stay dirty");
+        // `:w <path>` 落盤，讀回值一致（Excel 可開 = calamine 可讀）。
+        let path = tmp_xlsx("save.xlsx");
+        let arg = format!("w {}", path.display());
+        assert!(!type_cmd(&mut h, &arg));
+        assert!(!h.state.file_dirty);
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("已存檔")));
+        let back = crate::io::load_workbook(&path).expect("saved file must load");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value.to_string(),
+            "hello",
+            "roundtrip value must match"
+        );
+        // 乾淨 `:q` 離開。
+        assert!(type_cmd(&mut h, "q"));
+        // 再改一格：`:q` 拒絕並提示，不離開。
+        let mut h2 = Harness::new(80, 20);
+        h2.state.file_path = Some(path.clone());
+        h2.press(KeyCode::Char('i'));
+        type_str(&mut h2, "v2");
+        h2.press(KeyCode::Esc);
+        assert!(!type_cmd(&mut h2, "q"));
+        assert_eq!(h2.state.mode, Mode::Normal);
+        assert!(h2.state.status_message.as_deref().is_some_and(|s| s.contains(":w")));
+        // `:wq` 存檔離開，落盤為新值。
+        assert!(type_cmd(&mut h2, "wq"));
+        let back2 = crate::io::load_workbook(&path).expect("wq must save");
+        assert_eq!(back2.sheets[0].get(0, 0).value.to_string(), "v2");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn colon_help_lists_commands_in_status() {
+        let mut h = Harness::new(80, 20);
+        assert!(!type_cmd(&mut h, "help"));
+        assert_eq!(h.state.mode, Mode::Normal);
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        for want in [":w", ":q", ":wq", ":help", "set vim", "/"] {
+            assert!(msg.contains(want), "help must mention {want}, got: {msg}");
+        }
+        h.render();
+        let text = h.buffer_text();
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains(":wq") || text.contains(":wq"),
+            "help must render in status bar:\n{text}"
+        );
     }
 
     fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
@@ -2378,5 +2878,189 @@ mod tests {
         h.state.move_sheet(0, 9);
         assert!(h.state.status_message.as_deref().is_some_and(|s| !s.is_empty()));
         h.render();
+    }
+
+    #[test]
+    fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut h = Harness::new(80, 20);
+        assert!(h.state.vim_enabled);
+
+        // vim 開：hjkl 動，Enter 無 modal 動作。
+        h.press(KeyCode::Char('l'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 1));
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+
+        // Ctrl-Alt-O 關閉（不離開主迴圈）。
+        let quit = h.press_with_mods(KeyCode::Char('o'), both);
+        assert!(!quit);
+        assert!(!h.state.vim_enabled);
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains('關')));
+        h.render();
+        let off_text = h.buffer_text();
+        assert!(off_text.contains("vim:off"), "status must show vim:off:\n{off_text}");
+
+        // 關閉後整組翻轉：vim 鍵一律無動作。
+        let (r, c) = (h.state.cursor_row, h.state.cursor_col);
+        for code in [
+            KeyCode::Char('h'),
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('l'),
+            KeyCode::Char('g'),
+            KeyCode::Char('G'),
+            KeyCode::Char('0'),
+            KeyCode::Char('$'),
+            KeyCode::Char('w'),
+            KeyCode::Char('b'),
+            KeyCode::Char('i'),
+            KeyCode::Char('a'),
+            KeyCode::Char('v'),
+            KeyCode::Char('n'),
+            KeyCode::Char('/'),
+            KeyCode::Char('中'),
+        ] {
+            h.press(code);
+        }
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+
+        // fallback 路徑：方向鍵仍動、Enter 進編輯、Esc 確認停留。
+        h.press(KeyCode::Right);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c + 1));
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, crate::vim::Mode::Insert);
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c + 1));
+
+        // Ctrl-Alt-O 重開：語義翻回。
+        h.press_with_mods(KeyCode::Char('o'), both);
+        assert!(h.state.vim_enabled);
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains('開')));
+        h.press(KeyCode::Char('h'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
+        h.render();
+        let on_text = h.buffer_text();
+        assert!(on_text.contains("vim:on"), "status must show vim:on:\n{on_text}");
+        // Visual 中關閉：退回 Normal 無殘留（無 modal 保證）。
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.mode, crate::vim::Mode::Visual);
+        h.press_with_mods(KeyCode::Char('o'), both);
+        assert!(!h.state.vim_enabled);
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+    }
+
+    fn type_search(h: &mut Harness, s: &str) {
+        // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
+        h.press(KeyCode::Char('/'));
+        assert_eq!(h.state.mode, Mode::Search);
+        for ch in s.chars() {
+            h.press(KeyCode::Char(ch));
+        }
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn slash_search_jumps_and_n_N_walk_with_wrap() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "apple");
+        put_cell(&mut h, 0, 1, "banana");
+        put_cell(&mut h, 0, 2, "apple pie");
+        put_cell(&mut h, 1, 0, "cherry");
+        put_cell(&mut h, 1, 1, "apple");
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 1; // 從 B1 往後找，首命中應為 C1。
+        type_search(&mut h, "apple");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 2));
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("2/3")));
+        // `n` 前走：B2 → 繞回 A1。
+        h.press(KeyCode::Char('n'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        h.press(KeyCode::Char('n'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        // `N` 後走：B2。
+        h.press(KeyCode::Char('N'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("B2"), "status must follow to B2:\n{text}");
+    }
+
+    #[test]
+    fn search_miss_hints_without_jumping_and_n_without_query_hints() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "apple");
+        // 無命中：提示不跳。
+        type_search(&mut h, "zzz");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert!(h.state.status_message.as_deref().is_some_and(|s| s.contains("無命中")));
+        // 無查詢 `n`：提示不跳。
+        let mut h2 = Harness::new(80, 20);
+        h2.press(KeyCode::Char('n'));
+        assert_eq!((h2.state.cursor_row, h2.state.cursor_col), (0, 0));
+        assert!(h2.state.status_message.as_deref().is_some_and(|s| s.contains("無搜尋")));
+        // vim 關閉：`/` 與 `n` 皆無動作。
+        h2.state.vim_enabled = false;
+        h2.press(KeyCode::Char('/'));
+        assert_eq!(h2.state.mode, Mode::Normal);
+        h2.press(KeyCode::Char('N'));
+        assert_eq!((h2.state.cursor_row, h2.state.cursor_col), (0, 0));
+    }
+
+    #[test]
+    fn search_esc_cancels_and_keeps_prior_cursor() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 2, 2, "target");
+        h.press(KeyCode::Char('/'));
+        assert_eq!(h.state.mode, Mode::Search);
+        for ch in "targ".chars() {
+            h.press(KeyCode::Char(ch));
+        }
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert!(h.state.search_query.is_none());
+    }
+
+    #[test]
+    fn cmdline_and_search_input_render_with_prefix() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char(':'));
+        h.press(KeyCode::Char('w'));
+        assert_eq!(h.state.mode, Mode::CommandLine);
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains(":w"), "status must show :w input:\n{text}");
+        h.press(KeyCode::Esc);
+        h.press(KeyCode::Char('/'));
+        h.press(KeyCode::Char('a'));
+        assert_eq!(h.state.mode, Mode::Search);
+        h.render();
+        let text2 = h.buffer_text();
+        assert!(text2.contains("/a"), "status must show /a input:\n{text2}");
+        h.press(KeyCode::Esc);
+    }
+
+    #[test]
+    fn dirty_marker_shows_until_saved() {
+        let mut h = Harness::new(80, 20);
+        h.render();
+        assert!(!h.buffer_text().contains("[+]"), "clean buffer must not mark");
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "x");
+        h.press(KeyCode::Esc);
+        h.render();
+        assert!(h.buffer_text().contains("[+]"), "dirty buffer must mark [+]");
+        let path = tmp_xlsx("marker.xlsx");
+        h.state.file_path = Some(path.clone());
+        assert!(!type_cmd(&mut h, "w"));
+        h.render();
+        assert!(!h.buffer_text().contains("[+]"), "saved buffer must clear mark");
+        let _ = std::fs::remove_file(&path);
     }
 }

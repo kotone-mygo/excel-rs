@@ -58,6 +58,12 @@ pub struct RenderState<'a> {
     pub edit_buffer: Option<&'a [char]>,
     /// Insert 文字游標（字元索引）。
     pub edit_cursor: usize,
+    /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時 `Some`）。
+    pub cmd_buffer: Option<&'a [char]>,
+    /// 命令列 / 搜尋文字游標（字元索引）。
+    pub cmd_cursor: usize,
+    /// 未存檔變更（狀態列尾 ` [+]` 標記）。
+    pub file_dirty: bool,
 }
 
 /// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
@@ -268,13 +274,29 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         }
     };
     let status = format!(
-        "[{}][vim:{}] {} [{}/{}]  {}",
+        "[{}][vim:{}] {} [{}/{}]  {}{}",
         state.mode.short(),
         if state.vim_enabled { "on" } else { "off" },
         cursor,
         si + 1,
         sheet_total.max(1),
-        state.status.unwrap_or_default()
+        state.status.unwrap_or_default(),
+        if state.file_dirty { " [+]" } else { "" },
     );
+    // 命令列 / 搜尋輸入列：前綴 `:`/`/` + 緩衝 + 文字游標（Insert 同式反白）。
+    if state.mode.is_cmd_input()
+        && let Some(buf) = state.cmd_buffer
+    {
+        use ratatui::text::{Line, Span};
+        let prefix = if state.mode == Mode::CommandLine {
+            ":"
+        } else {
+            "/"
+        };
+        let mut spans = vec![Span::raw(prefix)];
+        spans.extend(edit_line(buf, state.cmd_cursor).spans);
+        frame.render_widget(Paragraph::new(Line::from(spans)), status_area);
+        return;
+    }
     frame.render_widget(Paragraph::new(status), status_area);
 }

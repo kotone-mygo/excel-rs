@@ -14,8 +14,10 @@ pub enum Mode {
     Insert,
     /// 可視模式（後續票）。
     Visual,
-    /// 命令列（後續票）。
+    /// 命令列（`:`，#18）。
     CommandLine,
+    /// 搜尋輸入（`/`，#18）。
+    Search,
 }
 
 impl Mode {
@@ -26,7 +28,13 @@ impl Mode {
             Self::Insert => "I",
             Self::Visual => "V",
             Self::CommandLine => ":",
+            Self::Search => "/",
         }
+    }
+
+    /// 是否為命令列 / 搜尋輸入（`:`/`/` 共用緩衝與按鍵語義）。
+    pub fn is_cmd_input(&self) -> bool {
+        matches!(self, Self::CommandLine | Self::Search)
     }
 }
 
@@ -77,6 +85,16 @@ pub enum NormalAction {
     TallerRow,
     /// `-` 降低游標列（#14）。
     ShorterRow,
+    /// `:` 進入命令列（#18；vim 開關無關，關閉後的重開逃生口）。
+    EnterCommand,
+    /// `/` 進入搜尋（#18；需 vim 開啟）。
+    EnterSearch,
+    /// `n` 下個搜尋命中（#18；需 vim 開啟）。
+    SearchNext,
+    /// `N` 上個搜尋命中（#18；需 vim 開啟）。
+    SearchPrev,
+    /// `Ctrl-Alt-O` 切換 Vim 開關（#18；vim 開關無關）。
+    ToggleVim,
 }
 
 /// Insert 模式編輯命令（#13）。
@@ -159,11 +177,77 @@ pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertActio
     None
 }
 
+/// 命令列 / 搜尋輸入編輯命令（#18）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdlineAction {
+    /// 輸入一字（含中文，英文鍵義僅管控制鍵）。
+    Type(char),
+    /// 刪游標前一字。
+    Backspace,
+    /// 文字游標左移。
+    MoveLeft,
+    /// 文字游標右移。
+    MoveRight,
+    /// `Enter` 執行。
+    Confirm,
+    /// `Esc` / `Ctrl-C` 取消。
+    Cancel,
+}
+
+/// 將命令列 / 搜尋輸入按鍵譯為編輯命令（`None` = 忽略）。
+///
+/// - `Esc`：無修飾亦認取消（`vim` 開關無關）。
+/// - `Enter`：執行。
+/// - `Backspace` / `Left` / `Right`：需無 `CONTROL`/`ALT`。
+/// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
+/// - 其餘 `Char`：需無 `CONTROL`/`ALT` 才視為輸入（含中文 queries）。
+/// - `Up`/`Down` 等：`None`。
+pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<CmdlineAction> {
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let alt = mods.contains(KeyModifiers::ALT);
+    match code {
+        KeyCode::Esc => return Some(CmdlineAction::Cancel),
+        KeyCode::Enter => return Some(CmdlineAction::Confirm),
+        KeyCode::Backspace => {
+            if !ctrl && !alt {
+                return Some(CmdlineAction::Backspace);
+            }
+            return None;
+        }
+        KeyCode::Left => {
+            if !ctrl && !alt {
+                return Some(CmdlineAction::MoveLeft);
+            }
+            return None;
+        }
+        KeyCode::Right => {
+            if !ctrl && !alt {
+                return Some(CmdlineAction::MoveRight);
+            }
+            return None;
+        }
+        _ => {}
+    }
+    if let KeyCode::Char(ch) = code {
+        if ctrl && !alt && (ch == 'c' || ch == 'C') {
+            return Some(CmdlineAction::Cancel);
+        }
+        if ctrl || alt {
+            return None;
+        }
+        return Some(CmdlineAction::Type(ch));
+    }
+    None
+}
+
 /// 將 Normal 按鍵譯為導覽命令（`None` = 非導覽鍵，交後續票處理）。
 ///
 /// - 方向鍵：`vim_enabled` 無關皆可移動。
+/// - `:` 進命令列與 `Ctrl-Alt-O` 切換開關：`vim_enabled` 無關
+///   （關閉後的重開逃生口）。
 /// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `v` / `y` / `d` / `p`
-///   / `r` / `c` / `>` / `<` / `+` / `-`：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
+///   / `r` / `c` / `>` / `<` / `+` / `-` / `/` / `n` / `N`：需 `vim_enabled`
+///   且無 `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
 /// - 非 Normal/Visual 模式：一律 `None`（Visual 由 `app` 借用 Normal 映射，見註）。
 ///
@@ -185,6 +269,23 @@ pub fn translate_normal(
         KeyCode::Up => return Some(NormalAction::Move(-1, 0)),
         KeyCode::Down => return Some(NormalAction::Move(1, 0)),
         _ => {}
+    }
+    // `:` 進命令列：vim 開關無關（關閉後的重開逃生口）。
+    // `Ctrl-Alt-O` 切換開關：vim 開關無關。
+    {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        if ctrl && alt {
+            match code {
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    return Some(NormalAction::ToggleVim);
+                }
+                _ => return None,
+            }
+        }
+        if !ctrl && !alt && matches!(code, KeyCode::Char(':')) {
+            return Some(NormalAction::EnterCommand);
+        }
     }
     if !vim_enabled {
         return None;
@@ -226,6 +327,9 @@ pub fn translate_normal(
         KeyCode::Char('<') => Some(NormalAction::NarrowCol),
         KeyCode::Char('+') => Some(NormalAction::TallerRow),
         KeyCode::Char('-') => Some(NormalAction::ShorterRow),
+        KeyCode::Char('/') => Some(NormalAction::EnterSearch),
+        KeyCode::Char('n') => Some(NormalAction::SearchNext),
+        KeyCode::Char('N') => Some(NormalAction::SearchPrev),
         _ => None,
     }
 }
@@ -516,5 +620,176 @@ mod tests {
             translate_normal(Mode::Insert, true, KeyCode::Char('v'), m),
             None
         );
+    }
+
+    #[test]
+    fn colon_enters_command_even_with_vim_off() {
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        // `:` 不分開關皆可進命令列（關閉後的重開逃生口）。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char(':'), m),
+            Some(A::EnterCommand)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char(':'), m),
+            Some(A::EnterCommand)
+        );
+        // Visual 亦可（借用同一映射）。
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char(':'), m),
+            Some(A::EnterCommand)
+        );
+        // 帶 Ctrl/Alt 不觸發；Insert 不觸發。
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char(':'),
+                KeyModifiers::CONTROL
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char(':'), m),
+            None
+        );
+    }
+
+    #[test]
+    fn slash_and_n_N_need_vim_on_and_no_ctrl_alt() {
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('/'), m),
+            Some(A::EnterSearch)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('n'), m),
+            Some(A::SearchNext)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('N'), m),
+            Some(A::SearchPrev)
+        );
+        // vim 關閉一律 None（開關翻轉含搜尋鍵）。
+        for code in [
+            KeyCode::Char('/'),
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+        ] {
+            assert_eq!(translate_normal(Mode::Normal, false, code, m), None);
+        }
+        // 帶 Ctrl/Alt 不觸發；Insert 不觸發。
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('/'), m),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_o_toggles_regardless_of_vim_switch() {
+        use NormalAction as A;
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        // 開/關皆可切（含大寫 O，Shift 視為大小寫不敏感）。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('o'), both),
+            Some(A::ToggleVim)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('o'), both),
+            Some(A::ToggleVim)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('O'), both),
+            Some(A::ToggleVim)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('o'), both),
+            Some(A::ToggleVim)
+        );
+        // 缺其一不觸發；Insert 不觸發。
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('o'), KeyModifiers::ALT),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('o'), both),
+            None
+        );
+    }
+
+    #[test]
+    fn cjk_ignored_in_normal_but_typed_in_insert_and_cmdline() {
+        let m = KeyModifiers::empty();
+        // 非 Insert 一律英文鍵義：中文在 Normal 無映射。
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('中'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('中'), m),
+            None
+        );
+        // 中文只在 Insert（與命令列輸入）交給輸入。
+        assert_eq!(
+            translate_insert(KeyCode::Char('中'), m),
+            Some(InsertAction::Type('中'))
+        );
+        assert_eq!(
+            translate_commandline(KeyCode::Char('中'), m),
+            Some(CmdlineAction::Type('中'))
+        );
+    }
+
+    #[test]
+    fn cmdline_keys_map_to_cmd_actions() {
+        use CmdlineAction as C;
+        let m = KeyModifiers::empty();
+        assert_eq!(translate_commandline(KeyCode::Enter, m), Some(C::Confirm));
+        assert_eq!(translate_commandline(KeyCode::Esc, m), Some(C::Cancel));
+        assert_eq!(
+            translate_commandline(KeyCode::Backspace, m),
+            Some(C::Backspace)
+        );
+        assert_eq!(translate_commandline(KeyCode::Left, m), Some(C::MoveLeft));
+        assert_eq!(
+            translate_commandline(KeyCode::Right, m),
+            Some(C::MoveRight)
+        );
+        assert_eq!(
+            translate_commandline(KeyCode::Char('w'), m),
+            Some(C::Type('w'))
+        );
+        // Ctrl-C 取消（大小寫皆可），不當輸入。
+        assert_eq!(
+            translate_commandline(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(C::Cancel)
+        );
+        // 帶 Ctrl 的一般字不輸入；Up/Down 忽略。
+        assert_eq!(
+            translate_commandline(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            None
+        );
+        assert_eq!(translate_commandline(KeyCode::Up, m), None);
+        assert_eq!(translate_commandline(KeyCode::Down, m), None);
     }
 }
