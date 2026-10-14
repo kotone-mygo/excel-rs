@@ -1527,7 +1527,7 @@ impl AppState {
                 self.set_status(
                     ":w [路徑] 存檔 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
-                     Ctrl-Alt-O 切換 | :help 說明"
+                     Ctrl-Alt-O 切換 | :help 說明 | ? 按鍵綁定一覽"
                         .to_string(),
                 );
                 false
@@ -4207,5 +4207,234 @@ mod tests {
         assert_eq!(v.state.mode, Mode::Visual);
         assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
         assert_eq!(v.state.anchor, anchor);
+    }
+
+    #[test]
+    fn help_mode_semantics_insert_cmdline_question_is_text() {
+        // #24：Insert / 命令列 / 搜尋輸入內按 `?` 只輸入文字，不開一覽。
+        let mut h = Harness::new(80, 20);
+        // Insert 內 `?` 為輸入問號。
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.mode, Mode::Insert);
+        h.press(KeyCode::Char('?'));
+        assert!(!h.state.help_visible, "Insert ? must not open help overlay");
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.edit_text(), "?");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cell_display(0, 0), "?");
+
+        // 命令列內 `?` 為輸入問號（`:w?` 不受干擾）。
+        let mut c = Harness::new(80, 20);
+        c.press(KeyCode::Char(':'));
+        assert_eq!(c.state.mode, Mode::CommandLine);
+        c.press(KeyCode::Char('?'));
+        assert!(
+            !c.state.help_visible,
+            "CommandLine ? must not open help overlay"
+        );
+        assert_eq!(c.state.mode, Mode::CommandLine);
+        assert_eq!(c.state.cmd_text(), "?");
+        c.press(KeyCode::Esc);
+        assert_eq!(c.state.mode, Mode::Normal);
+        assert!(!c.state.help_visible);
+
+        // 搜尋輸入內 `?` 為輸入問號。
+        let mut s = Harness::new(80, 20);
+        s.press(KeyCode::Char('/'));
+        assert_eq!(s.state.mode, Mode::Search);
+        s.press(KeyCode::Char('?'));
+        assert!(!s.state.help_visible, "Search ? must not open help overlay");
+        assert_eq!(s.state.mode, Mode::Search);
+        assert_eq!(s.state.cmd_text(), "?");
+        s.press(KeyCode::Esc);
+        assert_eq!(s.state.mode, Mode::Normal);
+        assert!(!s.state.help_visible);
+    }
+
+    #[test]
+    fn help_opens_with_vim_off_and_marks_vim() {
+        // #24：Vim 關閉時 Normal / Visual 按 `?` 仍可開啟，且 Vim 標註正確。
+        let mut h = Harness::new(80, 20);
+        h.state.set_vim(false);
+        assert!(!h.state.vim_enabled);
+        assert_eq!(h.state.mode, Mode::Normal);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible, "vim off Normal ? must open help");
+        h.render();
+        let text = h.buffer_text();
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        assert!(text.contains("hjkl"), "help must list hjkl:\n{text}");
+        assert!(
+            text.contains("需 Vim") || compact.contains("需Vim"),
+            "help must mark 需 Vim 開啟:\n{text}"
+        );
+        assert!(
+            compact.contains("開關無關"),
+            "help must mark 開關無關:\n{text}"
+        );
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert!(!h.state.vim_enabled);
+
+        // 可達路徑：Visual 中 Ctrl-Alt-O 關 Vim（退回 Normal）後 `?` 仍可開啟。
+        let mut r = Harness::new(80, 20);
+        r.press(KeyCode::Char('v'));
+        assert_eq!(r.state.mode, Mode::Visual);
+        r.press_with_mods(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert!(!r.state.vim_enabled);
+        assert_eq!(r.state.mode, Mode::Normal);
+        r.press(KeyCode::Char('?'));
+        assert!(
+            r.state.help_visible,
+            "after vim toggle off, ? must still open help"
+        );
+        r.press(KeyCode::Esc);
+        assert!(!r.state.help_visible);
+
+        // Vim 關閉 + Visual 下亦可開啟（直接置 Visual 模擬無 modal 下的選取態）。
+        let mut v = Harness::new(80, 20);
+        v.state.set_vim(false);
+        v.state.mode = Mode::Visual;
+        v.state.anchor = Some((0, 0));
+        v.state.cursor_row = 1;
+        v.state.cursor_col = 1;
+        v.press(KeyCode::Char('?'));
+        assert!(v.state.help_visible, "vim off Visual ? must open help");
+        v.render();
+        let vtext = v.buffer_text();
+        let vcompact: String = vtext.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            vtext.contains("需 Vim") || vcompact.contains("需Vim"),
+            "vim off help must keep Vim markers:\n{vtext}"
+        );
+        assert!(
+            vcompact.contains("開關無關"),
+            "vim off help must keep 開關無關:\n{vtext}"
+        );
+        v.press(KeyCode::Char('?'));
+        assert!(!v.state.help_visible);
+        assert_eq!(v.state.mode, Mode::Visual);
+        assert_eq!(v.state.anchor, Some((0, 0)));
+    }
+
+    #[test]
+    fn help_visual_selection_return_is_preserved_and_documented() {
+        // #24：Visual 下開關一覽的選取返回語義確定（保留）且有測試鎖定，
+        // 並在一覽說明中寫明（`選取保留`）。
+        // 高終端機容納全量（沿 #22 手法，小高度截斷屬預期，捲動見 #23）。
+        let mut h = Harness::new(100, 80);
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        let anchor = h.state.anchor;
+        assert_eq!(anchor, Some((0, 0)));
+        let cursor = (h.state.cursor_row, h.state.cursor_col);
+        assert_eq!(cursor, (1, 1));
+
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        // 開啟期間錨點與游標不動。
+        assert_eq!(h.state.anchor, anchor);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+        h.render();
+        let text = h.buffer_text();
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains("選取保留"),
+            "help must document selection preservation:\n{text}"
+        );
+
+        // Esc 關閉：模式/錨點/游標原位返回。
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, anchor);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+
+        // `?` 關閉同樣保留。
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.press(KeyCode::Char('?'));
+        assert!(!h.state.help_visible);
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, anchor);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+
+        // `q` 關閉不離開主迴圈，同樣保留。
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        let quit = h.press(KeyCode::Char('q'));
+        assert!(!quit, "q closing help must not quit main loop");
+        assert!(!h.state.help_visible);
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, anchor);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+
+        // 返回後選取範圍顯示回到狀態列。
+        h.render();
+        let back = h.buffer_text();
+        assert!(
+            back.contains("A1:B2"),
+            "status must show restored range A1:B2:\n{back}"
+        );
+    }
+
+    #[test]
+    fn colon_help_keeps_commands_and_points_to_overlay() {
+        // #24：`:help` 仍含原命令字串並新增 `?` 指引；一覽含命令區。
+        let mut h = Harness::new(80, 20);
+        assert!(!type_cmd(&mut h, "help"));
+        assert_eq!(h.state.mode, Mode::Normal);
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        for want in [":w", ":q", ":wq", ":help", "set vim", "/"] {
+            assert!(msg.contains(want), "help must mention {want}, got: {msg}");
+        }
+        assert!(
+            msg.contains('?'),
+            "help must point to ? overlay, got: {msg}"
+        );
+        let compact: String = msg.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains("按鍵綁定"),
+            "help must name 按鍵綁定一覽, got: {msg}"
+        );
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains(":wq")
+                || text
+                    .chars()
+                    .filter(|c| *c != ' ')
+                    .collect::<String>()
+                    .contains(":wq"),
+            "help must render in status bar:\n{text}"
+        );
+
+        // 一覽命令區列出存檔離開與開關設定（含搜尋走訪 n/N，沿 #20 故事 14）。
+        let mut o = Harness::new(100, 80);
+        o.press(KeyCode::Char('?'));
+        assert!(o.state.help_visible);
+        o.render();
+        let otext = o.buffer_text();
+        for want in [":w", ":q", ":wq", "set vim", "/"] {
+            assert!(
+                otext.contains(want),
+                "help overlay command zone must list {want}:\n{otext}"
+            );
+        }
+        // 搜尋走訪 n/N 以動作名斷言（單字母含则太弱，易誤過）。
+        let ocompact: String = otext.chars().filter(|c| *c != ' ').collect();
+        for want in ["下個命中", "上個命中"] {
+            assert!(
+                ocompact.contains(want),
+                "help overlay command zone must list {want}:\n{otext}"
+            );
+        }
     }
 }
