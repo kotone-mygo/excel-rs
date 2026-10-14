@@ -41,7 +41,13 @@ fn run_loop(
     term: &mut Terminal<CrosstermBackend<std_io::Stdout>>,
     state: &mut AppState,
 ) -> std_io::Result<()> {
+    // #23：一覽為全螢幕 CJK 覆蓋，捲動時增量 diff 易殘留，切換與捲動幀強制全量重繪。
+    let mut was_help = false;
     loop {
+        if state.help_visible || was_help {
+            term.clear()?;
+        }
+        was_help = state.help_visible;
         term.draw(|f| state.draw_to(f))?;
         if let Event::Key(k) = event::read()?
             && state.handle_key(k.code, k.modifiers)

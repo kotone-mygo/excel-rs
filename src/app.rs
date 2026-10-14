@@ -141,6 +141,10 @@ pub struct AppState {
     pub search_query: Option<String>,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
     pub help_visible: bool,
+    /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
+    pub help_scroll: usize,
+    /// 一覽上次已知可見行數（半頁步長與夾取依據，`sync_to_area` 更新，#23）。
+    pub help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     pub help_return_mode: Mode,
     /// 開啟一覽前的游標（關閉後原位返回；一覽內不改游標）。
@@ -183,6 +187,8 @@ impl AppState {
             cmd_cursor: 0,
             search_query: None,
             help_visible: false,
+            help_scroll: 0,
+            help_vis_lines: crate::ui::help_visible_lines(20),
             help_return_mode: Mode::Normal,
             help_return_cursor: (0, 0),
             help_return_anchor: None,
@@ -254,6 +260,10 @@ impl AppState {
         self.vis_rows = vr.max(1);
         self.vis_cols = vc.max(1);
         self.keep_visible();
+        // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
+        let help_vis = crate::ui::help_visible_lines(area.height);
+        self.help_vis_lines = help_vis.max(1);
+        self.clamp_help_scroll();
     }
 
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。
@@ -436,7 +446,7 @@ impl AppState {
     ///
     /// 僅 `Normal`/`Visual` 可開（Vim 開關無關）；記住返回前模式、
     /// 游標與錨點，清空 `g`/`r`/`c` 待定前綴；不改活頁簿、工作表、
-    /// 游標、錨點與未存檔旗標。
+    /// 游標、錨點與未存檔旗標。#23：捲動偏移歸零由頂開始。
     pub fn open_help(&mut self) {
         if self.help_visible {
             return;
@@ -448,6 +458,8 @@ impl AppState {
         self.help_return_cursor = (self.cursor_row, self.cursor_col);
         self.help_return_anchor = self.anchor;
         self.clear_pending();
+        self.help_scroll = 0;
+        self.clamp_help_scroll();
         self.help_visible = true;
     }
 
@@ -466,6 +478,35 @@ impl AppState {
         self.mode = self.help_return_mode;
         self.clear_pending();
         self.keep_visible();
+    }
+
+    /// 一覽最大捲動偏移（總行 - 可見，飽和 0，#23）。
+    fn help_max_scroll(&self) -> usize {
+        crate::ui::help_max_scroll(self.help_vis_lines.max(1))
+    }
+
+    /// 一覽偏移夾取於合法範圍（縮放後重夾取，永不 panic，#23）。
+    fn clamp_help_scroll(&mut self) {
+        let max = self.help_max_scroll();
+        if self.help_scroll > max {
+            self.help_scroll = max;
+        }
+    }
+
+    /// 一覽逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取，#23）。
+    pub fn scroll_help(&mut self, delta: isize) {
+        if delta >= 0 {
+            let max = self.help_max_scroll();
+            self.help_scroll = (self.help_scroll.saturating_add(delta as usize)).min(max);
+        } else {
+            self.help_scroll = self.help_scroll.saturating_sub((-delta) as usize);
+        }
+    }
+
+    /// 一覽半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上，#23）。
+    pub fn scroll_help_half(&mut self, dir: isize) {
+        let step = (self.help_vis_lines.max(1) / 2).max(1) as isize;
+        self.scroll_help(step * dir.signum());
     }
 
     /// 切換 Vim 開關（`Ctrl-Alt-O` / `:set vim on|off` 共用）。
@@ -1549,8 +1590,9 @@ impl AppState {
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
         // 按鍵綁定一覽覆蓋（#21 全螢幕唯讀）：開著時 `Esc`/`?`/`q` 關閉
-        // 且不離開主迴圈；其餘鍵（含 `Ctrl-C`）一律忽略，不改簿/表/游標/
-        // 錨點與未存檔旗標，避免查鍵時誤觸或誤離開。
+        // 且不離開主迴圈；#23 矮視窗捲動 `j/k/↑/↓` 逐列、`Ctrl-D/U` 與
+        // `PageDown/PageUp` 翻半頁（Vim 開關無關），偏移夾取不 panic；
+        // 其餘鍵（含 `Ctrl-C`）一律忽略，不改簿/表/游標/錨點與未存檔旗標。
         if self.help_visible {
             if code == KeyCode::Esc && !ctrl && !alt {
                 self.close_help();
@@ -1562,6 +1604,40 @@ impl AppState {
             }
             if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
                 self.close_help();
+                return false;
+            }
+            // #23 逐列捲動（Vim 開關無關；Shift 大小寫皆認）。
+            if no_ctrl_alt && matches!(code, KeyCode::Char('j') | KeyCode::Char('J')) {
+                self.scroll_help(1);
+                return false;
+            }
+            if no_ctrl_alt && matches!(code, KeyCode::Char('k') | KeyCode::Char('K')) {
+                self.scroll_help(-1);
+                return false;
+            }
+            if !ctrl && !alt && matches!(code, KeyCode::Down) {
+                self.scroll_help(1);
+                return false;
+            }
+            if !ctrl && !alt && matches!(code, KeyCode::Up) {
+                self.scroll_help(-1);
+                return false;
+            }
+            // #23 半頁翻頁（Vim 開關無關；`Ctrl-D/U` 為 Normal 半頁同鍵）。
+            if ctrl && !alt && matches!(code, KeyCode::Char('d') | KeyCode::Char('D')) {
+                self.scroll_help_half(1);
+                return false;
+            }
+            if ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
+                self.scroll_help_half(-1);
+                return false;
+            }
+            if !ctrl && !alt && matches!(code, KeyCode::PageDown) {
+                self.scroll_help_half(1);
+                return false;
+            }
+            if !ctrl && !alt && matches!(code, KeyCode::PageUp) {
+                self.scroll_help_half(-1);
                 return false;
             }
             return false;
@@ -1943,6 +2019,7 @@ impl AppState {
             cmd_cursor: self.cmd_cursor,
             file_dirty: self.file_dirty,
             help_visible: self.help_visible,
+            help_scroll: self.help_scroll,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -1986,6 +2063,10 @@ impl Harness {
 
     /// 重繪到 `TestBackend`（經 `AppState::draw_to` 同步視窗自適應）。
     pub fn render(&mut self) {
+        // #23：一覽捲動時寬字元 diff 易殘留，強制全量重繪（與主迴圈同策）。
+        if self.state.help_visible {
+            let _ = self.terminal.clear();
+        }
         let state = &mut self.state;
         self.terminal
             .draw(|f| state.draw_to(f))
@@ -3988,5 +4069,143 @@ mod tests {
             text.contains('|'),
             "help must render col separator |:\n{text}"
         );
+    }
+
+    #[test]
+    fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
+        // #23：小高度下 j/k/↑/↓ 改變可見條目，頂底超界夾取不 panic。
+        let mut h = Harness::new(80, 10);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let top_text = h.buffer_text();
+        // 同偏移重繪必須穩定（除錯用：若此斷言失敗，渲染層有殘留）。
+        h.render();
+        assert_eq!(top_text, h.buffer_text(), "double render must be stable");
+        assert!(top_text.contains("hjkl"), "top must show hjkl:\n{top_text}");
+        // j 下滾一列，畫面必變。
+        h.press(KeyCode::Char('j'));
+        h.render();
+        let scrolled = h.buffer_text();
+        assert_ne!(top_text, scrolled, "j must change visible help entries");
+        // k 回頂。
+        h.press(KeyCode::Char('k'));
+        h.render();
+        assert_eq!(top_text, h.buffer_text(), "k must scroll back to top");
+        // 方向鍵同理。
+        h.press(KeyCode::Down);
+        h.render();
+        assert_ne!(top_text, h.buffer_text(), "Down must scroll");
+        h.press(KeyCode::Up);
+        h.render();
+        assert_eq!(top_text, h.buffer_text(), "Up must scroll back");
+        // 頂部超界夾取不 panic，仍停頂。
+        for _ in 0..10 {
+            h.press(KeyCode::Char('k'));
+            h.press(KeyCode::Up);
+        }
+        h.render();
+        assert_eq!(top_text, h.buffer_text(), "top clamp must stay");
+        // 底部超界夾取不 panic，到底顯示命令區。
+        for _ in 0..200 {
+            h.press(KeyCode::Char('j'));
+        }
+        h.render();
+        let bottom = h.buffer_text();
+        assert!(bottom.contains(":wq"), "bottom must show :wq:\n{bottom}");
+        h.press(KeyCode::Char('j'));
+        h.press(KeyCode::Down);
+        h.render();
+        assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay");
+    }
+
+    #[test]
+    fn help_overlay_half_page_and_resize_reclamps() {
+        // #23：半頁鍵翻半頁，縮放視窗後重夾取不 panic。
+        let mut h = Harness::new(80, 12);
+        h.press(KeyCode::Char('?'));
+        h.render();
+        let top = h.buffer_text();
+        h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        h.render();
+        let half = h.buffer_text();
+        assert_ne!(top, half, "Ctrl-D must half-page scroll");
+        h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        h.render();
+        assert_eq!(top, h.buffer_text(), "Ctrl-U must scroll back");
+        // 到底後放大：重夾取不 panic，畫面仍合法。
+        for _ in 0..200 {
+            h.press(KeyCode::Char('j'));
+        }
+        h.render();
+        assert!(h.buffer_text().contains(":wq"));
+        h.resize(80, 30);
+        h.render();
+        let enlarged = h.buffer_text();
+        assert!(enlarged.contains('|'), "enlarged help must render:\n{enlarged}");
+        // 再縮小：仍可捲且不 panic。
+        h.resize(80, 10);
+        h.render();
+        let shrunk = h.buffer_text();
+        assert!(shrunk.contains('|'), "shrunk help must render:\n{shrunk}");
+        for _ in 0..5 {
+            h.press(KeyCode::Char('k'));
+        }
+        h.render();
+    }
+
+    #[test]
+    fn help_overlay_scroll_is_readonly_and_returns_cursor() {
+        // #23：捲動不改簿/游標/選取，關閉後原位返回。
+        let mut h = Harness::new(80, 10);
+        h.state.cursor_row = 3;
+        h.state.cursor_col = 2;
+        h.state.file_dirty = true;
+        let wb = h.state.workbook.clone();
+        let sheet = h.state.sheet;
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.press(KeyCode::Char('j'));
+        h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        h.press(KeyCode::Down);
+        h.render();
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+        assert_eq!(h.state.workbook, wb);
+        assert_eq!(h.state.sheet, sheet);
+        assert!(h.state.file_dirty);
+        assert_eq!(h.state.mode, Mode::Normal);
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.workbook, wb);
+        assert!(h.state.file_dirty);
+        // 重開由頂開始（偏移歸零）。
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        assert_eq!(h.state.help_scroll, 0);
+        h.render();
+        assert!(h.buffer_text().contains("hjkl"));
+        h.press(KeyCode::Esc);
+
+        // Visual 下捲動仍保留錨點，關閉後原位返回。
+        let mut v = Harness::new(80, 10);
+        v.press(KeyCode::Char('v'));
+        v.press(KeyCode::Char('l'));
+        assert_eq!(v.state.mode, Mode::Visual);
+        let anchor = v.state.anchor;
+        let cursor = (v.state.cursor_row, v.state.cursor_col);
+        v.press(KeyCode::Char('?'));
+        assert!(v.state.help_visible);
+        v.press(KeyCode::Char('j'));
+        v.press(KeyCode::Down);
+        v.render();
+        assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
+        assert_eq!(v.state.anchor, anchor);
+        v.press(KeyCode::Esc);
+        assert!(!v.state.help_visible);
+        assert_eq!(v.state.mode, Mode::Visual);
+        assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
+        assert_eq!(v.state.anchor, anchor);
     }
 }

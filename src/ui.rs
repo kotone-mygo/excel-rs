@@ -10,7 +10,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Cell as CellWidget, Paragraph, Row, Table, TableState},
+    widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
 use crate::model::{Cell as ModelCell, Workbook, col_name};
@@ -66,6 +66,8 @@ pub struct RenderState<'a> {
     pub file_dirty: bool,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
     pub help_visible: bool,
+    /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
+    pub help_scroll: usize,
 }
 
 /// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
@@ -169,7 +171,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
 
     // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
     if state.help_visible {
-        draw_help(frame);
+        draw_help(frame, state.help_scroll);
         return;
     }
 
@@ -309,12 +311,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(status), status_area);
 }
 
-/// 按鍵綁定一覽覆蓋（#22 全量六群，唯讀）。
+/// 按鍵綁定一覽覆蓋（#22 全量六群，唯讀；#23 矮視窗捲動）。
 ///
 /// 只排版：標題、分群順序、欄標頭與每列文案全取自
 /// [`crate::vim`] 目錄真相源（`HELP_*` 常數 + [`crate::vim::help_entries`]），
 /// 本層不擁有按鍵文案；`|` 分隔供畫面斷言。
-pub fn draw_help(frame: &mut Frame) {
+/// `scroll` 為行偏移，夾取於 `0..=help_max_scroll(visible)`，超界不 panic。
+pub fn draw_help(frame: &mut Frame, scroll: usize) {
     use ratatui::text::Line;
 
     let mut lines: Vec<Line> = Vec::new();
@@ -335,12 +338,35 @@ pub fn draw_help(frame: &mut Frame) {
             )));
         }
     }
+    let visible = help_visible_lines(frame.area().height);
+    let max = help_max_scroll(visible);
+    let scroll = scroll.min(max);
+    // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
+    // 矮視窗下只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩）。
+    frame.render_widget(Clear, frame.area());
+    let end = (scroll + visible).min(lines.len());
+    let view: Vec<Line> = lines[scroll..end].to_vec();
     frame.render_widget(
-        Paragraph::new(lines).block(
+        Paragraph::new(view).block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(crate::vim::HELP_BLOCK_TITLE),
         ),
         frame.area(),
     );
+}
+
+/// 按鍵綁定一覽總行數（標題 + 欄頭 + 群標題 + 條目，#23 捲動上限依據）。
+pub fn help_total_lines() -> usize {
+    2 + crate::vim::HELP_GROUPS.len() + crate::vim::help_entries().len()
+}
+
+/// 按鍵綁定一覽可見行數（框內高，扣上下邊框；至少 1，#23 自適應）。
+pub fn help_visible_lines(area_height: u16) -> usize {
+    (area_height.saturating_sub(2) as usize).max(1)
+}
+
+/// 按鍵綁定一覽最大捲動偏移（總行 - 可見，飽和 0，#23 夾取）。
+pub fn help_max_scroll(visible: usize) -> usize {
+    help_total_lines().saturating_sub(visible)
 }
