@@ -13,11 +13,18 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::model::{Cell as ModelCell, Workbook, col_name};
+use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, Worksheet, col_name};
 use crate::vim::Mode;
 
-/// 儲存格寬（字元列數）。
+/// 儲存格寬（字元列數，預設值；可視欄數以各欄實際欄寬預算為準）。
 pub const CELL_W: u16 = 12;
+
+/// 行首欄寬（列號欄，`Table` 第一欄 `Length(5)`）。
+pub const ROW_HEADER_W: u16 = 5;
+/// 表格外框佔寬（左右 `Borders::ALL` 各 1）。
+pub const TABLE_BORDER_W: u16 = 2;
+/// 固定開銷（行首欄 + 外框，與舊 `visible_cols` 的 `-7` 同源）。
+pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
 
 /// 視窗：當前顯示中的列欄區間（渲染層，非領域核心）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +121,68 @@ pub fn visible_rows(area_height: u16) -> usize {
     (area_height.saturating_sub(3) as usize).max(1)
 }
 
-/// 由可用寬度推可見欄數。
+/// 由可用寬度推可見欄數（固定預設寬回退；實際排版以寬度預算為準）。
 pub fn visible_cols(area_width: u16) -> usize {
-    ((area_width.saturating_sub(7) / (CELL_W + 1)) as usize).max(1)
+    ((area_width.saturating_sub(GRID_OVERHEAD_W) / (CELL_W + 1)) as usize).max(1)
 }
 
-/// 視窗原點（保證游標可見）。
+/// 每欄實際佔寬：欄寬 + `Table::column_spacing(1)`。
+pub fn col_draw_cost(width: u16) -> u16 {
+    width.saturating_add(1)
+}
+
+/// 由 grid 寬 + 左欄 + 各欄實際欄寬推可視欄數（寬度預算制）。
+///
+/// 從 `left` 起累加 `col_width(c)+1`，`5 + 2 + Σ(w+1) ≤ grid_width` 為止；
+/// 至少 1 欄（再寬也保證游標欄本身可見），上界到 `MAX_COLS`。
+pub fn visible_cols_for_sheet(grid_width: u16, left: usize, sheet: &Worksheet) -> usize {
+    if left >= MAX_COLS {
+        return 1;
+    }
+    let mut used: u16 = GRID_OVERHEAD_W;
+    let mut count: usize = 0;
+    for c in left..MAX_COLS {
+        let cost = col_draw_cost(sheet.col_width(c));
+        if used.saturating_add(cost) <= grid_width {
+            used = used.saturating_add(cost);
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count.max(1)
+}
+
+/// 左錨定 + 游標整欄可見：由現 `left` 推新 `left`（寬度預算制）。
+///
+/// - `cursor_col < left` → 直接跳到 `cursor_col`。
+/// - `cursor_col` 在 `[left, left+count(left))` 外 → `left` 右移直到游標整欄可見。
+/// - 收窄/加寬未擠掉游標時 `left` 不動，右側由 `visible_cols_for_sheet` 動態補欄/擠欄。
+pub fn viewport_left_for_sheet(
+    grid_width: u16,
+    cursor_col: usize,
+    current_left: usize,
+    sheet: &Worksheet,
+) -> usize {
+    let mut left = current_left.min(cursor_col.max(0));
+    if cursor_col < left {
+        return cursor_col;
+    }
+    // 右緣超出：右移 left 直到游標落入預算窗內（`count>=1` 保證終止）。
+    for _ in 0..MAX_COLS {
+        let cnt = visible_cols_for_sheet(grid_width, left, sheet);
+        if cursor_col < left.saturating_add(cnt) {
+            break;
+        }
+        if left >= cursor_col {
+            break;
+        }
+        left = left.saturating_add(1);
+    }
+    left.min(cursor_col.max(0).min(MAX_COLS.saturating_sub(1)))
+}
+
+/// 視窗原點（保證游標可見，固定寬回退）。
 pub fn viewport_origin(
     cursor_row: usize,
     cursor_col: usize,
@@ -145,6 +208,27 @@ pub fn viewport_origin(
     (top, left)
 }
 
+/// 視窗原點（寬度預算制：列沿用固定邏輯，欄由左錨定預算保證游標整欄可見）。
+pub fn viewport_origin_for_sheet(
+    cursor_row: usize,
+    cursor_col: usize,
+    viewport_top: usize,
+    viewport_left: usize,
+    vis_rows: usize,
+    grid_width: u16,
+    sheet: &Worksheet,
+) -> (usize, usize) {
+    let mut top = viewport_top;
+    if cursor_row < top {
+        top = cursor_row;
+    }
+    if cursor_row >= top + vis_rows {
+        top = cursor_row + 1 - vis_rows;
+    }
+    let left = viewport_left_for_sheet(grid_width, cursor_col, viewport_left, sheet);
+    (top, left)
+}
+
 /// 由整幅 `Frame` 面積推可見列欄數（含垂直切分，扣狀態列）。
 ///
 /// 與 [`draw`] 內切分一致：全高扣 3 列狀態列後為 grid 高，再扣
@@ -152,7 +236,9 @@ pub fn viewport_origin(
 /// `app` 於每幀先以此同步 `vis_*` 與視窗原點，保證縮放終端機後
 /// 可見範圍跟著變（原型已驗證做法）。
 /// 將整幅面積切為 grid 區與狀態列區（與原型一致：下 3 列為狀態列）。
-fn split_areas(area: ratatui::layout::Rect) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
+pub(crate) fn split_areas(
+    area: ratatui::layout::Rect,
+) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(3)])
@@ -160,6 +246,13 @@ fn split_areas(area: ratatui::layout::Rect) -> (ratatui::layout::Rect, ratatui::
     (rows[0], rows[1])
 }
 
+/// 整幅面積的 grid 區尺寸（供 `app` 同步寬度預算；與 [`draw`] 內切分一致）。
+pub fn grid_dimensions(area: ratatui::layout::Rect) -> (u16, u16) {
+    let (grid, _) = split_areas(area);
+    (grid.width, grid.height)
+}
+
+#[allow(dead_code)]
 pub fn vis_from_area(area: ratatui::layout::Rect) -> (usize, usize) {
     let (grid, _) = split_areas(area);
     (visible_rows(grid.height), visible_cols(grid.width))
@@ -177,24 +270,42 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
 
     let area = frame.area();
     let (grid_area, status_area) = split_areas(area);
-    let (vis_rows, vis_cols) = (
-        visible_rows(grid_area.height),
-        visible_cols(grid_area.width),
-    );
-    let (top, left) = viewport_origin(
-        state.cursor_row,
-        state.cursor_col,
-        state.viewport_top,
-        state.viewport_left,
-        vis_rows,
-        vis_cols,
-    );
-    let end_row = (top + vis_rows).min(crate::model::MAX_ROWS);
-    let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
     // 防禦：越界表索引夾取（`app` 已保證有效，此處兜底不 panic）。
     let si = state
         .sheet
         .min(state.workbook.sheets.len().saturating_sub(1));
+    let vis_rows = visible_rows(grid_area.height);
+    // 寬度預算制：先由現 left 保游標整欄可見，再由新 left 累加實際欄寬求可視數。
+    let sheet_for_vis = state.workbook.sheets.get(si);
+    let (top, left, vis_cols) = match sheet_for_vis {
+        Some(sheet) => {
+            let (t, l) = viewport_origin_for_sheet(
+                state.cursor_row,
+                state.cursor_col,
+                state.viewport_top,
+                state.viewport_left,
+                vis_rows,
+                grid_area.width,
+                sheet,
+            );
+            let vc = visible_cols_for_sheet(grid_area.width, l, sheet);
+            (t, l, vc)
+        }
+        None => {
+            let vc = visible_cols(grid_area.width);
+            let (t, l) = viewport_origin(
+                state.cursor_row,
+                state.cursor_col,
+                state.viewport_top,
+                state.viewport_left,
+                vis_rows,
+                vc,
+            );
+            (t, l, vc)
+        }
+    };
+    let end_row = (top + vis_rows).min(crate::model::MAX_ROWS);
+    let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
     let sheet_total = state.workbook.sheet_count();
     let sheet_name: &str = state
         .workbook

@@ -123,8 +123,12 @@ pub struct AppState {
     pub clipboard: Option<Clipboard>,
     /// 上次已知可見列數（draw 時自適應更新；半頁以此為步長）。
     pub vis_rows: usize,
-    /// 上次已知可見欄數。
+    /// 上次已知可見欄數（寬度預算制下由左欄 + 實際欄寬重算，僅快取）。
     pub vis_cols: usize,
+    /// 上次已知 grid 寬（寬度預算依據；`sync_to_area` 每幀更新）。
+    pub last_grid_width: u16,
+    /// 上次已知 grid 高。
+    pub last_grid_height: u16,
     /// Insert 編輯緩衝（字元列，`mode == Insert` 時有效）。
     pub edit_buffer: Vec<char>,
     /// Insert 文字游標（字元索引 `0..=len`）。
@@ -179,6 +183,8 @@ impl AppState {
             clipboard: None,
             vis_rows: 20,
             vis_cols: 8,
+            last_grid_width: 0,
+            last_grid_height: 0,
             edit_buffer: Vec::new(),
             edit_cursor: 0,
             file_path: None,
@@ -225,12 +231,21 @@ impl AppState {
         crate::ui::visible_rows(area_height)
     }
 
-    /// 由可用寬度推可見欄數（轉交 `ui`）。
+    /// 由可用寬度推可見欄數（固定預設寬回退；實際以寬度預算為準）。
     pub fn visible_cols(&self, area_width: u16) -> usize {
         crate::ui::visible_cols(area_width)
     }
 
-    /// 視窗原點（保證游標可見，轉交 `ui`）。
+    /// 由 grid 寬 + 左欄 + 作用中工作表推可視欄數（寬度預算制）。
+    pub fn visible_cols_budget(&self, grid_width: u16, left: usize) -> usize {
+        let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
+        match self.workbook.sheets.get(si) {
+            Some(sheet) => crate::ui::visible_cols_for_sheet(grid_width, left, sheet),
+            None => crate::ui::visible_cols(grid_width),
+        }
+    }
+
+    /// 視窗原點（保證游標可見，轉交 `ui`，固定寬回退）。
     pub fn viewport_origin(&self, vis_rows: usize, vis_cols: usize) -> (usize, usize) {
         crate::ui::viewport_origin(
             self.cursor_row,
@@ -242,24 +257,90 @@ impl AppState {
         )
     }
 
+    /// 視窗原點（寬度預算制：左錨定 + 游標整欄可見）。
+    pub fn viewport_origin_budget(&self, vis_rows: usize, grid_width: u16) -> (usize, usize) {
+        let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
+        match self.workbook.sheets.get(si) {
+            Some(sheet) => crate::ui::viewport_origin_for_sheet(
+                self.cursor_row,
+                self.cursor_col,
+                self.viewport_top,
+                self.viewport_left,
+                vis_rows,
+                grid_width,
+                sheet,
+            ),
+            None => self.viewport_origin(vis_rows, self.vis_cols.max(1)),
+        }
+    }
+
+    #[allow(dead_code)]
     fn keep_visible_with(&mut self, vis_rows: usize, vis_cols: usize) {
         let (top, left) = self.viewport_origin(vis_rows, vis_cols);
         self.viewport_top = top;
         self.viewport_left = left;
     }
 
-    /// 以目前已知視窗保證游標可見。
+    /// 以目前已知視窗保證游標可見（寬度預算制；列固定，欄由預算重算）。
     fn keep_visible(&mut self) {
-        let (vr, vc) = (self.vis_rows.max(1), self.vis_cols.max(1));
-        self.keep_visible_with(vr, vc);
+        let vr = self.vis_rows.max(1);
+        // 列：固定邏輯。
+        let mut top = self.viewport_top;
+        if self.cursor_row < top {
+            top = self.cursor_row;
+        }
+        if self.cursor_row >= top + vr {
+            top = self.cursor_row + 1 - vr;
+        }
+        self.viewport_top = top;
+        // 欄：有 grid 寬即用預算制（左錨定），否則回退固定欄數。
+        if self.last_grid_width > 0 && !self.workbook.sheets.is_empty() {
+            let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
+            // 先取新 left（不可同時借 `self` 可變與不可變，先拷貝所需值）。
+            let (cursor_col, cur_left) = (self.cursor_col, self.viewport_left);
+            let grid_w = self.last_grid_width;
+            let new_left = {
+                match self.workbook.sheets.get(si) {
+                    Some(sheet) => {
+                        crate::ui::viewport_left_for_sheet(grid_w, cursor_col, cur_left, sheet)
+                    }
+                    None => cur_left,
+                }
+            };
+            self.viewport_left = new_left;
+            let vc = {
+                match self.workbook.sheets.get(si) {
+                    Some(sheet) => crate::ui::visible_cols_for_sheet(grid_w, new_left, sheet),
+                    None => self.vis_cols.max(1),
+                }
+            };
+            self.vis_cols = vc.max(1);
+        } else {
+            let vc = self.vis_cols.max(1);
+            let mut left = self.viewport_left;
+            if self.cursor_col < left {
+                left = self.cursor_col;
+            }
+            if self.cursor_col >= left + vc {
+                left = self.cursor_col + 1 - vc;
+            }
+            self.viewport_left = left;
+        }
     }
 
-    /// 同步視窗到實際終端面積（每幀呼叫；縮放自適應）。
+    /// 同步視窗到實際終端面積（每幀呼叫；縮放自適應，寬度預算制）。
     fn sync_to_area(&mut self, area: ratatui::layout::Rect) {
-        let (vr, vc) = crate::ui::vis_from_area(area);
+        let (grid_w, grid_h) = crate::ui::grid_dimensions(area);
+        self.last_grid_width = grid_w;
+        self.last_grid_height = grid_h;
+        let vr = crate::ui::visible_rows(grid_h);
         self.vis_rows = vr.max(1);
+        // 先保游標可見調 `left`（左錨定），再由 `left` 算 `vis_cols`（Q8 順序）。
+        let (new_top, new_left) = self.viewport_origin_budget(self.vis_rows, grid_w);
+        self.viewport_top = new_top;
+        self.viewport_left = new_left;
+        let vc = self.visible_cols_budget(grid_w, new_left);
         self.vis_cols = vc.max(1);
-        self.keep_visible();
         // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
         let help_vis = crate::ui::help_visible_lines(area.height);
         self.help_vis_lines = help_vis.max(1);
@@ -4637,5 +4718,52 @@ mod tests {
         assert_eq!(v.state.mode, Mode::Visual);
         assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
         assert_eq!(v.state.anchor, anchor);
+    }
+
+    #[test]
+    fn widen_col_shrinks_visible_count_by_width_budget() {
+        // 加寬→同畫面容納欄數變少（寬度預算制，Q1/Q3）。
+        let mut h = Harness::new(80, 20);
+        h.render();
+        let base = h.state.vis_cols;
+        assert!(base >= 3, "need baseline cols, got {base}");
+        // 游標欄加寬到上限 40。
+        h.state.cursor_col = 0;
+        for _ in 0..40 {
+            h.state.widen_col();
+        }
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 40);
+        h.render();
+        let narrowed = h.state.vis_cols;
+        assert!(
+            narrowed < base,
+            "widen to 40 must shrink visible cols: {base} -> {narrowed}"
+        );
+        // 游標仍可見（左錨定，Q6）。
+        assert_eq!(h.state.viewport_left, 0);
+        assert!(h.state.cursor_col < h.state.viewport_left + narrowed);
+    }
+
+    #[test]
+    fn narrow_col_fills_right_columns_by_width_budget() {
+        // 收窄→右側畫面外新欄補進來（Q2/Q3），非僅最右欄左移。
+        let mut h = Harness::new(80, 20);
+        h.render();
+        let base = h.state.vis_cols;
+        let base_left = h.state.viewport_left;
+        h.state.cursor_col = 0;
+        for _ in 0..20 {
+            h.state.narrow_col();
+        }
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 4);
+        h.render();
+        let grown = h.state.vis_cols;
+        assert!(
+            grown > base,
+            "narrow to 4 must grow visible cols: {base} -> {grown}"
+        );
+        // 左錨定：left 不動，end_col 右移補欄。
+        assert_eq!(h.state.viewport_left, base_left);
+        assert!(h.state.viewport_left + grown > base_left + base);
     }
 }
