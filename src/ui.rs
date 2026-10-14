@@ -311,31 +311,69 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(status), status_area);
 }
 
+/// 顯示寬度（渲染框架既有能力；寬字元兩格，ASCII 一格，#26）。
+fn help_display_width(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+/// 左對齊右補空格至目標顯示寬（#26 直欄對齊）。
+fn help_pad_to(s: &str, width: usize) -> String {
+    let w = help_display_width(s);
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(width - w))
+    }
+}
+
 /// 按鍵綁定一覽覆蓋（#22 全量六群，唯讀；#23 矮視窗捲動）。
 ///
 /// 只排版：標題、分群順序、欄標頭與每列文案全取自
 /// [`crate::vim`] 目錄真相源（`HELP_*` 常數 + [`crate::vim::help_entries`]），
 /// 本層不擁有按鍵文案；`|` 分隔供畫面斷言。
 /// `scroll` 為行偏移，夾取於 `0..=help_max_scroll(visible)`，超界不 panic。
+///
+/// #26：四欄（按鍵、動作、說明、Vim 標註）在六群全表範圍內共用同一組
+/// 最大顯示寬（含標頭列），左對齊右補空格；群標題維持獨立行。
 pub fn draw_help(frame: &mut Frame, scroll: usize) {
     use ratatui::text::Line;
 
+    let entries = crate::vim::help_entries();
+    // #26：全域欄寬＝六群全部條目與標頭列的四欄最大顯示寬（執行期計算）。
+    let header: Vec<&str> = crate::vim::HELP_COLUMNS.split(" | ").collect();
+    let mut widths = [0usize; 4];
+    if header.len() == 4 {
+        for (i, cell) in header.iter().enumerate() {
+            widths[i] = widths[i].max(help_display_width(cell));
+        }
+    }
+    for e in entries.iter() {
+        let cells = [e.key, e.action, e.desc, e.vim_label()];
+        for (i, cell) in cells.iter().enumerate() {
+            widths[i] = widths[i].max(help_display_width(cell));
+        }
+    }
+    let help_row = |cells: [&str; 4]| -> Line {
+        Line::from(format!(
+            "{} | {} | {} | {}",
+            help_pad_to(cells[0], widths[0]),
+            help_pad_to(cells[1], widths[1]),
+            help_pad_to(cells[2], widths[2]),
+            help_pad_to(cells[3], widths[3]),
+        ))
+    };
+
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(crate::vim::HELP_TITLE));
-    lines.push(Line::from(crate::vim::HELP_COLUMNS));
+    if header.len() == 4 {
+        lines.push(help_row([header[0], header[1], header[2], header[3]]));
+    } else {
+        lines.push(Line::from(crate::vim::HELP_COLUMNS));
+    }
     for group in crate::vim::HELP_GROUPS {
         lines.push(Line::from(group));
-        for e in crate::vim::help_entries()
-            .iter()
-            .filter(|e| e.group == group)
-        {
-            lines.push(Line::from(format!(
-                "{} | {} | {} | {}",
-                e.key,
-                e.action,
-                e.desc,
-                e.vim_label()
-            )));
+        for e in entries.iter().filter(|e| e.group == group) {
+            lines.push(help_row([e.key, e.action, e.desc, e.vim_label()]));
         }
     }
     let visible = help_visible_lines(frame.area().height);

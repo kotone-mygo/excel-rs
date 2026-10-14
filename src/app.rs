@@ -4255,7 +4255,9 @@ mod tests {
     #[test]
     fn help_opens_with_vim_off_and_marks_vim() {
         // #24：Vim 關閉時 Normal / Visual 按 `?` 仍可開啟，且 Vim 標註正確。
-        let mut h = Harness::new(80, 20);
+        // #26：對齊後表格總顯示寬約九十格，80 欄窄窗右側截斷為已知取捨；
+        // 標註可見性改以容納全寬的視窗斷言（窄窗不斷言另見 #27）。
+        let mut h = Harness::new(100, 20);
         h.state.set_vim(false);
         assert!(!h.state.vim_enabled);
         assert_eq!(h.state.mode, Mode::Normal);
@@ -4297,7 +4299,8 @@ mod tests {
         assert!(!r.state.help_visible);
 
         // Vim 關閉 + Visual 下亦可開啟（直接置 Visual 模擬無 modal 下的選取態）。
-        let mut v = Harness::new(80, 20);
+        // #26：同上以全寬視窗斷言標註（80 欄窄窗右側截斷為已知取捨）。
+        let mut v = Harness::new(100, 20);
         v.state.set_vim(false);
         v.state.mode = Mode::Visual;
         v.state.anchor = Some((0, 0));
@@ -4435,6 +4438,49 @@ mod tests {
                 ocompact.contains(want),
                 "help overlay command zone must list {want}:\n{otext}"
             );
+        }
+    }
+
+    #[test]
+    fn help_overlay_columns_align_by_display_width() {
+        // #26：六群全表共用欄寬，四欄左對齊右補空格，分隔符同顯示欄。
+        // 以 buffer 格線（即顯示欄）量測分隔符 `|` 的 x 位置，全表一致。
+        let mut h = Harness::new(120, 80);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        // 雙重繪穩定（沿 #23 手法）。
+        h.render();
+        assert_eq!(text, h.buffer_text(), "help double render must be stable");
+        let buf = h.terminal.backend().buffer().clone();
+        let area = buf.area;
+        let mut sep_rows: Vec<Vec<u16>> = Vec::new();
+        for y in 0..area.height {
+            let xs: Vec<u16> = (0..area.width)
+                .filter(|&x| buf[(x, y)].symbol() == "|")
+                .collect();
+            if !xs.is_empty() {
+                assert_eq!(xs.len(), 3, "each content row has 3 separators (y={y})");
+                sep_rows.push(xs);
+            }
+        }
+        // 內容列：標頭 1 + 條目 63（群標題與一覽標題為獨立行，不含 `|`）。
+        assert_eq!(
+            sep_rows.len(),
+            1 + crate::vim::help_entries().len(),
+            "header + entries must each render one |-row:\n{text}"
+        );
+        for row in &sep_rows[1..] {
+            assert_eq!(
+                row, &sep_rows[0],
+                "separator display columns must align:\n{text}"
+            );
+        }
+        // 標頭文字正對其直欄（去空白後仍含四欄名，沿既有手法）。
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        for want in ["按鍵", "動作", "說明", "Vim"] {
+            assert!(compact.contains(want), "header must name {want}:\n{text}");
         }
     }
 }
