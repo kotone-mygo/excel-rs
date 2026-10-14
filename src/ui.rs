@@ -326,6 +326,36 @@ fn help_pad_to(s: &str, width: usize) -> String {
     }
 }
 
+/// #26 四欄一列（按鍵、動作、說明、Vim 標註）：`cells[i]` 與 `widths[i]`
+/// 同序綑綁，以 `zip` 同步走訪避免平行索引錯位。
+type HelpCells<'a> = [&'a str; 4];
+
+/// 條目轉四欄（目錄真相源仍在 `vim`，本層只取文案排版）。
+fn help_cells_of(e: &crate::vim::KeybindingEntry) -> HelpCells<'_> {
+    [e.key, e.action, e.desc, e.vim_label()]
+}
+
+/// 全域欄寬＝六群全部條目與標頭列的四欄最大顯示寬（執行期計算，#26）。
+fn help_max_widths(header: HelpCells<'_>, entries: &[crate::vim::KeybindingEntry]) -> [usize; 4] {
+    let mut widths = [0usize; 4];
+    for row in std::iter::once(header).chain(entries.iter().map(help_cells_of)) {
+        for (cell, w) in row.iter().zip(widths.iter_mut()) {
+            *w = (*w).max(help_display_width(cell));
+        }
+    }
+    widths
+}
+
+/// 四欄左對齊右補空格後以 `" | "` 連接（樣式不變，#26）。
+fn help_format_row(cells: HelpCells<'_>, widths: [usize; 4]) -> ratatui::text::Line<'static> {
+    let padded: Vec<String> = cells
+        .into_iter()
+        .zip(widths)
+        .map(|(c, w)| help_pad_to(c, w))
+        .collect();
+    ratatui::text::Line::from(padded.join(" | "))
+}
+
 /// 按鍵綁定一覽覆蓋（#22 全量六群，唯讀；#23 矮視窗捲動）。
 ///
 /// 只排版：標題、分群順序、欄標頭與每列文案全取自
@@ -339,41 +369,32 @@ pub fn draw_help(frame: &mut Frame, scroll: usize) {
     use ratatui::text::Line;
 
     let entries = crate::vim::help_entries();
-    // #26：全域欄寬＝六群全部條目與標頭列的四欄最大顯示寬（執行期計算）。
-    let header: Vec<&str> = crate::vim::HELP_COLUMNS.split(" | ").collect();
-    let mut widths = [0usize; 4];
-    if header.len() == 4 {
-        for (i, cell) in header.iter().enumerate() {
-            widths[i] = widths[i].max(help_display_width(cell));
-        }
-    }
-    for e in entries.iter() {
-        let cells = [e.key, e.action, e.desc, e.vim_label()];
-        for (i, cell) in cells.iter().enumerate() {
-            widths[i] = widths[i].max(help_display_width(cell));
-        }
-    }
-    let help_row = |cells: [&str; 4]| -> Line {
-        Line::from(format!(
-            "{} | {} | {} | {}",
-            help_pad_to(cells[0], widths[0]),
-            help_pad_to(cells[1], widths[1]),
-            help_pad_to(cells[2], widths[2]),
-            help_pad_to(cells[3], widths[3]),
-        ))
+    // #26：標頭拆自 `HELP_COLUMNS` 常數（必為四欄）；`debug_assert` 鎖定，
+    // release 回退原文行以永不 panic，總行數語義不變（`help_total_lines` 仍 71）。
+    // 回退僅防常數漂移（未曾發生）：仍佔一行，內容為原文不斷言對齊，避免靜默錯位。
+    let header_parts: Vec<&str> = crate::vim::HELP_COLUMNS.split(" | ").collect();
+    debug_assert!(
+        header_parts.len() == 4,
+        "HELP_COLUMNS must split into 4 columns"
+    );
+    let header: Option<HelpCells<'_>> = header_parts.try_into().ok();
+    // 全域欄寬：標頭（解析成功時）+ 六群全部條目；回退時空標頭寬為零，
+    // 等價於僅條目取最大（空字串不影響 `max`），渲染行仍佔一行。
+    let widths = match header {
+        Some(h) => help_max_widths(h, entries),
+        None => help_max_widths(["", "", "", ""], entries),
     };
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(crate::vim::HELP_TITLE));
-    if header.len() == 4 {
-        lines.push(help_row([header[0], header[1], header[2], header[3]]));
-    } else {
-        lines.push(Line::from(crate::vim::HELP_COLUMNS));
+    match header {
+        Some(h) => lines.push(help_format_row(h, widths)),
+        None => lines.push(Line::from(crate::vim::HELP_COLUMNS)),
     }
     for group in crate::vim::HELP_GROUPS {
         lines.push(Line::from(group));
         for e in entries.iter().filter(|e| e.group == group) {
-            lines.push(help_row([e.key, e.action, e.desc, e.vim_label()]));
+            lines.push(help_format_row(help_cells_of(e), widths));
         }
     }
     let visible = help_visible_lines(frame.area().height);

@@ -2090,11 +2090,32 @@ impl Harness {
         }
         out
     }
+
+    /// 每列 `|` 的顯示欄位置（#26 直欄對齊斷言共用；隱藏 `backend().buffer()` 鏈）。
+    pub fn pipe_columns(&self) -> Vec<Vec<u16>> {
+        let buf = self.terminal.backend().buffer();
+        let area = buf.area;
+        let mut out = Vec::new();
+        for y in 0..area.height {
+            let xs: Vec<u16> = (0..area.width)
+                .filter(|&x| buf[(x, y)].symbol() == "|")
+                .collect();
+            if !xs.is_empty() {
+                out.push(xs);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 去空白後比對（寬字元斷言共用，沿既有手法，#26）。
+    fn compact(s: &str) -> String {
+        s.chars().filter(|c| *c != ' ').collect()
+    }
 
     #[test]
     fn hjkl_moves_cursor_and_renders_in_test_backend() {
@@ -4453,17 +4474,9 @@ mod tests {
         // 雙重繪穩定（沿 #23 手法）。
         h.render();
         assert_eq!(text, h.buffer_text(), "help double render must be stable");
-        let buf = h.terminal.backend().buffer().clone();
-        let area = buf.area;
-        let mut sep_rows: Vec<Vec<u16>> = Vec::new();
-        for y in 0..area.height {
-            let xs: Vec<u16> = (0..area.width)
-                .filter(|&x| buf[(x, y)].symbol() == "|")
-                .collect();
-            if !xs.is_empty() {
-                assert_eq!(xs.len(), 3, "each content row has 3 separators (y={y})");
-                sep_rows.push(xs);
-            }
+        let sep_rows: Vec<Vec<u16>> = h.pipe_columns();
+        for (y, xs) in sep_rows.iter().enumerate() {
+            assert_eq!(xs.len(), 3, "each content row has 3 separators (y={y})");
         }
         // 內容列：標頭 1 + 條目 63（群標題與一覽標題為獨立行，不含 `|`）。
         assert_eq!(
@@ -4478,7 +4491,7 @@ mod tests {
             );
         }
         // 標頭文字正對其直欄（去空白後仍含四欄名，沿既有手法）。
-        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        let compact: String = compact(&text);
         for want in ["按鍵", "動作", "說明", "Vim"] {
             assert!(compact.contains(want), "header must name {want}:\n{text}");
         }
@@ -4498,7 +4511,7 @@ mod tests {
         assert!(ntop.contains("hjkl"), "narrow must keep left cols:\n{ntop}");
         assert!(ntop.contains('|'), "narrow must keep separators:\n{ntop}");
         // 右截斷：Vim 標註欄在窄窗頂部不可見（寬窗對照見下）。
-        let ncompact: String = ntop.chars().filter(|c| *c != ' ').collect();
+        let ncompact: String = compact(&ntop);
         assert!(
             !ncompact.contains("開關無關"),
             "narrow must truncate right Vim column:\n{ntop}"
@@ -4521,7 +4534,7 @@ mod tests {
         let wtext = wide.buffer_text();
         wide.render();
         assert_eq!(wtext, wide.buffer_text(), "wide double render stable");
-        let wcompact: String = wtext.chars().filter(|c| *c != ' ').collect();
+        let wcompact: String = compact(&wtext);
         for want in ["按鍵", "動作", "說明", "Vim"] {
             assert!(wcompact.contains(want), "wide must show header {want}:\n{wtext}");
         }
@@ -4532,22 +4545,8 @@ mod tests {
         assert!(wtext.contains(":wq"), "wide must show :wq:\n{wtext}");
 
         // 截斷對照：窄窗每內容列分隔符少於寬窗（不 hardcode 欄寬）。
-        let count_pipes = |h: &Harness| -> Vec<usize> {
-            let buf = h.terminal.backend().buffer().clone();
-            let area = buf.area;
-            let mut out = Vec::new();
-            for y in 0..area.height {
-                let n = (0..area.width)
-                    .filter(|&x| buf[(x, y)].symbol() == "|")
-                    .count();
-                if n > 0 {
-                    out.push(n);
-                }
-            }
-            out
-        };
-        let npipes = count_pipes(&narrow);
-        let wpipes = count_pipes(&wide);
+        let npipes: Vec<usize> = narrow.pipe_columns().iter().map(|r| r.len()).collect();
+        let wpipes: Vec<usize> = wide.pipe_columns().iter().map(|r| r.len()).collect();
         assert!(!npipes.is_empty() && !wpipes.is_empty());
         assert!(
             npipes.iter().all(|&n| n < wpipes[0]),
