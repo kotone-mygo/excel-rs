@@ -4483,4 +4483,160 @@ mod tests {
             assert!(compact.contains(want), "header must name {want}:\n{text}");
         }
     }
+
+    #[test]
+    fn help_overlay_narrow_truncates_without_panic_and_wide_shows_all_columns() {
+        // #27：對齊後總顯示寬約九十格，窄窗右截斷不 panic，寬窗四欄全見。
+        // 水平不換行不新增捲動，依賴 ratatui 既有截斷。
+        let mut narrow = Harness::new(80, 20);
+        narrow.press(KeyCode::Char('?'));
+        assert!(narrow.state.help_visible);
+        narrow.render();
+        let ntop = narrow.buffer_text();
+        narrow.render();
+        assert_eq!(ntop, narrow.buffer_text(), "narrow double render stable");
+        assert!(ntop.contains("hjkl"), "narrow must keep left cols:\n{ntop}");
+        assert!(ntop.contains('|'), "narrow must keep separators:\n{ntop}");
+        // 右截斷：Vim 標註欄在窄窗頂部不可見（寬窗對照見下）。
+        let ncompact: String = ntop.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            !ncompact.contains("開關無關"),
+            "narrow must truncate right Vim column:\n{ntop}"
+        );
+        // 窄窗仍可捲到底（描述欄可見即算可用），不 panic。
+        for _ in 0..200 {
+            narrow.press(KeyCode::Char('j'));
+        }
+        narrow.render();
+        let nbottom = narrow.buffer_text();
+        assert!(nbottom.contains(":wq"), "narrow bottom must show :wq:\n{nbottom}");
+        narrow.render();
+        assert_eq!(nbottom, narrow.buffer_text(), "narrow bottom stable");
+
+        // 寬窗：四欄完整可見。
+        let mut wide = Harness::new(120, 80);
+        wide.press(KeyCode::Char('?'));
+        assert!(wide.state.help_visible);
+        wide.render();
+        let wtext = wide.buffer_text();
+        wide.render();
+        assert_eq!(wtext, wide.buffer_text(), "wide double render stable");
+        let wcompact: String = wtext.chars().filter(|c| *c != ' ').collect();
+        for want in ["按鍵", "動作", "說明", "Vim"] {
+            assert!(wcompact.contains(want), "wide must show header {want}:\n{wtext}");
+        }
+        assert!(
+            wcompact.contains("開關無關"),
+            "wide must show Vim markers:\n{wtext}"
+        );
+        assert!(wtext.contains(":wq"), "wide must show :wq:\n{wtext}");
+
+        // 截斷對照：窄窗每內容列分隔符少於寬窗（不 hardcode 欄寬）。
+        let count_pipes = |h: &Harness| -> Vec<usize> {
+            let buf = h.terminal.backend().buffer().clone();
+            let area = buf.area;
+            let mut out = Vec::new();
+            for y in 0..area.height {
+                let n = (0..area.width)
+                    .filter(|&x| buf[(x, y)].symbol() == "|")
+                    .count();
+                if n > 0 {
+                    out.push(n);
+                }
+            }
+            out
+        };
+        let npipes = count_pipes(&narrow);
+        let wpipes = count_pipes(&wide);
+        assert!(!npipes.is_empty() && !wpipes.is_empty());
+        assert!(
+            npipes.iter().all(|&n| n < wpipes[0]),
+            "narrow rows must show fewer separators than wide:\n{ntop}"
+        );
+    }
+
+    #[test]
+    fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
+        // #27：矮窗下對齊表仍可捲到頂到底並夾取，重繪穩定，resize 重夾取合法；
+        // 一覽唯讀，關閉後游標與選取不變（既有 return 語義）。
+        let mut h = Harness::new(80, 10);
+        h.state.cursor_row = 3;
+        h.state.cursor_col = 2;
+        h.state.file_dirty = true;
+        let wb = h.state.workbook.clone();
+        let sheet = h.state.sheet;
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let top = h.buffer_text();
+        h.render();
+        assert_eq!(top, h.buffer_text(), "short top double render stable");
+        h.press(KeyCode::Char('j'));
+        h.render();
+        assert_ne!(top, h.buffer_text(), "j must scroll in short window");
+        h.press(KeyCode::Char('k'));
+        h.render();
+        assert_eq!(top, h.buffer_text(), "k must return to top");
+        for _ in 0..10 {
+            h.press(KeyCode::Char('k'));
+        }
+        h.render();
+        assert_eq!(top, h.buffer_text(), "top clamp must stay");
+        for _ in 0..200 {
+            h.press(KeyCode::Char('j'));
+        }
+        h.render();
+        let bottom = h.buffer_text();
+        assert!(bottom.contains(":wq"), "short bottom must show :wq:\n{bottom}");
+        h.render();
+        assert_eq!(bottom, h.buffer_text(), "short bottom stable");
+        for _ in 0..5 {
+            h.press(KeyCode::Char('j'));
+        }
+        h.render();
+        assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay");
+        let max = crate::ui::help_max_scroll(h.state.help_vis_lines.max(1));
+        assert!(
+            h.state.help_scroll <= max,
+            "scroll must be within max {max}"
+        );
+        h.resize(80, 30);
+        h.render();
+        let max2 = crate::ui::help_max_scroll(h.state.help_vis_lines.max(1));
+        assert!(h.state.help_scroll <= max2);
+        assert!(h.buffer_text().contains('|'));
+        h.resize(80, 10);
+        h.render();
+        let max3 = crate::ui::help_max_scroll(h.state.help_vis_lines.max(1));
+        assert!(h.state.help_scroll <= max3);
+        assert!(h.buffer_text().contains('|'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+        assert_eq!(h.state.workbook, wb);
+        assert_eq!(h.state.sheet, sheet);
+        assert!(h.state.file_dirty);
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+        h.press(KeyCode::Char('?'));
+        assert_eq!(h.state.help_scroll, 0);
+        h.render();
+        assert!(h.buffer_text().contains("hjkl"));
+        h.press(KeyCode::Esc);
+
+        // Visual 錨點保留（關閉後原選取）。
+        let mut v = Harness::new(80, 10);
+        v.press(KeyCode::Char('v'));
+        v.press(KeyCode::Char('l'));
+        let cursor = (v.state.cursor_row, v.state.cursor_col);
+        let anchor = v.state.anchor;
+        v.press(KeyCode::Char('?'));
+        v.press(KeyCode::Char('j'));
+        v.render();
+        assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
+        assert_eq!(v.state.anchor, anchor);
+        v.press(KeyCode::Esc);
+        assert_eq!(v.state.mode, Mode::Visual);
+        assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
+        assert_eq!(v.state.anchor, anchor);
+    }
 }
