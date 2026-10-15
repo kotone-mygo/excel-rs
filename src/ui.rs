@@ -105,6 +105,97 @@ pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> 
     Line::from(spans)
 }
 
+/// 格內捲動可視窗：欄寬不足時回傳 `(start, end)` 使文字游標可見。
+///
+/// - 量測一律顯示寬（CJK 2、ASCII 1），寬字不切半，與溢出同語義。
+/// - 最小位移（左偏）：由 `0` 起找第一個含游標且 `end` 撐到最右的可視窗。
+/// - 文末游標預留 1 格空白反白寬；`width == 0` 退化為游標孤位。
+pub fn edit_scroll_window(chars: &[char], cursor: usize, width: usize) -> (usize, usize) {
+    let n = chars.len();
+    let cursor = cursor.min(n);
+    if width == 0 {
+        return (cursor, cursor);
+    }
+    let cw: Vec<usize> = chars.iter().map(|c| char_display_width(*c)).collect();
+    let total: usize = cw.iter().sum();
+    let need = if cursor == n { total + 1 } else { total };
+    if need <= width {
+        return (0, n);
+    }
+    let budget = if cursor == n {
+        width.saturating_sub(1)
+    } else {
+        width
+    };
+    for start in 0..=cursor {
+        let mut used = 0usize;
+        let mut end = start;
+        while end < n {
+            let w = cw[end];
+            if end == start && used == 0 && w > budget {
+                // 單字再寬也保證游標字本身可見（欄寬 MIN=4 實務不會走到）。
+                end += 1;
+                break;
+            }
+            if used + w <= budget {
+                used += w;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor == n {
+            if end == n {
+                return (start, end);
+            }
+        } else if start <= cursor && cursor < end {
+            return (start, end);
+        }
+    }
+    // 兜底：游標孤字（理論不可達，防 panic）。
+    if cursor < n {
+        (cursor, (cursor + 1).min(n))
+    } else {
+        (n, n)
+    }
+}
+
+/// 格內捲動版文字游標渲染：只畫可視窗，保證反白塊在欄寬內。
+pub fn edit_line_scrolled(
+    chars: &[char],
+    cursor: usize,
+    width: usize,
+) -> ratatui::text::Line<'static> {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span};
+    let n = chars.len();
+    let cursor = cursor.min(n);
+    let (s, e) = edit_scroll_window(chars, cursor, width);
+    let mut spans = Vec::new();
+    let before: String = chars[s..cursor].iter().collect();
+    if !before.is_empty() {
+        spans.push(Span::raw(before));
+    }
+    if cursor < n {
+        spans.push(Span::styled(
+            chars[cursor].to_string(),
+            Style::default().bg(Color::White).fg(Color::Black),
+        ));
+        if cursor + 1 < e {
+            let after: String = chars[cursor + 1..e].iter().collect();
+            if !after.is_empty() {
+                spans.push(Span::raw(after));
+            }
+        }
+    } else {
+        spans.push(Span::styled(
+            " ".to_string(),
+            Style::default().bg(Color::White),
+        ));
+    }
+    Line::from(spans)
+}
+
 /// 儲存格顯示文字（渲染層擁有；`model` 只存公式原文 + 值）。
 pub fn cell_text(cell: &ModelCell) -> String {
     if let Some(f) = &cell.formula {
@@ -352,9 +443,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 style = style.bg(Color::Yellow).fg(Color::Black);
             }
             base_styles.push(style);
-            // 編輯中游標格以緩衝字串參與溢出長度計算，繪製時再換為游標行。
+            // 編輯中游標格以截斷頭參與溢出長度計算（格內捲動：不外溢），繪製時再換為捲動游標行。
             let t = if is_editing {
-                state.edit_buffer.map(|b| b.iter().collect()).unwrap_or_default()
+                let full: String = state
+                    .edit_buffer
+                    .map(|b| b.iter().collect())
+                    .unwrap_or_default();
+                let w = state.workbook.sheets[si].col_width(c) as usize;
+                let (head, _) = split_at_display_width(&full, w);
+                head
             } else {
                 cell_text(&state.workbook.sheets[si].get(r, c))
             };
@@ -366,12 +463,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (idx, c) in (left..end_col).enumerate() {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
-            // Insert 編輯格維持游標行繪製（不溢出借欄，阻擋右鄰溢入）。
+            // Insert 編輯格維持捲動游標行繪製（不溢出借欄，阻擋右鄰溢入）。
             if state.mode == Mode::Insert
                 && is_cursor
                 && let Some(buf) = state.edit_buffer
             {
-                let line = edit_line(buf, state.edit_cursor);
+                let w = widths_row[idx] as usize;
+                let line = edit_line_scrolled(buf, state.edit_cursor, w);
                 cells.push(CellWidget::from(line).style(base_styles[idx]));
                 continue;
             }
@@ -723,5 +821,37 @@ mod tests {
         let texts3 = vec!["中文ABC".to_string(), "X".to_string()];
         let out3 = spill_row_display(&texts3, &[5, 12], &[false, false]);
         assert_eq!(out3[0], "中文A");
+    }
+
+    #[test]
+    fn edit_scroll_keeps_cursor_visible_with_display_width() {
+        // 短文全顯。
+        let chars: Vec<char> = "hi".chars().collect();
+        assert_eq!(edit_scroll_window(&chars, 1, 12), (0, 2));
+        // 超寬：游標在尾，左偏最小位移，尾空格預留 1。
+        let long: Vec<char> = "hello world long".chars().collect();
+        let (s, e) = edit_scroll_window(&long, 16, 12);
+        assert!(s <= 16 && 16 - s <= e - s);
+        assert_eq!(e, 16);
+        // 可視窗顯示寬 + 尾空格 <= 欄寬。
+        let slice: String = long[s..e].iter().collect();
+        assert!(display_width(&slice) + 1 <= 12);
+        // 游標在中段亦可見，且窗含游標。
+        let (s2, e2) = edit_scroll_window(&long, 8, 5);
+        assert!(s2 <= 8 && 8 < e2);
+        let slice2: String = long[s2..e2].iter().collect();
+        assert!(display_width(&slice2) <= 5);
+        // CJK 不切半：欄寬 5，中文 2 格，窗內不拆字。
+        let cjk: Vec<char> = "中文ABCDEF".chars().collect();
+        let (s3, e3) = edit_scroll_window(&cjk, 0, 5);
+        assert_eq!((s3, e3), (0, 3)); // 中(2)+文(2)+A(1)=5
+        // 捲動版行寬不超欄寬（中段游標）。
+        let line = edit_line_scrolled(&long, 8, 5);
+        let w: usize = line
+            .spans
+            .iter()
+            .map(|sp| display_width(sp.content.as_ref()))
+            .sum();
+        assert!(w <= 5);
     }
 }
