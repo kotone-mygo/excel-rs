@@ -1856,10 +1856,12 @@ impl AppState {
             }
             // `gt` 下一表 / `gT` 上一表（含環繞，切表退 Visual）。
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('t') {
+                let _ = self.pending_count.take(); // #32 切表捨棄前綴。
                 self.next_sheet();
                 return false;
             }
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('T') {
+                let _ = self.pending_count.take(); // #32 切表捨棄前綴。
                 self.prev_sheet();
                 return false;
             }
@@ -1867,16 +1869,19 @@ impl AppState {
             if self.pending_r && no_ctrl_alt {
                 match code {
                     KeyCode::Char('i') | KeyCode::Char('I') => {
+                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
                         let at = self.cursor_row;
                         self.insert_row_at(at);
                         return false;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
+                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
                         let at = self.cursor_row + 1;
                         self.insert_row_at(at);
                         return false;
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
+                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
                         let at = self.cursor_row;
                         self.delete_row_at(at);
                         return false;
@@ -1888,16 +1893,19 @@ impl AppState {
             if self.pending_c && no_ctrl_alt {
                 match code {
                     KeyCode::Char('i') | KeyCode::Char('I') => {
+                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
                         let at = self.cursor_col;
                         self.insert_col_at(at);
                         return false;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
+                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
                         let at = self.cursor_col + 1;
                         self.insert_col_at(at);
                         return false;
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
+                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
                         let at = self.cursor_col;
                         self.delete_col_at(at);
                         return false;
@@ -1944,10 +1952,12 @@ impl AppState {
                     return false;
                 }
                 Some(NormalAction::RowStart) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.row_start();
                     return false;
                 }
                 Some(NormalAction::RowEnd) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.row_end();
                     return false;
                 }
@@ -1962,78 +1972,99 @@ impl AppState {
                     return false;
                 }
                 Some(NormalAction::HalfUp) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.half_page_up();
                     return false;
                 }
                 Some(NormalAction::HalfDown) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.half_page_down();
                     return false;
                 }
                 Some(NormalAction::EnterVisual) => {
+                    let _ = self.pending_count.take(); // #32 捨棄。
                     self.exit_visual();
                     return false;
                 }
                 Some(NormalAction::Yank) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.yank();
                     return false;
                 }
                 Some(NormalAction::Cut) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.cut();
                     return false;
                 }
                 Some(NormalAction::Paste) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.paste();
                     return false;
                 }
                 Some(NormalAction::WidenCol) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.widen_col();
                     return false;
                 }
                 Some(NormalAction::NarrowCol) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.narrow_col();
                     return false;
                 }
                 Some(NormalAction::TallerRow) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.taller_row();
                     return false;
                 }
                 Some(NormalAction::ShorterRow) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.shorter_row();
                     return false;
                 }
                 Some(NormalAction::EnterCommand) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.enter_command();
                     return false;
                 }
                 Some(NormalAction::EnterSearch) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.enter_search();
                     return false;
                 }
                 Some(NormalAction::SearchNext) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.search_step(1);
                     return false;
                 }
                 Some(NormalAction::SearchPrev) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.search_step(-1);
                     return false;
                 }
                 Some(NormalAction::Undo) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.undo();
                     return false;
                 }
                 Some(NormalAction::Redo) => {
+                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                     self.redo();
                     return false;
                 }
                 // 開關已於主幹預攔，此處僅為窮舉。
                 Some(NormalAction::ToggleVim) => {
+                    let _ = self.pending_count.take(); // #32 捨棄。
                     return false;
                 }
                 Some(NormalAction::EnterInsertHead) | Some(NormalAction::EnterInsertTail) => {
-                    // Visual 不直接進 Insert。
+                    // Visual 不直接進 Insert，但捨棄待定數字 (#32)。
+                    let _ = self.pending_count.take();
                     return false;
                 }
-                None => {}
+                None => {
+                    // #32：未映射鍵捨棄待定數字，不污染後續。
+                    let _ = self.pending_count.take();
+                }
             }
             // 方向鍵在 vim 關閉時仍可展開（`translate_normal` 已處理）；
             // 其餘未映射鍵忽略。
@@ -2065,10 +2096,12 @@ impl AppState {
                 return false;
             }
             Some(NormalAction::RowStart) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.row_start();
                 return false;
             }
             Some(NormalAction::RowEnd) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.row_end();
                 return false;
             }
@@ -2083,82 +2116,104 @@ impl AppState {
                 return false;
             }
             Some(NormalAction::HalfUp) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.half_page_up();
                 return false;
             }
             Some(NormalAction::HalfDown) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.half_page_down();
                 return false;
             }
             Some(NormalAction::EnterInsertHead) => {
+                let _ = self.pending_count.take(); // #32 捨棄。
                 self.enter_insert(false);
                 return false;
             }
             Some(NormalAction::EnterInsertTail) => {
+                let _ = self.pending_count.take(); // #32 捨棄。
                 self.enter_insert(true);
                 return false;
             }
             Some(NormalAction::EnterVisual) => {
+                let _ = self.pending_count.take(); // #32 捨棄。
                 self.enter_visual();
                 return false;
             }
             Some(NormalAction::Yank) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.yank();
                 return false;
             }
             Some(NormalAction::Cut) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.cut();
                 return false;
             }
             Some(NormalAction::Paste) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.paste();
                 return false;
             }
             Some(NormalAction::WidenCol) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.widen_col();
                 return false;
             }
             Some(NormalAction::NarrowCol) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.narrow_col();
                 return false;
             }
             Some(NormalAction::TallerRow) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.taller_row();
                 return false;
             }
             Some(NormalAction::ShorterRow) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.shorter_row();
                 return false;
             }
             Some(NormalAction::EnterCommand) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.enter_command();
                 return false;
             }
             Some(NormalAction::EnterSearch) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.enter_search();
                 return false;
             }
             Some(NormalAction::SearchNext) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.search_step(1);
                 return false;
             }
             Some(NormalAction::SearchPrev) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.search_step(-1);
                 return false;
             }
             Some(NormalAction::Undo) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.undo();
                 return false;
             }
             Some(NormalAction::Redo) => {
+                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
                 self.redo();
                 return false;
             }
             // 開關已於主幹預攔，此處僅為窮舉。
             Some(NormalAction::ToggleVim) => {
+                let _ = self.pending_count.take(); // #32 捨棄。
                 return false;
             }
-            None => {}
+            None => {
+                // #32：未映射鍵（裸 `q` 等）捨棄待定數字，不污染後續。
+                let _ = self.pending_count.take();
+            }
         }
         // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
         if !self.vim_enabled
@@ -5296,5 +5351,307 @@ mod tests {
         h.press(KeyCode::Char('b'));
         assert_eq!(h.state.cursor_a1(), "A1");
         assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+    }
+
+    // ── #32 收尾：捨棄語義與生命週期（只斷言外部行為） ──
+
+    #[test]
+    fn nonrepeatable_gt_discards_prefix_and_switches_once() {
+        // #32：`2gt` 捨棄 2 只切下一張工作表（+1 而非 +2）。
+        let mut h = Harness::new(80, 20);
+        h.state.add_sheet("B");
+        h.state.add_sheet("C");
+        h.state.switch_to_sheet(0);
+        h.render();
+        assert!(
+            h.buffer_text().contains("Sheet1!A1"),
+            "must start at Sheet1:\n{}",
+            h.buffer_text()
+        );
+        press_digits(&mut h, "2");
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('t'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains("B!A1"),
+            "2gt must land on B (single step), got:\n{text}"
+        );
+        assert!(
+            text.contains("[2/3]") || text.contains("2/3"),
+            "status must show sheet 2/3, got:\n{text}"
+        );
+        // 後續 j 只走一格（待定已丟棄不污染）。
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn nonrepeatable_y_d_p_i_discard_prefix_and_leave_no_residue() {
+        // #32：`3y`/`3d`/`3p`/`3i` 捨棄數字只執行本鍵，後續移動只走一格。
+        // 3y：複製單格後 j 只走一格。
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "solo");
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('y'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.render();
+        assert!(
+            compact(&h.buffer_text()).contains("已複製"),
+            "3y must copy once:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+        // 3d：剪下單格後 j 只走一格。
+        let mut d = Harness::new(80, 20);
+        put_cell(&mut d, 0, 0, "x");
+        press_digits(&mut d, "3");
+        d.press(KeyCode::Char('d'));
+        assert_eq!(d.state.cursor_a1(), "A1");
+        d.render();
+        assert!(
+            compact(&d.buffer_text()).contains("已剪下"),
+            "3d must cut once:\n{}",
+            d.buffer_text()
+        );
+        d.press(KeyCode::Char('j'));
+        assert_eq!(d.state.cursor_a1(), "A2");
+        // 3p：先 yank 填剪貼簿，移到次列後 3p 只貼一次，後續 j 只走一格。
+        let mut p = Harness::new(80, 20);
+        put_cell(&mut p, 0, 0, "solo");
+        p.press(KeyCode::Char('y'));
+        p.state.cursor_row = 2;
+        press_digits(&mut p, "3");
+        p.press(KeyCode::Char('p'));
+        assert_eq!(p.state.cursor_a1(), "A3");
+        p.render();
+        assert!(
+            compact(&p.buffer_text()).contains("已貼上"),
+            "3p must paste once:\n{}",
+            p.buffer_text()
+        );
+        p.press(KeyCode::Char('j'));
+        assert_eq!(p.state.cursor_a1(), "A4");
+        // 3i：進入 Insert（本鍵一次），取消後 j 只走一格。
+        let mut ins = Harness::new(80, 20);
+        press_digits(&mut ins, "3");
+        ins.press(KeyCode::Char('i'));
+        ins.render();
+        assert!(
+            ins.buffer_text().contains("[I]"),
+            "3i must enter Insert once:\n{}",
+            ins.buffer_text()
+        );
+        ins.press(KeyCode::Esc);
+        assert_eq!(ins.state.cursor_a1(), "A1");
+        ins.press(KeyCode::Char('j'));
+        assert_eq!(ins.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn nonrepeatable_misc_keys_discard_prefix_single_step() {
+        // #32：結構、寬高、搜尋走訪、半頁、行首行末、復原重做遇到前綴一律捨棄只走一次。
+        // 3> 加寬一次後 j 單步。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('>'));
+        h.render();
+        assert!(
+            compact(&h.buffer_text()).contains("欄寬"),
+            "3> must widen once:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+        // 3+ 加高一次後 j 單步。
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('+'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A3");
+        // 3$ 行末一次（欄到末欄），後續 0 回行首。
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('$'));
+        assert_eq!(h.state.cursor_a1(), "IV3");
+        h.press(KeyCode::Char('0'));
+        assert_eq!(h.state.cursor_a1(), "A3");
+        // 3 Ctrl-D 半頁只走半頁一次（非 3 倍），後續 j 單步。
+        let mut pg = Harness::new(80, 20);
+        pg.render();
+        let half = (pg.state.vis_rows.max(1) / 2).max(1);
+        press_digits(&mut pg, "3");
+        pg.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(pg.state.cursor_a1(), format!("A{}", half + 1));
+        pg.press(KeyCode::Char('j'));
+        assert_eq!(pg.state.cursor_a1(), format!("A{}", half + 2));
+        // 3n 搜尋走訪只走一步（無查詢提示一次），後續 j 單步。
+        let mut s = Harness::new(80, 20);
+        put_cell(&mut s, 0, 2, "hit");
+        s.press(KeyCode::Char('/'));
+        for ch in "hit".chars() {
+            s.press(KeyCode::Char(ch));
+        }
+        s.press(KeyCode::Enter);
+        assert_eq!(s.state.cursor_a1(), "C1");
+        s.state.cursor_row = 0;
+        s.state.cursor_col = 0;
+        press_digits(&mut s, "3");
+        s.press(KeyCode::Char('n'));
+        assert_eq!(s.state.cursor_a1(), "C1");
+        s.render();
+        assert!(
+            s.buffer_text().contains("C1"),
+            "3n must step once to C1:\n{}",
+            s.buffer_text()
+        );
+        // 3u 復原報錯一次（空棧）後 j 單步。
+        let mut u = Harness::new(80, 20);
+        press_digits(&mut u, "3");
+        u.press(KeyCode::Char('u'));
+        u.render();
+        assert!(
+            compact(&u.buffer_text()).contains("無可復原"),
+            "3u must report once:\n{}",
+            u.buffer_text()
+        );
+        u.press(KeyCode::Char('j'));
+        assert_eq!(u.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn pending_cleared_on_help_toggle_insert_cmdline() {
+        // #32：開啟一覽、切換 Vim 開關、進入 Insert 與命令列時待定丟棄。
+        // 29 + ? 開關後 j 單步。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "29");
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+        // 29 + 切換開關（關再開）後 j 單步。
+        let mut v = Harness::new(80, 20);
+        press_digits(&mut v, "29");
+        v.press_with_mods(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        v.press_with_mods(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        v.render();
+        assert!(
+            v.buffer_text().contains("vim:on"),
+            "must be back on:\n{}",
+            v.buffer_text()
+        );
+        v.press(KeyCode::Char('j'));
+        assert_eq!(v.state.cursor_a1(), "A2");
+        // 29 + i 進 Insert 再取消後 j 單步。
+        let mut ins = Harness::new(80, 20);
+        press_digits(&mut ins, "29");
+        ins.press(KeyCode::Char('i'));
+        ins.press(KeyCode::Esc);
+        ins.press(KeyCode::Char('j'));
+        assert_eq!(ins.state.cursor_a1(), "A2");
+        // 29 + : 進命令列再取消後 j 單步。
+        let mut c = Harness::new(80, 20);
+        press_digits(&mut c, "29");
+        c.press(KeyCode::Char(':'));
+        c.press(KeyCode::Esc);
+        c.press(KeyCode::Char('j'));
+        assert_eq!(c.state.cursor_a1(), "A2");
+        // 29 + / 進搜尋再取消後 j 單步。
+        let mut se = Harness::new(80, 20);
+        press_digits(&mut se, "29");
+        se.press(KeyCode::Char('/'));
+        se.press(KeyCode::Esc);
+        se.press(KeyCode::Char('j'));
+        assert_eq!(se.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn unmapped_and_visual_insert_discard_pending_without_pollution() {
+        // #32：無綁定鍵與 Visual 下 i/a 亦丟棄待定，不污染後續。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('q'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+        // Visual 下 3i 忽略本鍵但丟棄數字，後續 j 只走一格且選取為單步。
+        let mut vv = Harness::new(80, 20);
+        vv.press(KeyCode::Char('v'));
+        press_digits(&mut vv, "3");
+        vv.press(KeyCode::Char('i'));
+        assert_eq!(vv.state.cursor_a1(), "A1");
+        vv.press(KeyCode::Char('j'));
+        assert_eq!(vv.state.cursor_a1(), "A2");
+        assert_eq!(vv.state.selected_bounds(), (0, 0, 1, 0));
+        vv.render();
+        assert!(
+            vv.buffer_text().contains("Sheet1!A1:A2"),
+            "visual residue must be single step:\n{}",
+            vv.buffer_text()
+        );
+    }
+
+    #[test]
+    fn help_documents_numeric_prefix_semantics() {
+        // #32：一覽載明 N+hjkl、N+G、N+gg、N+w/b。
+        let mut h = Harness::new(100, 80);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        for want in ["N+hjkl", "N+G", "N+gg", "N+w/b"] {
+            assert!(
+                text.contains(want),
+                "help must document {want}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_display_vanishes_after_discard_without_status_conflict() {
+        // #32：待定顯示執行或清除後消失，與既有狀態訊息不衝突。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "3");
+        h.render();
+        assert!(
+            status_text(&h).contains('3'),
+            "status must show pending 3:\n{}",
+            h.buffer_text()
+        );
+        // 3y 捨棄後：待定消失，複製訊息仍在。
+        h.press(KeyCode::Char('y'));
+        h.render();
+        let st = status_text(&h);
+        assert!(
+            compact(&st).contains("已複製"),
+            "status must keep copy message:\n{}",
+            h.buffer_text()
+        );
+        assert!(
+            !st.contains(" 3 ") && !st.contains(" 3\n"),
+            "pending 3 must vanish after discard:\n{}",
+            h.buffer_text()
+        );
+        // 待定 + Esc 清除後消失且 j 單步。
+        press_digits(&mut h, "29");
+        h.render();
+        assert!(status_text(&h).contains("29"));
+        h.press(KeyCode::Esc);
+        h.render();
+        assert!(
+            !status_text(&h).contains("29"),
+            "pending must vanish after Esc:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
     }
 }
