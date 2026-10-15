@@ -57,6 +57,8 @@ pub struct RenderState<'a> {
     pub vim_enabled: bool,
     /// 狀態列訊息。
     pub status: Option<&'a str>,
+    /// 待定數字前綴（#29：狀態列可見，執行或清除後消失）。
+    pub pending_prefix: Option<String>,
     /// 視窗原點（列）。
     pub viewport_top: usize,
     /// 視窗原點（欄）。
@@ -529,6 +531,11 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     );
 
     // 狀態列：Visual 顯示範圍 `A1:B2`，否則單格；前綴表名與 `i/n` 供多表斷言。
+    // 待定數字（#29）插於訊息前，無待定時格式與舊字串完全一致。
+    let pending = match &state.pending_prefix {
+        Some(p) => format!("{p} "),
+        None => String::new(),
+    };
     let cursor = match state.anchor {
         Some((ar, ac)) => {
             // 正規化顯示（左上:右下）以穩定斷言。
@@ -548,12 +555,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         }
     };
     let status = format!(
-        "[{}][vim:{}] {} [{}/{}]  {}{}",
+        "[{}][vim:{}] {} [{}/{}]  {}{}{}",
         state.mode.short(),
         if state.vim_enabled { "on" } else { "off" },
         cursor,
         si + 1,
         sheet_total.max(1),
+        pending,
         state.status.unwrap_or_default(),
         if state.file_dirty { " [+]" } else { "" },
     );

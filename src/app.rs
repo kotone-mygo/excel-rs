@@ -117,6 +117,12 @@ pub struct AppState {
     pub pending_r: bool,
     /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作，#14）。
     pub pending_c: bool,
+    /// 數字前綴待定（`1-9` 起累、後續 `0-9` 附加；裸 `0` 仍為行首，#29）。
+    ///
+    /// 只在 Normal/Visual 且 Vim 開啟時累積；相對移動（`hjkl` 含方向鍵）
+    /// 消費一次走 N 個儲存格（Visual 下錨點不動只動格游標）；其餘鍵
+    /// 由既有 `clear_pending` 連帶丟棄（#30 絕對跳轉與 #31 詞跳再接線）。
+    pub pending_count: Option<usize>,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     pub anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
@@ -179,6 +185,7 @@ impl AppState {
             pending_g: false,
             pending_r: false,
             pending_c: false,
+            pending_count: None,
             anchor: None,
             clipboard: None,
             vis_rows: 20,
@@ -463,11 +470,38 @@ impl AppState {
         self.keep_visible();
     }
 
-    /// 清所有前綴等待（`g`/`r`/`c`）。
+    /// 清所有前綴等待（`g`/`r`/`c` + 數字前綴待定，#29）。
     fn clear_pending(&mut self) {
         self.pending_g = false;
         self.pending_r = false;
         self.pending_c = false;
+        self.pending_count = None;
+    }
+
+    /// 取出待定數字（預設 1；相對移動消費，#30 絕對跳轉與 #31 詞跳共用）。
+    fn take_count(&mut self) -> usize {
+        self.pending_count.take().unwrap_or(1)
+    }
+
+    /// 相對移動重複走 N 個儲存格（數字前綴消費；越界夾取，錨點不動）。
+    ///
+    /// 步數先夾於列欄上限再乘方向，永不溢位不 panic；底層 `move_cursor`
+    /// 夾取邊界並清待定，Visual 下錨點保留即擴展選取。
+    fn move_cursor_repeat(&mut self, drow: isize, dcol: isize, n: usize) {
+        let steps = n.min(self.row_count().max(self.col_count())) as isize;
+        self.move_cursor(
+            drow.saturating_mul(steps),
+            dcol.saturating_mul(steps),
+        );
+    }
+
+    /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 接線，#29 僅備而不用）。
+    #[allow(dead_code)]
+    fn go_to_row_1based(&mut self, n: usize) {
+        let row = n.saturating_sub(1).min(self.row_count().saturating_sub(1));
+        self.cursor_row = row;
+        self.clear_pending();
+        self.keep_visible();
     }
 
     /// 當前選取（Visual 有錨點，否則單格）。
@@ -1754,6 +1788,27 @@ impl AppState {
             self.clear_pending();
             return false;
         }
+        // 數字前綴累積（#29）：Normal/Visual 且 Vim 開啟、無 Ctrl/Alt 才吃。
+        // Insert、命令列/搜尋輸入、一覽覆蓋已於上方早退，故此處不觸及；
+        // Vim 關閉不累積。vim 相容：無待定時裸 `0` 為行首（落到底層
+        // RowStart），只有 `1-9` 起累，之後 `0-9` 附加（十進位，飽和不溢位）。
+        // 本攔截在前綴第二鍵之前且不碰 `pending_g/r/c`，故 `g29g` 兩種順序共存。
+        if self.vim_enabled
+            && matches!(self.mode, Mode::Normal | Mode::Visual)
+            && no_ctrl_alt
+            && let KeyCode::Char(ch) = code
+            && ch.is_ascii_digit()
+        {
+            if ch == '0' && self.pending_count.is_none() {
+                // 裸 0：不累積，繼續往下走 RowStart。
+            } else {
+                let d = (ch as u8 - b'0') as usize;
+                let cur = self.pending_count.unwrap_or(0);
+                self.pending_count =
+                    Some(cur.saturating_mul(10).saturating_add(d));
+                return false;
+            }
+        }
         // 前綴第二鍵（Normal/Visual 共用，錨點保留由各 op 處理）。
         if (self.pending_g || self.pending_r || self.pending_c) && self.vim_enabled {
             // `gg` 到頂（保留錨點即展開）。
@@ -1827,7 +1882,8 @@ impl AppState {
             }
             match translate_normal(self.mode, self.vim_enabled, code, mods) {
                 Some(NormalAction::Move(dr, dc)) => {
-                    self.move_cursor(dr, dc);
+                    let n = self.take_count();
+                    self.move_cursor_repeat(dr, dc, n);
                     return false;
                 }
                 Some(NormalAction::FirstG) => {
@@ -1942,7 +1998,8 @@ impl AppState {
         }
         match translate_normal(self.mode, self.vim_enabled, code, mods) {
             Some(NormalAction::Move(dr, dc)) => {
-                self.move_cursor(dr, dc);
+                let n = self.take_count();
+                self.move_cursor_repeat(dr, dc, n);
                 return false;
             }
             Some(NormalAction::FirstG) => {
@@ -2092,6 +2149,7 @@ impl AppState {
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
+            pending_prefix: self.pending_count.map(|n| n.to_string()),
             viewport_top: self.viewport_top,
             viewport_left: self.viewport_left,
             edit_buffer,
@@ -4805,5 +4863,201 @@ mod tests {
             !text.contains("long text"),
             "blocked spill must not render:\n{text}"
         );
+    }
+
+    /// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。
+    fn status_text(h: &Harness) -> String {
+        let text = h.buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len();
+        lines[n.saturating_sub(3)..].join("\n")
+    }
+
+    fn press_digits(h: &mut Harness, digits: &str) {
+        for ch in digits.chars() {
+            h.press(KeyCode::Char(ch));
+        }
+    }
+
+    #[test]
+    fn numeric_prefix_repeats_relative_moves() {
+        // #29：30j 下移 30、10k 上移 10、5h/5l 左右 5。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "30");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A31");
+        press_digits(&mut h, "10");
+        h.press(KeyCode::Char('k'));
+        assert_eq!(h.state.cursor_a1(), "A21");
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('l'));
+        assert_eq!(h.state.cursor_a1(), "F21");
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('h'));
+        assert_eq!(h.state.cursor_a1(), "A21");
+    }
+
+    #[test]
+    fn numeric_prefix_applies_to_arrow_keys_and_clamps() {
+        // #29：方向鍵同等生效，越界夾取不 panic。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "10");
+        h.press(KeyCode::Down);
+        assert_eq!(h.state.cursor_a1(), "A11");
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Right);
+        assert_eq!(h.state.cursor_a1(), "F11");
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Left);
+        assert_eq!(h.state.cursor_a1(), "A11");
+        press_digits(&mut h, "10");
+        h.press(KeyCode::Up);
+        assert_eq!(h.state.cursor_a1(), "A1");
+        // 超大數字夾取到底不 panic。
+        press_digits(&mut h, "99999");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A10000");
+        h.render();
+        press_digits(&mut h, "99999");
+        h.press(KeyCode::Char('k'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+    }
+
+    #[test]
+    fn bare_zero_goes_row_start_and_leading_zeros_are_decimal() {
+        // #29：裸 0 仍為行首；30j 的 0 為數字；007j 等同 7。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('$'));
+        assert_eq!(h.state.cursor_a1(), "IV1");
+        h.press(KeyCode::Char('0'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        press_digits(&mut h, "007");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A8");
+        press_digits(&mut h, "30");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A38");
+    }
+
+    #[test]
+    fn visual_prefix_expands_selection_keeping_anchor() {
+        // #29：Visual 下 30j 錨點不動、格游標移動 30 來擴展選取。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        press_digits(&mut h, "30");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A31");
+        assert_eq!(h.state.selected_bounds(), (0, 0, 30, 0));
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains("Sheet1!A1:A31"),
+            "status must show expanded selection:\n{text}"
+        );
+    }
+
+    #[test]
+    fn pending_digits_show_in_status_until_executed_or_escaped() {
+        // #29：待定數字狀態列可見，執行或 Esc 後消失；Esc 不留殘留。
+        let mut h = Harness::new(80, 20);
+        press_digits(&mut h, "29");
+        h.render();
+        assert!(
+            status_text(&h).contains("29"),
+            "status must show pending 29:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A30");
+        h.render();
+        assert!(
+            !status_text(&h).contains("29"),
+            "pending must clear after exec:\n{}",
+            h.buffer_text()
+        );
+        // Esc 路徑：清除且不留殘留（下個 j 只走一格）。
+        press_digits(&mut h, "29");
+        h.press(KeyCode::Esc);
+        h.render();
+        assert!(
+            !status_text(&h).contains("29"),
+            "pending must clear after Esc:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A31");
+    }
+
+    #[test]
+    fn digits_do_not_accumulate_when_vim_off() {
+        // #29：Vim 關閉不累積；方向鍵仍單步。
+        let mut h = Harness::new(80, 20);
+        h.state.vim_enabled = false;
+        press_digits(&mut h, "30");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.render();
+        assert!(
+            !status_text(&h).contains("30"),
+            "vim off must not show pending:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Down);
+        assert_eq!(h.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn digits_type_literally_in_insert_cmdline_and_search() {
+        // #29：Insert 與命令列/搜尋輸入的數字為輸入字元。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        press_digits(&mut h, "30");
+        h.render();
+        assert!(
+            h.buffer_text().contains("30"),
+            "insert must type digits:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cursor_a1(), "A1");
+        // 命令列。
+        h.press(KeyCode::Char(':'));
+        press_digits(&mut h, "30");
+        h.render();
+        assert!(
+            h.buffer_text().contains(":30"),
+            "cmdline must type digits:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cursor_a1(), "A1");
+        // 搜尋輸入。
+        h.press(KeyCode::Char('/'));
+        press_digits(&mut h, "30");
+        h.render();
+        assert!(
+            h.buffer_text().contains("/30"),
+            "search must type digits:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cursor_a1(), "A1");
+    }
+
+    #[test]
+    fn digits_inert_in_help_overlay_and_jk_still_scroll() {
+        // #29：一覽內數字不累積且 j/k 仍為捲動；關閉後無殘留。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        press_digits(&mut h, "30");
+        h.press(KeyCode::Char('j'));
+        h.press(KeyCode::Char('k'));
+        assert!(h.state.help_visible);
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
     }
 }
