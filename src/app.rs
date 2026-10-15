@@ -4727,17 +4727,17 @@ mod tests {
         h.render();
         let base = h.state.vis_cols;
         assert!(base >= 3, "need baseline cols, got {base}");
-        // 游標欄加寬到上限 40。
+        // 游標欄加寬 40 次（無上限，ADR-0003）：12 + 40 = 52。
         h.state.cursor_col = 0;
         for _ in 0..40 {
             h.state.widen_col();
         }
-        assert_eq!(h.state.workbook.sheets[0].col_width(0), 40);
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 52);
         h.render();
         let narrowed = h.state.vis_cols;
         assert!(
             narrowed < base,
-            "widen to 40 must shrink visible cols: {base} -> {narrowed}"
+            "widen to 52 must shrink visible cols: {base} -> {narrowed}"
         );
         // 游標仍可見（左錨定，Q6）。
         assert_eq!(h.state.viewport_left, 0);
@@ -4765,5 +4765,45 @@ mod tests {
         // 左錨定：left 不動，end_col 右移補欄。
         assert_eq!(h.state.viewport_left, base_left);
         assert!(h.state.viewport_left + grown > base_left + base);
+    }
+
+    #[test]
+    fn spill_empty_right_shows_continuation_in_buffer() {
+        // ADR-0003 溢出：A1 超寬 21，B/C 空、D 有值 → B 出現後續。
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        put_text(&mut h, 0, 3, "D");
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 0;
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains("hello world"),
+            "source head must render:\n{text}"
+        );
+        assert!(
+            text.contains("long text"),
+            "spill continuation must render in empty B:\n{text}"
+        );
+    }
+
+    #[test]
+    fn spill_blocked_by_value_hides_continuation() {
+        // 右有值則硬截斷：B 有值 → 後續不出現。
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        put_text(&mut h, 0, 1, "X");
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 0;
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains("hello world"),
+            "truncated head must render:\n{text}"
+        );
+        assert!(
+            !text.contains("long text"),
+            "blocked spill must not render:\n{text}"
+        );
     }
 }

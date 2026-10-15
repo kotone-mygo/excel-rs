@@ -16,8 +16,7 @@ pub const MAX_SHEETS: usize = 32;
 pub const DEFAULT_COL_WIDTH: u16 = 12;
 /// 欄寬下限。
 pub const MIN_COL_WIDTH: u16 = 4;
-/// 欄寬上限。
-pub const MAX_COL_WIDTH: u16 = 40;
+/// 欄寬無上限（#ADR-0003 溢出顯示：只留 `MIN`，上界交給視窗裁剪）。
 /// 預設列高（終端列數）。
 pub const DEFAULT_ROW_HEIGHT: u16 = 1;
 /// 列高下限。
@@ -379,12 +378,12 @@ impl Worksheet {
         self.row_heights.get(&row).copied().unwrap_or(DEFAULT_ROW_HEIGHT)
     }
 
-    /// 設欄寬（含夾取至 [`MIN_COL_WIDTH`]..=[`MAX_COL_WIDTH`]，超界欄回 `Err`）。
+    /// 設欄寬（下限夾取至 [`MIN_COL_WIDTH`]，無上限，超界欄回 `Err`）。
     pub fn set_col_width(&mut self, col: usize, width: u16) -> Result<(), ModelError> {
         if col >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row: 0, col });
         }
-        let w = width.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+        let w = width.max(MIN_COL_WIDTH);
         if w == DEFAULT_COL_WIDTH {
             self.col_widths.remove(&col);
         } else {
@@ -407,13 +406,13 @@ impl Worksheet {
         Ok(())
     }
 
-    /// 調欄寬（`delta` 可負，夾取，超界欄回 `Err`，回傳新寬）。
+    /// 調欄寬（`delta` 可負，下限夾取，無上限，超界欄回 `Err`，回傳新寬）。
     pub fn adjust_col_width(&mut self, col: usize, delta: isize) -> Result<u16, ModelError> {
         if col >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row: 0, col });
         }
         let cur = self.col_width(col) as isize;
-        let next = (cur + delta).clamp(MIN_COL_WIDTH as isize, MAX_COL_WIDTH as isize) as u16;
+        let next = (cur + delta).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16;
         let _ = self.set_col_width(col, next);
         Ok(next)
     }
@@ -1710,12 +1709,22 @@ mod tests {
         assert_eq!(ws.row_height(0), DEFAULT_ROW_HEIGHT);
         assert_eq!(ws.adjust_col_width(0, 1).unwrap(), DEFAULT_COL_WIDTH + 1);
         assert_eq!(ws.adjust_col_width(0, -100).unwrap(), MIN_COL_WIDTH);
-        assert_eq!(ws.adjust_col_width(0, 100).unwrap(), MAX_COL_WIDTH);
+        assert_eq!(ws.adjust_col_width(0, 100).unwrap(), MIN_COL_WIDTH + 100);
         assert_eq!(ws.adjust_row_height(0, 1).unwrap(), DEFAULT_ROW_HEIGHT + 1);
         assert!(ws.set_col_width(MAX_COLS, 10).is_err());
         assert!(ws.set_row_height(MAX_ROWS, 2).is_err());
         assert!(ws.insert_row(MAX_ROWS).is_err());
         assert!(ws.delete_col(MAX_COLS).is_err());
+    }
+
+    #[test]
+    fn col_width_has_no_upper_bound() {
+        let mut ws = Worksheet::new("S");
+        ws.set_col_width(0, 100).unwrap();
+        assert_eq!(ws.col_width(0), 100);
+        // 超長字串情境：200 欄寬亦允許。
+        ws.set_col_width(0, 200).unwrap();
+        assert_eq!(ws.col_width(0), 200);
     }
 
     #[test]
