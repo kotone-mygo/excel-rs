@@ -453,6 +453,35 @@ impl AppState {
         self.keep_visible();
     }
 
+    /// `N+w` 連跑 N 次下個詞首（同列撞行末即停；#31）。
+    ///
+    /// 直接迴圈既有 `word_forward` 單步語義，不改單步行為；步數夾於
+    /// 欄數上限故超大數字亦飽和不 panic；到行末即停不換列；錨點由
+    /// 單步保留（Visual 下即擴展選取）。
+    fn word_forward_repeat(&mut self, n: usize) {
+        let steps = n.max(1).min(self.col_count());
+        for _ in 0..steps {
+            self.word_forward();
+            if self.cursor_col + 1 >= self.col_count() {
+                break;
+            }
+        }
+    }
+
+    /// `N+b` 連跑 N 次上個詞首（同列撞行首即停；#31）。
+    ///
+    /// 直接迴圈既有 `word_backward` 單步語義，不改單步行為；其餘同
+    /// `word_forward_repeat`（飽和夾取、錨點保留）。
+    fn word_backward_repeat(&mut self, n: usize) {
+        let steps = n.max(1).min(self.col_count());
+        for _ in 0..steps {
+            self.word_backward();
+            if self.cursor_col == 0 {
+                break;
+            }
+        }
+    }
+
     /// `Ctrl-D` 下半頁（步長 `vis_rows/2`，至少 1 格，夾取不 panic）。
     pub fn half_page_down(&mut self) {
         let step = (self.vis_rows.max(1) / 2).max(1) as isize;
@@ -1923,11 +1952,13 @@ impl AppState {
                     return false;
                 }
                 Some(NormalAction::WordNext) => {
-                    self.word_forward();
+                    let n = self.take_count();
+                    self.word_forward_repeat(n);
                     return false;
                 }
                 Some(NormalAction::WordPrev) => {
-                    self.word_backward();
+                    let n = self.take_count();
+                    self.word_backward_repeat(n);
                     return false;
                 }
                 Some(NormalAction::HalfUp) => {
@@ -2042,11 +2073,13 @@ impl AppState {
                 return false;
             }
             Some(NormalAction::WordNext) => {
-                self.word_forward();
+                let n = self.take_count();
+                self.word_forward_repeat(n);
                 return false;
             }
             Some(NormalAction::WordPrev) => {
-                self.word_backward();
+                let n = self.take_count();
+                self.word_backward_repeat(n);
                 return false;
             }
             Some(NormalAction::HalfUp) => {
@@ -5168,5 +5201,100 @@ mod tests {
         h.press(KeyCode::Char('g'));
         assert_eq!(h.state.cursor_a1(), "A10");
         assert_eq!(h.state.selected_bounds(), (9, 0, 289, 0));
+    }
+
+    fn put_word_text(h: &mut Harness, row: usize, col: usize, s: &str) {
+        use crate::model::{Cell, Value};
+        h.state.workbook.sheets[h.state.sheet]
+            .set(
+                row,
+                col,
+                Cell {
+                    formula: None,
+                    value: Value::Text(s.to_string()),
+                    dirty: false,
+                },
+            )
+            .expect("in-bounds put");
+    }
+
+    fn seed_word_row(h: &mut Harness) {
+        // 列 0：A1/C1/E1/G1/I1/K1 六個單格詞（偶數欄），供 5w/5b 連跳。
+        for col in [0, 2, 4, 6, 8, 10] {
+            put_word_text(h, 0, col, "x");
+        }
+    }
+
+    #[test]
+    fn word_prefix_repeats_forward_and_backward() {
+        // #31：5w 連跳 5 個下個詞首、5b 連跳 5 個上個詞首；無數字視為 1。
+        let mut h = Harness::new(80, 20);
+        seed_word_row(&mut h);
+        assert_eq!(h.state.cursor_a1(), "A1");
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('w'));
+        assert_eq!(h.state.cursor_a1(), "K1");
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('b'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        // 無數字視為 1：裸 w 走一詞、裸 b 走一詞。
+        h.press(KeyCode::Char('w'));
+        assert_eq!(h.state.cursor_a1(), "C1");
+        h.press(KeyCode::Char('b'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+    }
+
+    #[test]
+    fn word_prefix_stops_at_row_edge_without_changing_row() {
+        // #31：同列撞行末或行首即停，不 panic 不換列。
+        let mut h = Harness::new(80, 20);
+        seed_word_row(&mut h);
+        // 撞行末：K1 之後已無詞首，5w 應停在行末 IV1 且列不變。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 10;
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('w'));
+        assert_eq!(h.state.cursor_a1(), "IV1");
+        assert_eq!(h.state.cursor_row, 0);
+        // 撞行首：A1 之上已無詞首，5b 應停在行首 A1 且列不變。
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('b'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        assert_eq!(h.state.cursor_row, 0);
+        // 超大數字飽和不 panic：全空列上 99999w 夾取行末、99999b 夾取行首。
+        let mut e = Harness::new(80, 20);
+        press_digits(&mut e, "99999");
+        e.press(KeyCode::Char('w'));
+        assert_eq!(e.state.cursor_a1(), "IV1");
+        assert_eq!(e.state.cursor_row, 0);
+        press_digits(&mut e, "99999");
+        e.press(KeyCode::Char('b'));
+        assert_eq!(e.state.cursor_a1(), "A1");
+        assert_eq!(e.state.cursor_row, 0);
+    }
+
+    #[test]
+    fn visual_word_prefix_keeps_anchor_and_expands() {
+        // #31：Visual 下 5w/5b 錨點不動、格游標跟進擴展選取。
+        let mut h = Harness::new(80, 20);
+        seed_word_row(&mut h);
+        h.press(KeyCode::Char('v'));
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('w'));
+        assert_eq!(h.state.cursor_a1(), "K1");
+        assert_eq!(h.state.selected_bounds(), (0, 0, 0, 10));
+        h.render();
+        assert!(
+            h.buffer_text().contains("Sheet1!A1:K1"),
+            "status must show expanded selection:\n{}",
+            h.buffer_text()
+        );
+        // 同錨點下 5b 縮回行首，錨點仍在原位。
+        press_digits(&mut h, "5");
+        h.press(KeyCode::Char('b'));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
     }
 }
