@@ -453,33 +453,36 @@ impl AppState {
         self.keep_visible();
     }
 
-    /// `N+w` 連跑 N 次下個詞首（同列撞行末即停；#31）。
+    /// 詞跳重複共用迴圈（`N+w`/`N+b` 同形：夾取步數、撞邊即停）。
     ///
-    /// 直接迴圈既有 `word_forward` 單步語義，不改單步行為；步數夾於
-    /// 欄數上限故超大數字亦飽和不 panic；到行末即停不換列；錨點由
-    /// 單步保留（Visual 下即擴展選取）。
-    fn word_forward_repeat(&mut self, n: usize) {
+    /// 直接迴圈單步語義，不改單步行為；步數夾於欄數上限故超大
+    /// 數字亦飽和不 panic；到行首/行末即停不換列；錨點由單步
+    /// 保留（Visual 下即擴展選取）。
+    fn repeat_word_motion(&mut self, n: usize, forward: bool) {
         let steps = n.max(1).min(self.col_count());
         for _ in 0..steps {
-            self.word_forward();
-            if self.cursor_col + 1 >= self.col_count() {
-                break;
+            if forward {
+                self.word_forward();
+                if self.cursor_col + 1 >= self.col_count() {
+                    break;
+                }
+            } else {
+                self.word_backward();
+                if self.cursor_col == 0 {
+                    break;
+                }
             }
         }
     }
 
+    /// `N+w` 連跑 N 次下個詞首（同列撞行末即停；#31）。
+    fn word_forward_repeat(&mut self, n: usize) {
+        self.repeat_word_motion(n, true);
+    }
+
     /// `N+b` 連跑 N 次上個詞首（同列撞行首即停；#31）。
-    ///
-    /// 直接迴圈既有 `word_backward` 單步語義，不改單步行為；其餘同
-    /// `word_forward_repeat`（飽和夾取、錨點保留）。
     fn word_backward_repeat(&mut self, n: usize) {
-        let steps = n.max(1).min(self.col_count());
-        for _ in 0..steps {
-            self.word_backward();
-            if self.cursor_col == 0 {
-                break;
-            }
-        }
+        self.repeat_word_motion(n, false);
     }
 
     /// `Ctrl-D` 下半頁（步長 `vis_rows/2`，至少 1 格，夾取不 panic）。
@@ -508,12 +511,44 @@ impl AppState {
         self.pending_count = None;
     }
 
-    /// 取出待定數字（預設 1；相對移動消費，#31 詞跳共用）。
+    /// 捨棄待定數字（#32：不可重複鍵只執行本鍵，不污染後續）。
     ///
-    /// 絕對跳轉（`G`/`gg`）不用此函數：無數字時須維持到底與到頂，
-    /// 故直接取 `pending_count` 區分 `Some`/`None`。
-    fn take_count(&mut self) -> usize {
+    /// 只清數字待定，保留 `g`/`r`/`c` 前綴等待；與清全部的
+    /// [`clear_pending`] 區分（後者亦清 `pending_g/r/c`）。
+    fn discard_count(&mut self) {
+        self.pending_count.take();
+    }
+
+    /// 取出重複次數（預設 1；相對移動與詞跳消費，#29/#31）。
+    ///
+    /// 無待定時回傳 1（裸 `hjkl`/`w`/`b`/方向鍵走一步）；有待定時
+    /// 取出數字（消費一次）。絕對跳轉（`G`/`gg`）不用此函數：
+    /// 無數字時須維持到底與到頂，故走 [`go_absolute`] 區分
+    /// `Some`/`None`。
+    fn take_repeat(&mut self) -> usize {
         self.pending_count.take().unwrap_or(1)
+    }
+
+    /// 待定數字顯示文字（狀態列 `pending_prefix` 唯一轉換點，#29）。
+    fn pending_prefix_text(&self) -> Option<String> {
+        self.pending_count.map(|n| n.to_string())
+    }
+
+    /// 絕對列跳轉（`G`/`gg` 共用：有數字到第 N 列 1-based，無則到邊）。
+    ///
+    /// `to_bottom` 為真走到底（`G` 語義），否則到頂（`gg` 語義）；
+    /// 保持欄不變，Visual 下錨點不動即擴展選取。
+    fn go_absolute(&mut self, to_bottom: bool) {
+        match self.pending_count.take() {
+            Some(n) => self.go_to_row_1based(n),
+            None => {
+                if to_bottom {
+                    self.go_bottom();
+                } else {
+                    self.go_top();
+                }
+            }
+        }
     }
 
     /// 相對移動重複走 N 個儲存格（數字前綴消費；越界夾取，錨點不動）。
@@ -1848,20 +1883,17 @@ impl AppState {
         if (self.pending_g || self.pending_r || self.pending_c) && self.vim_enabled {
             // `gg` 到頂（有數字則到第 N 列 1-based、保持欄不變；保留錨點即展開）。
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('g') {
-                match self.pending_count.take() {
-                    Some(n) => self.go_to_row_1based(n),
-                    None => self.go_top(),
-                }
+                self.go_absolute(false);
                 return false;
             }
             // `gt` 下一表 / `gT` 上一表（含環繞，切表退 Visual）。
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('t') {
-                let _ = self.pending_count.take(); // #32 切表捨棄前綴。
+                self.discard_count();
                 self.next_sheet();
                 return false;
             }
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('T') {
-                let _ = self.pending_count.take(); // #32 切表捨棄前綴。
+                self.discard_count();
                 self.prev_sheet();
                 return false;
             }
@@ -1869,19 +1901,19 @@ impl AppState {
             if self.pending_r && no_ctrl_alt {
                 match code {
                     KeyCode::Char('i') | KeyCode::Char('I') => {
-                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
+                        self.discard_count();
                         let at = self.cursor_row;
                         self.insert_row_at(at);
                         return false;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
-                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
+                        self.discard_count();
                         let at = self.cursor_row + 1;
                         self.insert_row_at(at);
                         return false;
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
-                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
+                        self.discard_count();
                         let at = self.cursor_row;
                         self.delete_row_at(at);
                         return false;
@@ -1893,19 +1925,19 @@ impl AppState {
             if self.pending_c && no_ctrl_alt {
                 match code {
                     KeyCode::Char('i') | KeyCode::Char('I') => {
-                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
+                        self.discard_count();
                         let at = self.cursor_col;
                         self.insert_col_at(at);
                         return false;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
-                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
+                        self.discard_count();
                         let at = self.cursor_col + 1;
                         self.insert_col_at(at);
                         return false;
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
-                        let _ = self.pending_count.take(); // #32 結構捨棄前綴。
+                        self.discard_count();
                         let at = self.cursor_col;
                         self.delete_col_at(at);
                         return false;
@@ -1928,7 +1960,7 @@ impl AppState {
             }
             match translate_normal(self.mode, self.vim_enabled, code, mods) {
                 Some(NormalAction::Move(dr, dc)) => {
-                    let n = self.take_count();
+                    let n = self.take_repeat();
                     self.move_cursor_repeat(dr, dc, n);
                     return false;
                 }
@@ -1945,125 +1977,122 @@ impl AppState {
                     return false;
                 }
                 Some(NormalAction::GoBottom) => {
-                    match self.pending_count.take() {
-                        Some(n) => self.go_to_row_1based(n),
-                        None => self.go_bottom(),
-                    }
+                    self.go_absolute(true);
                     return false;
                 }
                 Some(NormalAction::RowStart) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.row_start();
                     return false;
                 }
                 Some(NormalAction::RowEnd) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.row_end();
                     return false;
                 }
                 Some(NormalAction::WordNext) => {
-                    let n = self.take_count();
+                    let n = self.take_repeat();
                     self.word_forward_repeat(n);
                     return false;
                 }
                 Some(NormalAction::WordPrev) => {
-                    let n = self.take_count();
+                    let n = self.take_repeat();
                     self.word_backward_repeat(n);
                     return false;
                 }
                 Some(NormalAction::HalfUp) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.half_page_up();
                     return false;
                 }
                 Some(NormalAction::HalfDown) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.half_page_down();
                     return false;
                 }
                 Some(NormalAction::EnterVisual) => {
-                    let _ = self.pending_count.take(); // #32 捨棄。
+                    self.discard_count();
                     self.exit_visual();
                     return false;
                 }
                 Some(NormalAction::Yank) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.yank();
                     return false;
                 }
                 Some(NormalAction::Cut) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.cut();
                     return false;
                 }
                 Some(NormalAction::Paste) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.paste();
                     return false;
                 }
                 Some(NormalAction::WidenCol) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.widen_col();
                     return false;
                 }
                 Some(NormalAction::NarrowCol) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.narrow_col();
                     return false;
                 }
                 Some(NormalAction::TallerRow) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.taller_row();
                     return false;
                 }
                 Some(NormalAction::ShorterRow) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.shorter_row();
                     return false;
                 }
                 Some(NormalAction::EnterCommand) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.enter_command();
                     return false;
                 }
                 Some(NormalAction::EnterSearch) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.enter_search();
                     return false;
                 }
                 Some(NormalAction::SearchNext) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.search_step(1);
                     return false;
                 }
                 Some(NormalAction::SearchPrev) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.search_step(-1);
                     return false;
                 }
                 Some(NormalAction::Undo) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.undo();
                     return false;
                 }
                 Some(NormalAction::Redo) => {
-                    let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                    self.discard_count();
                     self.redo();
                     return false;
                 }
                 // 開關已於主幹預攔，此處僅為窮舉。
                 Some(NormalAction::ToggleVim) => {
-                    let _ = self.pending_count.take(); // #32 捨棄。
+                    self.discard_count();
                     return false;
                 }
                 Some(NormalAction::EnterInsertHead) | Some(NormalAction::EnterInsertTail) => {
                     // Visual 不直接進 Insert，但捨棄待定數字 (#32)。
-                    let _ = self.pending_count.take();
+                    self.discard_count();
                     return false;
                 }
                 None => {
                     // #32：未映射鍵捨棄待定數字，不污染後續。
-                    let _ = self.pending_count.take();
+                    self.discard_count();
                 }
             }
             // 方向鍵在 vim 關閉時仍可展開（`translate_normal` 已處理）；
@@ -2072,7 +2101,7 @@ impl AppState {
         }
         match translate_normal(self.mode, self.vim_enabled, code, mods) {
             Some(NormalAction::Move(dr, dc)) => {
-                let n = self.take_count();
+                let n = self.take_repeat();
                 self.move_cursor_repeat(dr, dc, n);
                 return false;
             }
@@ -2089,130 +2118,127 @@ impl AppState {
                 return false;
             }
             Some(NormalAction::GoBottom) => {
-                match self.pending_count.take() {
-                    Some(n) => self.go_to_row_1based(n),
-                    None => self.go_bottom(),
-                }
+                self.go_absolute(true);
                 return false;
             }
             Some(NormalAction::RowStart) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.row_start();
                 return false;
             }
             Some(NormalAction::RowEnd) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.row_end();
                 return false;
             }
             Some(NormalAction::WordNext) => {
-                let n = self.take_count();
+                let n = self.take_repeat();
                 self.word_forward_repeat(n);
                 return false;
             }
             Some(NormalAction::WordPrev) => {
-                let n = self.take_count();
+                let n = self.take_repeat();
                 self.word_backward_repeat(n);
                 return false;
             }
             Some(NormalAction::HalfUp) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.half_page_up();
                 return false;
             }
             Some(NormalAction::HalfDown) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.half_page_down();
                 return false;
             }
             Some(NormalAction::EnterInsertHead) => {
-                let _ = self.pending_count.take(); // #32 捨棄。
+                self.discard_count();
                 self.enter_insert(false);
                 return false;
             }
             Some(NormalAction::EnterInsertTail) => {
-                let _ = self.pending_count.take(); // #32 捨棄。
+                self.discard_count();
                 self.enter_insert(true);
                 return false;
             }
             Some(NormalAction::EnterVisual) => {
-                let _ = self.pending_count.take(); // #32 捨棄。
+                self.discard_count();
                 self.enter_visual();
                 return false;
             }
             Some(NormalAction::Yank) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.yank();
                 return false;
             }
             Some(NormalAction::Cut) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.cut();
                 return false;
             }
             Some(NormalAction::Paste) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.paste();
                 return false;
             }
             Some(NormalAction::WidenCol) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.widen_col();
                 return false;
             }
             Some(NormalAction::NarrowCol) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.narrow_col();
                 return false;
             }
             Some(NormalAction::TallerRow) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.taller_row();
                 return false;
             }
             Some(NormalAction::ShorterRow) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.shorter_row();
                 return false;
             }
             Some(NormalAction::EnterCommand) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.enter_command();
                 return false;
             }
             Some(NormalAction::EnterSearch) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.enter_search();
                 return false;
             }
             Some(NormalAction::SearchNext) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.search_step(1);
                 return false;
             }
             Some(NormalAction::SearchPrev) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.search_step(-1);
                 return false;
             }
             Some(NormalAction::Undo) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.undo();
                 return false;
             }
             Some(NormalAction::Redo) => {
-                let _ = self.pending_count.take(); // #32：不可重複鍵捨棄前綴只執行本鍵。
+                self.discard_count();
                 self.redo();
                 return false;
             }
             // 開關已於主幹預攔，此處僅為窮舉。
             Some(NormalAction::ToggleVim) => {
-                let _ = self.pending_count.take(); // #32 捨棄。
+                self.discard_count();
                 return false;
             }
             None => {
                 // #32：未映射鍵（裸 `q` 等）捨棄待定數字，不污染後續。
-                let _ = self.pending_count.take();
+                self.discard_count();
             }
         }
         // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
@@ -2252,7 +2278,7 @@ impl AppState {
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
-            pending_prefix: self.pending_count.map(|n| n.to_string()),
+            pending_prefix: self.pending_prefix_text(),
             viewport_top: self.viewport_top,
             viewport_left: self.viewport_left,
             edit_buffer,
@@ -5613,6 +5639,36 @@ mod tests {
                 "help must document {want}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn arrow_prefix_help_and_behavior_parity() {
+        // Review fix 回歸鎖：方向鍵單步開關無關，但 N+ 重複須 Vim 開啟；
+        // 一覽文案須同時反映兩者（key 保持 `方向鍵` 穩定）。
+        let mut h = Harness::new(100, 80);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            compact(&text).contains("方向鍵"),
+            "help must keep 方向鍵 key:\n{text}"
+        );
+        assert!(
+            compact(&text).contains("Vim開啟時"),
+            "arrow help must clarify prefix needs vim on:\n{text}"
+        );
+        h.press(KeyCode::Esc);
+        // Vim 開啟時 N+方向鍵重複 N 格（與 hjkl 同語義）。
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Down);
+        assert_eq!(h.state.cursor_a1(), "A4");
+        // Vim 關閉時方向鍵仍單步，數字不累積。
+        let mut off = Harness::new(80, 20);
+        off.state.vim_enabled = false;
+        press_digits(&mut off, "3");
+        off.press(KeyCode::Down);
+        assert_eq!(off.state.cursor_a1(), "A2");
     }
 
     #[test]

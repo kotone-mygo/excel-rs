@@ -430,7 +430,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Normal 導覽",
             key: "方向鍵",
             action: "移動",
-            desc: "上下左右一格，N+方向鍵重複N格",
+            desc: "上下左右一格，Vim開啟時N+重複N格",
             needs_vim: false,
         },
         KeybindingEntry {
