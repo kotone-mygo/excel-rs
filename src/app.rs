@@ -120,8 +120,9 @@ pub struct AppState {
     /// 數字前綴待定（`1-9` 起累、後續 `0-9` 附加；裸 `0` 仍為行首，#29）。
     ///
     /// 只在 Normal/Visual 且 Vim 開啟時累積；相對移動（`hjkl` 含方向鍵）
-    /// 消費一次走 N 個儲存格（Visual 下錨點不動只動格游標）；其餘鍵
-    /// 由既有 `clear_pending` 連帶丟棄（#30 絕對跳轉與 #31 詞跳再接線）。
+    /// 消費一次走 N 個儲存格（Visual 下錨點不動只動格游標），絕對跳轉
+    /// （`G`/`gg`）消費為 1-based 列號（無數字時維持到底與到頂）；
+    /// 其餘鍵由既有 `clear_pending` 連帶丟棄（#31 詞跳再接線）。
     pub pending_count: Option<usize>,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     pub anchor: Option<(usize, usize)>,
@@ -478,7 +479,10 @@ impl AppState {
         self.pending_count = None;
     }
 
-    /// 取出待定數字（預設 1；相對移動消費，#30 絕對跳轉與 #31 詞跳共用）。
+    /// 取出待定數字（預設 1；相對移動消費，#31 詞跳共用）。
+    ///
+    /// 絕對跳轉（`G`/`gg`）不用此函數：無數字時須維持到底與到頂，
+    /// 故直接取 `pending_count` 區分 `Some`/`None`。
     fn take_count(&mut self) -> usize {
         self.pending_count.take().unwrap_or(1)
     }
@@ -495,8 +499,10 @@ impl AppState {
         );
     }
 
-    /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 接線，#29 僅備而不用）。
-    #[allow(dead_code)]
+    /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 絕對跳轉）。
+    ///
+    /// 與 `go_top`/`go_bottom` 同形：只動格游標列、清待定、跟隨視窗；
+    /// Visual 下錨點不動即擴展選取。
     fn go_to_row_1based(&mut self, n: usize) {
         let row = n.saturating_sub(1).min(self.row_count().saturating_sub(1));
         self.cursor_row = row;
@@ -1811,9 +1817,12 @@ impl AppState {
         }
         // 前綴第二鍵（Normal/Visual 共用，錨點保留由各 op 處理）。
         if (self.pending_g || self.pending_r || self.pending_c) && self.vim_enabled {
-            // `gg` 到頂（保留錨點即展開）。
+            // `gg` 到頂（有數字則到第 N 列 1-based、保持欄不變；保留錨點即展開）。
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('g') {
-                self.go_top();
+                match self.pending_count.take() {
+                    Some(n) => self.go_to_row_1based(n),
+                    None => self.go_top(),
+                }
                 return false;
             }
             // `gt` 下一表 / `gT` 上一表（含環繞，切表退 Visual）。
@@ -1899,7 +1908,10 @@ impl AppState {
                     return false;
                 }
                 Some(NormalAction::GoBottom) => {
-                    self.go_bottom();
+                    match self.pending_count.take() {
+                        Some(n) => self.go_to_row_1based(n),
+                        None => self.go_bottom(),
+                    }
                     return false;
                 }
                 Some(NormalAction::RowStart) => {
@@ -2015,7 +2027,10 @@ impl AppState {
                 return false;
             }
             Some(NormalAction::GoBottom) => {
-                self.go_bottom();
+                match self.pending_count.take() {
+                    Some(n) => self.go_to_row_1based(n),
+                    None => self.go_bottom(),
+                }
                 return false;
             }
             Some(NormalAction::RowStart) => {
@@ -5059,5 +5074,99 @@ mod tests {
         assert!(!h.state.help_visible);
         h.press(KeyCode::Char('j'));
         assert_eq!(h.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn absolute_g_jumps_to_1based_row_keeping_col() {
+        // #30：`290G` 到第 290 列且欄不變；`1G` 等同首列；
+        // 裸 `G` 到末列；`99999G` 夾取到末列不 panic。
+        let mut h = Harness::new(80, 20);
+        for _ in 0..4 {
+            h.press(KeyCode::Char('l'));
+        }
+        assert_eq!(h.state.cursor_a1(), "E1");
+        press_digits(&mut h, "290");
+        h.press(KeyCode::Char('G'));
+        assert_eq!(h.state.cursor_a1(), "E290");
+        h.render();
+        assert!(
+            h.buffer_text().contains("E290"),
+            "status must show E290:\n{}",
+            h.buffer_text()
+        );
+        press_digits(&mut h, "1");
+        h.press(KeyCode::Char('G'));
+        assert_eq!(h.state.cursor_a1(), "E1");
+        h.press(KeyCode::Char('G'));
+        assert_eq!(h.state.cursor_a1(), "E10000");
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('g'));
+        assert_eq!(h.state.cursor_a1(), "E1");
+        press_digits(&mut h, "99999");
+        h.press(KeyCode::Char('G'));
+        assert_eq!(h.state.cursor_a1(), "E10000");
+    }
+
+    #[test]
+    fn absolute_gg_jumps_to_1based_row_both_prefix_orders_and_zero_g() {
+        // #30：`10gg` 到第 10 列且欄不變；`29gg` 與 `g29g` 皆到第 29 列；
+        // `0G` 為先行首再到底（`0` 不起累）。
+        let mut h = Harness::new(80, 20);
+        for _ in 0..4 {
+            h.press(KeyCode::Char('l'));
+        }
+        assert_eq!(h.state.cursor_a1(), "E1");
+        press_digits(&mut h, "10");
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('g'));
+        assert_eq!(h.state.cursor_a1(), "E10");
+        h.render();
+        assert!(
+            h.buffer_text().contains("E10"),
+            "status must show E10:\n{}",
+            h.buffer_text()
+        );
+        // 數字在前：`29gg`。
+        press_digits(&mut h, "29");
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('g'));
+        assert_eq!(h.state.cursor_a1(), "E29");
+        // `g` 在前：`g29g`（數字與 `g` 等待共存）。
+        h.press(KeyCode::Char('g'));
+        press_digits(&mut h, "29");
+        h.press(KeyCode::Char('g'));
+        assert_eq!(h.state.cursor_a1(), "E29");
+        // `0G`：先行首（欄歸 0）再到底。
+        h.press(KeyCode::Char('0'));
+        assert_eq!(h.state.cursor_a1(), "A29");
+        h.press(KeyCode::Char('G'));
+        assert_eq!(h.state.cursor_a1(), "A10000");
+    }
+
+    #[test]
+    fn visual_absolute_jump_keeps_anchor_and_expands() {
+        // #30：Visual 下 `290G` 錨點不動、格游標到目標列來擴展選取；
+        // `10gg` 亦同（錨點不動只動格游標）。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        press_digits(&mut h, "290");
+        h.press(KeyCode::Char('G'));
+        assert_eq!(h.state.cursor_a1(), "A290");
+        assert_eq!(h.state.selected_bounds(), (0, 0, 289, 0));
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains("Sheet1!A1:A290"),
+            "status must show expanded selection:\n{text}"
+        );
+        // `gg` 絕對亦擴展：退選後重進，錨點在新位不動。
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.selected_bounds(), (289, 0, 289, 0));
+        h.press(KeyCode::Char('v'));
+        press_digits(&mut h, "10");
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('g'));
+        assert_eq!(h.state.cursor_a1(), "A10");
+        assert_eq!(h.state.selected_bounds(), (9, 0, 289, 0));
     }
 }
