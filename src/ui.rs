@@ -436,8 +436,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         for c in left..end_col {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             let selected = in_sel(r, c);
-            let is_editing =
-                state.mode == Mode::Insert && is_cursor && state.edit_buffer.is_some();
+            let is_editing = state.mode == Mode::Insert && is_cursor && state.edit_buffer.is_some();
             let mut style = Style::default();
             if is_cursor {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
@@ -518,9 +517,9 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     }
 
     let mut widths = vec![Constraint::Length(5)];
-    widths.extend((left..end_col).map(|c| {
-        Constraint::Length(state.workbook.sheets[si].col_width(c))
-    }));
+    widths.extend(
+        (left..end_col).map(|c| Constraint::Length(state.workbook.sheets[si].col_width(c))),
+    );
     let mut table_state = TableState::default();
     frame.render_stateful_widget(
         Table::new(table_rows, widths)

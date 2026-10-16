@@ -348,10 +348,7 @@ pub fn clear_autosave(original: &Path) -> Result<(), IoError> {
 }
 
 /// 正常存檔：寫主檔 + 刪 autosave。
-pub fn save_workbook_and_clear_autosave(
-    workbook: &Workbook,
-    path: &Path,
-) -> Result<(), IoError> {
+pub fn save_workbook_and_clear_autosave(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
     save_workbook(workbook, path)?;
     clear_autosave(path)?;
     Ok(())
@@ -439,22 +436,14 @@ mod tests {
         // Seam 3 主力：寫出→讀回，值 + 公式字串一致（獨立字面量）。
         use crate::model::Workbook;
         let mut wb = Workbook::new();
-        wb.sheets[0]
-            .set(0, 0, Cell::from_input("hello"))
-            .unwrap();
-        wb.sheets[0]
-            .set(0, 1, Cell::from_input("42"))
-            .unwrap();
-        wb.sheets[0]
-            .set(0, 2, Cell::from_input("TRUE"))
-            .unwrap();
+        wb.sheets[0].set(0, 0, Cell::from_input("hello")).unwrap();
+        wb.sheets[0].set(0, 1, Cell::from_input("42")).unwrap();
+        wb.sheets[0].set(0, 2, Cell::from_input("TRUE")).unwrap();
         wb.sheets[0]
             .set(0, 3, Cell::from_input("2024-01-02"))
             .unwrap();
         wb.sheets[0].set(1, 0, Cell::from_input("5")).unwrap();
-        wb.sheets[0]
-            .set(1, 1, Cell::from_input("=A2*2"))
-            .unwrap();
+        wb.sheets[0].set(1, 1, Cell::from_input("=A2*2")).unwrap();
         // 先重算，公式快取值確定。
         {
             let mut dirty = std::collections::HashSet::new();
@@ -537,9 +526,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let orig = dir.join("book.xlsx");
         let mut wb = Workbook::new();
-        wb.sheets[0]
-            .set(0, 0, Cell::from_input("v1"))
-            .unwrap();
+        wb.sheets[0].set(0, 0, Cell::from_input("v1")).unwrap();
         save_workbook(&wb, &orig).unwrap();
         // autosave 產出。
         let auto_p = save_autosave(&wb, &orig).unwrap();
@@ -568,16 +555,12 @@ mod tests {
         // Recover：autosave 新 → 載入 autosave。
         let orig = dir.join("w.xlsx");
         let mut wb_old = Workbook::new();
-        wb_old.sheets[0]
-            .set(0, 0, Cell::from_input("old"))
-            .unwrap();
+        wb_old.sheets[0].set(0, 0, Cell::from_input("old")).unwrap();
         save_workbook(&wb_old, &orig).unwrap();
         // 確保 mtime 差（sleep 10ms，跨 FS 精度）。
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut wb_new = Workbook::new();
-        wb_new.sheets[0]
-            .set(0, 0, Cell::from_input("new"))
-            .unwrap();
+        wb_new.sheets[0].set(0, 0, Cell::from_input("new")).unwrap();
         let auto_p = save_autosave(&wb_new, &orig).unwrap();
         // mtime 保證 autosave 新（若同秒 FS 精度不足，顯式 touch）。
         let _ = auto_p;
@@ -648,10 +631,7 @@ mod tests {
             }
             crate::formula::recalc(&mut wb, &mut dirty);
         }
-        assert_eq!(
-            wb.sheets[0].get(0, 0).value,
-            Value::Error(CellError::Div0)
-        );
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Error(CellError::Div0));
         assert_eq!(wb.sheets[0].get(1, 0).value, Value::Number(14.0));
         let path = tmp_path("multi.xlsx");
         save_workbook(&wb, &path).unwrap();

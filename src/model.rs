@@ -73,9 +73,7 @@ pub fn col_index(name: &str) -> Option<usize> {
     }
     let mut col: usize = 0;
     for b in name.bytes() {
-        col = col
-            .checked_mul(26)?
-            .checked_add((b - b'A') as usize + 1)?;
+        col = col.checked_mul(26)?.checked_add((b - b'A') as usize + 1)?;
     }
     col.checked_sub(1)
 }
@@ -370,12 +368,18 @@ impl Worksheet {
 
     /// 欄寬（缺省 [`DEFAULT_COL_WIDTH`]）。
     pub fn col_width(&self, col: usize) -> u16 {
-        self.col_widths.get(&col).copied().unwrap_or(DEFAULT_COL_WIDTH)
+        self.col_widths
+            .get(&col)
+            .copied()
+            .unwrap_or(DEFAULT_COL_WIDTH)
     }
 
     /// 列高（缺省 [`DEFAULT_ROW_HEIGHT`]）。
     pub fn row_height(&self, row: usize) -> u16 {
-        self.row_heights.get(&row).copied().unwrap_or(DEFAULT_ROW_HEIGHT)
+        self.row_heights
+            .get(&row)
+            .copied()
+            .unwrap_or(DEFAULT_ROW_HEIGHT)
     }
 
     /// 設欄寬（下限夾取至 [`MIN_COL_WIDTH`]，無上限，超界欄回 `Err`）。
@@ -433,7 +437,11 @@ impl Worksheet {
         if at >= MAX_ROWS {
             return Err(ModelError::OutOfBounds { row: at, col: 0 });
         }
-        if self.cells.keys().any(|(r, _)| *r == MAX_ROWS - 1 && *r >= at) {
+        if self
+            .cells
+            .keys()
+            .any(|(r, _)| *r == MAX_ROWS - 1 && *r >= at)
+        {
             return Err(ModelError::OutOfBounds {
                 row: MAX_ROWS - 1,
                 col: 0,
@@ -523,7 +531,11 @@ impl Worksheet {
         if at >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row: 0, col: at });
         }
-        if self.cells.keys().any(|(_, c)| *c == MAX_COLS - 1 && *c >= at) {
+        if self
+            .cells
+            .keys()
+            .any(|(_, c)| *c == MAX_COLS - 1 && *c >= at)
+        {
             return Err(ModelError::OutOfBounds {
                 row: 0,
                 col: MAX_COLS - 1,
@@ -604,13 +616,7 @@ impl Worksheet {
     }
 
     /// 複製矩形（含空位，`top..=bottom`，`left..=right`）。
-    pub fn copy_range(
-        &self,
-        top: usize,
-        left: usize,
-        bottom: usize,
-        right: usize,
-    ) -> Clipboard {
+    pub fn copy_range(&self, top: usize, left: usize, bottom: usize, right: usize) -> Clipboard {
         let (t, b) = (top.min(bottom), top.max(bottom));
         let (l, r) = (left.min(right), left.max(right));
         let mut cells: Vec<Vec<Cell>> = Vec::new();
@@ -793,10 +799,7 @@ impl Workbook {
         new_name: impl Into<String>,
     ) -> Result<(), ModelError> {
         if index >= self.sheets.len() {
-            return Err(ModelError::OutOfBounds {
-                row: index,
-                col: 0,
-            });
+            return Err(ModelError::OutOfBounds { row: index, col: 0 });
         }
         let new_name = new_name.into();
         validate_sheet_name(&new_name)?;
@@ -848,10 +851,7 @@ impl Workbook {
     /// 刪除工作表（末表不可刪；殘留公式待求值轉 `#REF!`，此處僅標 dirty）。
     pub fn remove_sheet(&mut self, index: usize) -> Result<(), ModelError> {
         if index >= self.sheets.len() {
-            return Err(ModelError::OutOfBounds {
-                row: index,
-                col: 0,
-            });
+            return Err(ModelError::OutOfBounds { row: index, col: 0 });
         }
         if self.sheets.len() <= 1 {
             return Err(ModelError::LastSheet);
@@ -1019,7 +1019,9 @@ fn format_sheet_prefix(name: &str) -> String {
 
 /// 表前綴（含 `!`）是否指向 `own` 表（無前綴視為同表，由呼叫端先分流）。
 fn sheet_prefix_matches(prefix_with_bang: &str, own: &str) -> bool {
-    let inner = prefix_with_bang.strip_suffix('!').unwrap_or(prefix_with_bang);
+    let inner = prefix_with_bang
+        .strip_suffix('!')
+        .unwrap_or(prefix_with_bang);
     let unquoted = if inner.len() >= 2 && inner.starts_with('\'') && inner.ends_with('\'') {
         // `'O''Brien'` → `O'Brien`（`''` 為跳脫）。
         inner[1..inner.len() - 1].replace("''", "'")
@@ -1117,7 +1119,8 @@ fn try_rewrite_one_sheet_prefix(
         pos = end_quote + 2;
     } else {
         let mut k = pos;
-        while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.')
+        while k < chars.len()
+            && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.')
         {
             k += 1;
         }
@@ -1257,7 +1260,9 @@ fn try_map_one_ref(
     } else {
         // 非引號：向前看 `alnum/_/.` + `!`。
         let mut k = pos;
-        while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.') {
+        while k < chars.len()
+            && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.')
+        {
             k += 1;
         }
         if k > pos && k < chars.len() && chars[k] == '!' {
@@ -1300,7 +1305,11 @@ fn try_map_one_ref(
         }
     }
     let col = col_letters_to_index(&col_letters)?;
-    let row_num: usize = chars[row_start..pos].iter().collect::<String>().parse().ok()?;
+    let row_num: usize = chars[row_start..pos]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()?;
     if row_num == 0 {
         return None;
     }
@@ -1360,98 +1369,86 @@ pub fn shift_formula(formula: &str, drow: isize, dcol: isize) -> String {
 
 /// 列插入公式調整（同表參照無視 `$` 一律跟著移；`at` 列上參照後移）。
 pub fn adjust_formula_for_insert_row(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(
-        formula,
-        &mut |sheet, _col_abs, col, _row_abs, row| {
-            let same = match &sheet {
-                None => true,
-                Some(p) => sheet_prefix_matches(p, own_sheet),
-            };
-            if !same {
-                return Some((col, row));
+    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
+        let same = match &sheet {
+            None => true,
+            Some(p) => sheet_prefix_matches(p, own_sheet),
+        };
+        if !same {
+            return Some((col, row));
+        }
+        if row >= at {
+            if row + 1 >= MAX_ROWS {
+                return None;
             }
-            if row >= at {
-                if row + 1 >= MAX_ROWS {
-                    return None;
-                }
-                Some((col, row + 1))
-            } else {
-                Some((col, row))
-            }
-        },
-    )
+            Some((col, row + 1))
+        } else {
+            Some((col, row))
+        }
+    })
 }
 
 /// 列刪除公式調整（命中刪除列轉 `#REF!`，之後前移）。
 pub fn adjust_formula_for_delete_row(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(
-        formula,
-        &mut |sheet, _col_abs, col, _row_abs, row| {
-            let same = match &sheet {
-                None => true,
-                Some(p) => sheet_prefix_matches(p, own_sheet),
-            };
-            if !same {
-                return Some((col, row));
-            }
-            if row == at {
-                return None;
-            }
-            if row > at {
-                Some((col, row - 1))
-            } else {
-                Some((col, row))
-            }
-        },
-    )
+    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
+        let same = match &sheet {
+            None => true,
+            Some(p) => sheet_prefix_matches(p, own_sheet),
+        };
+        if !same {
+            return Some((col, row));
+        }
+        if row == at {
+            return None;
+        }
+        if row > at {
+            Some((col, row - 1))
+        } else {
+            Some((col, row))
+        }
+    })
 }
 
 /// 欄插入公式調整。
 pub fn adjust_formula_for_insert_col(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(
-        formula,
-        &mut |sheet, _col_abs, col, _row_abs, row| {
-            let same = match &sheet {
-                None => true,
-                Some(p) => sheet_prefix_matches(p, own_sheet),
-            };
-            if !same {
-                return Some((col, row));
+    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
+        let same = match &sheet {
+            None => true,
+            Some(p) => sheet_prefix_matches(p, own_sheet),
+        };
+        if !same {
+            return Some((col, row));
+        }
+        if col >= at {
+            if col + 1 >= MAX_COLS {
+                return None;
             }
-            if col >= at {
-                if col + 1 >= MAX_COLS {
-                    return None;
-                }
-                Some((col + 1, row))
-            } else {
-                Some((col, row))
-            }
-        },
-    )
+            Some((col + 1, row))
+        } else {
+            Some((col, row))
+        }
+    })
 }
 
 /// 欄刪除公式調整。
 pub fn adjust_formula_for_delete_col(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(
-        formula,
-        &mut |sheet, _col_abs, col, _row_abs, row| {
-            let same = match &sheet {
-                None => true,
-                Some(p) => sheet_prefix_matches(p, own_sheet),
-            };
-            if !same {
-                return Some((col, row));
-            }
-            if col == at {
-                return None;
-            }
-            if col > at {
-                Some((col - 1, row))
-            } else {
-                Some((col, row))
-            }
-        },
-    )
+    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
+        let same = match &sheet {
+            None => true,
+            Some(p) => sheet_prefix_matches(p, own_sheet),
+        };
+        if !same {
+            return Some((col, row));
+        }
+        if col == at {
+            return None;
+        }
+        if col > at {
+            Some((col - 1, row))
+        } else {
+            Some((col, row))
+        }
+    })
 }
 
 /// 領域錯誤（邊界 `thiserror` 風格，此處手寫以避開外部依賴）。
@@ -1536,6 +1533,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn from_input_parses_four_types_and_empty() {
         // string / number / bool / date + empty，獨立字面量斷言。
         assert_eq!(
@@ -1831,7 +1829,10 @@ mod tests {
             "='My Sheet'!A1"
         );
         // 無前綴同表參照不動。
-        assert_eq!(rename_sheet_in_formula("=A1+B2", "Sheet1", "Main"), "=A1+B2");
+        assert_eq!(
+            rename_sheet_in_formula("=A1+B2", "Sheet1", "Main"),
+            "=A1+B2"
+        );
         // 範圍首前綴改寫後尾端繼承（求值仍歸新表，見 formula 跨表範圍測）。
         assert_eq!(
             rename_sheet_in_formula("=SUM(Data!A1:B2)", "Data", "Nums"),

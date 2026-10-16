@@ -12,8 +12,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use chumsky::prelude::*;
 use chumsky::pratt::{infix, left, postfix, prefix, right};
+use chumsky::prelude::*;
 use petgraph::algo::{tarjan_scc, toposort};
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
@@ -171,12 +171,9 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
         // — 字串：`"..."`（`""` 跳脫）—
         let string_lit = just('"')
             .ignore_then(
-                choice((
-                    just("\"\"").to('"'),
-                    any().filter(|c: &char| *c != '"'),
-                ))
-                .repeated()
-                .collect::<String>(),
+                choice((just("\"\"").to('"'), any().filter(|c: &char| *c != '"')))
+                    .repeated()
+                    .collect::<String>(),
             )
             .then_ignore(just('"'))
             .map(Expr::Text);
@@ -195,12 +192,9 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
         let sheet_prefix = {
             let quoted = just('\'')
                 .ignore_then(
-                    choice((
-                        just("''").to('\''),
-                        any().filter(|c: &char| *c != '\''),
-                    ))
-                    .repeated()
-                    .collect::<String>(),
+                    choice((just("''").to('\''), any().filter(|c: &char| *c != '\'')))
+                        .repeated()
+                        .collect::<String>(),
                 )
                 .then_ignore(just('\''))
                 .then_ignore(just('!'))
@@ -262,9 +256,7 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
                     Some(b) => {
                         // 雙表前綴相異 → `#REF!`（Excel 無跨表矩形）。
                         match (&a.sheet, &b.sheet) {
-                            (Some(s1), Some(s2))
-                                if !s1.eq_ignore_ascii_case(s2) =>
-                            {
+                            (Some(s1), Some(s2)) if !s1.eq_ignore_ascii_case(s2) => {
                                 Expr::Error(CellError::Ref)
                             }
                             _ => {
@@ -285,8 +277,7 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
         // — 函數呼叫：`NAME(args)`（名大小寫無關，`args` 以 `,` 分隔，可空）—
         let func_call = chumsky::text::ascii::ident()
             .then(
-                expr
-                    .clone()
+                expr.clone()
                     .separated_by(just(',').padded())
                     .collect::<Vec<Expr>>()
                     .delimited_by(just('(').padded(), just(')').padded()),
@@ -338,12 +329,8 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
             postfix(90, just('%').padded(), |lhs, _, _| {
                 Expr::Percent(Box::new(lhs))
             }),
-            prefix(80, just('-').padded(), |_, rhs, _| {
-                Expr::Neg(Box::new(rhs))
-            }),
-            prefix(80, just('+').padded(), |_, rhs, _| {
-                Expr::Pos(Box::new(rhs))
-            }),
+            prefix(80, just('-').padded(), |_, rhs, _| Expr::Neg(Box::new(rhs))),
+            prefix(80, just('+').padded(), |_, rhs, _| Expr::Pos(Box::new(rhs))),
             infix(right(70), just('^').padded(), |l, _, r, _| {
                 Expr::Binary(BinOp::Pow, Box::new(l), Box::new(r))
             }),
@@ -471,7 +458,11 @@ fn to_concat_string(v: &Value) -> Result<String, CellError> {
     match v {
         Value::Empty => Ok(String::new()),
         Value::Number(n) => Ok(value_number_to_string(*n)),
-        Value::Bool(b) => Ok(if *b { "TRUE".to_string() } else { "FALSE".to_string() }),
+        Value::Bool(b) => Ok(if *b {
+            "TRUE".to_string()
+        } else {
+            "FALSE".to_string()
+        }),
         Value::Text(s) | Value::Date(s) => Ok(s.clone()),
         Value::Error(e) => Err(e.clone()),
     }
@@ -533,8 +524,7 @@ fn flatten_args(exprs: &[Expr], ctx: &Ctx) -> Result<Vec<Value>, CellError> {
     for e in exprs {
         match e {
             Expr::Range(r) => {
-                let (sheet, sc, sr, ec, er) =
-                    resolve_range(ctx, r).ok_or(CellError::Ref)?;
+                let (sheet, sc, sr, ec, er) = resolve_range(ctx, r).ok_or(CellError::Ref)?;
                 for row in sr..=er {
                     for col in sc..=ec {
                         out.push(cell_value(ctx, Address::new(sheet, row, col)));
@@ -797,12 +787,7 @@ pub struct RecalcStats {
 }
 
 /// 收集 AST 依賴（範圍展邊；失配表/超界不展，留待求值 `#REF!`）。
-fn collect_deps(
-    expr: &Expr,
-    default_sheet: usize,
-    workbook: &Workbook,
-    out: &mut Vec<Address>,
-) {
+fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mut Vec<Address>) {
     match expr {
         Expr::Cell(r) => {
             let sheet = match &r.sheet {
@@ -902,9 +887,7 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
                 let mut d = Vec::new();
                 collect_deps(&ast, *def_sheet, workbook, &mut d);
                 // 去重（範圍自交、重複參照）。
-                d.sort_unstable_by(|a, b| {
-                    (a.sheet, a.row, a.col).cmp(&(b.sheet, b.row, b.col))
-                });
+                d.sort_unstable_by(|a, b| (a.sheet, a.row, a.col).cmp(&(b.sheet, b.row, b.col)));
                 d.dedup();
                 deps.insert(*addr, d);
                 asts.insert(*addr, ast);
@@ -1204,14 +1187,8 @@ mod tests {
         // 單式 oracle（無參照純量）：`evaluate` 直算不經圖。
         let wb = Workbook::new();
         assert_eq!(evaluate("=1+2*3", &wb, 0), Value::Number(7.0));
-        assert_eq!(
-            evaluate("=SUM(1,2,3)", &wb, 0),
-            Value::Number(6.0)
-        );
-        assert_eq!(
-            evaluate("=1/0", &wb, 0),
-            Value::Error(CellError::Div0)
-        );
+        assert_eq!(evaluate("=SUM(1,2,3)", &wb, 0), Value::Number(6.0));
+        assert_eq!(evaluate("=1/0", &wb, 0), Value::Error(CellError::Div0));
     }
 
     #[test]
@@ -1233,10 +1210,7 @@ mod tests {
         // Excel `-2^2=4`（一元負號先於 `^`）。
         assert_eq!(value_at(&wb, "A5"), Value::Number(4.0));
         // `+` 先於 `&`：`(1+2)&3 = "33"`。
-        assert_eq!(
-            value_at(&wb, "A6"),
-            Value::Text("33".to_string())
-        );
+        assert_eq!(value_at(&wb, "A6"), Value::Text("33".to_string()));
     }
 
     #[test]
@@ -1274,24 +1248,12 @@ mod tests {
         // `A1` / `$A1` / `A$1` / `$A$1` / 範圍 / 跨表。
         let mut wb = Workbook::new();
         wb.sheets.push(crate::model::Worksheet::new("Sheet2"));
-        wb.sheets[0]
-            .set(0, 0, Cell::from_input("5"))
-            .unwrap(); // A1=5
-        wb.sheets[1]
-            .set(0, 0, Cell::from_input("7"))
-            .unwrap(); // Sheet2!A1=7
-        wb.sheets[0]
-            .set(1, 1, Cell::from_input("=A1"))
-            .unwrap(); // B2=A1
-        wb.sheets[0]
-            .set(2, 1, Cell::from_input("=$A1"))
-            .unwrap();
-        wb.sheets[0]
-            .set(3, 1, Cell::from_input("=A$1"))
-            .unwrap();
-        wb.sheets[0]
-            .set(4, 1, Cell::from_input("=$A$1"))
-            .unwrap();
+        wb.sheets[0].set(0, 0, Cell::from_input("5")).unwrap(); // A1=5
+        wb.sheets[1].set(0, 0, Cell::from_input("7")).unwrap(); // Sheet2!A1=7
+        wb.sheets[0].set(1, 1, Cell::from_input("=A1")).unwrap(); // B2=A1
+        wb.sheets[0].set(2, 1, Cell::from_input("=$A1")).unwrap();
+        wb.sheets[0].set(3, 1, Cell::from_input("=A$1")).unwrap();
+        wb.sheets[0].set(4, 1, Cell::from_input("=$A$1")).unwrap();
         wb.sheets[0]
             .set(5, 1, Cell::from_input("=SUM(A1:A1)"))
             .unwrap();
@@ -1329,10 +1291,7 @@ mod tests {
         let mut wb3 = wb_with(&[("A1", "=B1"), ("B1", "=A1")]);
         recalc_all(&mut wb3);
         assert_eq!(value_at(&wb3, "A1"), Value::Error(CellError::Circ));
-        assert_eq!(
-            wb3.sheets[0].get(0, 1).value,
-            Value::Error(CellError::Circ)
-        );
+        assert_eq!(wb3.sheets[0].get(0, 1).value, Value::Error(CellError::Circ));
     }
 
     #[test]
@@ -1345,15 +1304,15 @@ mod tests {
                 .unwrap();
         }
         wb.sheets[0].set(0, 0, Cell::from_input("1")).unwrap();
-        wb.sheets[0]
-            .set(1, 0, Cell::from_input("=A1+1"))
-            .unwrap();
-        wb.sheets[0]
-            .set(2, 0, Cell::from_input("=A2+1"))
-            .unwrap();
+        wb.sheets[0].set(1, 0, Cell::from_input("=A1+1")).unwrap();
+        wb.sheets[0].set(2, 0, Cell::from_input("=A2+1")).unwrap();
         // 全量初算。
         let st0 = recalc_all(&mut wb);
-        assert!(st0.evaluated >= 102, "full must eval all, got {}", st0.evaluated);
+        assert!(
+            st0.evaluated >= 102,
+            "full must eval all, got {}",
+            st0.evaluated
+        );
         assert_eq!(value_at(&wb, "A3"), Value::Number(3.0));
         // 改 A1 只重算 A1 鏈（A2/A3），不碰 F 列 100 格。
         wb.sheets[0].set(0, 0, Cell::from_input("10")).unwrap();
@@ -1379,7 +1338,9 @@ mod tests {
         let mut wb = Workbook::new();
         wb.sheets.push(crate::model::Worksheet::new("S2"));
         wb.sheets[0].set(0, 0, Cell::from_input("2")).unwrap();
-        wb.sheets[1].set(0, 0, Cell::from_input("=Sheet1!A1*3")).unwrap();
+        wb.sheets[1]
+            .set(0, 0, Cell::from_input("=Sheet1!A1*3"))
+            .unwrap();
         wb.sheets[0]
             .set(1, 0, Cell::from_input("=IF(TRUE,1,1/0)"))
             .unwrap();
@@ -1398,11 +1359,7 @@ mod tests {
 
     #[test]
     fn unknown_func_is_name_and_bad_ref_is_ref() {
-        let mut wb = wb_with(&[
-            ("A1", "=FOO(1)"),
-            ("A2", "=NoSuch!A1"),
-            ("A3", "=\"a\"+1"),
-        ]);
+        let mut wb = wb_with(&[("A1", "=FOO(1)"), ("A2", "=NoSuch!A1"), ("A3", "=\"a\"+1")]);
         recalc_all(&mut wb);
         assert_eq!(value_at(&wb, "A1"), Value::Error(CellError::Name));
         assert_eq!(value_at(&wb, "A2"), Value::Error(CellError::Ref));

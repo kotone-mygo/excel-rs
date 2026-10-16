@@ -105,7 +105,10 @@ mod tests {
         let (cfg, warning) = parse_tolerant("[[[ not valid toml");
         assert_eq!(cfg, Config::default());
         let w = warning.expect("bad config must produce a warning");
-        assert!(w.contains("預設"), "warning should mention fallback, got: {w}");
+        assert!(
+            w.contains("預設"),
+            "warning should mention fallback, got: {w}"
+        );
     }
 
     #[test]
@@ -122,7 +125,10 @@ foo = 1
 bar = "x"
 "#,
         );
-        assert!(warning.is_none(), "extra keys must not warn, got: {warning:?}");
+        assert!(
+            warning.is_none(),
+            "extra keys must not warn, got: {warning:?}"
+        );
         assert!(!cfg.vim.enabled);
     }
 
@@ -136,7 +142,10 @@ typo_key = true
 future_opt = 42
 "#,
         );
-        assert!(warning.is_none(), "extra keys must not warn, got: {warning:?}");
+        assert!(
+            warning.is_none(),
+            "extra keys must not warn, got: {warning:?}"
+        );
         assert!(!cfg.vim.enabled);
     }
 

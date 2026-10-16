@@ -11,7 +11,7 @@ mod vim;
 use std::io as std_io;
 
 use crossterm::event::{self, Event};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::app::AppState;
 

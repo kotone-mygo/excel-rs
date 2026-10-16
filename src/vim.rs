@@ -1158,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_and_n_N_need_vim_on_and_no_ctrl_alt() {
+    fn slash_and_n_n_need_vim_on_and_no_ctrl_alt() {
         use NormalAction as A;
         let m = KeyModifiers::empty();
         assert_eq!(

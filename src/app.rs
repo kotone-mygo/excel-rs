@@ -557,10 +557,7 @@ impl AppState {
     /// 夾取邊界並清待定，Visual 下錨點保留即擴展選取。
     fn move_cursor_repeat(&mut self, drow: isize, dcol: isize, n: usize) {
         let steps = n.min(self.row_count().max(self.col_count())) as isize;
-        self.move_cursor(
-            drow.saturating_mul(steps),
-            dcol.saturating_mul(steps),
-        );
+        self.move_cursor(drow.saturating_mul(steps), dcol.saturating_mul(steps));
     }
 
     /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 絕對跳轉）。
@@ -1874,8 +1871,7 @@ impl AppState {
             } else {
                 let d = (ch as u8 - b'0') as usize;
                 let cur = self.pending_count.unwrap_or(0);
-                self.pending_count =
-                    Some(cur.saturating_mul(10).saturating_add(d));
+                self.pending_count = Some(cur.saturating_mul(10).saturating_add(d));
                 return false;
             }
         }
@@ -3466,7 +3462,7 @@ mod tests {
     }
 
     #[test]
-    fn gt_gT_wrap_and_vim_off_and_visual_exit() {
+    fn gt_g_t_wrap_and_vim_off_and_visual_exit() {
         let mut h = Harness::new(80, 20);
         h.state.add_sheet("B");
         h.state.add_sheet("C");
@@ -3750,7 +3746,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_search_jumps_and_n_N_walk_with_wrap() {
+    fn slash_search_jumps_and_n_n_walk_with_wrap() {
         let mut h = Harness::new(80, 20);
         put_cell(&mut h, 0, 0, "apple");
         put_cell(&mut h, 0, 1, "banana");
@@ -4283,7 +4279,10 @@ mod tests {
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
         h.render();
         let text = h.buffer_text();
-        assert!(text.contains("hjkl"), "help must render while open:\n{text}");
+        assert!(
+            text.contains("hjkl"),
+            "help must render while open:\n{text}"
+        );
 
         h.press(KeyCode::Esc);
         assert!(!h.state.help_visible);
@@ -4431,7 +4430,10 @@ mod tests {
         h.resize(80, 30);
         h.render();
         let enlarged = h.buffer_text();
-        assert!(enlarged.contains('|'), "enlarged help must render:\n{enlarged}");
+        assert!(
+            enlarged.contains('|'),
+            "enlarged help must render:\n{enlarged}"
+        );
         // 再縮小：仍可捲且不 panic。
         h.resize(80, 10);
         h.render();
@@ -4790,7 +4792,10 @@ mod tests {
         }
         narrow.render();
         let nbottom = narrow.buffer_text();
-        assert!(nbottom.contains(":wq"), "narrow bottom must show :wq:\n{nbottom}");
+        assert!(
+            nbottom.contains(":wq"),
+            "narrow bottom must show :wq:\n{nbottom}"
+        );
         narrow.render();
         assert_eq!(nbottom, narrow.buffer_text(), "narrow bottom stable");
 
@@ -4804,7 +4809,10 @@ mod tests {
         assert_eq!(wtext, wide.buffer_text(), "wide double render stable");
         let wcompact: String = compact(&wtext);
         for want in ["按鍵", "動作", "說明", "Vim"] {
-            assert!(wcompact.contains(want), "wide must show header {want}:\n{wtext}");
+            assert!(
+                wcompact.contains(want),
+                "wide must show header {want}:\n{wtext}"
+            );
         }
         assert!(
             wcompact.contains("開關無關"),
@@ -4854,7 +4862,10 @@ mod tests {
         }
         h.render();
         let bottom = h.buffer_text();
-        assert!(bottom.contains(":wq"), "short bottom must show :wq:\n{bottom}");
+        assert!(
+            bottom.contains(":wq"),
+            "short bottom must show :wq:\n{bottom}"
+        );
         h.render();
         assert_eq!(bottom, h.buffer_text(), "short bottom stable");
         for _ in 0..5 {
@@ -5634,10 +5645,7 @@ mod tests {
         h.render();
         let text = h.buffer_text();
         for want in ["N+hjkl", "N+G", "N+gg", "N+w/b"] {
-            assert!(
-                text.contains(want),
-                "help must document {want}:\n{text}"
-            );
+            assert!(text.contains(want), "help must document {want}:\n{text}");
         }
     }
 
