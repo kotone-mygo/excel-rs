@@ -1052,7 +1052,7 @@ impl AppState {
         match self.workbook.sheets[self.sheet].adjust_row_height(r, 1) {
             Ok(h) => {
                 self.push_history(format!("列高 {h}"), before);
-                self.set_status(format!("列高 {h}"));
+                self.set_status(self.row_height_status(h));
             }
             Err(e) => self.report_error(e.to_string()),
         }
@@ -1073,7 +1073,7 @@ impl AppState {
         match self.workbook.sheets[self.sheet].adjust_row_height(r, -1) {
             Ok(h) => {
                 self.push_history(format!("列高 {h}"), before);
-                self.set_status(format!("列高 {h}"));
+                self.set_status(self.row_height_status(h));
             }
             Err(e) => self.report_error(e.to_string()),
         }
@@ -1085,6 +1085,46 @@ impl AppState {
         if self.mode == Mode::Visual {
             self.mode = Mode::Normal;
         }
+    }
+
+    /// 列高狀態文案：換行開啟時同時揭露存量與顯示值（#36），否則沿用 `列高 {h}`。
+    fn row_height_status(&self, stored: u16) -> String {
+        if self.wrap_enabled
+            && let Some(display) = self.wrap_row_display_height(self.cursor_row)
+        {
+            return format!("列高 {stored}（顯示 {display}）");
+        }
+        format!("列高 {stored}")
+    }
+
+    /// 游標列在換行開啟時的顯示高度（與渲染層同算法：可視欄折行所需與可見列數之小）。
+    ///
+    /// 尚未渲染（無 grid 尺寸）時回 `None`，呼叫端退回單值文案。
+    fn wrap_row_display_height(&self, row: usize) -> Option<usize> {
+        if !self.wrap_enabled || self.last_grid_width == 0 {
+            return None;
+        }
+        let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
+        let sheet = self.workbook.sheets.get(si)?;
+        let vis = self.vis_rows.max(1);
+        let (_, left) = crate::ui::viewport_origin_for_sheet(
+            self.cursor_row,
+            self.cursor_col,
+            self.viewport_top,
+            self.viewport_left,
+            vis,
+            self.last_grid_width,
+            sheet,
+        );
+        let cols = crate::ui::visible_cols_for_sheet(self.last_grid_width, left, sheet);
+        let end = (left + cols).min(MAX_COLS);
+        let mut needed = 1usize;
+        for c in left..end {
+            let text = crate::ui::cell_text(&sheet.get(row, c));
+            let width = sheet.col_width(c) as usize;
+            needed = needed.max(crate::ui::wrap_cell_text(&text, width).len());
+        }
+        Some(crate::ui::wrap_display_height(needed, vis))
     }
 
     /// 目前狀態快照（command pattern 前快照）。
@@ -2778,6 +2818,331 @@ mod tests {
         assert_ne!(
             head_idx, tail_idx,
             "wrap tail must be on next visual line:\n{on}"
+        );
+    }
+
+    #[test]
+    fn wrap_cjk_long_text_wraps_whole_char() {
+        // 中文不斷裂：欄寬 12 內按顯示寬折行，寬字不切半。
+        // 記憶體終端寬字佔兩格（後續格為空白），斷言前先去空白。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "中文測試長文本內容");
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let text = h.buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let head_idx = lines
+            .iter()
+            .position(|l| compact(l).contains("中文測試長文"))
+            .unwrap_or_else(|| panic!("wrap must show CJK head line:\n{text}"));
+        let tail_idx = lines
+            .iter()
+            .position(|l| compact(l).contains("本內容"))
+            .unwrap_or_else(|| panic!("wrap must show CJK tail line:\n{text}"));
+        assert_ne!(
+            head_idx, tail_idx,
+            "CJK head and tail must be different lines:\n{text}"
+        );
+        assert!(
+            !compact(lines[head_idx]).contains("本內容"),
+            "CJK head line must not leak tail:\n{text}"
+        );
+    }
+
+    #[test]
+    fn wrap_all_types_wrap_with_same_rule() {
+        // 全型別同一折行規則：文字/數字/日期/布林/公式結果/錯誤值皆欄內折行。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        put_cell(&mut h, 1, 1, "987654321098765");
+        put_cell(&mut h, 2, 2, "2024-01-02");
+        put_cell(&mut h, 3, 3, "FALSE");
+        put_cell(&mut h, 4, 4, "=\"ABCDE12345\"&\"FGHIJ67890\"");
+        put_cell(&mut h, 5, 5, "=1/0");
+        h.state.workbook.sheets[h.state.sheet]
+            .set_col_width(2, 5)
+            .expect("narrow date col");
+        h.state.workbook.sheets[h.state.sheet]
+            .set_col_width(3, 4)
+            .expect("narrow bool col");
+        h.state.workbook.sheets[h.state.sheet]
+            .set_col_width(5, 4)
+            .expect("narrow error col");
+        for (r, c) in [(4, 4), (5, 5)] {
+            h.state
+                .mark_dirty(crate::model::Address::new(h.state.sheet, r, c));
+        }
+        h.state.recalc();
+        assert_eq!(h.state.cell_display(4, 4), "ABCDE12345FGHIJ67890");
+        assert_eq!(h.state.cell_display(5, 5), "#DIV/0!");
+
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let text = h.buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        // 每型別頭尾落在不同視覺列（折行而非溢出/截斷）。
+        for (head, tail) in [
+            ("hello world ", "long text"),
+            ("987654321098", "765"),
+            ("2024-", "01-02"),
+            ("ABCDE12345FG", "HIJ67890"),
+            ("#DIV", "/0!"),
+        ] {
+            let hi = lines
+                .iter()
+                .position(|l| l.contains(head))
+                .unwrap_or_else(|| panic!("wrap must show {head}:\n{text}"));
+            // 尾片取最後一次出現（數字頭 `987654321098` 內含尾片 `765`）。
+            let ti = lines
+                .iter()
+                .rposition(|l| l.contains(tail))
+                .unwrap_or_else(|| panic!("wrap must show {tail}:\n{text}"));
+            assert_ne!(hi, ti, "wrap {head}/{tail} must split lines:\n{text}");
+        }
+        // 布林 FALSE 佔兩列（FALS/E），以列標間距斷言高度。
+        let b0 = lines
+            .iter()
+            .position(|l| l.contains("│4 "))
+            .unwrap_or_else(|| panic!("must show row4 marker:\n{text}"));
+        let b1 = lines
+            .iter()
+            .position(|l| l.contains("│5 "))
+            .unwrap_or_else(|| panic!("must show row5 marker:\n{text}"));
+        assert!(lines[b0].contains("FALS"), "bool head must wrap:\n{text}");
+        assert_eq!(b1, b0 + 2, "bool FALSE must occupy 2 lines:\n{text}");
+        assert!(
+            lines[b0 + 1].contains('E'),
+            "bool tail must render on next line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
+        // 編輯中格維持單行格內捲動；確認後回到折行顯示。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let text = h.buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let w0 = lines
+            .iter()
+            .position(|l| l.contains("│1 "))
+            .unwrap_or_else(|| panic!("must show row1:\n{text}"));
+        let w1 = lines
+            .iter()
+            .position(|l| l.contains("│2 "))
+            .unwrap_or_else(|| panic!("must show row2:\n{text}"));
+        assert_eq!(w1, w0 + 2, "wrapped row must occupy 2 lines:\n{text}");
+
+        // 文尾進入編輯並加字：格內捲動只顯單行（尾部可見，頭部捲出）。
+        h.press(KeyCode::Char('a'));
+        assert_eq!(h.state.mode, crate::vim::Mode::Insert);
+        type_str(&mut h, "0123456789");
+        h.render();
+        let editing = h.buffer_text();
+        let elines: Vec<&str> = editing.lines().collect();
+        let e0 = elines
+            .iter()
+            .position(|l| l.contains("│1 "))
+            .unwrap_or_else(|| panic!("editing must show row1:\n{editing}"));
+        let e1 = elines
+            .iter()
+            .position(|l| l.contains("│2 "))
+            .unwrap_or_else(|| panic!("editing must show row2:\n{editing}"));
+        assert_eq!(e0 + 1, e1, "editing row must stay single line:\n{editing}");
+        assert!(
+            editing.contains("456789"),
+            "editing must scroll tail into view:\n{editing}"
+        );
+        assert!(
+            !editing.contains("hello world"),
+            "editing must scroll head out (single-line window):\n{editing}"
+        );
+
+        // 確認後回到折行顯示（31 字佔 3 列）。
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+        assert_eq!(
+            h.state.cell_display(0, 0),
+            "hello world long text0123456789"
+        );
+        h.render();
+        let done = h.buffer_text();
+        let dlines: Vec<&str> = done.lines().collect();
+        let d0 = dlines
+            .iter()
+            .position(|l| l.contains("│1 "))
+            .unwrap_or_else(|| panic!("confirmed must show row1:\n{done}"));
+        let d1 = dlines
+            .iter()
+            .position(|l| l.contains("│2 "))
+            .unwrap_or_else(|| panic!("confirmed must show row2:\n{done}"));
+        assert_eq!(d1, d0 + 3, "confirmed long text must wrap 3 lines:\n{done}");
+        assert!(done.contains("3456789"), "must show wrap tail:\n{done}");
+    }
+
+    #[test]
+    fn wrap_short_window_cap_shrinks_with_vis_rows() {
+        // 上限跟著可見列數縮小：同內容高視窗看全，矮視窗截斷。
+        let content = "ABCDEFGHIJ1234567890abcdefghij";
+        let mut tall = Harness::new(80, 20);
+        put_text(&mut tall, 0, 0, content);
+        tall.press(KeyCode::Char('W'));
+        tall.render();
+        let tall_text = tall.buffer_text();
+        assert!(
+            tall_text.contains("efghij"),
+            "tall window must show full 3 lines:\n{tall_text}"
+        );
+
+        let mut short = Harness::new(80, 8);
+        put_text(&mut short, 0, 0, content);
+        short.press(KeyCode::Char('W'));
+        short.render();
+        let short_text = short.buffer_text();
+        assert!(
+            short_text.contains("ABCDEFGHIJ12"),
+            "short window must show line1:\n{short_text}"
+        );
+        assert!(
+            short_text.contains("34567890abcd"),
+            "short window must show line2:\n{short_text}"
+        );
+        assert!(
+            !short_text.contains("efghij"),
+            "short window cap must truncate line3:\n{short_text}"
+        );
+    }
+
+    #[test]
+    fn wrap_manual_row_height_overridden_but_stored_with_dual_status() {
+        // 手動列高存量保留而顯示被覆蓋，狀態列揭露兩值；關閉後恢復存量。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        h.render();
+        h.press(KeyCode::Char('W'));
+        assert!(h.state.wrap_enabled);
+
+        h.press(KeyCode::Char('+'));
+        h.press(KeyCode::Char('+'));
+        assert_eq!(h.state.workbook.sheets[0].row_height(0), 3);
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("列高 3"),
+            "status must show stored height, got: {msg}"
+        );
+        assert!(
+            msg.contains("顯示 2"),
+            "status must show wrap display height, got: {msg}"
+        );
+
+        // 顯示層覆蓋為折行高度（2），而非存量（3）。
+        h.render();
+        let text = h.buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let r0 = lines
+            .iter()
+            .position(|l| l.contains("│1 "))
+            .unwrap_or_else(|| panic!("must show row1:\n{text}"));
+        let r1 = lines
+            .iter()
+            .position(|l| l.contains("│2 "))
+            .unwrap_or_else(|| panic!("must show row2:\n{text}"));
+        assert_eq!(r1, r0 + 2, "wrap on must override stored height:\n{text}");
+
+        // 較矮路徑亦揭露兩值。
+        h.press(KeyCode::Char('-'));
+        assert_eq!(h.state.workbook.sheets[0].row_height(0), 2);
+        let msg2 = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg2.contains("列高 2") && msg2.contains("顯示 2"),
+            "shorter must show both values, got: {msg2}"
+        );
+        h.press(KeyCode::Char('+'));
+        assert_eq!(h.state.workbook.sheets[0].row_height(0), 3);
+
+        // 關閉後恢復存量高度。
+        h.press(KeyCode::Char('W'));
+        assert!(!h.state.wrap_enabled);
+        h.render();
+        let off = h.buffer_text();
+        let olines: Vec<&str> = off.lines().collect();
+        let o0 = olines
+            .iter()
+            .position(|l| l.contains("│1 "))
+            .unwrap_or_else(|| panic!("off must show row1:\n{off}"));
+        let o1 = olines
+            .iter()
+            .position(|l| l.contains("│2 "))
+            .unwrap_or_else(|| panic!("off must show row2:\n{off}"));
+        assert_eq!(o1, o0 + 3, "wrap off must restore stored height:\n{off}");
+
+        // 關閉後調整列高回到單值文案。
+        h.press(KeyCode::Char('+'));
+        let msg3 = h.state.status_message.clone().unwrap_or_default();
+        assert_eq!(
+            msg3, "列高 4",
+            "wrap off must keep single value, got: {msg3}"
+        );
+    }
+
+    #[test]
+    fn wrap_bottom_clipped_row_shows_full_when_moved_to_top() {
+        // 底部高列被裁剪時，把格游標移到該列置頂即可看全（邏輯列視窗）。
+        let mut h = Harness::new(80, 8);
+        put_text(&mut h, 3, 0, "hello world long text");
+        h.press(KeyCode::Char('W'));
+        h.render();
+
+        // 高列在底部：第二折行被裁剪。
+        h.press(KeyCode::Char('j'));
+        h.press(KeyCode::Char('j'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 0));
+        h.render();
+        let clipped = h.buffer_text();
+        assert!(
+            clipped.contains("hello world"),
+            "bottom high row must show head:\n{clipped}"
+        );
+        assert!(
+            !clipped.contains("long text"),
+            "bottom high row tail must be clipped:\n{clipped}"
+        );
+
+        // 下移一列使高列置頂：折行完整顯示。
+        h.press(KeyCode::Char('j'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 0));
+        h.render();
+        let topped = h.buffer_text();
+        assert!(
+            topped.contains("hello world"),
+            "topped row must show head:\n{topped}"
+        );
+        assert!(
+            topped.contains("long text"),
+            "topped row must show full tail:\n{topped}"
+        );
+        let tlines: Vec<&str> = topped.lines().collect();
+        let hi = tlines
+            .iter()
+            .position(|l| l.contains("hello world"))
+            .unwrap_or_else(|| panic!("must show head line:\n{topped}"));
+        let ti = tlines
+            .iter()
+            .position(|l| l.contains("long text"))
+            .unwrap_or_else(|| panic!("must show tail line:\n{topped}"));
+        assert_ne!(hi, ti, "topped row must split lines:\n{topped}");
+
+        // 格游標回到該列（即置頂列）：仍看全。
+        h.press(KeyCode::Char('k'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 0));
+        h.render();
+        let back = h.buffer_text();
+        assert!(
+            back.contains("hello world") && back.contains("long text"),
+            "cursor on topped row must stay full:\n{back}"
         );
     }
 

@@ -941,6 +941,52 @@ mod tests {
     }
 
     #[test]
+    fn wrap_all_types_share_same_hard_break_rule() {
+        // 全型別同一折行規則：以下皆為各型別顯示文字的字元硬折（欄寬內按顯示寬切分）。
+        assert_eq!(
+            wrap_cell_text("987654321098765", 12),
+            vec!["987654321098".to_string(), "765".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("2024-01-02", 5),
+            vec!["2024-".to_string(), "01-02".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("FALSE", 4),
+            vec!["FALS".to_string(), "E".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("ABCDE12345FGHIJ67890", 12),
+            vec!["ABCDE12345FG".to_string(), "HIJ67890".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("#DIV/0!", 4),
+            vec!["#DIV".to_string(), "/0!".to_string()]
+        );
+    }
+
+    #[test]
+    fn wrap_wide_char_boundary_never_splits() {
+        // 放不下的寬字整字換行，不切半。
+        assert_eq!(
+            wrap_cell_text("AB中", 3),
+            vec!["AB".to_string(), "中".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("A中文B", 4),
+            vec!["A中".to_string(), "文B".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("中文測試", 6),
+            vec!["中文測".to_string(), "試".to_string()]
+        );
+        // 欄比寬字窄：整字成行保證進展。
+        assert_eq!(wrap_cell_text("中", 1), vec!["中".to_string()]);
+        // 高度下限：可見列數退化為 0 仍至少一行。
+        assert_eq!(wrap_display_height(5, 0), 1);
+    }
+
+    #[test]
     fn edit_scroll_keeps_cursor_visible_with_display_width() {
         // 短文全顯。
         let chars: Vec<char> = "hi".chars().collect();
