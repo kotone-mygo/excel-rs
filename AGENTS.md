@@ -12,6 +12,12 @@ Using the default five canonical labels (`needs-triage`, `needs-info`, `ready-fo
 
 Single-context layout (root `GLOSSARY.md` + `docs/adr/`). See `docs/agents/domain.md`.
 
+### Numeric prefix
+
+Touching pending-count lifecycle: `AppState::pending_count` in `src/app.rs`
+(`discard_count`, `take_repeat`, `go_absolute`). Design rationale:
+`.scratch/28-numeric-prefix/exploration.md`.
+
 ## Commit Conventions
 
 All commit messages must follow the Conventional Commits spec.
@@ -25,6 +31,7 @@ Format: `<type>[optional scope]: <description>`
 - Footer (optional): `BREAKING CHANGE: <migration>`, `Refs #<n>`, `Fixes #<n>`.
 - Breaking changes: append `!` after type/scope, e.g. `feat(api)!: drop sync reader`, plus a `BREAKING CHANGE:` footer.
 - One logical change per commit. Don't mix `feat` + unrelated `fix` or reformatting.
+- Merge commits keep git's default subject and are exempt from the format.
 - Never amend shared history; use a new commit or `revert: <original subject>`.
 
 Examples:
