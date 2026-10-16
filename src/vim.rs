@@ -85,6 +85,8 @@ pub enum NormalAction {
     TallerRow,
     /// `-` 降低游標列（#14）。
     ShorterRow,
+    /// `W` 全域自動換行開關（#34；純檢視，不入復原棧不動髒旗）。
+    ToggleWrap,
     /// `:` 進入命令列（#18；vim 開關無關，關閉後的重開逃生口）。
     EnterCommand,
     /// `/` 進入搜尋（#18；需 vim 開啟）。
@@ -326,6 +328,7 @@ pub fn translate_normal(
         KeyCode::Char('0') => Some(NormalAction::RowStart),
         KeyCode::Char('$') => Some(NormalAction::RowEnd),
         KeyCode::Char('w') => Some(NormalAction::WordNext),
+        KeyCode::Char('W') => Some(NormalAction::ToggleWrap),
         KeyCode::Char('b') => Some(NormalAction::WordPrev),
         KeyCode::Char('i') => Some(NormalAction::EnterInsertHead),
         KeyCode::Char('a') => Some(NormalAction::EnterInsertTail),
@@ -599,6 +602,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "-",
             action: "降低",
             desc: "游標列降低",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "W",
+            action: "自動換行開關",
+            desc: "全域折行顯示開關",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -954,6 +964,38 @@ mod tests {
     }
 
     #[test]
+    fn capital_w_toggles_wrap_needs_vim_on_and_no_mods() {
+        // #34：大寫 `W` 為全域自動換行開關；小寫 `w` 維持詞跳。
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('W'), m),
+            Some(A::ToggleWrap)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('W'), m),
+            Some(A::ToggleWrap)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('w'), m),
+            Some(A::WordNext)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('W'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('W'),
+                KeyModifiers::CONTROL
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn ctrl_u_d_are_halfpage_only_with_ctrl_and_vim_on() {
         use NormalAction as A;
         let ctrl = KeyModifiers::CONTROL;
@@ -1084,6 +1126,7 @@ mod tests {
             ('<', A::NarrowCol),
             ('+', A::TallerRow),
             ('-', A::ShorterRow),
+            ('W', A::ToggleWrap),
         ] {
             assert_eq!(
                 translate_normal(Mode::Normal, true, KeyCode::Char(ch), m),
@@ -1395,6 +1438,7 @@ mod tests {
                 NormalAction::NarrowCol => has("<"),
                 NormalAction::TallerRow => has("+"),
                 NormalAction::ShorterRow => has("-"),
+                NormalAction::ToggleWrap => has("W"),
                 NormalAction::EnterCommand => has(":"),
                 NormalAction::EnterSearch => has("/"),
                 NormalAction::SearchNext => has("n"),
@@ -1426,6 +1470,7 @@ mod tests {
             NormalAction::NarrowCol,
             NormalAction::TallerRow,
             NormalAction::ShorterRow,
+            NormalAction::ToggleWrap,
             NormalAction::EnterCommand,
             NormalAction::EnterSearch,
             NormalAction::SearchNext,
