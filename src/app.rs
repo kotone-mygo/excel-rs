@@ -2314,6 +2314,7 @@ impl AppState {
             file_dirty: self.file_dirty,
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,
+            wrap_enabled: self.wrap_enabled,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -2698,6 +2699,166 @@ mod tests {
                 },
             )
             .expect("in-bounds put");
+    }
+
+    #[test]
+    fn wrap_on_long_text_wraps_in_col_and_right_empty_blank() {
+        // 開啟時超寬文字按欄寬折行，右方空欄保持空白（不再向右借欄）。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        h.render();
+        let off = h.buffer_text();
+        let off_line = off
+            .lines()
+            .find(|l| l.contains("hello world"))
+            .expect("off must show head");
+        assert!(
+            off_line.contains("long text"),
+            "off must spill tail to right-empty on same line:\n{off}"
+        );
+
+        h.press(KeyCode::Char('W'));
+        assert!(h.state.wrap_enabled);
+        h.render();
+        let on = h.buffer_text();
+        assert!(on.contains("hello world"), "wrap on must show head:\n{on}");
+        assert!(on.contains("long text"), "wrap on must show tail:\n{on}");
+        let lines: Vec<&str> = on.lines().collect();
+        let head_idx = lines
+            .iter()
+            .position(|l| l.contains("hello world"))
+            .expect("wrap head line");
+        let tail_idx = lines
+            .iter()
+            .position(|l| l.contains("long text"))
+            .expect("wrap tail line");
+        assert_ne!(
+            head_idx, tail_idx,
+            "wrap head and tail must be different lines:\n{on}"
+        );
+        assert!(
+            !lines[head_idx].contains("long text"),
+            "wrap on must keep right-empty blank on head line:\n{on}"
+        );
+    }
+
+    #[test]
+    fn wrap_on_with_blocker_left_still_fully_wraps() {
+        // 右鄰有值時左鄰仍完整折行顯示（阻擋格不再截斷左鄰）。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        put_text(&mut h, 0, 1, "X");
+        h.render();
+        let off = h.buffer_text();
+        assert!(off.contains("hello world"), "off must show head:\n{off}");
+        assert!(off.contains('X'), "off must show blocker:\n{off}");
+        assert!(
+            !off.contains("long text"),
+            "off with blocker must truncate tail:\n{off}"
+        );
+
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let on = h.buffer_text();
+        assert!(on.contains("hello world"), "wrap must show head:\n{on}");
+        assert!(
+            on.contains("long text"),
+            "wrap with blocker must still show full tail:\n{on}"
+        );
+        assert!(on.contains('X'), "wrap must keep blocker value:\n{on}");
+        let lines: Vec<&str> = on.lines().collect();
+        let head_idx = lines
+            .iter()
+            .position(|l| l.contains("hello world"))
+            .expect("head");
+        let tail_idx = lines
+            .iter()
+            .position(|l| l.contains("long text"))
+            .expect("tail");
+        assert_ne!(
+            head_idx, tail_idx,
+            "wrap tail must be on next visual line:\n{on}"
+        );
+    }
+
+    #[test]
+    fn wrap_height_capped_by_vis_rows_truncates_without_ellipsis() {
+        // 顯示高度 = min(needed, vis_rows)；超長硬截斷無省略號。
+        let mut h = Harness::new(60, 8);
+        put_text(&mut h, 0, 0, "ABCDEFGHIJ1234567890abcdefghij");
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("ABCDEFGHIJ12"), "must show line1:\n{text}");
+        assert!(text.contains("34567890abcd"), "must show line2:\n{text}");
+        assert!(
+            !text.contains("efghij"),
+            "must truncate line3 beyond vis_rows:\n{text}"
+        );
+        assert!(
+            !text.contains('…'),
+            "overlong must hard truncate without ellipsis:\n{text}"
+        );
+    }
+
+    #[test]
+    fn wrap_short_exact_and_empty_stay_single_line() {
+        // 短文、剛好整欄、空顯示皆只佔一行。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hi");
+        put_text(&mut h, 1, 0, "123456789012");
+        put_text(&mut h, 3, 0, "after");
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("hi"), "must show short:\n{text}");
+        assert!(
+            text.contains("123456789012"),
+            "must show exact-fit:\n{text}"
+        );
+        assert!(
+            text.contains("after"),
+            "must show marker after empty:\n{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let idx1 = lines.iter().position(|l| l.contains("│1 ")).expect("row1");
+        let idx2 = lines.iter().position(|l| l.contains("│2 ")).expect("row2");
+        let idx3 = lines.iter().position(|l| l.contains("│3 ")).expect("row3");
+        let idx4 = lines.iter().position(|l| l.contains("│4 ")).expect("row4");
+        assert_eq!(idx2, idx1 + 1, "short must stay 1 line:\n{text}");
+        assert_eq!(idx3, idx2 + 1, "exact-fit must stay 1 line:\n{text}");
+        assert_eq!(idx4, idx3 + 1, "empty must stay 1 line:\n{text}");
+    }
+
+    #[test]
+    fn wrap_off_returns_to_spillover() {
+        // 關閉時完整回到溢出顯示。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        h.press(KeyCode::Char('W'));
+        h.render();
+        let on = h.buffer_text();
+        let head_line = on
+            .lines()
+            .find(|l| l.contains("hello world"))
+            .expect("wrap head");
+        assert!(
+            !head_line.contains("long text"),
+            "wrap on must separate tail:\n{on}"
+        );
+
+        h.press(KeyCode::Char('W'));
+        assert!(!h.state.wrap_enabled);
+        h.render();
+        let off = h.buffer_text();
+        let line = off
+            .lines()
+            .find(|l| l.contains("hello world"))
+            .expect("off head");
+        assert!(
+            line.contains("long text"),
+            "close must return to spillover:\n{off}"
+        );
     }
 
     #[test]
