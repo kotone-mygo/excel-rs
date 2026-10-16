@@ -1099,24 +1099,29 @@ impl AppState {
 
     /// 游標列在換行開啟時的顯示高度（與渲染層同算法：可視欄折行所需與可見列數之小）。
     ///
-    /// 尚未渲染（無 grid 尺寸）時回 `None`，呼叫端退回單值文案。
+    /// 尚未渲染（無 grid 尺寸）時以已知視窗估算，保證開啟即揭露雙值。
     fn wrap_row_display_height(&self, row: usize) -> Option<usize> {
-        if !self.wrap_enabled || self.last_grid_width == 0 {
+        if !self.wrap_enabled {
             return None;
         }
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         let sheet = self.workbook.sheets.get(si)?;
         let vis = self.vis_rows.max(1);
-        let (_, left) = crate::ui::viewport_origin_for_sheet(
-            self.cursor_row,
-            self.cursor_col,
-            self.viewport_top,
-            self.viewport_left,
-            vis,
-            self.last_grid_width,
-            sheet,
-        );
-        let cols = crate::ui::visible_cols_for_sheet(self.last_grid_width, left, sheet);
+        let (left, cols) = if self.last_grid_width == 0 {
+            (self.viewport_left, self.vis_cols.max(1))
+        } else {
+            let (_, left) = crate::ui::viewport_origin_for_sheet(
+                self.cursor_row,
+                self.cursor_col,
+                self.viewport_top,
+                self.viewport_left,
+                vis,
+                self.last_grid_width,
+                sheet,
+            );
+            let cols = crate::ui::visible_cols_for_sheet(self.last_grid_width, left, sheet);
+            (left, cols)
+        };
         let end = (left + cols).min(MAX_COLS);
         let mut needed = 1usize;
         for c in left..end {
@@ -3084,6 +3089,26 @@ mod tests {
         assert_eq!(
             msg3, "列高 4",
             "wrap off must keep single value, got: {msg3}"
+        );
+    }
+
+    #[test]
+    fn wrap_row_height_status_dual_before_first_render() {
+        // 尚未渲染（last_grid_width==0）時開啟換行後調列高，仍須揭露雙值。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello world long text");
+        assert_eq!(h.state.last_grid_width, 0);
+        h.press(KeyCode::Char('W'));
+        assert!(h.state.wrap_enabled);
+        h.press(KeyCode::Char('+'));
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("列高 2"),
+            "pre-render must show stored height, got: {msg}"
+        );
+        assert!(
+            msg.contains("顯示 2"),
+            "pre-render wrap on must show display height, got: {msg}"
         );
     }
 
