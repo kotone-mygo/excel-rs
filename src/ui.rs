@@ -77,6 +77,8 @@ pub struct RenderState<'a> {
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
     pub help_scroll: usize,
+    /// 全域自動換行旗標（#35 欄內折行顯示；預設關，關時走溢出顯示）。
+    pub wrap_enabled: bool,
 }
 
 /// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
@@ -461,6 +463,19 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             actives.push(is_cursor || selected || is_editing);
         }
         let spilled = spill_row_display(&texts, &widths_row, &actives);
+        // 折行顯示（#35）：開啟時每欄只顯自身折行，不借欄，阻擋格無義。
+        let wrapped: Option<(Vec<Vec<String>>, usize)> = if state.wrap_enabled {
+            let mut per_col: Vec<Vec<String>> = Vec::with_capacity(texts.len());
+            for (idx, t) in texts.iter().enumerate() {
+                let w = widths_row[idx] as usize;
+                per_col.push(wrap_cell_text(t, w));
+            }
+            let needed = per_col.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
+            let display_h = wrap_display_height(needed, vis_rows);
+            Some((per_col, display_h))
+        } else {
+            None
+        };
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (idx, c) in (left..end_col).enumerate() {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
@@ -472,6 +487,20 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 let w = widths_row[idx] as usize;
                 let line = edit_line_scrolled(buf, state.edit_cursor, w);
                 cells.push(CellWidget::from(line).style(base_styles[idx]));
+                continue;
+            }
+            if let Some((per_col, display_h)) = wrapped.as_ref() {
+                // 折行分支：只顯自身折行，右空保持空白；游標/選取底色保留，借欄樣式短路。
+                let style = base_styles[idx];
+                let lines = &per_col[idx];
+                let take = (*display_h).min(lines.len());
+                let content = if take == 0 {
+                    String::new()
+                } else {
+                    // 超長硬截斷無省略號：只取前 display_h 行。
+                    lines[..take].join("\n")
+                };
+                cells.push(CellWidget::from(content).style(style));
                 continue;
             }
             // 借欄延續格沿用來源格樣式；右鄰自身作用中時已阻擋，此處只剩空閒借欄。
@@ -511,8 +540,11 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             }
             cells.push(CellWidget::from(spilled[idx].clone()).style(style));
         }
-        // 列高（#14 調高，預設 1）。
-        let h = state.workbook.sheets[si].row_height(r);
+        // 列高（#14 調高，預設 1；#35 開啟時顯示層覆蓋為折行高度，存量不動）。
+        let h = match wrapped.as_ref() {
+            Some((_, display_h)) => *display_h as u16,
+            None => state.workbook.sheets[si].row_height(r),
+        };
         table_rows.push(Row::new(cells).height(h));
     }
 
@@ -781,6 +813,47 @@ pub fn spill_row_display(texts: &[String], widths: &[u16], active: &[bool]) -> V
     out
 }
 
+/// 折行純函數（#35，Seam：獨立於表格排版；量測一律顯示寬）。
+///
+/// - 輸入顯示文字與欄寬（顯示寬），輸出折後行列；右空不承接，阻擋格無義。
+/// - 寬字放不下則整字換行（不切半）；空字串回一行空；欄寬 0 退化為一行原文。
+/// - 超長不截斷（截斷由 [`wrap_display_height`] + 呼叫端切片負責，無省略號）。
+pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    if col_width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut rest = text.to_string();
+    while !rest.is_empty() {
+        let (head, tail) = split_at_display_width(&rest, col_width);
+        if head.is_empty() {
+            // 行首仍放不下寬字：整字成行保證進展（欄寬 MIN=4 實務不走到）。
+            let c = rest.chars().next().expect("non-empty rest has a char");
+            let len = c.len_utf8();
+            lines.push(rest[..len].to_string());
+            rest = rest[len..].to_string();
+        } else {
+            lines.push(head);
+            rest = tail;
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// 折行顯示高度（#35，ADR-0004）：`min(needed, vis_rows)`，至少一行。
+///
+/// - `needed` 為該列折行所需（各欄行數之最大，空列為 1）。
+/// - `vis_rows` 為邏輯可見列數（`visible_rows` 語義，至少 1）；超長硬截斷無省略號。
+pub fn wrap_display_height(needed: usize, vis_rows: usize) -> usize {
+    needed.max(1).min(vis_rows.max(1))
+}
+
 /// 按鍵綁定一覽最大捲動偏移（總行 - 可見，飽和 0，#23 夾取）。
 pub fn help_max_scroll(visible: usize) -> usize {
     help_total_lines().saturating_sub(visible)
@@ -828,6 +901,43 @@ mod tests {
         let texts3 = vec!["中文ABC".to_string(), "X".to_string()];
         let out3 = spill_row_display(&texts3, &[5, 12], &[false, false]);
         assert_eq!(out3[0], "中文A");
+    }
+
+    #[test]
+    fn wrap_short_exact_ascii_and_empty() {
+        // 短文全顯一行。
+        assert_eq!(wrap_cell_text("hi", 12), vec!["hi".to_string()]);
+        // 剛好整欄只佔一行（12 格）。
+        assert_eq!(
+            wrap_cell_text("123456789012", 12),
+            vec!["123456789012".to_string()]
+        );
+        // ASCII 長文連續硬折（欄寬 12）。
+        assert_eq!(
+            wrap_cell_text("hello world long text", 12),
+            vec!["hello world ".to_string(), "long text".to_string()]
+        );
+        // 空顯示維持一行空。
+        assert_eq!(wrap_cell_text("", 12), vec!["".to_string()]);
+    }
+
+    #[test]
+    fn wrap_cjk_no_split_and_height_capped_by_vis_rows() {
+        // 寬字不切半：欄寬 5，"中文ABC" 佔 2+2+1=5 剛好，下一字換行。
+        assert_eq!(
+            wrap_cell_text("中文ABC", 5),
+            vec!["中文A".to_string(), "BC".to_string()]
+        );
+        // 顯示高度 = min(needed, vis_rows)，至少一行；超長硬截斷無省略號。
+        assert_eq!(wrap_display_height(1, 14), 1);
+        assert_eq!(wrap_display_height(2, 14), 2);
+        assert_eq!(wrap_display_height(10, 3), 3);
+        assert_eq!(wrap_display_height(0, 5), 1);
+        // 截斷無省略號：取前 vis_rows 行即是顯示內容。
+        let lines = wrap_cell_text("hello world long text plus more plus more", 12);
+        let h = wrap_display_height(lines.len(), 2);
+        assert!(!lines[..h].join("\n").contains('…'));
+        assert_eq!(h, 2);
     }
 
     #[test]
