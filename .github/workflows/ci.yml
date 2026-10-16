@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: format
+        run: cargo fmt -- --check
+      - name: clippy (scoped lints)
+        run: cargo clippy --all-targets -- -D nonstandard-style -D clippy::approx_constant
+      - name: tests
+        run: cargo test
