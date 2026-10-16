@@ -99,6 +99,8 @@ pub struct AppState {
     pub mode: Mode,
     /// Vim 開關。
     pub vim_enabled: bool,
+    /// 全域自動換行旗標（#34 純檢視：預設關，不寫檔不入復原棧）。
+    pub wrap_enabled: bool,
     /// 狀態列訊息（含 config 警告）。
     pub status_message: Option<String>,
     /// 視窗原點（列）。
@@ -177,6 +179,7 @@ impl AppState {
             cursor_col: 0,
             mode: Mode::Normal,
             vim_enabled: config.vim.enabled,
+            wrap_enabled: false,
             status_message,
             viewport_top: 0,
             viewport_left: 0,
@@ -711,6 +714,23 @@ impl AppState {
                 "Vim 已開啟"
             } else {
                 "Vim 已關閉"
+            }
+            .to_string(),
+        );
+    }
+
+    /// 切換全域自動換行（`W`，#34 骨架：只翻旗標加狀態列訊息）。
+    ///
+    /// 不動活頁簿、工作表、格游標、選取錨點與未存檔旗標，不入復原棧；
+    /// 清空 `g/r/c` 與數字待定（渲染仍走溢出顯示，本張只以狀態列驗證）。
+    pub fn toggle_wrap(&mut self) {
+        self.wrap_enabled = !self.wrap_enabled;
+        self.clear_pending();
+        self.set_status(
+            if self.wrap_enabled {
+                "自動換行已開啟"
+            } else {
+                "自動換行已關閉"
             }
             .to_string(),
         );
@@ -2046,6 +2066,11 @@ impl AppState {
                     self.shorter_row();
                     return false;
                 }
+                Some(NormalAction::ToggleWrap) => {
+                    self.discard_count();
+                    self.toggle_wrap();
+                    return false;
+                }
                 Some(NormalAction::EnterCommand) => {
                     self.discard_count();
                     self.enter_command();
@@ -2195,6 +2220,11 @@ impl AppState {
             Some(NormalAction::ShorterRow) => {
                 self.discard_count();
                 self.shorter_row();
+                return false;
+            }
+            Some(NormalAction::ToggleWrap) => {
+                self.discard_count();
+                self.toggle_wrap();
                 return false;
             }
             Some(NormalAction::EnterCommand) => {
@@ -2418,6 +2448,136 @@ mod tests {
         h.press(KeyCode::Char('h'));
         h.press(KeyCode::Char('k'));
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    }
+
+    #[test]
+    fn wrap_toggle_flips_flag_in_normal_with_status_and_stable_cursor() {
+        // #34：Normal 下 `W` 翻轉全域換行旗標，狀態列明示開/關，格游標不動。
+        let mut h = Harness::new(80, 20);
+        assert!(h.state.vim_enabled, "vim must default on");
+        assert!(!h.state.wrap_enabled, "wrap must default off");
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+
+        h.press(KeyCode::Char('W'));
+        assert!(h.state.wrap_enabled, "W must flip wrap on");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(h.state.mode, Mode::Normal);
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("開啟"),
+            "status must show wrap open, got: {msg}"
+        );
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            compact(&text).contains(&compact(&msg)),
+            "status line must show wrap open:\n{text}"
+        );
+
+        h.press(KeyCode::Char('W'));
+        assert!(!h.state.wrap_enabled, "second W must flip wrap off");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        let msg2 = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg2.contains("關閉"),
+            "status must show wrap close, got: {msg2}"
+        );
+    }
+
+    #[test]
+    fn wrap_toggle_in_visual_keeps_selection_and_mode() {
+        // #34：Visual 下 `W` 只切換旗標，不退出且選取範圍保留。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        let anchor = h.state.anchor;
+        assert_eq!(anchor, Some((0, 0)));
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+
+        h.press(KeyCode::Char('W'));
+        assert!(h.state.wrap_enabled, "Visual W must flip wrap on");
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, anchor);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(msg.contains("開啟"), "status must show wrap open: {msg}");
+    }
+
+    #[test]
+    fn wrap_toggle_with_numeric_prefix_toggles_once_and_discards() {
+        // #34：`2W` 只切換一次並丟棄數字（後續 `j` 走單步）。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('2'));
+        assert_eq!(h.state.pending_count, Some(2));
+        h.press(KeyCode::Char('W'));
+        assert!(h.state.wrap_enabled, "2W must toggle once");
+        assert_eq!(h.state.pending_count, None, "2W must discard count");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(
+            (h.state.cursor_row, h.state.cursor_col),
+            (1, 0),
+            "count must not leak into next motion"
+        );
+    }
+
+    #[test]
+    fn wrap_toggle_ignored_when_vim_off_without_error() {
+        // #34：Vim 關閉時 `W` 無反應無報錯。
+        let mut h = Harness::new(80, 20);
+        h.state.set_vim(false);
+        h.state.status_message = None;
+        h.press(KeyCode::Char('W'));
+        assert!(!h.state.wrap_enabled, "vim-off W must not flip wrap");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert!(
+            h.state.status_message.is_none(),
+            "vim-off W must stay silent, got: {:?}",
+            h.state.status_message
+        );
+        assert!(!h.state.file_dirty);
+        assert!(h.state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn wrap_toggle_never_touches_undo_or_dirty() {
+        // #34：切換不入復原棧且不動未存檔旗標。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('W'));
+        h.press(KeyCode::Char('W'));
+        assert!(!h.state.wrap_enabled);
+        assert!(h.state.undo_stack.is_empty(), "wrap must not push undo");
+        assert!(h.state.redo_stack.is_empty(), "wrap must not touch redo");
+        assert!(!h.state.file_dirty, "wrap must not set dirty flag");
+    }
+
+    #[test]
+    fn help_overlay_lists_wrap_toggle_with_vim_marker() {
+        // #34：一覽含 `W` 條目並標註需 Vim 開啟。
+        let mut h = Harness::new(100, 80);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains('W'), "help must list W entry:\n{text}");
+        assert!(
+            text.contains("全域折行顯示開關") || compact(&text).contains("全域折行顯示開關"),
+            "help W entry must describe wrap toggle:\n{text}"
+        );
+        // `W` 行須同行標註需 Vim 開啟（逐行去空白後比對，沿既有手法）。
+        let w_line = text.lines().find(|l| {
+            let c = compact(l);
+            c.contains('W') && c.contains("全域折行顯示開關")
+        });
+        let line = w_line.unwrap_or_else(|| panic!("help must have W wrap line:\n{text}"));
+        assert!(
+            compact(line).contains("需Vim開啟"),
+            "help W line must mark 需 Vim 開啟:\n{line}"
+        );
     }
 
     #[test]
