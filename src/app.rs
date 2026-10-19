@@ -6749,11 +6749,14 @@ mod tests {
         }
     }
 
+    /// #40 貼上忽略案例：`(情境名稱, 建立該情境的按鍵腳本)`。
+    type PasteSetup = (&'static str, fn(&mut Harness));
+
     #[test]
     fn paste_ignored_in_normal_visual_and_help_overlay() {
         // #40：Normal／Visual／一覽覆蓋中貼上為純忽略——含 undo/redo 深度、
         // 未存檔旗標、選取錨點與格游標全不變；待定前綴亦不動。
-        let setups: [(&str, fn(&mut Harness)); 3] = [
+        let setups: [PasteSetup; 3] = [
             ("Normal", |_| {}),
             ("Visual", |h| {
                 h.press(KeyCode::Char('v'));
