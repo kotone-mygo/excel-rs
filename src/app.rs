@@ -85,6 +85,12 @@ pub fn append_log_line(line: &str) {
     }
 }
 
+/// 貼上時可插入緩衝的一般字元：C0 控制字元（U+0000–U+001F）與
+/// DEL（U+007F）除外（#40；分段語義屬後續票）。
+fn is_paste_insertable(ch: char) -> bool {
+    ch >= '\u{20}' && ch != '\u{7f}'
+}
+
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + dirty 集）。
 pub struct AppState {
     /// 活頁簿。
@@ -2264,6 +2270,24 @@ impl AppState {
         false
     }
 
+    /// 處理終端機貼上（單一事件；#40）：一般字元落當前輸入緩衝、控制字元
+    /// 忽略；Normal／Visual／一覽覆蓋忽略整段，永不觸發確認或離開主迴圈。
+    /// 分段（定位點／換行）與續插語義屬後續票。
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.help_visible {
+            return;
+        }
+        let (buffer, cursor) = match self.mode {
+            Mode::Insert => (&mut self.edit_buffer, &mut self.edit_cursor),
+            Mode::CommandLine | Mode::Search => (&mut self.cmd_buffer, &mut self.cmd_cursor),
+            Mode::Normal | Mode::Visual => return,
+        };
+        for ch in text.chars().filter(|ch| is_paste_insertable(*ch)) {
+            buffer.insert(*cursor, ch);
+            *cursor += 1;
+        }
+    }
+
     /// 繪製到給定 `Frame`（先同步視窗自適應，再組 `RenderState` 轉交 `ui`）。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
@@ -2337,6 +2361,11 @@ impl Harness {
         for (code, mods) in seq {
             self.state.handle_key(*code, *mods);
         }
+    }
+
+    /// 貼上文字（單一事件；與 `press` 同接縫，直接走 `handle_paste`）。
+    pub fn paste(&mut self, text: &str) {
+        self.state.handle_paste(text);
     }
 
     /// 重繪到 `TestBackend`（經 `AppState::draw_to` 同步視窗自適應）。
@@ -6518,5 +6547,243 @@ mod tests {
         );
         h.press(KeyCode::Char('j'));
         assert_eq!(h.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn paste_single_line_lands_fully_and_enter_confirms() {
+        // #40：3000 字單行一次完整進緩衝；Enter 逐字元落格（不截斷）。
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        let text = format!("{}ZTAIL", "A".repeat(2995));
+        assert_eq!(text.chars().count(), 3000);
+        h.press(KeyCode::Char('i'));
+        h.paste(&text);
+        assert_eq!(h.state.mode, Mode::Insert, "paste must not change mode");
+        assert_eq!(h.state.edit_text(), text, "paste must land in full");
+        assert_eq!(h.state.edit_cursor, 3000, "cursor must advance to the end");
+        assert_eq!(
+            h.state.undo_stack.len(),
+            0,
+            "buffer edit must not push undo"
+        );
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Text(text),
+            "confirmed cell must match paste char-for-char"
+        );
+        assert_eq!(h.state.undo_stack.len(), 1, "one confirm = one undo entry");
+    }
+
+    #[test]
+    fn paste_inserts_from_current_text_cursor_mid_buffer() {
+        // #40：游標不在文尾時自游標處插入，游標推進到插入內容之後。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "Hi");
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::Right); // 游標在 H 與 i 之間。
+        h.paste("XY");
+        assert_eq!(h.state.edit_text(), "HXYi");
+        assert_eq!(h.state.edit_cursor, 3);
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.cell_display(0, 0), "HXYi");
+    }
+
+    #[test]
+    fn paste_drops_control_chars_and_keeps_cjk_emoji_whole() {
+        // #40：ESC／BS／BEL／DEL／定位點／換行不入緩衝；CJK 與 emoji 以字元完整保留。
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("公\x1b\x08\x07\x7f\t\n\r文😀");
+        assert_eq!(
+            h.state.mode,
+            Mode::Insert,
+            "paste must never confirm/cancel"
+        );
+        assert_eq!(h.state.edit_text(), "公文😀");
+        assert_eq!(h.state.edit_cursor, 3);
+        assert_eq!(h.state.edit_buffer, vec!['公', '文', '😀']);
+        h.press(KeyCode::Enter);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Text("公文😀".to_string())
+        );
+    }
+
+    #[test]
+    fn paste_formula_prefix_matches_typing_on_confirm() {
+        // #40：`=` 開頭貼上照既有輸入規則成為公式，與逐字打字結果一致。
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("=1+2");
+        h.press(KeyCode::Enter);
+        let mut typed = Harness::new(80, 20);
+        typed.press(KeyCode::Char('i'));
+        type_str(&mut typed, "=1+2");
+        typed.press(KeyCode::Enter);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0),
+            typed.state.workbook.sheets[0].get(0, 0),
+            "pasted formula must equal typed formula"
+        );
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn paste_renders_full_buffer_without_extra_key() {
+        // #40：貼上後第一次 render 即反映緩衝（超長時格內捲動顯示游標附近）。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("hello paste");
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            text.contains("hello paste"),
+            "first frame must show buffer:\n{text}"
+        );
+        assert!(text.contains("[I]"), "must still show Insert mode:\n{text}");
+
+        let mut long = Harness::new(80, 20);
+        long.press(KeyCode::Char('i'));
+        let long_text = format!("{}ZTAILZ", "A".repeat(2994));
+        long.paste(&long_text);
+        long.render();
+        let text = long.buffer_text();
+        assert!(
+            text.contains("ZTAILZ"),
+            "first frame must show tail near text cursor:\n{text}"
+        );
+    }
+
+    #[test]
+    fn paste_cmdline_and_search_insert_without_executing() {
+        // #40：命令列／搜尋只插入一般字元、控制字元忽略，貼上永不代按 Enter。
+        let mut h = Harness::new(80, 20);
+        // `:q!` 貼上只進緩衝：不執行、不離開、模式不變。
+        h.press(KeyCode::Char(':'));
+        h.paste("q!\r\n");
+        assert_eq!(h.state.mode, Mode::CommandLine);
+        assert_eq!(h.state.cmd_text(), "q!");
+        assert_eq!(h.state.cmd_cursor, 2);
+        h.render();
+        assert!(
+            h.buffer_text().contains(":q!"),
+            "input line must render pasted buffer:\n{}",
+            h.buffer_text()
+        );
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        // 裸 `:q` 亦不執行（不離開）。
+        h.press(KeyCode::Char(':'));
+        h.paste("q");
+        assert_eq!(h.state.mode, Mode::CommandLine);
+        assert_eq!(h.state.cmd_text(), "q");
+        h.press(KeyCode::Esc);
+        // 游標不在文尾：自 `cmd_cursor` 插入。
+        h.press(KeyCode::Char(':'));
+        h.press(KeyCode::Char('w'));
+        h.press(KeyCode::Left);
+        h.paste("XY");
+        assert_eq!(h.state.cmd_text(), "XYw");
+        assert_eq!(h.state.cmd_cursor, 2);
+        h.press(KeyCode::Esc);
+        // 控制字元全部忽略。
+        h.press(KeyCode::Char(':'));
+        h.paste("a\x1b\x08\x07\x7f\t\n\rb");
+        assert_eq!(h.state.cmd_text(), "ab");
+        assert_eq!(h.state.cmd_cursor, 2);
+        h.press(KeyCode::Esc);
+        // `/q` 貼上（含 `\r`）：不執行搜尋、游標不動、無查詢。
+        put_cell(&mut h, 1, 1, "q");
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('/'));
+        h.paste("q\r");
+        assert_eq!(h.state.mode, Mode::Search);
+        assert_eq!(h.state.cmd_text(), "q");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert!(h.state.search_query.is_none(), "paste must not run search");
+        h.press(KeyCode::Esc);
+    }
+
+    /// #40 貼上忽略情境的狀態快照（簿、游標、選取、undo/redo 疊、旗標、模式）。
+    #[derive(Debug, PartialEq)]
+    struct PasteInvariant {
+        workbook: Workbook,
+        sheet: usize,
+        cursor: (usize, usize),
+        anchor: Option<(usize, usize)>,
+        undo_len: usize,
+        redo_len: usize,
+        file_dirty: bool,
+        mode: Mode,
+        pending_count: Option<usize>,
+        edit_text: String,
+        cmd_text: String,
+        help_visible: bool,
+        help_scroll: usize,
+    }
+
+    fn paste_invariant(h: &Harness) -> PasteInvariant {
+        PasteInvariant {
+            workbook: h.state.workbook.clone(),
+            sheet: h.state.sheet,
+            cursor: (h.state.cursor_row, h.state.cursor_col),
+            anchor: h.state.anchor,
+            undo_len: h.state.undo_stack.len(),
+            redo_len: h.state.redo_stack.len(),
+            file_dirty: h.state.file_dirty,
+            mode: h.state.mode,
+            pending_count: h.state.pending_count,
+            edit_text: h.state.edit_text(),
+            cmd_text: h.state.cmd_text(),
+            help_visible: h.state.help_visible,
+            help_scroll: h.state.help_scroll,
+        }
+    }
+
+    #[test]
+    fn paste_ignored_in_normal_visual_and_help_overlay() {
+        // #40：Normal／Visual／一覽覆蓋中貼上為純忽略——含 undo/redo 深度、
+        // 未存檔旗標、選取錨點與格游標全不變；待定前綴亦不動。
+        let setups: [(&str, fn(&mut Harness)); 3] = [
+            ("Normal", |_| {}),
+            ("Visual", |h| {
+                h.press(KeyCode::Char('v'));
+            }),
+            ("一覽", |h| {
+                h.press(KeyCode::Char('?'));
+                h.press(KeyCode::Char('j')); // 捲動一列，貼上不得再動。
+            }),
+        ];
+        for (name, setup) in setups {
+            let mut h = Harness::new(80, 20);
+            // 編輯兩格再 undo 一次：undo=1、redo=1、dirty=true、A1 有內容。
+            h.press(KeyCode::Char('i'));
+            type_str(&mut h, "a");
+            h.press(KeyCode::Esc);
+            h.press(KeyCode::Char('j'));
+            h.press(KeyCode::Char('i'));
+            type_str(&mut h, "b");
+            h.press(KeyCode::Esc);
+            h.press(KeyCode::Char('u'));
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 2;
+            setup(&mut h);
+            let before = paste_invariant(&h);
+            h.paste("?vq:\x1b\r\n貼");
+            assert_eq!(
+                paste_invariant(&h),
+                before,
+                "{name}: paste must be a pure no-op"
+            );
+        }
     }
 }
