@@ -211,8 +211,8 @@ pub fn cell_text(cell: &ModelCell) -> String {
     cell.value.to_string()
 }
 
-/// 由可用高度推可見列數（扣邊框/表頭/狀態列）。
-pub fn visible_rows(area_height: u16) -> usize {
+/// 由可用高度推可見行數（扣邊框/表頭/狀態列）。
+pub fn visible_lines(area_height: u16) -> usize {
     (area_height.saturating_sub(3) as usize).max(1)
 }
 
@@ -283,7 +283,7 @@ pub fn viewport_origin(
     cursor_col: usize,
     viewport_top: usize,
     viewport_left: usize,
-    vis_rows: usize,
+    vis_lines: usize,
     vis_cols: usize,
 ) -> (usize, usize) {
     let mut top = viewport_top;
@@ -291,8 +291,8 @@ pub fn viewport_origin(
     if cursor_row < top {
         top = cursor_row;
     }
-    if cursor_row >= top + vis_rows {
-        top = cursor_row + 1 - vis_rows;
+    if cursor_row >= top + vis_lines {
+        top = cursor_row + 1 - vis_lines;
     }
     if cursor_col < left {
         left = cursor_col;
@@ -309,7 +309,7 @@ pub fn viewport_origin_for_sheet(
     cursor_col: usize,
     viewport_top: usize,
     viewport_left: usize,
-    vis_rows: usize,
+    vis_lines: usize,
     grid_width: u16,
     sheet: &Worksheet,
 ) -> (usize, usize) {
@@ -317,17 +317,17 @@ pub fn viewport_origin_for_sheet(
     if cursor_row < top {
         top = cursor_row;
     }
-    if cursor_row >= top + vis_rows {
-        top = cursor_row + 1 - vis_rows;
+    if cursor_row >= top + vis_lines {
+        top = cursor_row + 1 - vis_lines;
     }
     let left = viewport_left_for_sheet(grid_width, cursor_col, viewport_left, sheet);
     (top, left)
 }
 
-/// 由整幅 `Frame` 面積推可見列欄數（含垂直切分，扣狀態列）。
+/// 由整幅 `Frame` 面積推可見行欄數（含垂直切分，扣狀態列）。
 ///
 /// 與 [`draw`] 內切分一致：全高扣 3 列狀態列後為 grid 高，再扣
-/// 表頭/邊框 3 列得 `vis_rows`；全寬扣行首欄 7 列後按欄寬得 `vis_cols`。
+/// 表頭/邊框 3 列得 `vis_lines`；全寬扣行首欄 7 列後按欄寬得 `vis_cols`。
 /// `app` 於每幀先以此同步 `vis_*` 與視窗原點，保證縮放終端機後
 /// 可見範圍跟著變（原型已驗證做法）。
 /// 將整幅面積切為 grid 區與狀態列區（與原型一致：下 3 列為狀態列）。
@@ -350,7 +350,7 @@ pub fn grid_dimensions(area: ratatui::layout::Rect) -> (u16, u16) {
 #[allow(dead_code)]
 pub fn vis_from_area(area: ratatui::layout::Rect) -> (usize, usize) {
     let (grid, _) = split_areas(area);
-    (visible_rows(grid.height), visible_cols(grid.width))
+    (visible_lines(grid.height), visible_cols(grid.width))
 }
 
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
@@ -369,7 +369,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     let si = state
         .sheet
         .min(state.workbook.sheets.len().saturating_sub(1));
-    let vis_rows = visible_rows(grid_area.height);
+    let vis_lines = visible_lines(grid_area.height);
     // 寬度預算制：先由現 left 保游標整欄可見，再由新 left 累加實際欄寬求可視數。
     let sheet_for_vis = state.workbook.sheets.get(si);
     let (top, left, vis_cols) = match sheet_for_vis {
@@ -379,7 +379,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 state.cursor_col,
                 state.viewport_top,
                 state.viewport_left,
-                vis_rows,
+                vis_lines,
                 grid_area.width,
                 sheet,
             );
@@ -393,13 +393,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 state.cursor_col,
                 state.viewport_top,
                 state.viewport_left,
-                vis_rows,
+                vis_lines,
                 vc,
             );
             (t, l, vc)
         }
     };
-    let end_row = (top + vis_rows).min(crate::model::MAX_ROWS);
+    let end_row = (top + vis_lines).min(crate::model::MAX_ROWS);
     let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
     let sheet_total = state.workbook.sheet_count();
     let sheet_name: &str = state
@@ -471,7 +471,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 per_col.push(wrap_cell_text(t, w));
             }
             let needed = per_col.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
-            let display_h = wrap_display_height(needed, vis_rows);
+            let display_h = wrap_display_height(needed, vis_lines);
             Some((per_col, display_h))
         } else {
             None
@@ -846,12 +846,12 @@ pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
     lines
 }
 
-/// 折行顯示高度（#35，ADR-0004）：`min(needed, vis_rows)`，至少一行。
+/// 折行顯示高度（#35，ADR-0004）：`min(needed, vis_lines)`，至少一行。
 ///
 /// - `needed` 為該列折行所需（各欄行數之最大，空列為 1）。
-/// - `vis_rows` 為邏輯可見列數（`visible_rows` 語義，至少 1）；超長硬截斷無省略號。
-pub fn wrap_display_height(needed: usize, vis_rows: usize) -> usize {
-    needed.max(1).min(vis_rows.max(1))
+/// - `vis_lines` 為可見行數（`visible_lines` 語義，至少 1）；超長硬截斷無省略號。
+pub fn wrap_display_height(needed: usize, vis_lines: usize) -> usize {
+    needed.max(1).min(vis_lines.max(1))
 }
 
 /// 按鍵綁定一覽最大捲動偏移（總行 - 可見，飽和 0，#23 夾取）。
@@ -922,18 +922,18 @@ mod tests {
     }
 
     #[test]
-    fn wrap_cjk_no_split_and_height_capped_by_vis_rows() {
+    fn wrap_cjk_no_split_and_height_capped_by_vis_lines() {
         // 寬字不切半：欄寬 5，"中文ABC" 佔 2+2+1=5 剛好，下一字換行。
         assert_eq!(
             wrap_cell_text("中文ABC", 5),
             vec!["中文A".to_string(), "BC".to_string()]
         );
-        // 顯示高度 = min(needed, vis_rows)，至少一行；超長硬截斷無省略號。
+        // 顯示高度 = min(needed, vis_lines)，至少一行；超長硬截斷無省略號。
         assert_eq!(wrap_display_height(1, 14), 1);
         assert_eq!(wrap_display_height(2, 14), 2);
         assert_eq!(wrap_display_height(10, 3), 3);
         assert_eq!(wrap_display_height(0, 5), 1);
-        // 截斷無省略號：取前 vis_rows 行即是顯示內容。
+        // 截斷無省略號：取前 vis_lines 行即是顯示內容。
         let lines = wrap_cell_text("hello world long text plus more plus more", 12);
         let h = wrap_display_height(lines.len(), 2);
         assert!(!lines[..h].join("\n").contains('…'));
@@ -982,7 +982,7 @@ mod tests {
         );
         // 欄比寬字窄：整字成行保證進展。
         assert_eq!(wrap_cell_text("中", 1), vec!["中".to_string()]);
-        // 高度下限：可見列數退化為 0 仍至少一行。
+        // 高度下限：可見行數退化為 0 仍至少一行。
         assert_eq!(wrap_display_height(5, 0), 1);
     }
 

@@ -130,8 +130,8 @@ pub struct AppState {
     pub anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     pub clipboard: Option<Clipboard>,
-    /// 上次已知可見列數（draw 時自適應更新；半頁以此為步長）。
-    pub vis_rows: usize,
+    /// 上次已知可見行數（draw 時自適應更新；半頁以此為步長）。
+    pub vis_lines: usize,
     /// 上次已知可見欄數（寬度預算制下由左欄 + 實際欄寬重算，僅快取）。
     pub vis_cols: usize,
     /// 上次已知 grid 寬（寬度預算依據；`sync_to_area` 每幀更新）。
@@ -192,7 +192,7 @@ impl AppState {
             pending_count: None,
             anchor: None,
             clipboard: None,
-            vis_rows: 20,
+            vis_lines: 20,
             vis_cols: 8,
             last_grid_width: 0,
             last_grid_height: 0,
@@ -237,9 +237,9 @@ impl AppState {
         crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
     }
 
-    /// 由可用高度推可見列數（轉交 `ui`，單向 `app → ui`）。
-    pub fn visible_rows(&self, area_height: u16) -> usize {
-        crate::ui::visible_rows(area_height)
+    /// 由可用高度推可見行數（轉交 `ui`，單向 `app → ui`）。
+    pub fn visible_lines(&self, area_height: u16) -> usize {
+        crate::ui::visible_lines(area_height)
     }
 
     /// 由可用寬度推可見欄數（固定預設寬回退；實際以寬度預算為準）。
@@ -257,19 +257,19 @@ impl AppState {
     }
 
     /// 視窗原點（保證游標可見，轉交 `ui`，固定寬回退）。
-    pub fn viewport_origin(&self, vis_rows: usize, vis_cols: usize) -> (usize, usize) {
+    pub fn viewport_origin(&self, vis_lines: usize, vis_cols: usize) -> (usize, usize) {
         crate::ui::viewport_origin(
             self.cursor_row,
             self.cursor_col,
             self.viewport_top,
             self.viewport_left,
-            vis_rows,
+            vis_lines,
             vis_cols,
         )
     }
 
     /// 視窗原點（寬度預算制：左錨定 + 游標整欄可見）。
-    pub fn viewport_origin_budget(&self, vis_rows: usize, grid_width: u16) -> (usize, usize) {
+    pub fn viewport_origin_budget(&self, vis_lines: usize, grid_width: u16) -> (usize, usize) {
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         match self.workbook.sheets.get(si) {
             Some(sheet) => crate::ui::viewport_origin_for_sheet(
@@ -277,24 +277,24 @@ impl AppState {
                 self.cursor_col,
                 self.viewport_top,
                 self.viewport_left,
-                vis_rows,
+                vis_lines,
                 grid_width,
                 sheet,
             ),
-            None => self.viewport_origin(vis_rows, self.vis_cols.max(1)),
+            None => self.viewport_origin(vis_lines, self.vis_cols.max(1)),
         }
     }
 
     #[allow(dead_code)]
-    fn keep_visible_with(&mut self, vis_rows: usize, vis_cols: usize) {
-        let (top, left) = self.viewport_origin(vis_rows, vis_cols);
+    fn keep_visible_with(&mut self, vis_lines: usize, vis_cols: usize) {
+        let (top, left) = self.viewport_origin(vis_lines, vis_cols);
         self.viewport_top = top;
         self.viewport_left = left;
     }
 
     /// 以目前已知視窗保證游標可見（寬度預算制；列固定，欄由預算重算）。
     fn keep_visible(&mut self) {
-        let vr = self.vis_rows.max(1);
+        let vr = self.vis_lines.max(1);
         // 列：固定邏輯。
         let mut top = self.viewport_top;
         if self.cursor_row < top {
@@ -344,10 +344,10 @@ impl AppState {
         let (grid_w, grid_h) = crate::ui::grid_dimensions(area);
         self.last_grid_width = grid_w;
         self.last_grid_height = grid_h;
-        let vr = crate::ui::visible_rows(grid_h);
-        self.vis_rows = vr.max(1);
+        let vr = crate::ui::visible_lines(grid_h);
+        self.vis_lines = vr.max(1);
         // 先保游標可見調 `left`（左錨定），再由 `left` 算 `vis_cols`（Q8 順序）。
-        let (new_top, new_left) = self.viewport_origin_budget(self.vis_rows, grid_w);
+        let (new_top, new_left) = self.viewport_origin_budget(self.vis_lines, grid_w);
         self.viewport_top = new_top;
         self.viewport_left = new_left;
         let vc = self.visible_cols_budget(grid_w, new_left);
@@ -488,9 +488,9 @@ impl AppState {
         self.repeat_word_motion(n, false);
     }
 
-    /// `Ctrl-D` 下半頁（步長 `vis_rows/2`，至少 1 格，夾取不 panic）。
+    /// `Ctrl-D` 下半頁（步長 `vis_lines/2`，至少 1 格，夾取不 panic）。
     pub fn half_page_down(&mut self) {
-        let step = (self.vis_rows.max(1) / 2).max(1) as isize;
+        let step = (self.vis_lines.max(1) / 2).max(1) as isize;
         let r = ((self.cursor_row as isize + step).min(self.row_count() as isize - 1)) as usize;
         self.cursor_row = r;
         self.clear_pending();
@@ -499,7 +499,7 @@ impl AppState {
 
     /// `Ctrl-U` 上半頁。
     pub fn half_page_up(&mut self) {
-        let step = (self.vis_rows.max(1) / 2).max(1) as isize;
+        let step = (self.vis_lines.max(1) / 2).max(1) as isize;
         let r = (self.cursor_row as isize - step).max(0) as usize;
         self.cursor_row = r;
         self.clear_pending();
@@ -1097,7 +1097,7 @@ impl AppState {
         format!("列高 {stored}")
     }
 
-    /// 游標列在換行開啟時的顯示高度（與渲染層同算法：可視欄折行所需與可見列數之小）。
+    /// 游標列在換行開啟時的顯示高度（與渲染層同算法：可視欄折行所需與可見行數之小）。
     ///
     /// 尚未渲染（無 grid 尺寸）時以已知視窗估算，保證開啟即揭露雙值。
     fn wrap_row_display_height(&self, row: usize) -> Option<usize> {
@@ -1106,7 +1106,7 @@ impl AppState {
         }
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         let sheet = self.workbook.sheets.get(si)?;
-        let vis = self.vis_rows.max(1);
+        let vis = self.vis_lines.max(1);
         let (left, cols) = if self.last_grid_width == 0 {
             (self.viewport_left, self.vis_cols.max(1))
         } else {
@@ -2988,8 +2988,8 @@ mod tests {
     }
 
     #[test]
-    fn wrap_short_window_cap_shrinks_with_vis_rows() {
-        // 上限跟著可見列數縮小：同內容高視窗看全，矮視窗截斷。
+    fn wrap_short_window_cap_shrinks_with_vis_lines() {
+        // 上限跟著可見行數縮小：同內容高視窗看全，矮視窗截斷。
         let content = "ABCDEFGHIJ1234567890abcdefghij";
         let mut tall = Harness::new(80, 20);
         put_text(&mut tall, 0, 0, content);
@@ -3172,8 +3172,8 @@ mod tests {
     }
 
     #[test]
-    fn wrap_height_capped_by_vis_rows_truncates_without_ellipsis() {
-        // 顯示高度 = min(needed, vis_rows)；超長硬截斷無省略號。
+    fn wrap_height_capped_by_vis_lines_truncates_without_ellipsis() {
+        // 顯示高度 = min(needed, vis_lines)；超長硬截斷無省略號。
         let mut h = Harness::new(60, 8);
         put_text(&mut h, 0, 0, "ABCDEFGHIJ1234567890abcdefghij");
         h.press(KeyCode::Char('W'));
@@ -3183,7 +3183,7 @@ mod tests {
         assert!(text.contains("34567890abcd"), "must show line2:\n{text}");
         assert!(
             !text.contains("efghij"),
-            "must truncate line3 beyond vis_rows:\n{text}"
+            "must truncate line3 beyond vis_lines:\n{text}"
         );
         assert!(
             !text.contains('…'),
@@ -3319,10 +3319,10 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_d_u_move_half_page_by_visible_rows() {
+    fn ctrl_d_u_move_half_page_by_visible_lines() {
         let mut h = Harness::new(80, 20);
         h.render();
-        let vis = h.state.vis_rows;
+        let vis = h.state.vis_lines;
         assert!(vis >= 2, "need at least 2 visible rows, got {vis}");
         let half = (vis / 2).max(1);
         h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
@@ -3346,7 +3346,7 @@ mod tests {
         h.press(KeyCode::Char('G'));
         h.render();
         assert!(h.state.viewport_top > 0, "viewport must follow to bottom");
-        assert_eq!(h.state.viewport_top + h.state.vis_rows, MAX_ROWS);
+        assert_eq!(h.state.viewport_top + h.state.vis_lines, MAX_ROWS);
         let text = h.buffer_text();
         assert!(
             text.contains("C10000") || text.contains("10000"),
@@ -3365,10 +3365,10 @@ mod tests {
     fn resize_adapts_visible_range() {
         let mut h = Harness::new(80, 20);
         h.render();
-        let (small_rows, small_cols) = (h.state.vis_rows, h.state.vis_cols);
+        let (small_rows, small_cols) = (h.state.vis_lines, h.state.vis_cols);
         h.resize(120, 30);
         h.render();
-        let (big_rows, big_cols) = (h.state.vis_rows, h.state.vis_cols);
+        let (big_rows, big_cols) = (h.state.vis_lines, h.state.vis_cols);
         assert!(
             big_rows > small_rows,
             "taller terminal must show more rows: {small_rows} -> {big_rows}"
@@ -6227,7 +6227,7 @@ mod tests {
         // 3 Ctrl-D 半頁只走半頁一次（非 3 倍），後續 j 單步。
         let mut pg = Harness::new(80, 20);
         pg.render();
-        let half = (pg.state.vis_rows.max(1) / 2).max(1);
+        let half = (pg.state.vis_lines.max(1) / 2).max(1);
         press_digits(&mut pg, "3");
         pg.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
         assert_eq!(pg.state.cursor_a1(), format!("A{}", half + 1));
