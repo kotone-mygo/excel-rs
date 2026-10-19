@@ -85,10 +85,31 @@ pub fn append_log_line(line: &str) {
     }
 }
 
-/// 貼上時可插入緩衝的一般字元：C0 控制字元（U+0000–U+001F）與
-/// DEL（U+007F）除外（#40；分段語義屬後續票）。
+/// 貼上時可插入輸入緩衝的一般字元：C0 控制字元（U+0000–U+001F）與
+/// DEL（U+007F）除外（#40）。
 fn is_paste_insertable(ch: char) -> bool {
     ch >= '\u{20}' && ch != '\u{7f}'
+}
+
+/// 貼上文字的換行正規化與控制字元過濾（#41）：`\r\n` 與孤立 `\r` 一律視為
+/// 一次換行；`\t`／`\n` 保留為分段鍵義，其餘 C0 控制字元與 DEL 丟棄。
+fn normalize_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                out.push('\n');
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            '\t' | '\n' => out.push(ch),
+            _ if is_paste_insertable(ch) => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + dirty 集）。
@@ -2272,20 +2293,68 @@ impl AppState {
 
     /// 處理終端機貼上（單一事件；#40）：一般字元落當前輸入緩衝、控制字元
     /// 忽略；Normal／Visual／一覽覆蓋忽略整段，永不觸發確認或離開主迴圈。
-    /// 分段（定位點／換行）與續插語義屬後續票。
+    ///
+    /// Insert 內定位點／換行依確認鍵義分段落格（#41）：定位點右移一欄、
+    /// 換行下移一列並回到貼上起始欄；空段只移動不寫入，尾端分隔符結束於
+    /// Normal；最後一段留在 Insert 待確認。
     pub fn handle_paste(&mut self, text: &str) {
         if self.help_visible {
             return;
         }
-        let (buffer, cursor) = match self.mode {
-            Mode::Insert => (&mut self.edit_buffer, &mut self.edit_cursor),
-            Mode::CommandLine | Mode::Search => (&mut self.cmd_buffer, &mut self.cmd_cursor),
-            Mode::Normal | Mode::Visual => return,
-        };
-        for ch in text.chars().filter(|ch| is_paste_insertable(*ch)) {
-            buffer.insert(*cursor, ch);
-            *cursor += 1;
+        match self.mode {
+            Mode::Insert => self.paste_into_insert(text),
+            Mode::CommandLine | Mode::Search => {
+                for ch in text.chars().filter(|ch| is_paste_insertable(*ch)) {
+                    self.cmd_buffer.insert(self.cmd_cursor, ch);
+                    self.cmd_cursor += 1;
+                }
+            }
+            Mode::Normal | Mode::Visual => {}
         }
+    }
+
+    /// Insert 貼上的分段鍵義（#41）：一般字元累積進 `edit_buffer`，遇 `\t`／
+    /// `\n` 依確認鍵義落格；`\n` 的欄位移回貼上起始欄（Excel 式表格貼上）。
+    fn paste_into_insert(&mut self, text: &str) {
+        let start_col = self.cursor_col;
+        let normalized = normalize_paste(text);
+        let mut chars = normalized.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\t' => self.paste_separator(0, 1, chars.peek().is_some()),
+                '\n' => {
+                    let dcol = start_col as isize - self.cursor_col as isize;
+                    self.paste_separator(1, dcol, chars.peek().is_some());
+                }
+                _ => {
+                    self.edit_buffer.insert(self.edit_cursor, ch);
+                    self.edit_cursor += 1;
+                }
+            }
+        }
+    }
+
+    /// 貼上遇到分段鍵義：緩衝非空先確認落格（內容未變即 no-op），空段只
+    /// 移動不寫入；`more` 為真以空緩衝續進 Insert，否則尾端分隔符回 Normal。
+    fn paste_separator(&mut self, drow: isize, dcol: isize, more: bool) {
+        if self.edit_buffer.is_empty() {
+            self.move_cursor(drow, dcol);
+        } else {
+            self.confirm_edit(drow, dcol);
+        }
+        if more {
+            self.enter_insert_blank();
+        } else {
+            self.cancel_edit();
+        }
+    }
+
+    /// 以空緩衝續進 Insert（貼上分段用；不載入目標格既有文字，#41）。
+    fn enter_insert_blank(&mut self) {
+        self.mode = Mode::Insert;
+        self.edit_buffer.clear();
+        self.edit_cursor = 0;
+        self.clear_pending();
     }
 
     /// 繪製到給定 `Frame`（先同步視窗自適應，再組 `RenderState` 轉交 `ui`）。
@@ -6593,11 +6662,12 @@ mod tests {
 
     #[test]
     fn paste_drops_control_chars_and_keeps_cjk_emoji_whole() {
-        // #40：ESC／BS／BEL／DEL／定位點／換行不入緩衝；CJK 與 emoji 以字元完整保留。
+        // #40：ESC／BS／BEL／DEL 不入緩衝；CJK 與 emoji 以字元完整保留。
+        //（定位點／換行的分段鍵義由 #41 測試覆蓋。）
         use crate::model::Value;
         let mut h = Harness::new(80, 20);
         h.press(KeyCode::Char('i'));
-        h.paste("公\x1b\x08\x07\x7f\t\n\r文😀");
+        h.paste("公\x1b\x08\x07\x7f文😀");
         assert_eq!(
             h.state.mode,
             Mode::Insert,
@@ -6711,6 +6781,439 @@ mod tests {
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
         assert!(h.state.search_query.is_none(), "paste must not run search");
         h.press(KeyCode::Esc);
+    }
+
+    /// #41 分段貼上表驅動案例：`(名稱, 前置腳本, 貼上文字, 期望格內容,
+    /// 期望格游標, 期望模式, 期望緩衝)`。
+    ///
+    /// 期望格內容為 `cell_display` 所見（公式為求值結果）；未列出的格不驗。
+    type PasteSegCase = (
+        &'static str,
+        fn(&mut Harness),
+        &'static str,
+        &'static [((usize, usize), &'static str)],
+        (usize, usize),
+        Mode,
+        &'static str,
+    );
+
+    /// 表驅動案例預設前置：自 A1 以空緩衝進 Insert。
+    fn insert_at_a1(h: &mut Harness) {
+        h.press(KeyCode::Char('i'));
+    }
+
+    /// 套用單一分段貼上案例並驗外部可觀察結果；緩衝單行不變量一律驗。
+    fn assert_paste_seg_case(case: &PasteSegCase) {
+        let (name, setup, text, cells, cursor, mode, buffer) = case;
+        let mut h = Harness::new(80, 20);
+        setup(&mut h);
+        h.paste(text);
+        for ((row, col), want) in cells.iter() {
+            assert_eq!(
+                h.state.cell_display(*row, *col),
+                *want,
+                "{name}: cell ({row},{col})"
+            );
+        }
+        assert_eq!(
+            (h.state.cursor_row, h.state.cursor_col),
+            *cursor,
+            "{name}: 格游標"
+        );
+        assert_eq!(h.state.mode, *mode, "{name}: 模式");
+        assert_eq!(h.state.edit_text(), *buffer, "{name}: 編輯緩衝");
+        assert!(
+            h.state.edit_buffer.iter().all(|c| *c != '\n' && *c != '\t'),
+            "{name}: 緩衝必須維持單行: {:?}",
+            h.state.edit_buffer
+        );
+    }
+
+    #[test]
+    fn paste_segmentation_table_lands_tab_and_newline_cells() {
+        // #41：定位點換欄、換行下移一列並回到貼上起始欄；`\r\n`／孤立 `\r`
+        // 正規化為一次換列；空段只移動不寫入；尾端分隔符回 Normal。
+        let cases: [PasteSegCase; 16] = [
+            (
+                "多行逐列",
+                insert_at_a1,
+                "a\nb\nc",
+                &[((0, 0), "a"), ((1, 0), "b")],
+                (2, 0),
+                Mode::Insert,
+                "c",
+            ),
+            (
+                "定位點換欄接換列",
+                insert_at_a1,
+                "a\tb\nc",
+                &[((0, 0), "a"), ((0, 1), "b")],
+                (1, 0),
+                Mode::Insert,
+                "c",
+            ),
+            (
+                "定位點換行混合兩列",
+                insert_at_a1,
+                "a\tb\nc\td",
+                &[((0, 0), "a"), ((0, 1), "b"), ((1, 0), "c")],
+                (1, 1),
+                Mode::Insert,
+                "d",
+            ),
+            (
+                "自 B1 起換行回起始欄",
+                |h| {
+                    h.state.cursor_col = 1;
+                    h.press(KeyCode::Char('i'));
+                },
+                "a\tb\nc",
+                &[((0, 1), "a"), ((0, 2), "b")],
+                (1, 1),
+                Mode::Insert,
+                "c",
+            ),
+            (
+                "CRLF 視為一次換列",
+                insert_at_a1,
+                "a\r\nb",
+                &[((0, 0), "a")],
+                (1, 0),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "孤立 CR 視為一次換列",
+                insert_at_a1,
+                "a\rb",
+                &[((0, 0), "a")],
+                (1, 0),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "連續 CR 各為一次換列",
+                |h| {
+                    put_text(h, 1, 0, "keep");
+                    h.press(KeyCode::Char('i'));
+                },
+                "a\r\r\nb",
+                &[((0, 0), "a"), ((1, 0), "keep")],
+                (2, 0),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "空段跳列不寫入既有值",
+                |h| {
+                    put_text(h, 1, 0, "keep");
+                    h.press(KeyCode::Char('i'));
+                },
+                "a\n\nb",
+                &[((0, 0), "a"), ((1, 0), "keep")],
+                (2, 0),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "空段跳欄不寫入既有值",
+                |h| {
+                    put_text(h, 0, 1, "keep");
+                    h.press(KeyCode::Char('i'));
+                },
+                "a\t\tb",
+                &[((0, 0), "a"), ((0, 1), "keep")],
+                (0, 2),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "尾端換行回 Normal",
+                insert_at_a1,
+                "a\n",
+                &[((0, 0), "a")],
+                (1, 0),
+                Mode::Normal,
+                "",
+            ),
+            (
+                "連續尾端分隔符回 Normal",
+                insert_at_a1,
+                "a\n\n",
+                &[((0, 0), "a")],
+                (2, 0),
+                Mode::Normal,
+                "",
+            ),
+            (
+                "尾端換行後控制字元不算內容",
+                insert_at_a1,
+                "a\n\x1b\x08\x7f",
+                &[((0, 0), "a")],
+                (1, 0),
+                Mode::Normal,
+                "",
+            ),
+            (
+                "前導分隔符空緩衝只移動",
+                insert_at_a1,
+                "\nb",
+                &[],
+                (1, 0),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "前導分隔符先確認既有格文字",
+                |h| {
+                    put_text(h, 0, 0, "x");
+                    h.press(KeyCode::Char('i'));
+                },
+                "\nb",
+                &[((0, 0), "x")],
+                (1, 0),
+                Mode::Insert,
+                "b",
+            ),
+            (
+                "首段自文字游標插入",
+                |h| {
+                    put_text(h, 0, 0, "hello");
+                    h.press(KeyCode::Char('i'));
+                    h.press(KeyCode::Right);
+                    h.press(KeyCode::Right);
+                },
+                "XY\nZ",
+                &[((0, 0), "heXYllo")],
+                (1, 0),
+                Mode::Insert,
+                "Z",
+            ),
+            (
+                "控制字元忽略且 CJK 完整",
+                insert_at_a1,
+                "公\t文😀\n好",
+                &[((0, 0), "公"), ((0, 1), "文😀")],
+                (1, 0),
+                Mode::Insert,
+                "好",
+            ),
+        ];
+        for case in &cases {
+            assert_paste_seg_case(case);
+        }
+    }
+
+    #[test]
+    fn paste_segmentation_final_segment_stays_insert_until_enter() {
+        // #41／US2、US3、US27：貼上停在最後一格的 Insert，Enter 才落格並下移；
+        // 狀態列即時反映模態與位址（無需補按鍵）。
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("a\nb\nc");
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.cursor_a1(), "A3");
+        assert_eq!(h.state.edit_text(), "c");
+        assert_eq!(h.state.undo_stack.len(), 2, "前兩段各確認一筆");
+        h.render();
+        let text = h.buffer_text();
+        assert!(text.contains("[I]"), "狀態列須顯示 Insert:\n{text}");
+        assert!(text.contains("Sheet1!A3"), "狀態列須顯示 A3:\n{text}");
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cursor_a1(), "A4");
+        assert_eq!(
+            h.state.workbook.sheets[0].get(2, 0).value,
+            Value::Text("c".to_string()),
+            "Enter 確認最後一段"
+        );
+        assert_eq!(h.state.undo_stack.len(), 3, "Enter 確認亦一筆");
+    }
+
+    #[test]
+    fn paste_segmentation_trailing_separator_ends_normal_without_empty_insert() {
+        // #41／US9：尾端分隔符確認後回 Normal；後續鍵走 Normal 移動，不留空 Insert。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 1, 0, "kept");
+        h.press(KeyCode::Char('i'));
+        h.paste("a\n");
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cursor_a1(), "A2");
+        assert_eq!(h.state.edit_text(), "", "不留空 Insert 緩衝");
+        assert_eq!(h.state.cell_display(0, 0), "a");
+        assert_eq!(h.state.cell_display(1, 0), "kept", "跳過的格不寫入");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A3", "j 必須是 Normal 移動");
+        assert_eq!(h.state.cell_display(1, 0), "kept");
+        assert_eq!(h.state.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn paste_segmentation_undo_grain_and_dirty_only_on_change() {
+        // #41／US20、US22：每次確認一筆 undo、內容未變不入棧；空段不寫入；
+        // 後續段取代目標格既有內容；undo 逐段還原。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 1, 0, "mid");
+        put_text(&mut h, 2, 0, "keep");
+        h.press(KeyCode::Char('i'));
+        h.paste("a\n\nb");
+        assert_eq!(h.state.cell_display(0, 0), "a");
+        assert_eq!(h.state.cell_display(1, 0), "mid", "空段不得清空既有值");
+        assert_eq!(h.state.undo_stack.len(), 1, "貼上期間只有 A1 確認");
+        assert!(h.state.file_dirty, "真變更標未存檔");
+        assert_eq!(h.state.cursor_a1(), "A3");
+        assert_eq!(h.state.edit_text(), "b");
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.undo_stack.len(), 2, "Enter 確認最後一段一筆");
+        assert_eq!(h.state.cell_display(2, 0), "b", "後續段取代目標格既有內容");
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(2, 0), "keep", "undo 還原被取代的格");
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.redo_stack.len(), 1);
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 0), "", "再 undo 還原 A1");
+        assert!(!h.state.file_dirty, "還原到起點清除未存檔旗標");
+    }
+
+    #[test]
+    fn paste_segmentation_noop_confirm_keeps_history_clean() {
+        // #41／US22：段落確認內容未變即 no-op——原文保留、不入棧、不動未存檔
+        // 旗標；下一次真變更才入棧。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "a");
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::Delete); // 清成空緩衝，使首段確認與格內容相同。
+        h.paste("a\nb");
+        assert_eq!(h.state.cell_display(0, 0), "a", "no-op 確認原文保留");
+        assert_eq!(h.state.undo_stack.len(), 0, "no-op 不入棧");
+        assert!(!h.state.file_dirty, "no-op 不動未存檔旗標");
+        assert_eq!(h.state.cursor_a1(), "A2");
+        assert_eq!(h.state.edit_text(), "b");
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.cell_display(1, 0), "b");
+        assert_eq!(h.state.undo_stack.len(), 1, "下一次確認才入棧");
+        assert!(h.state.file_dirty);
+    }
+
+    #[test]
+    fn paste_segmentation_leading_separator_confirms_pending_edit() {
+        // #41／US26：首段前的分隔符先確認既有編輯（先編輯一半再貼上）；
+        // 空緩衝則只移動不寫入。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "x");
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "AB");
+        h.paste("\nZ");
+        assert_eq!(h.state.cell_display(0, 0), "ABx", "既有編輯先確認落格");
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.cursor_a1(), "A2");
+        assert_eq!(h.state.edit_text(), "Z");
+
+        let mut empty = Harness::new(80, 20);
+        empty.press(KeyCode::Char('i'));
+        empty.paste("\nb");
+        assert_eq!(empty.state.cell_display(0, 0), "", "空緩衝只移動不寫入");
+        assert_eq!(empty.state.cursor_a1(), "A2");
+        assert_eq!(empty.state.edit_text(), "b");
+        assert_eq!(empty.state.undo_stack.len(), 0, "純移動不入棧");
+        assert!(!empty.state.file_dirty);
+    }
+
+    #[test]
+    fn paste_segmentation_cancel_cancels_last_segment_without_history() {
+        // #41／US21：取消最後一段——已確認段落保留、目標格原文不變、歷史不
+        // 污染（undo 不增、redo 乾淨）。Insert 既有按鍵表中 `Esc` 為確認停
+        // 留、`Ctrl-C` 才是取消；#41 的「Esc 取消」依既有鍵義以 `Ctrl-C` 對
+        // 應（按鍵表不改動）。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 1, 0, "keep");
+        h.press(KeyCode::Char('i'));
+        h.paste("a\nb");
+        assert_eq!(h.state.undo_stack.len(), 1, "A1 已確認");
+        assert_eq!(h.state.edit_text(), "b");
+        h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
+        assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
+        assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
+        assert_eq!(h.state.redo_stack.len(), 0);
+    }
+
+    #[test]
+    fn paste_segmentation_esc_confirms_last_segment_per_existing_keymap() {
+        // #41：Insert 的 `Esc` 依既有按鍵表為確認停留——貼上後按 `Esc` 落格
+        // 最後一段並回 Normal（不新增/不改按鍵義，與既有 Insert 測試一致）。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 1, 0, "keep");
+        h.press(KeyCode::Char('i'));
+        h.paste("a\nb");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cell_display(0, 0), "a");
+        assert_eq!(h.state.cell_display(1, 0), "b", "Esc 確認最後一段");
+        assert_eq!(h.state.undo_stack.len(), 2, "確認一筆、Esc 落格一筆");
+        assert_eq!(h.state.cursor_a1(), "A2", "確認停留不移動");
+    }
+
+    #[test]
+    fn paste_segmentation_formula_segments_evaluate_like_typing() {
+        // #41／US13：每段照既有輸入規則；公式段落格求值、續段保留公式原文。
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("=1+1\n=2+2");
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Number(2.0)
+        );
+        assert_eq!(h.state.cell_display(0, 0), "2");
+        assert_eq!(h.state.cursor_a1(), "A2");
+        assert_eq!(h.state.edit_text(), "=2+2");
+        assert_eq!(h.state.undo_stack.len(), 1);
+        h.press(KeyCode::Enter);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(1, 0).value,
+            Value::Number(4.0)
+        );
+        assert_eq!(h.state.cell_display(1, 0), "4");
+        assert_eq!(h.state.undo_stack.len(), 2);
+    }
+
+    #[test]
+    fn paste_segmentation_control_only_is_noop_mid_edit() {
+        // #41：全控制字元（無分隔符）的貼上不動模式、緩衝、文字游標或歷史。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "hi");
+        h.press(KeyCode::Left);
+        h.paste("\x1b\x08\x07\x7f");
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.edit_text(), "hi");
+        assert_eq!(h.state.edit_cursor, 1);
+        assert_eq!(h.state.undo_stack.len(), 0);
+        assert!(!h.state.file_dirty);
+    }
+
+    #[test]
+    fn paste_segmentation_render_reflects_mode_and_address() {
+        // #41／US27：貼上完成後狀態列的模態與位址即時正確；確認過的格標 dirty。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("a\tb\nc");
+        h.render();
+        let st = status_text(&h);
+        assert!(st.contains("[I]"), "須顯示 Insert:\n{st}");
+        assert!(st.contains("Sheet1!A2"), "須顯示 A2:\n{st}");
+        assert!(st.contains("[+]"), "已確認變更須標未存檔:\n{st}");
+
+        let mut done = Harness::new(80, 20);
+        done.press(KeyCode::Char('i'));
+        done.paste("a\n");
+        done.render();
+        let st = status_text(&done);
+        assert!(st.contains("[N]"), "尾端分隔符後須為 Normal:\n{st}");
+        assert!(st.contains("Sheet1!A2"), "須顯示 A2:\n{st}");
     }
 
     /// #40 貼上忽略情境的狀態快照（簿、游標、選取、undo/redo 疊、旗標、模式）。
