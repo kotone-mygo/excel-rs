@@ -25,3 +25,10 @@ toml = "0.9"
 [dev-dependencies]
 insta = "1"
 pretty_assertions = "1"
+
+# #39：crossterm 的 mio 事件源以 EPOLLET 邊緣觸發註冊 tty、每次只讀 1 KiB，大量非
+# bracketed 輸入因此凍結；unix 改用 `use-dev-tty` 的等級觸發 poll(2) 路徑。移除條件：
+# 上游 mio 來源改為讀到 WouldBlock 為止、或 `use-dev-tty` 成為預設。
+# 決策、驗證與 stdin／dev/tty 行為見 docs/adr/0007-unix-input-event-source.md。
+[target.'cfg(unix)'.dependencies]
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
