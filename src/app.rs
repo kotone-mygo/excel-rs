@@ -169,6 +169,9 @@ pub struct AppState {
     pub edit_buffer: Vec<char>,
     /// Insert 文字游標（字元索引 `0..=len`）。
     pub edit_cursor: usize,
+    /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
+    /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
+    pub paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     pub file_path: Option<PathBuf>,
     /// 未存檔變更（`:q` 擋離依據；`:w` 成功後清）。
@@ -225,6 +228,7 @@ impl AppState {
             last_grid_height: 0,
             edit_buffer: Vec::new(),
             edit_cursor: 0,
+            paste_unconfirmed: false,
             file_path: None,
             file_dirty: false,
             cmd_buffer: Vec::new(),
@@ -1441,6 +1445,7 @@ impl AppState {
             .editable_text();
         self.edit_buffer = text.chars().collect();
         self.edit_cursor = if at_end { self.edit_buffer.len() } else { 0 };
+        self.paste_unconfirmed = false;
         self.mode = Mode::Insert;
         self.clear_pending();
     }
@@ -1455,6 +1460,7 @@ impl AppState {
     /// 內容真變才標 `file_dirty`（空格確認等 no-op 不擋 `:q`）與入 undo 棧
     ///（輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) {
+        self.paste_unconfirmed = false;
         let text: String = self.edit_buffer.iter().collect();
         let cell = ModelCell::from_input(&text);
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
@@ -1496,6 +1502,7 @@ impl AppState {
 
     /// 取消編輯：丟棄緩衝、原文保留（模型未動）、回 Normal 停留。
     pub fn cancel_edit(&mut self) {
+        self.paste_unconfirmed = false;
         self.mode = Mode::Normal;
         self.edit_buffer.clear();
         self.edit_cursor = 0;
@@ -1504,6 +1511,12 @@ impl AppState {
 
     /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。
     fn handle_insert_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        // 貼上工作階段：未確認前裸 `Esc` 取消（#38／US4、US21）；一般 Insert
+        // 的 `Esc` 仍走既有按鍵表的確認停留。
+        if code == KeyCode::Esc && mods.is_empty() && self.paste_unconfirmed {
+            self.cancel_edit();
+            return;
+        }
         match translate_insert(code, mods) {
             Some(InsertAction::Type(ch)) => {
                 self.edit_buffer.insert(self.edit_cursor, ch);
@@ -2329,6 +2342,7 @@ impl AppState {
                 _ => {
                     self.edit_buffer.insert(self.edit_cursor, ch);
                     self.edit_cursor += 1;
+                    self.paste_unconfirmed = true;
                 }
             }
         }
@@ -6656,7 +6670,7 @@ mod tests {
         h.paste("XY");
         assert_eq!(h.state.edit_text(), "HXYi");
         assert_eq!(h.state.edit_cursor, 3);
-        h.press(KeyCode::Esc);
+        h.press(KeyCode::Enter);
         assert_eq!(h.state.cell_display(0, 0), "HXYi");
     }
 
@@ -7141,19 +7155,39 @@ mod tests {
     }
 
     #[test]
-    fn paste_segmentation_esc_confirms_last_segment_per_existing_keymap() {
-        // #41：Insert 的 `Esc` 依既有按鍵表為確認停留——貼上後按 `Esc` 落格
-        // 最後一段並回 Normal（不新增/不改按鍵義，與既有 Insert 測試一致）。
+    fn paste_segmentation_esc_cancels_unconfirmed_last_segment() {
+        // #38／US4、US21（#41 複核）：貼上後未確認前按 `Esc` 取消最後一段——
+        // 已確認段落保留、目標格原文不變、歷史不污染。按鍵翻譯表不改：一般
+        // Insert（無貼上）的 `Esc` 仍是確認停留。
         let mut h = Harness::new(80, 20);
         put_text(&mut h, 1, 0, "keep");
         h.press(KeyCode::Char('i'));
         h.paste("a\nb");
         h.press(KeyCode::Esc);
         assert_eq!(h.state.mode, Mode::Normal);
-        assert_eq!(h.state.cell_display(0, 0), "a");
-        assert_eq!(h.state.cell_display(1, 0), "b", "Esc 確認最後一段");
-        assert_eq!(h.state.undo_stack.len(), 2, "確認一筆、Esc 落格一筆");
-        assert_eq!(h.state.cursor_a1(), "A2", "確認停留不移動");
+        assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
+        assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
+        assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
+        assert_eq!(h.state.redo_stack.len(), 0);
+        assert_eq!(h.state.edit_text(), "", "取消丟棄緩衝");
+        assert_eq!(h.state.cursor_a1(), "A2", "取消停留原位");
+    }
+
+    #[test]
+    fn paste_esc_cancels_single_line_without_history_or_dirty() {
+        // #38／US4、US21：單行貼上後 `Esc` 丟棄整段——模型不動、無 undo／redo、
+        // 不動未存檔旗標；一般 Insert（無貼上）的 `Esc` 仍確認落格。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "orig");
+        h.press(KeyCode::Char('i'));
+        h.paste("discard");
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cell_display(0, 0), "orig", "模型不受貼上影響");
+        assert_eq!(h.state.edit_text(), "");
+        assert_eq!(h.state.undo_stack.len(), 0, "取消不入歷史");
+        assert_eq!(h.state.redo_stack.len(), 0);
+        assert!(!h.state.file_dirty, "取消不動未存檔旗標");
     }
 
     #[test]
