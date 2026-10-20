@@ -26,14 +26,9 @@ toml = "0.9"
 insta = "1"
 pretty_assertions = "1"
 
-# #39：crossterm 的 mio 事件源以 EPOLLET 邊緣觸發註冊 tty，每次 `read()` 上限
-# 1 KiB，且解析出一個事件就返回；核心緩衝區剩下的位元組在邊緣觸發下不再通知，
-# 要等新位元組才解鎖下一段——大量非 bracketed 輸入因此凍結。改走 `use-dev-tty`
-# 的 poll(2) 等級觸發路徑：資料未讀完會再次 POLLIN，`try_read` 得以連續 drain。
-# 僅 unix 需要（windows 沒有這條路徑），故以 target-specific 依賴加入。
-#
-# 移除條件：crossterm 上游把 mio 來源改成讀到 WouldBlock 為止、或讓 `use-dev-tty`
-# 成為預設之後，刪掉這個 target 區塊即可回到預設路徑。0.29 仍是當時最新版、
-# upstream master 的 mio 路徑同為邊緣觸發（2026-10-20 查證）。
+# #39：crossterm 的 mio 事件源以 EPOLLET 邊緣觸發註冊 tty、每次只讀 1 KiB，大量非
+# bracketed 輸入因此凍結；unix 改用 `use-dev-tty` 的等級觸發 poll(2) 路徑。移除條件：
+# 上游 mio 來源改為讀到 WouldBlock 為止、或 `use-dev-tty` 成為預設。
+# 決策、驗證與 stdin／dev/tty 行為見 docs/adr/0007-unix-input-event-source.md。
 [target.'cfg(unix)'.dependencies]
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
