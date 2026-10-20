@@ -17,8 +17,8 @@ use crate::app::AppState;
 
 /// 終端機模式生命週期（raw／替代螢幕／bracketed paste）。
 ///
-/// `Drop` 為安全網：任何 `?` 錯誤返回或 unwind 都依啟用相反序還原，
-/// 不殘留 `?2004h`（#40）。
+/// 正常路徑由 `main` 顯式呼叫 [`TerminalModes::leave`] 並回傳清理錯誤；
+/// `Drop` 只是啟動失敗與 panic／unwind 的安全網，不殘留 `?2004h`（#40、#38）。
 struct TerminalModes {
     raw: bool,
     alt: bool,
@@ -42,27 +42,42 @@ impl TerminalModes {
         Ok(modes)
     }
 
-    /// 依啟用相反序最佳努力還原（冪等：顯式離開後 `Drop` 不再重送）。
-    fn leave(&mut self) {
+    /// 依啟用相反序還原；嘗試每一步、記住第一個錯誤，旗標一律清除後回傳
+    /// 該錯誤（冪等：顯式離開後 `Drop` 不再重送）。
+    fn leave(&mut self) -> std_io::Result<()> {
+        let mut first_err: Option<std_io::Error> = None;
         if self.paste {
-            let _ = crossterm::execute!(std_io::stdout(), crossterm::event::DisableBracketedPaste);
+            if let Err(e) =
+                crossterm::execute!(std_io::stdout(), crossterm::event::DisableBracketedPaste)
+            {
+                first_err.get_or_insert(e);
+            }
             self.paste = false;
         }
         if self.raw {
-            let _ = crossterm::terminal::disable_raw_mode();
+            if let Err(e) = crossterm::terminal::disable_raw_mode() {
+                first_err.get_or_insert(e);
+            }
             self.raw = false;
         }
         if self.alt {
-            let _ =
-                crossterm::execute!(std_io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+            if let Err(e) =
+                crossterm::execute!(std_io::stdout(), crossterm::terminal::LeaveAlternateScreen)
+            {
+                first_err.get_or_insert(e);
+            }
             self.alt = false;
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }
 
 impl Drop for TerminalModes {
     fn drop(&mut self) {
-        self.leave();
+        let _ = self.leave();
     }
 }
 
@@ -76,10 +91,10 @@ fn main() -> anyhow::Result<()> {
 
     let res = run_loop(&mut term, &mut state);
 
-    // 顯式還原（順序確定、在 `res?` 前）；`Drop` 為 panic 路徑安全網。
-    modes.leave();
-
-    res?;
+    // 顯式還原（順序確定、在回傳前）；`Drop` 為啟動失敗與 panic 路徑安全網。
+    // 主迴圈錯誤優先於清理錯誤，但清理仍會嘗試每一步。
+    let leave = modes.leave();
+    res.and(leave)?;
     Ok(())
 }
 
