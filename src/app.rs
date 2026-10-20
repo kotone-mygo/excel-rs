@@ -85,14 +85,14 @@ pub fn append_log_line(line: &str) {
     }
 }
 
-/// 貼上時可插入輸入緩衝的一般字元：C0 控制字元（U+0000–U+001F）與
-/// DEL（U+007F）除外（#40）。
-fn is_paste_insertable(ch: char) -> bool {
-    ch >= '\u{20}' && ch != '\u{7f}'
+/// 貼上時可插入輸入緩衝的一般字元：所有控制字元（C0、C1、DEL）除外（#40、#38）；
+/// Insert 的 `\t`／`\n` 在正規化時已先保留為分段鍵義。
+fn is_paste_char(ch: char) -> bool {
+    !ch.is_control()
 }
 
 /// 貼上文字的換行正規化與控制字元過濾（#41）：`\r\n` 與孤立 `\r` 一律視為
-/// 一次換行；`\t`／`\n` 保留為分段鍵義，其餘 C0 控制字元與 DEL 丟棄。
+/// 一次換行；`\t`／`\n` 保留為分段鍵義，其餘控制字元（C0、C1、DEL）丟棄。
 fn normalize_paste(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -105,7 +105,7 @@ fn normalize_paste(text: &str) -> String {
                 }
             }
             '\t' | '\n' => out.push(ch),
-            _ if is_paste_insertable(ch) => out.push(ch),
+            _ if is_paste_char(ch) => out.push(ch),
             _ => {}
         }
     }
@@ -2317,7 +2317,7 @@ impl AppState {
         match self.mode {
             Mode::Insert => self.paste_into_insert(text),
             Mode::CommandLine | Mode::Search => {
-                for ch in text.chars().filter(|ch| is_paste_insertable(*ch)) {
+                for ch in text.chars().filter(|ch| is_paste_char(*ch)) {
                     self.cmd_buffer.insert(self.cmd_cursor, ch);
                     self.cmd_cursor += 1;
                 }
@@ -6707,6 +6707,20 @@ mod tests {
             h.state.workbook.sheets[0].get(0, 0).value,
             Value::Text("公文😀".to_string())
         );
+    }
+
+    #[test]
+    fn paste_drops_c1_controls_in_insert_and_cmdline() {
+        // #38：C1（U+0080–U+009F）與 DEL 同屬控制字元，Insert 與命令列緩衝
+        // 都不得收；一般字元照常保留。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        h.paste("a\u{85}b\u{9b}c");
+        assert_eq!(h.state.edit_text(), "abc");
+        h.press(KeyCode::Esc);
+        h.press(KeyCode::Char(':'));
+        h.paste("a\u{85}b\u{9b}c");
+        assert_eq!(h.state.cmd_text(), "abc");
     }
 
     #[test]
