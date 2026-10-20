@@ -2332,12 +2332,17 @@ impl AppState {
         let start_col = self.cursor_col;
         let normalized = normalize_paste(text);
         let mut chars = normalized.chars().peekable();
+        let mut is_first_segment = true;
         while let Some(ch) = chars.next() {
             match ch {
-                '\t' => self.paste_separator(0, 1, chars.peek().is_some()),
+                '\t' => {
+                    self.paste_separator(0, 1, chars.peek().is_some(), is_first_segment);
+                    is_first_segment = false;
+                }
                 '\n' => {
                     let dcol = start_col as isize - self.cursor_col as isize;
-                    self.paste_separator(1, dcol, chars.peek().is_some());
+                    self.paste_separator(1, dcol, chars.peek().is_some(), is_first_segment);
+                    is_first_segment = false;
                 }
                 _ => {
                     self.edit_buffer.insert(self.edit_cursor, ch);
@@ -2348,13 +2353,20 @@ impl AppState {
         }
     }
 
-    /// 貼上遇到分段鍵義：緩衝非空先確認落格（內容未變即 no-op），空段只
-    /// 移動不寫入；`more` 為真以空緩衝續進 Insert，否則尾端分隔符回 Normal。
-    fn paste_separator(&mut self, drow: isize, dcol: isize, more: bool) {
-        if self.edit_buffer.is_empty() {
-            self.move_cursor(drow, dcol);
-        } else {
+    /// 貼上遇到分段鍵義：首段若有待確認的使用者編輯（緩衝文字與目標格不同，
+    /// 含刪成空緩衝）或緩衝非空，先確認落格；其餘空段只移動不寫入。`more`
+    /// 為真以空緩衝續進 Insert，否則尾端分隔符回 Normal。
+    fn paste_separator(&mut self, drow: isize, dcol: isize, more: bool, is_first_segment: bool) {
+        let pending_user_edit = is_first_segment && {
+            let target = self.workbook.sheets[self.sheet]
+                .get(self.cursor_row, self.cursor_col)
+                .editable_text();
+            self.edit_text() != target
+        };
+        if !self.edit_buffer.is_empty() || pending_user_edit {
             self.confirm_edit(drow, dcol);
+        } else {
+            self.move_cursor(drow, dcol);
         }
         if more {
             self.enter_insert_blank();
@@ -7132,6 +7144,39 @@ mod tests {
         assert_eq!(empty.state.edit_text(), "b");
         assert_eq!(empty.state.undo_stack.len(), 0, "純移動不入棧");
         assert!(!empty.state.file_dirty);
+    }
+
+    #[test]
+    fn paste_segmentation_leading_separator_confirms_pending_deletion() {
+        // #38／#41：首段未動過的緩衝若與目標格文字不同（此處使用者先刪光），
+        // 分隔符先確認這筆待確認的刪除，不讓它被靜默丟棄；續段空緩衝仍只移動
+        // 不寫入（US10）。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "abc");
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::Delete);
+        h.press(KeyCode::Delete);
+        h.press(KeyCode::Delete);
+        assert_eq!(h.state.edit_text(), "");
+        h.paste("\nZ");
+        assert_eq!(h.state.cell_display(0, 0), "", "待確認刪除先落格");
+        assert_eq!(h.state.undo_stack.len(), 1, "刪除確認一筆");
+        assert_eq!(h.state.cursor_a1(), "A2");
+        assert_eq!(h.state.edit_text(), "Z");
+        h.press(KeyCode::Esc); // 取消未確認的 Z（#38 貼上工作階段）。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.cell_display(0, 0), "abc", "undo 還原刪除");
+        assert_eq!(h.state.undo_stack.len(), 0);
+
+        // 未動過的緩衝與目標格相同：首段 no-op，不寫入、不入棧。
+        let mut untouched = Harness::new(80, 20);
+        put_text(&mut untouched, 0, 0, "keep");
+        untouched.press(KeyCode::Char('i'));
+        untouched.paste("\nZ");
+        assert_eq!(untouched.state.cell_display(0, 0), "keep");
+        assert_eq!(untouched.state.undo_stack.len(), 0, "未變更不入棧");
+        assert_eq!(untouched.state.cursor_a1(), "A2");
+        assert_eq!(untouched.state.edit_text(), "Z");
     }
 
     #[test]
