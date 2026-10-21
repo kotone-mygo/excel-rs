@@ -81,11 +81,6 @@ pub enum NormalAction {
     WidenCol,
     /// `<` 收窄游標欄（#14）。
     NarrowCol,
-    /// `g=` 依顯示文字自動適寬游標欄（#44）。
-    ///
-    /// 第二鍵由 `app` 的前綴區分派；此變體供一覽目錄覆蓋測試窮舉使用。
-    #[allow(dead_code)]
-    AutoFit,
     /// `+` 加高游標列（#14）。
     TallerRow,
     /// `-` 降低游標列（#14）。
@@ -1430,7 +1425,7 @@ mod tests {
             let has = |key: &str| entries.iter().any(|e| e.key == key);
             match a {
                 NormalAction::Move(_, _) => has("hjkl") && has("方向鍵"),
-                NormalAction::FirstG => has("gg") && has("gt") && has("gT"),
+                NormalAction::FirstG => has("gg") && has("gt") && has("gT") && has("g="),
                 NormalAction::GoBottom => has("G"),
                 NormalAction::RowStart => has("0"),
                 NormalAction::RowEnd => has("$"),
@@ -1448,7 +1443,6 @@ mod tests {
                 NormalAction::FirstC => has("ci") && has("co") && has("cd"),
                 NormalAction::WidenCol => has(">"),
                 NormalAction::NarrowCol => has("<"),
-                NormalAction::AutoFit => has("g="),
                 NormalAction::TallerRow => has("+"),
                 NormalAction::ShorterRow => has("-"),
                 NormalAction::ToggleWrap => has("W"),
@@ -1481,7 +1475,6 @@ mod tests {
             NormalAction::FirstC,
             NormalAction::WidenCol,
             NormalAction::NarrowCol,
-            NormalAction::AutoFit,
             NormalAction::TallerRow,
             NormalAction::ShorterRow,
             NormalAction::ToggleWrap,

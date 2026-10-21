@@ -2134,11 +2134,6 @@ impl AppState {
                     self.narrow_col();
                     return false;
                 }
-                Some(NormalAction::AutoFit) => {
-                    self.discard_count();
-                    self.autofit_cursor_col();
-                    return false;
-                }
                 Some(NormalAction::TallerRow) => {
                     self.discard_count();
                     self.taller_row();
@@ -2293,11 +2288,6 @@ impl AppState {
             Some(NormalAction::NarrowCol) => {
                 self.discard_count();
                 self.narrow_col();
-                return false;
-            }
-            Some(NormalAction::AutoFit) => {
-                self.discard_count();
-                self.autofit_cursor_col();
                 return false;
             }
             Some(NormalAction::TallerRow) => {
