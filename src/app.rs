@@ -1030,35 +1030,52 @@ impl AppState {
         }
     }
 
-    /// `g=` 依整欄顯示文字自動適寬游標欄（#44）。
+    /// `g=` 依整欄顯示文字自動適寬（#44、#45）。
     ///
-    /// 量測使用 `ui::cell_text` + `ui::display_width`（公式取結果、CJK 佔 2 欄），
-    /// 空欄回預設寬、其餘為 `max(最長顯示寬, MIN_COL_WIDTH)`；單欄變更入一筆
-    /// undo，無變更不入棧。游標、`file_dirty` 與換行旗標皆不動，且一律退出
-    /// Visual／清除前綴。
-    fn autofit_cursor_col(&mut self) {
-        let col = self.cursor_col;
-        let max_width = self.workbook.sheets[self.sheet]
-            .iter_cells()
-            .filter(|((_, c), _)| *c == col)
-            .map(|(_, cell)| crate::ui::display_width(&crate::ui::cell_text(cell)))
-            .max()
-            .unwrap_or(0);
-        let target = if max_width == 0 {
-            DEFAULT_COL_WIDTH
+    /// Normal 作用於游標欄；Visual 作用於正規化選取涵蓋的每一欄，列選取
+    /// 不限制量測範圍。量測使用 `ui::cell_text` + `ui::display_width`（公式
+    /// 取結果、CJK 佔 2 欄），空欄回預設寬、其餘為 `max(最長顯示寬,
+    /// MIN_COL_WIDTH)`。所有實際變更合併為一筆 undo，無變更不入棧。游標、
+    /// `file_dirty` 與換行旗標皆不動，且一律退出 Visual／清除前綴。
+    fn autofit_cols(&mut self) {
+        let targets: Vec<usize> = if self.is_visual() {
+            let (_, left, _, right) = self.selected_bounds();
+            (left..=right).collect()
         } else {
-            u16::try_from(max_width)
-                .unwrap_or(u16::MAX)
-                .max(MIN_COL_WIDTH)
+            vec![self.cursor_col]
         };
         let before = self.snapshot();
-        let prev = self.workbook.sheets[self.sheet].col_width(col);
-        if prev == target {
+        let mut changed: Vec<(usize, u16)> = Vec::new();
+        for col in targets {
+            let max_width = self.workbook.sheets[self.sheet]
+                .iter_cells()
+                .filter(|((_, c), _)| *c == col)
+                .map(|(_, cell)| crate::ui::display_width(&crate::ui::cell_text(cell)))
+                .max()
+                .unwrap_or(0);
+            let target = if max_width == 0 {
+                DEFAULT_COL_WIDTH
+            } else {
+                u16::try_from(max_width)
+                    .unwrap_or(u16::MAX)
+                    .max(MIN_COL_WIDTH)
+            };
+            if self.workbook.sheets[self.sheet].col_width(col) == target {
+                continue;
+            }
+            match self.workbook.sheets[self.sheet].set_col_width(col, target) {
+                Ok(()) => changed.push((col, target)),
+                Err(e) => self.report_error(e.to_string()),
+            }
+        }
+        if changed.is_empty() {
             self.set_status("欄寬未變".to_string());
-        } else if let Err(e) = self.workbook.sheets[self.sheet].set_col_width(col, target) {
-            self.report_error(e.to_string());
         } else {
-            let label = format!("自動適寬 {} → {target}", col_name(col));
+            let label = if let [(col, width)] = changed[..] {
+                format!("自動適寬 {} → {width}", col_name(col))
+            } else {
+                format!("自動適寬 {} 欄", changed.len())
+            };
             self.push_history(label.clone(), before);
             self.set_status(label);
             self.keep_visible();
@@ -1985,10 +2002,10 @@ impl AppState {
                 self.prev_sheet();
                 return false;
             }
-            // `g=` 依顯示文字自動適寬游標欄；數字前綴只執行一次（#44）。
+            // `g=` 依顯示文字自動適寬游標欄或選取欄；數字前綴只執行一次。
             if self.pending_g && no_ctrl_alt && code == KeyCode::Char('=') {
                 self.discard_count();
-                self.autofit_cursor_col();
+                self.autofit_cols();
                 return false;
             }
             // 列操作：`ri` 上插、`ro` 下插、`rd` 刪。
@@ -4546,22 +4563,105 @@ mod tests {
     }
 
     #[test]
-    fn autofit_visual_exits_and_only_active_sheet_changes() {
+    fn autofit_visual_fits_every_selected_column_in_one_undo() {
         let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "abcdefghij");
-        put_text(&mut h, 0, 1, "123456789012345");
+        put_text(&mut h, 0, 1, "b");
+        put_text(&mut h, 0, 2, "cc");
+        put_text(&mut h, 0, 3, "ddddddd");
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 1;
         h.press(KeyCode::Char('v'));
         h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('l'));
         assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.selected_bounds(), (0, 1, 0, 3));
+
         h.press(KeyCode::Char('g'));
         h.press(KeyCode::Char('='));
-        // 本票只實作游標欄；Visual 仍退出並清錨點。
-        assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
-        assert_eq!(h.state.workbook.sheets[0].col_width(1), 15);
+
+        // B、C、D 皆依各自整欄顯示文字適寬（短字取 MIN_COL_WIDTH）。
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), 4);
+        assert_eq!(h.state.workbook.sheets[0].col_width(2), 4);
+        assert_eq!(h.state.workbook.sheets[0].col_width(3), 7);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 3 欄"));
+        assert_eq!(h.state.undo_stack.len(), 1, "multi-column fit is one undo");
+        assert_eq!(h.state.undo_stack[0].label, "自動適寬 3 欄");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 3));
         assert_eq!(h.state.mode, Mode::Normal);
         assert_eq!(h.state.anchor, None);
         assert!(!h.state.pending_g);
+        assert!(!h.state.file_dirty);
 
+        h.render();
+        assert!(
+            compact(&status_text(&h)).contains("自動適寬3欄"),
+            "status bar must report changed column count:\n{}",
+            status_text(&h)
+        );
+
+        // 一次 undo 還原所有受影響欄寬。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), 12);
+        assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
+        assert_eq!(h.state.workbook.sheets[0].col_width(3), 12);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 3));
+        assert!(!h.state.file_dirty);
+    }
+
+    #[test]
+    fn autofit_visual_measures_long_cells_outside_selected_rows() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 1, "b");
+        put_text(&mut h, 0, 2, "cc");
+        put_text(&mut h, 0, 3, "d");
+        // 選取僅在第 0 列，但量測涵蓋整欄所有列。
+        put_text(&mut h, 40, 1, "abcdefgh");
+        put_text(&mut h, 200, 2, "0123456789");
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('l'));
+        assert_eq!(h.state.selected_bounds(), (0, 1, 0, 3));
+
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), 8);
+        assert_eq!(h.state.workbook.sheets[0].col_width(2), 10);
+        assert_eq!(h.state.workbook.sheets[0].col_width(3), 4);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 3 欄"));
+        assert_eq!(h.state.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn autofit_visual_uses_single_column_status_when_only_one_changes() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 1, "b");
+        put_text(&mut h, 0, 2, "cccccccc");
+        put_text(&mut h, 0, 3, "d");
+        // B、D 已適寬；選取三欄但只有 C 實際變動。
+        h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
+        h.state.workbook.sheets[0].set_col_width(3, 4).unwrap();
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('l'));
+
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+
+        assert_eq!(h.state.workbook.sheets[0].col_width(2), 8);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 C → 8"));
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.undo_stack[0].label, "自動適寬 C → 8");
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), 4);
+        assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
+        assert_eq!(h.state.workbook.sheets[0].col_width(3), 4);
+    }
+
+    #[test]
+    fn autofit_visual_exits_and_only_active_sheet_changes() {
         // Visual 無變更仍退出並清錨點。
         let mut visual_noop = Harness::new(100, 20);
         put_text(&mut visual_noop, 0, 0, "123456789012");
@@ -4580,16 +4680,30 @@ mod tests {
         // 只量測／只改作用中工作表。
         let mut sheets = Harness::new(100, 20);
         sheets.state.add_sheet("Data");
-        put_text(&mut sheets, 0, 0, "abcdefghij");
+        put_text(&mut sheets, 0, 1, "abcdefghij");
+        put_text(&mut sheets, 0, 2, "123456789012345");
         sheets.state.switch_to_sheet(0);
-        put_text(&mut sheets, 0, 0, "abc");
-        sheets.state.cursor_col = 0;
+        put_text(&mut sheets, 0, 1, "b");
+        put_text(&mut sheets, 0, 2, "cc");
+        put_text(&mut sheets, 0, 3, "dddddd");
+        sheets.state.cursor_col = 1;
+        sheets.press(KeyCode::Char('v'));
+        sheets.press(KeyCode::Char('l'));
+        sheets.press(KeyCode::Char('l'));
         sheets.press(KeyCode::Char('g'));
         sheets.press(KeyCode::Char('='));
         assert_eq!(sheets.state.sheet, 0);
-        assert_eq!(sheets.state.workbook.sheets[0].col_width(0), 4);
-        assert_eq!(sheets.state.workbook.sheets[1].col_width(0), 12);
-        assert_eq!(sheets.state.cell_display(0, 0), "abc");
+        assert_eq!(sheets.state.workbook.sheets[0].col_width(1), 4);
+        assert_eq!(sheets.state.workbook.sheets[0].col_width(2), 4);
+        assert_eq!(sheets.state.workbook.sheets[0].col_width(3), 6);
+        for col in 1..=3 {
+            assert_eq!(
+                sheets.state.workbook.sheets[1].col_width(col),
+                12,
+                "inactive sheet column {col} must keep its width"
+            );
+        }
+        assert_eq!(sheets.state.cell_display(0, 2), "cc");
     }
 
     #[test]
@@ -4613,7 +4727,7 @@ mod tests {
     }
 
     #[test]
-    fn help_overlay_lists_autofit_with_cursor_column_description() {
+    fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
         let mut h = Harness::new(120, 80);
         h.press(KeyCode::Char('?'));
         assert!(h.state.help_visible);
@@ -4628,8 +4742,8 @@ mod tests {
             .unwrap_or_else(|| panic!("help must list g= auto-fit:\n{text}"));
         let line = compact(line);
         assert!(
-            line.contains("游標欄依顯示文字適寬"),
-            "g= description must be cursor-column scoped:\n{text}"
+            line.contains("游標欄或選取欄依顯示文字適寬"),
+            "g= description must cover cursor column or selection:\n{text}"
         );
         assert!(
             line.contains("需Vim開啟"),
