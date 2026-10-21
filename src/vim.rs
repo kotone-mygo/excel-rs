@@ -592,6 +592,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "Visual 與剪貼結構",
+            key: "g=",
+            action: "自動適寬",
+            desc: "游標欄依顯示文字適寬",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
             key: "+",
             action: "加高",
             desc: "游標列加高",
@@ -1405,11 +1412,11 @@ mod tests {
             );
         }
         // 組合鍵以兩鍵序列呈現（#22 驗收：gg/gt/ri/ro/rd/ci/co/cd）。
-        for k in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
+        for k in ["gg", "gt", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must contain combo {k}");
         }
         // 組合鍵第二鍵皆有對應條目（g/t/i/o/d；大小寫 T 另計切表反向）。
-        for k in ["gg", "gt", "gT", "ri", "ro", "rd", "ci", "co", "cd"] {
+        for k in ["gg", "gt", "gT", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must cover second-key combo {k}");
         }
 
@@ -1418,7 +1425,7 @@ mod tests {
             let has = |key: &str| entries.iter().any(|e| e.key == key);
             match a {
                 NormalAction::Move(_, _) => has("hjkl") && has("方向鍵"),
-                NormalAction::FirstG => has("gg") && has("gt") && has("gT"),
+                NormalAction::FirstG => has("gg") && has("gt") && has("gT") && has("g="),
                 NormalAction::GoBottom => has("G"),
                 NormalAction::RowStart => has("0"),
                 NormalAction::RowEnd => has("$"),
