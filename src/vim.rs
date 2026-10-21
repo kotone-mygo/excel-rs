@@ -81,6 +81,11 @@ pub enum NormalAction {
     WidenCol,
     /// `<` 收窄游標欄（#14）。
     NarrowCol,
+    /// `g=` 依顯示文字自動適寬游標欄（#44）。
+    ///
+    /// 第二鍵由 `app` 的前綴區分派；此變體供一覽目錄覆蓋測試窮舉使用。
+    #[allow(dead_code)]
+    AutoFit,
     /// `+` 加高游標列（#14）。
     TallerRow,
     /// `-` 降低游標列（#14）。
@@ -588,6 +593,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "<",
             action: "收窄",
             desc: "游標欄收窄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "g=",
+            action: "自動適寬",
+            desc: "游標欄依顯示文字適寬",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1405,11 +1417,11 @@ mod tests {
             );
         }
         // 組合鍵以兩鍵序列呈現（#22 驗收：gg/gt/ri/ro/rd/ci/co/cd）。
-        for k in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
+        for k in ["gg", "gt", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must contain combo {k}");
         }
         // 組合鍵第二鍵皆有對應條目（g/t/i/o/d；大小寫 T 另計切表反向）。
-        for k in ["gg", "gt", "gT", "ri", "ro", "rd", "ci", "co", "cd"] {
+        for k in ["gg", "gt", "gT", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must cover second-key combo {k}");
         }
 
@@ -1436,6 +1448,7 @@ mod tests {
                 NormalAction::FirstC => has("ci") && has("co") && has("cd"),
                 NormalAction::WidenCol => has(">"),
                 NormalAction::NarrowCol => has("<"),
+                NormalAction::AutoFit => has("g="),
                 NormalAction::TallerRow => has("+"),
                 NormalAction::ShorterRow => has("-"),
                 NormalAction::ToggleWrap => has("W"),
@@ -1468,6 +1481,7 @@ mod tests {
             NormalAction::FirstC,
             NormalAction::WidenCol,
             NormalAction::NarrowCol,
+            NormalAction::AutoFit,
             NormalAction::TallerRow,
             NormalAction::ShorterRow,
             NormalAction::ToggleWrap,

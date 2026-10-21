@@ -11,7 +11,8 @@ use ratatui::{Terminal, backend::TestBackend};
 
 use crate::config::Config;
 use crate::model::{
-    Address, Cell as ModelCell, Clipboard, MAX_COLS, MAX_ROWS, Selection, Workbook,
+    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH,
+    Selection, Workbook, col_name,
 };
 use crate::vim::{
     CmdlineAction, InsertAction, Mode, NormalAction, translate_commandline, translate_insert,
@@ -1029,6 +1030,43 @@ impl AppState {
         }
     }
 
+    /// `g=` 依整欄顯示文字自動適寬游標欄（#44）。
+    ///
+    /// 量測使用 `ui::cell_text` + `ui::display_width`（公式取結果、CJK 佔 2 欄），
+    /// 空欄回預設寬、其餘為 `max(最長顯示寬, MIN_COL_WIDTH)`；單欄變更入一筆
+    /// undo，無變更不入棧。游標、`file_dirty` 與換行旗標皆不動，且一律退出
+    /// Visual／清除前綴。
+    fn autofit_cursor_col(&mut self) {
+        let col = self.cursor_col;
+        let max_width = self.workbook.sheets[self.sheet]
+            .iter_cells()
+            .filter(|((_, c), _)| *c == col)
+            .map(|(_, cell)| crate::ui::display_width(&crate::ui::cell_text(cell)))
+            .max()
+            .unwrap_or(0);
+        let target = if max_width == 0 {
+            DEFAULT_COL_WIDTH
+        } else {
+            u16::try_from(max_width)
+                .unwrap_or(u16::MAX)
+                .max(MIN_COL_WIDTH)
+        };
+        let before = self.snapshot();
+        let prev = self.workbook.sheets[self.sheet].col_width(col);
+        if prev == target {
+            self.set_status("欄寬未變".to_string());
+        } else if let Err(e) = self.workbook.sheets[self.sheet].set_col_width(col, target) {
+            self.report_error(e.to_string());
+        } else {
+            let label = format!("自動適寬 {} → {target}", col_name(col));
+            self.push_history(label.clone(), before);
+            self.set_status(label);
+            self.keep_visible();
+        }
+        self.exit_visual();
+        self.mode = Mode::Normal;
+    }
+
     /// 加高游標列。
     pub fn taller_row(&mut self) {
         let before = self.snapshot();
@@ -1947,6 +1985,12 @@ impl AppState {
                 self.prev_sheet();
                 return false;
             }
+            // `g=` 依顯示文字自動適寬游標欄；數字前綴只執行一次（#44）。
+            if self.pending_g && no_ctrl_alt && code == KeyCode::Char('=') {
+                self.discard_count();
+                self.autofit_cursor_col();
+                return false;
+            }
             // 列操作：`ri` 上插、`ro` 下插、`rd` 刪。
             if self.pending_r && no_ctrl_alt {
                 match code {
@@ -2088,6 +2132,11 @@ impl AppState {
                 Some(NormalAction::NarrowCol) => {
                     self.discard_count();
                     self.narrow_col();
+                    return false;
+                }
+                Some(NormalAction::AutoFit) => {
+                    self.discard_count();
+                    self.autofit_cursor_col();
                     return false;
                 }
                 Some(NormalAction::TallerRow) => {
@@ -2244,6 +2293,11 @@ impl AppState {
             Some(NormalAction::NarrowCol) => {
                 self.discard_count();
                 self.narrow_col();
+                return false;
+            }
+            Some(NormalAction::AutoFit) => {
+                self.discard_count();
+                self.autofit_cursor_col();
                 return false;
             }
             Some(NormalAction::TallerRow) => {
@@ -4267,6 +4321,316 @@ mod tests {
         assert_eq!(h.state.mode, crate::vim::Mode::Normal);
         assert_eq!(h.state.anchor, None);
         assert!(!h.state.pending_r && !h.state.pending_c && !h.state.pending_g);
+    }
+
+    #[test]
+    fn autofit_normal_g_equals_fits_cursor_column_and_reports_width() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "hello");
+        put_text(&mut h, 500, 0, "abcdefghij");
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 10);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 10"));
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.undo_stack[0].label, "自動適寬 A → 10");
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        assert!(!h.state.file_dirty);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert!(!h.state.pending_g);
+        assert_eq!(h.state.pending_count, None);
+        h.render();
+        assert!(
+            compact(&status_text(&h)).contains("自動適寬A→10"),
+            "status bar must report result:\n{}",
+            status_text(&h)
+        );
+    }
+
+    #[test]
+    fn autofit_measures_formula_results_and_value_display_strings() {
+        use crate::model::{Cell, CellError, Value};
+
+        let mut h = Harness::new(100, 20);
+        h.state.workbook.sheets[0]
+            .set(
+                0,
+                0,
+                Cell {
+                    formula: Some("=1".into()),
+                    value: Value::Number(123456.0),
+                    dirty: false,
+                },
+            )
+            .unwrap();
+        put_cell(&mut h, 0, 1, "2024-01-02");
+        put_cell(&mut h, 0, 2, "12345");
+        put_cell(&mut h, 0, 3, "TRUE");
+        h.state.workbook.sheets[0]
+            .set(
+                0,
+                4,
+                Cell {
+                    formula: None,
+                    value: Value::Error(CellError::Div0),
+                    dirty: false,
+                },
+            )
+            .unwrap();
+
+        // 公式原文 `=1` 寬 2，但顯示結果 `123456` 寬 6 才是量測依據。
+        for (col, width, name) in [
+            (0, 6, "A"),
+            (1, 10, "B"),
+            (2, 5, "C"),
+            (3, 4, "D"),
+            (4, 7, "E"),
+        ] {
+            h.state.cursor_col = col;
+            h.press(KeyCode::Char('g'));
+            h.press(KeyCode::Char('='));
+            assert_eq!(
+                h.state.workbook.sheets[0].col_width(col),
+                width,
+                "{name} width must use display text"
+            );
+            assert_eq!(
+                h.state.status_message.as_deref(),
+                Some(format!("自動適寬 {name} → {width}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn autofit_uses_cjk_width_and_counts_spaces() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "日本語");
+        put_text(&mut h, 0, 1, "   ");
+        put_text(&mut h, 0, 2, "  abc  ");
+
+        for (col, width, name) in [(0, 6, "A"), (1, 4, "B"), (2, 7, "C")] {
+            h.state.cursor_col = col;
+            h.press(KeyCode::Char('g'));
+            h.press(KeyCode::Char('='));
+            assert_eq!(
+                h.state.workbook.sheets[0].col_width(col),
+                width,
+                "{name} width must use display width"
+            );
+            assert_eq!(
+                h.state.status_message.as_deref(),
+                Some(format!("自動適寬 {name} → {width}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn autofit_empty_and_long_columns_are_exact_and_idempotent() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, &"x".repeat(300));
+        h.state.workbook.sheets[0].set_col_width(1, 20).unwrap();
+        put_text(&mut h, 0, 2, "");
+
+        // 超長不封頂，只受欄寬型別上限約束。
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 300);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 300"));
+        // 已適寬再按：狀態明示未變且不入 undo。
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 300);
+        assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
+        assert_eq!(h.state.undo_stack.len(), 1, "no-op must not push undo");
+
+        // 完全沒有顯示文字的欄回預設 12（含空顯示文字格）。
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), 12);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 B → 12"));
+        h.state.cursor_col = 2;
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
+        assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
+        assert_eq!(h.state.undo_stack.len(), 2);
+    }
+
+    #[test]
+    fn autofit_undo_restores_width_without_moving_cursor_or_flags() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "abcdef");
+        h.state.cursor_row = 5;
+        h.state.cursor_col = 0;
+        h.state.wrap_enabled = true;
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 6);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (5, 0));
+        assert!(h.state.wrap_enabled, "auto-fit must not change wrap");
+        assert!(!h.state.file_dirty, "auto-fit must not set dirty");
+        assert_eq!(h.state.undo_stack.len(), 1);
+
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (5, 0));
+        assert!(h.state.wrap_enabled);
+        assert!(!h.state.file_dirty);
+
+        // 已存檔旗標為真時維持為真（不因適寬被清除）。
+        let mut dirty = Harness::new(100, 20);
+        put_text(&mut dirty, 0, 0, "abcdef");
+        dirty.state.file_dirty = true;
+        dirty.press(KeyCode::Char('g'));
+        dirty.press(KeyCode::Char('='));
+        assert!(dirty.state.file_dirty);
+    }
+
+    #[test]
+    fn autofit_discards_numeric_prefix_and_ignores_modified_second_key() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "abcdefghij");
+        press_digits(&mut h, "3");
+        assert_eq!(h.state.pending_count, Some(3));
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 10);
+        assert_eq!(h.state.pending_count, None);
+        assert!(!h.state.pending_g);
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 10"));
+
+        // Ctrl/Alt 修飾的第二鍵不觸發，且裸 `=` 也不綁定。
+        let mut modified = Harness::new(100, 20);
+        put_text(&mut modified, 0, 0, "abcdefghij");
+        modified.press(KeyCode::Char('g'));
+        modified.press_with_mods(KeyCode::Char('='), KeyModifiers::CONTROL);
+        modified.press(KeyCode::Char('g'));
+        modified.press_with_mods(KeyCode::Char('='), KeyModifiers::ALT);
+        modified.press(KeyCode::Char('='));
+        assert_eq!(modified.state.workbook.sheets[0].col_width(0), 12);
+        assert!(!modified.state.pending_g);
+        assert_eq!(modified.state.undo_stack.len(), 0);
+        assert_eq!(modified.state.status_message, None);
+    }
+
+    #[test]
+    fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
+        let mut insert = Harness::new(100, 20);
+        insert.press(KeyCode::Char('i'));
+        insert.press(KeyCode::Char('='));
+        assert_eq!(insert.state.mode, Mode::Insert);
+        assert_eq!(insert.state.edit_text(), "=");
+        assert_eq!(insert.state.workbook.sheets[0].col_width(0), 12);
+        assert_eq!(insert.state.undo_stack.len(), 0);
+
+        let mut cmd = Harness::new(100, 20);
+        cmd.press(KeyCode::Char(':'));
+        cmd.press(KeyCode::Char('='));
+        assert_eq!(cmd.state.mode, Mode::CommandLine);
+        assert_eq!(cmd.state.cmd_text(), "=");
+        assert_eq!(cmd.state.workbook.sheets[0].col_width(0), 12);
+        assert_eq!(cmd.state.undo_stack.len(), 0);
+
+        let mut search = Harness::new(100, 20);
+        search.press(KeyCode::Char('/'));
+        search.press(KeyCode::Char('='));
+        assert_eq!(search.state.mode, Mode::Search);
+        assert_eq!(search.state.cmd_text(), "=");
+        assert_eq!(search.state.workbook.sheets[0].col_width(0), 12);
+        assert_eq!(search.state.undo_stack.len(), 0);
+
+        let mut off = Harness::new(100, 20);
+        put_text(&mut off, 0, 0, "abcdefghij");
+        off.state.vim_enabled = false;
+        off.press(KeyCode::Char('g'));
+        off.press(KeyCode::Char('='));
+        assert_eq!(off.state.workbook.sheets[0].col_width(0), 12);
+        assert!(!off.state.pending_g);
+        assert_eq!(off.state.undo_stack.len(), 0);
+        assert_eq!(off.state.status_message, None);
+    }
+
+    #[test]
+    fn autofit_visual_exits_and_only_active_sheet_changes() {
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "abcdefghij");
+        put_text(&mut h, 0, 1, "123456789012345");
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        // 本票只實作游標欄；Visual 仍退出並清錨點。
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+        assert_eq!(h.state.workbook.sheets[0].col_width(1), 15);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert!(!h.state.pending_g);
+
+        // 只改作用中工作表。
+        let mut sheets = Harness::new(100, 20);
+        sheets.state.add_sheet("Data");
+        sheets.state.workbook.sheets[1]
+            .set_col_width(0, 20)
+            .unwrap();
+        sheets.state.switch_to_sheet(0);
+        put_text(&mut sheets, 0, 0, "abc");
+        sheets.state.cursor_col = 0;
+        sheets.press(KeyCode::Char('g'));
+        sheets.press(KeyCode::Char('='));
+        assert_eq!(sheets.state.sheet, 0);
+        assert_eq!(sheets.state.workbook.sheets[0].col_width(0), 4);
+        assert_eq!(sheets.state.workbook.sheets[1].col_width(0), 20);
+    }
+
+    #[test]
+    fn autofit_keeps_cursor_visible_after_large_width_increase() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 30, &"y".repeat(200));
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 30;
+        h.render();
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(30), 200);
+        assert!(
+            h.state.cursor_col >= h.state.viewport_left
+                && h.state.cursor_col < h.state.viewport_left + h.state.vis_cols.max(1),
+            "cursor column must stay visible: left={} cols={}",
+            h.state.viewport_left,
+            h.state.vis_cols
+        );
+        h.render();
+    }
+
+    #[test]
+    fn help_overlay_lists_autofit_with_cursor_column_description() {
+        let mut h = Harness::new(120, 80);
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        let line = text
+            .lines()
+            .find(|l| {
+                let c = compact(l);
+                c.contains("g=") && c.contains("自動適寬")
+            })
+            .unwrap_or_else(|| panic!("help must list g= auto-fit:\n{text}"));
+        let line = compact(line);
+        assert!(
+            line.contains("游標欄依顯示文字適寬"),
+            "g= description must be cursor-column scoped:\n{text}"
+        );
+        assert!(
+            line.contains("需Vim開啟"),
+            "g= must be marked Vim-required:\n{text}"
+        );
     }
 
     #[test]
