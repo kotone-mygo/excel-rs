@@ -103,6 +103,19 @@ pub enum NormalAction {
     Redo,
 }
 
+/// `g` 前綴第二鍵命令（#43；`gg`/`gt`/`gT`/`g=`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GPrefixAction {
+    /// `gg` 到頂（保留數字前綴）。
+    Top,
+    /// `gt` 下一張工作表（切表前捨棄數字前綴）。
+    NextSheet,
+    /// `gT` 上一張工作表（切表前捨棄數字前綴）。
+    PrevSheet,
+    /// `g=` 自動適寬（數字前綴只執行一次）。
+    AutoFit,
+}
+
 /// Insert 模式編輯命令（#13）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertAction {
@@ -244,6 +257,22 @@ pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<Cmdlin
         return Some(CmdlineAction::Type(ch));
     }
     None
+}
+
+/// 將 `g` 前綴的第二鍵譯為命令（`None` = 不認，呼叫端清除前綴）。
+///
+/// 只認無 `CONTROL`/`ALT` 的 `gg`/`gt`/`gT`/`g=`（`SHIFT` 可，`gT`）。
+pub fn translate_g_prefix(code: KeyCode, mods: KeyModifiers) -> Option<GPrefixAction> {
+    if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match code {
+        KeyCode::Char('g') => Some(GPrefixAction::Top),
+        KeyCode::Char('t') => Some(GPrefixAction::NextSheet),
+        KeyCode::Char('T') => Some(GPrefixAction::PrevSheet),
+        KeyCode::Char('=') => Some(GPrefixAction::AutoFit),
+        _ => None,
+    }
 }
 
 /// 將 Normal 按鍵譯為導覽命令（`None` = 非導覽鍵，交後續票處理）。
@@ -588,6 +617,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "<",
             action: "收窄",
             desc: "游標欄收窄",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "g=",
+            action: "自動適寬",
+            desc: "游標欄或選取欄依顯示文字適寬",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -961,6 +997,54 @@ mod tests {
             translate_normal(Mode::Insert, true, KeyCode::Char('w'), m),
             None
         );
+    }
+
+    #[test]
+    fn g_prefix_second_keys_map_and_reject_ctrl_alt() {
+        use GPrefixAction as G;
+        let m = KeyModifiers::empty();
+        assert_eq!(translate_g_prefix(KeyCode::Char('g'), m), Some(G::Top));
+        assert_eq!(
+            translate_g_prefix(KeyCode::Char('t'), m),
+            Some(G::NextSheet)
+        );
+        assert_eq!(
+            translate_g_prefix(KeyCode::Char('T'), m),
+            Some(G::PrevSheet)
+        );
+        assert_eq!(translate_g_prefix(KeyCode::Char('='), m), Some(G::AutoFit));
+        // `gT` 的大寫可帶 SHIFT；只擋 Ctrl/Alt。
+        assert_eq!(
+            translate_g_prefix(KeyCode::Char('T'), KeyModifiers::SHIFT),
+            Some(G::PrevSheet)
+        );
+        for code in [
+            KeyCode::Char('g'),
+            KeyCode::Char('t'),
+            KeyCode::Char('T'),
+            KeyCode::Char('='),
+        ] {
+            for mods in [
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ] {
+                assert_eq!(
+                    translate_g_prefix(code, mods),
+                    None,
+                    "{code:?} with {mods:?} must not map"
+                );
+            }
+        }
+        // 非 `g` 前綴第二鍵不認。
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('G'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(translate_g_prefix(code, m), None);
+        }
     }
 
     #[test]
@@ -1405,11 +1489,11 @@ mod tests {
             );
         }
         // 組合鍵以兩鍵序列呈現（#22 驗收：gg/gt/ri/ro/rd/ci/co/cd）。
-        for k in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
+        for k in ["gg", "gt", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must contain combo {k}");
         }
-        // 組合鍵第二鍵皆有對應條目（g/t/i/o/d；大小寫 T 另計切表反向）。
-        for k in ["gg", "gt", "gT", "ri", "ro", "rd", "ci", "co", "cd"] {
+        // 組合鍵第二鍵皆有對應條目（g/t/T/=/i/o/d）。
+        for k in ["gg", "gt", "gT", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must cover second-key combo {k}");
         }
 
@@ -1418,7 +1502,7 @@ mod tests {
             let has = |key: &str| entries.iter().any(|e| e.key == key);
             match a {
                 NormalAction::Move(_, _) => has("hjkl") && has("方向鍵"),
-                NormalAction::FirstG => has("gg") && has("gt") && has("gT"),
+                NormalAction::FirstG => has("gg") && has("gt") && has("gT") && has("g="),
                 NormalAction::GoBottom => has("G"),
                 NormalAction::RowStart => has("0"),
                 NormalAction::RowEnd => has("$"),
