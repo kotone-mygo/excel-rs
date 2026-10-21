@@ -4572,12 +4572,25 @@ mod tests {
         assert_eq!(h.state.anchor, None);
         assert!(!h.state.pending_g);
 
-        // 只改作用中工作表。
+        // Visual 無變更仍退出並清錨點。
+        let mut visual_noop = Harness::new(100, 20);
+        put_text(&mut visual_noop, 0, 0, "123456789012");
+        visual_noop.press(KeyCode::Char('v'));
+        visual_noop.press(KeyCode::Char('g'));
+        visual_noop.press(KeyCode::Char('='));
+        assert_eq!(visual_noop.state.workbook.sheets[0].col_width(0), 12);
+        assert_eq!(
+            visual_noop.state.status_message.as_deref(),
+            Some("欄寬未變")
+        );
+        assert_eq!(visual_noop.state.mode, Mode::Normal);
+        assert_eq!(visual_noop.state.anchor, None);
+        assert_eq!(visual_noop.state.undo_stack.len(), 0);
+
+        // 只量測／只改作用中工作表。
         let mut sheets = Harness::new(100, 20);
         sheets.state.add_sheet("Data");
-        sheets.state.workbook.sheets[1]
-            .set_col_width(0, 20)
-            .unwrap();
+        put_text(&mut sheets, 0, 0, "abcdefghij");
         sheets.state.switch_to_sheet(0);
         put_text(&mut sheets, 0, 0, "abc");
         sheets.state.cursor_col = 0;
@@ -4585,7 +4598,8 @@ mod tests {
         sheets.press(KeyCode::Char('='));
         assert_eq!(sheets.state.sheet, 0);
         assert_eq!(sheets.state.workbook.sheets[0].col_width(0), 4);
-        assert_eq!(sheets.state.workbook.sheets[1].col_width(0), 20);
+        assert_eq!(sheets.state.workbook.sheets[1].col_width(0), 12);
+        assert_eq!(sheets.state.cell_display(0, 0), "abc");
     }
 
     #[test]
