@@ -594,7 +594,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Visual 與剪貼結構",
             key: "g=",
             action: "自動適寬",
-            desc: "游標欄依顯示文字適寬",
+            desc: "游標欄或選取欄依顯示文字適寬",
             needs_vim: true,
         },
         KeybindingEntry {
