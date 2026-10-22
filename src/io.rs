@@ -33,6 +33,14 @@ pub enum IoError {
     Write(String),
 }
 
+/// 文字值換行正規化：CRLF / 孤立 CR → LF（#49；xlsx 文字以 LF 為準）。
+fn normalize_newlines(s: &str) -> String {
+    if !s.contains('\r') {
+        return s.to_string();
+    }
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// calamine `Data` → 模型 [`Value`]（樣式丟棄，只留值語義）。
 fn data_to_value(data: &Data) -> Value {
     match data {
@@ -45,7 +53,7 @@ fn data_to_value(data: &Data) -> Value {
                 Value::Text(f.to_string())
             }
         }
-        Data::String(s) => Value::Text(s.clone()),
+        Data::String(s) => Value::Text(normalize_newlines(s)),
         Data::Bool(b) => Value::Bool(*b),
         Data::DateTime(dt) => {
             let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
@@ -226,6 +234,8 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
 pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
     let mut xw = XlsxWorkbook::new();
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+    // #49：含格內換行的文字格寫 wrap，Excel 開啟即多行顯示。
+    let text_wrap_fmt = Format::new().set_text_wrap();
     let sheets: Vec<&crate::model::Worksheet> = if workbook.sheets.is_empty() {
         // 空簿兜底：呼叫端多為 `Workbook::default()`；此處不改入參，
         // 以臨時空表保證產出可開。
@@ -259,8 +269,13 @@ pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
                 match &cell.value {
                     Value::Empty => {}
                     Value::Text(s) => {
-                        ws.write_string(r, c, s.clone())
-                            .map_err(|e| IoError::Write(e.to_string()))?;
+                        if s.contains('\n') {
+                            ws.write_string_with_format(r, c, s.clone(), &text_wrap_fmt)
+                                .map_err(|e| IoError::Write(e.to_string()))?;
+                        } else {
+                            ws.write_string(r, c, s.clone())
+                                .map_err(|e| IoError::Write(e.to_string()))?;
+                        }
                     }
                     Value::Number(n) => {
                         if n.is_finite() {
@@ -488,6 +503,31 @@ mod tests {
                 "value mismatch at ({r},{c})"
             );
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn normalize_newlines_crlf_and_cr_to_lf() {
+        // #49：xlsx 文字值 CRLF / 孤立 CR → LF。
+        assert_eq!(normalize_newlines("a\r\nb\rc\n"), "a\nb\nc\n");
+        assert_eq!(normalize_newlines("plain"), "plain");
+        assert_eq!(normalize_newlines(""), "");
+    }
+
+    #[test]
+    fn roundtrip_in_cell_newline_text() {
+        // #49：含 LF 的文字格寫出後可讀回，換行保留。
+        use crate::model::Workbook;
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("a\nb\n")).unwrap();
+        let path = tmp_path("newline.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let back = load_workbook(&path).expect("load must succeed");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("a\nb\n".to_string()),
+            "in-cell LF must survive roundtrip"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

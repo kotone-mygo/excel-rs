@@ -125,10 +125,20 @@ pub enum InsertAction {
     MoveLeft,
     /// 文字游標右移。
     MoveRight,
+    /// 文字游標上移一硬行（#49）。
+    MoveUp,
+    /// 文字游標下移一硬行（#49）。
+    MoveDown,
+    /// 文字游標到硬行行首（#49）。
+    Home,
+    /// 文字游標到硬行行尾（#49）。
+    End,
     /// 刪游標前一字。
     Backspace,
     /// 刪游標處一字。
     Delete,
+    /// `Alt+Enter` 插入格內換行（#49）。
+    Newline,
     /// `Esc` 確認停留。
     ConfirmStay,
     /// `Enter` 確認下移。
@@ -141,17 +151,26 @@ pub enum InsertAction {
 
 /// 將 Insert 按鍵譯為編輯命令（`None` = 忽略）。
 ///
-/// - `Esc`/`Enter`：無修飾亦認（`vim` 開關無關）。
-/// - `Tab`/`Left`/`Right`：需無 `CONTROL`/`ALT`（`SHIFT` 可，`←→` 只移文字游標）。
+/// - `Esc`：無修飾亦認（`vim` 開關無關）。
+/// - `Enter`：`ALT`（不可混 `CONTROL`）→ 格內換行；其餘 → 確認下移。
+/// - `Tab`/`Left`/`Right`/`Up`/`Down`/`Home`/`End`：需無 `CONTROL`/`ALT`
+///   （`SHIFT` 可）。
 /// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
 /// - 其餘 `Char`：需無 `CONTROL`/`ALT`（`SHIFT` 可）才視為輸入。
-/// - `Up`/`Down` 等：`None`（Insert 內不移格，只 `←→` 移文字游標）。
 pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertAction> {
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let alt = mods.contains(KeyModifiers::ALT);
     match code {
         KeyCode::Esc => return Some(InsertAction::ConfirmStay),
-        KeyCode::Enter => return Some(InsertAction::ConfirmDown),
+        KeyCode::Enter => {
+            if ctrl && alt {
+                return None;
+            }
+            if alt {
+                return Some(InsertAction::Newline);
+            }
+            return Some(InsertAction::ConfirmDown);
+        }
         KeyCode::Tab => {
             if !ctrl && !alt {
                 return Some(InsertAction::ConfirmRight);
@@ -167,6 +186,30 @@ pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertActio
         KeyCode::Right => {
             if !ctrl && !alt {
                 return Some(InsertAction::MoveRight);
+            }
+            return None;
+        }
+        KeyCode::Up => {
+            if !ctrl && !alt {
+                return Some(InsertAction::MoveUp);
+            }
+            return None;
+        }
+        KeyCode::Down => {
+            if !ctrl && !alt {
+                return Some(InsertAction::MoveDown);
+            }
+            return None;
+        }
+        KeyCode::Home => {
+            if !ctrl && !alt {
+                return Some(InsertAction::Home);
+            }
+            return None;
+        }
+        KeyCode::End => {
+            if !ctrl && !alt {
+                return Some(InsertAction::End);
             }
             return None;
         }
@@ -216,7 +259,7 @@ pub enum CmdlineAction {
 /// 將命令列 / 搜尋輸入按鍵譯為編輯命令（`None` = 忽略）。
 ///
 /// - `Esc`：無修飾亦認取消（`vim` 開關無關）。
-/// - `Enter`：執行。
+/// - `Enter`：需無 `CONTROL`/`ALT` 才執行（#49：讓 `Alt+Enter` 不誤送）。
 /// - `Backspace` / `Left` / `Right`：需無 `CONTROL`/`ALT`。
 /// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
 /// - 其餘 `Char`：需無 `CONTROL`/`ALT` 才視為輸入（含中文 queries）。
@@ -226,7 +269,12 @@ pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<Cmdlin
     let alt = mods.contains(KeyModifiers::ALT);
     match code {
         KeyCode::Esc => return Some(CmdlineAction::Cancel),
-        KeyCode::Enter => return Some(CmdlineAction::Confirm),
+        KeyCode::Enter => {
+            if !ctrl && !alt {
+                return Some(CmdlineAction::Confirm);
+            }
+            return None;
+        }
         KeyCode::Backspace => {
             if !ctrl && !alt {
                 return Some(CmdlineAction::Backspace);
@@ -684,6 +732,34 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "Insert",
+            key: "↑",
+            action: "游標上移",
+            desc: "上一硬行，保留目標欄",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "↓",
+            action: "游標下移",
+            desc: "下一硬行，保留目標欄",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Home",
+            action: "行首",
+            desc: "所在硬行行首",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "End",
+            action: "行尾",
+            desc: "所在硬行行尾",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
             key: "Backspace",
             action: "刪除前字",
             desc: "刪游標前一字",
@@ -701,6 +777,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "Esc",
             action: "確認停留",
             desc: "落格停留原位",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "Alt+Enter",
+            action: "格內換行",
+            desc: "同格插入換行",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1168,9 +1251,31 @@ mod tests {
         assert_eq!(translate_insert(KeyCode::Tab, m), Some(I::ConfirmRight));
         assert_eq!(translate_insert(KeyCode::Left, m), Some(I::MoveLeft));
         assert_eq!(translate_insert(KeyCode::Right, m), Some(I::MoveRight));
+        assert_eq!(translate_insert(KeyCode::Up, m), Some(I::MoveUp));
+        assert_eq!(translate_insert(KeyCode::Down, m), Some(I::MoveDown));
+        assert_eq!(translate_insert(KeyCode::Home, m), Some(I::Home));
+        assert_eq!(translate_insert(KeyCode::End, m), Some(I::End));
         assert_eq!(translate_insert(KeyCode::Backspace, m), Some(I::Backspace));
         assert_eq!(translate_insert(KeyCode::Delete, m), Some(I::Delete));
         assert_eq!(translate_insert(KeyCode::Char('x'), m), Some(I::Type('x')));
+        // #49：Alt+Enter（SHIFT 可）插入格內換行；Ctrl+Alt+Enter 不認。
+        assert_eq!(
+            translate_insert(KeyCode::Enter, KeyModifiers::ALT),
+            Some(I::Newline)
+        );
+        assert_eq!(
+            translate_insert(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            Some(I::Newline)
+        );
+        assert_eq!(
+            translate_insert(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::CONTROL),
+            None
+        );
+        // Ctrl+Enter 沿用既有確認下移。
+        assert_eq!(
+            translate_insert(KeyCode::Enter, KeyModifiers::CONTROL),
+            Some(I::ConfirmDown)
+        );
         // Ctrl-C 取消（大小寫皆可），不當輸入。
         assert_eq!(
             translate_insert(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1180,13 +1285,15 @@ mod tests {
             translate_insert(KeyCode::Char('C'), KeyModifiers::CONTROL),
             Some(I::Cancel)
         );
-        // 帶 Ctrl 的一般字不輸入；Up/Down 在 Insert 忽略。
+        // 帶 Ctrl 的一般字不輸入；帶 Ctrl/Alt 的方向鍵/行首行尾不動。
         assert_eq!(
             translate_insert(KeyCode::Char('x'), KeyModifiers::CONTROL),
             None
         );
-        assert_eq!(translate_insert(KeyCode::Up, m), None);
-        assert_eq!(translate_insert(KeyCode::Down, m), None);
+        assert_eq!(translate_insert(KeyCode::Up, KeyModifiers::CONTROL), None);
+        assert_eq!(translate_insert(KeyCode::Down, KeyModifiers::ALT), None);
+        assert_eq!(translate_insert(KeyCode::Home, KeyModifiers::ALT), None);
+        assert_eq!(translate_insert(KeyCode::End, KeyModifiers::CONTROL), None);
         // Ctrl/Alt + ←→ 不移文字游標（與 Normal 無 Ctrl/Alt 規則一致）。
         assert_eq!(translate_insert(KeyCode::Left, KeyModifiers::CONTROL), None);
         assert_eq!(
@@ -1448,6 +1555,19 @@ mod tests {
         use CmdlineAction as C;
         let m = KeyModifiers::empty();
         assert_eq!(translate_commandline(KeyCode::Enter, m), Some(C::Confirm));
+        // #49：Enter 收緊為無 Ctrl/Alt；Alt+Enter 不確認。
+        assert_eq!(
+            translate_commandline(KeyCode::Enter, KeyModifiers::ALT),
+            None
+        );
+        assert_eq!(
+            translate_commandline(KeyCode::Enter, KeyModifiers::CONTROL),
+            None
+        );
+        assert_eq!(
+            translate_commandline(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::CONTROL),
+            None
+        );
         assert_eq!(translate_commandline(KeyCode::Esc, m), Some(C::Cancel));
         assert_eq!(
             translate_commandline(KeyCode::Backspace, m),
@@ -1576,8 +1696,13 @@ mod tests {
                 InsertAction::Type(_) => has("字元"),
                 InsertAction::MoveLeft => has("←"),
                 InsertAction::MoveRight => has("→"),
+                InsertAction::MoveUp => has("↑"),
+                InsertAction::MoveDown => has("↓"),
+                InsertAction::Home => has("Home"),
+                InsertAction::End => has("End"),
                 InsertAction::Backspace => has("Backspace"),
                 InsertAction::Delete => has("Delete"),
+                InsertAction::Newline => has("Alt+Enter"),
                 InsertAction::ConfirmStay => has("Esc"),
                 InsertAction::ConfirmDown => has("Enter"),
                 InsertAction::ConfirmRight => has("Tab"),
@@ -1588,8 +1713,13 @@ mod tests {
             InsertAction::Type('x'),
             InsertAction::MoveLeft,
             InsertAction::MoveRight,
+            InsertAction::MoveUp,
+            InsertAction::MoveDown,
+            InsertAction::Home,
+            InsertAction::End,
             InsertAction::Backspace,
             InsertAction::Delete,
+            InsertAction::Newline,
             InsertAction::ConfirmStay,
             InsertAction::ConfirmDown,
             InsertAction::ConfirmRight,
