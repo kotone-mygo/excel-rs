@@ -476,11 +476,50 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 顯示列高序列（自 `top` 起算）：供游標列可見不變式檢查。
     let mut heights: Vec<usize> = Vec::with_capacity(end_row.saturating_sub(top));
     for r in top..end_row {
-        // 溢出顯示（ADR-0003）：先算本列可視欄的顯示文字／欄寬／覆蓋旗，再借空欄延續。
-        let mut texts: Vec<String> = Vec::new();
-        let mut widths_row: Vec<u16> = Vec::new();
-        let mut actives: Vec<bool> = Vec::new();
-        let mut base_styles: Vec<Style> = Vec::new();
+        let sheet = &state.workbook.sheets[si];
+        // 本列作用中格：游標或選取；編輯中必為游標格，故不需另列條件。
+        let active_at = |c: usize| (r == state.cursor_row && c == state.cursor_col) || in_sel(r, c);
+        // #47：來源欄在視窗左側外時，從左緣往左找最近候選（顯示非空或作用中），
+        // 把候選到左緣的離屏欄接在可見欄前，交由同一支溢出演算法切片。
+        // 掃描時每欄只讀一次顯示文字／欄寬／作用中旗標；結果反向後供前綴使用。
+        let mut prefix: Vec<(String, u16, bool)> = Vec::new();
+        if !state.wrap_enabled && left > 0 {
+            let mut found = false;
+            for c in (0..left.min(MAX_COLS)).rev() {
+                let text = cell_text(&sheet.get(r, c));
+                let active = active_at(c);
+                if !text.is_empty() {
+                    prefix.push((text, sheet.col_width(c), active));
+                    found = true;
+                    break;
+                }
+                if active {
+                    // 空顯示的作用中候選會阻擋溢出，不組成前綴。
+                    break;
+                }
+                prefix.push((text, sheet.col_width(c), active));
+            }
+            if found {
+                prefix.reverse();
+            } else {
+                prefix.clear();
+            }
+        }
+        // 以下 `texts` / `widths_row` / `actives` / `styles` 皆為「離屏前綴 + 可見欄」
+        // 的合併序列，索引一律用同一個全域欄序（0 起算），不再換算可見區域索引。
+        let prefix_len = prefix.len();
+        let capacity = prefix_len + end_col.saturating_sub(left);
+        let mut texts: Vec<String> = Vec::with_capacity(capacity);
+        let mut widths_row: Vec<u16> = Vec::with_capacity(capacity);
+        let mut actives: Vec<bool> = Vec::with_capacity(capacity);
+        let mut styles: Vec<Style> = Vec::with_capacity(capacity);
+        for (text, width, active) in prefix {
+            texts.push(text);
+            widths_row.push(width);
+            actives.push(active);
+            // 離屏來源樣式不回溯；前綴格只用預設樣式。
+            styles.push(Style::default());
+        }
         for c in left..end_col {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             let selected = in_sel(r, c);
@@ -491,22 +530,22 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             } else if selected {
                 style = style.bg(Color::Yellow).fg(Color::Black);
             }
-            base_styles.push(style);
+            styles.push(style);
             // 編輯中游標格以截斷頭參與溢出長度計算（格內捲動：不外溢），繪製時再換為捲動游標行。
             let t = if is_editing {
                 let full: String = state
                     .edit_buffer
                     .map(|b| b.iter().collect())
                     .unwrap_or_default();
-                let w = state.workbook.sheets[si].col_width(c) as usize;
+                let w = sheet.col_width(c) as usize;
                 let (head, _) = split_at_display_width(&full, w);
                 head
             } else {
-                cell_text(&state.workbook.sheets[si].get(r, c))
+                cell_text(&sheet.get(r, c))
             };
             texts.push(t);
-            widths_row.push(state.workbook.sheets[si].col_width(c));
-            actives.push(is_cursor || selected || is_editing);
+            widths_row.push(sheet.col_width(c));
+            actives.push(active_at(c));
         }
         let spilled = spill_row_display(&texts, &widths_row, &actives);
         // 折行顯示（#35）：開啟時每欄只顯自身折行，不借欄，阻擋格無義。
@@ -523,22 +562,21 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             None
         };
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
-        for (idx, c) in (left..end_col).enumerate() {
+        for (gi, c) in (prefix_len..texts.len()).zip(left..end_col) {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             // Insert 編輯格維持捲動游標行繪製（不溢出借欄，阻擋右鄰溢入）。
             if state.mode == Mode::Insert
                 && is_cursor
                 && let Some(buf) = state.edit_buffer
             {
-                let w = widths_row[idx] as usize;
+                let w = widths_row[gi] as usize;
                 let line = edit_line_scrolled(buf, state.edit_cursor, w);
-                cells.push(CellWidget::from(line).style(base_styles[idx]));
+                cells.push(CellWidget::from(line).style(styles[gi]));
                 continue;
             }
             if let Some((per_col, display_h)) = wrapped.as_ref() {
                 // 折行分支：只顯自身折行，右空保持空白；游標/選取底色保留，借欄樣式短路。
-                let style = base_styles[idx];
-                let lines = &per_col[idx];
+                let lines = &per_col[gi];
                 let take = (*display_h).min(lines.len());
                 let content = if take == 0 {
                     String::new()
@@ -546,20 +584,21 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                     // 超長硬截斷無省略號：只取前 display_h 行。
                     lines[..take].join("\n")
                 };
-                cells.push(CellWidget::from(content).style(style));
+                cells.push(CellWidget::from(content).style(styles[gi]));
                 continue;
             }
-            // 借欄延續格沿用來源格樣式；右鄰自身作用中時已阻擋，此處只剩空閒借欄。
-            let mut style = base_styles[idx];
-            if texts[idx].is_empty() && !spilled[idx].is_empty() && !actives[idx] {
+            // 借欄延續格沿用可見來源格樣式；離屏來源不回溯樣式。
+            let mut style = styles[gi];
+            if texts[gi].is_empty() && !spilled[gi].is_empty() && !actives[gi] {
                 let mut src: Option<usize> = None;
-                for j in (0..idx).rev() {
+                // 只找可見來源（前綴之後）；離屏前綴樣式不參與回溯。
+                for j in (prefix_len..gi).rev() {
                     if texts[j].is_empty() || actives[j] {
                         break;
                     }
                     // 中間須全為可借空欄。
                     let mut ok = true;
-                    for k in (j + 1)..idx {
+                    for k in (j + 1)..gi {
                         if !texts[k].is_empty() || actives[k] {
                             ok = false;
                             break;
@@ -569,22 +608,17 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                         continue;
                     }
                     // 來源超寬且累計借欄仍在溢出範圍內。
-                    let acc: usize = widths_row
-                        .iter()
-                        .take(idx)
-                        .skip(j)
-                        .map(|w| *w as usize)
-                        .sum();
+                    let acc: usize = widths_row[j..gi].iter().map(|w| *w as usize).sum();
                     if display_width(&texts[j]) > acc {
                         src = Some(j);
                         break;
                     }
                 }
                 if let Some(j) = src {
-                    style = base_styles[j];
+                    style = styles[j];
                 }
             }
-            cells.push(CellWidget::from(spilled[idx].clone()).style(style));
+            cells.push(CellWidget::from(spilled[gi].clone()).style(style));
         }
         // 列高（#14 調高，預設 1；#35 開啟時顯示層覆蓋為折行高度，存量不動）。
         let h = match wrapped.as_ref() {
