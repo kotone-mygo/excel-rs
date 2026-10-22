@@ -481,6 +481,39 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         let mut widths_row: Vec<u16> = Vec::new();
         let mut actives: Vec<bool> = Vec::new();
         let mut base_styles: Vec<Style> = Vec::new();
+        // #47：來源欄在視窗左側外時，從左緣往左找最近候選（顯示非空或作用中），
+        // 把候選到左緣的離屏欄接在可見欄前，交由同一支溢出演算法切片。
+        let active_at = |c: usize| {
+            let is_cursor = r == state.cursor_row && c == state.cursor_col;
+            let is_editing = state.mode == Mode::Insert && is_cursor && state.edit_buffer.is_some();
+            is_cursor || in_sel(r, c) || is_editing
+        };
+        let prefix_len = if !state.wrap_enabled && left > 0 {
+            let mut start: Option<usize> = None;
+            for c in (0..left).rev() {
+                let text = cell_text(&state.workbook.sheets[si].get(r, c));
+                if !text.is_empty() || active_at(c) {
+                    // 空顯示的作用中候選會阻擋溢出，不組成前綴。
+                    if !text.is_empty() {
+                        start = Some(c);
+                    }
+                    break;
+                }
+            }
+            match start {
+                Some(start) => {
+                    for c in start..left {
+                        texts.push(cell_text(&state.workbook.sheets[si].get(r, c)));
+                        widths_row.push(state.workbook.sheets[si].col_width(c));
+                        actives.push(active_at(c));
+                    }
+                    left - start
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
         for c in left..end_col {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             let selected = in_sel(r, c);
@@ -524,13 +557,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         };
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (idx, c) in (left..end_col).enumerate() {
+            // `texts` / `spilled` 可能含離屏前綴；可見欄改用全域索引。
+            let gi = prefix_len + idx;
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             // Insert 編輯格維持捲動游標行繪製（不溢出借欄，阻擋右鄰溢入）。
             if state.mode == Mode::Insert
                 && is_cursor
                 && let Some(buf) = state.edit_buffer
             {
-                let w = widths_row[idx] as usize;
+                let w = widths_row[gi] as usize;
                 let line = edit_line_scrolled(buf, state.edit_cursor, w);
                 cells.push(CellWidget::from(line).style(base_styles[idx]));
                 continue;
@@ -549,18 +584,20 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 cells.push(CellWidget::from(content).style(style));
                 continue;
             }
-            // 借欄延續格沿用來源格樣式；右鄰自身作用中時已阻擋，此處只剩空閒借欄。
+            // 借欄延續格沿用可見來源格樣式；離屏來源不回溯樣式。
             let mut style = base_styles[idx];
-            if texts[idx].is_empty() && !spilled[idx].is_empty() && !actives[idx] {
+            if texts[gi].is_empty() && !spilled[gi].is_empty() && !actives[gi] {
                 let mut src: Option<usize> = None;
                 for j in (0..idx).rev() {
-                    if texts[j].is_empty() || actives[j] {
+                    let gj = prefix_len + j;
+                    if texts[gj].is_empty() || actives[gj] {
                         break;
                     }
                     // 中間須全為可借空欄。
                     let mut ok = true;
                     for k in (j + 1)..idx {
-                        if !texts[k].is_empty() || actives[k] {
+                        let gk = prefix_len + k;
+                        if !texts[gk].is_empty() || actives[gk] {
                             ok = false;
                             break;
                         }
@@ -571,11 +608,11 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                     // 來源超寬且累計借欄仍在溢出範圍內。
                     let acc: usize = widths_row
                         .iter()
-                        .take(idx)
-                        .skip(j)
+                        .take(gi)
+                        .skip(gj)
                         .map(|w| *w as usize)
                         .sum();
-                    if display_width(&texts[j]) > acc {
+                    if display_width(&texts[gj]) > acc {
                         src = Some(j);
                         break;
                     }
@@ -584,7 +621,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                     style = base_styles[j];
                 }
             }
-            cells.push(CellWidget::from(spilled[idx].clone()).style(style));
+            cells.push(CellWidget::from(spilled[gi].clone()).style(style));
         }
         // 列高（#14 調高，預設 1；#35 開啟時顯示層覆蓋為折行高度，存量不動）。
         let h = match wrapped.as_ref() {
