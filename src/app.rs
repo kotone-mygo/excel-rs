@@ -1170,15 +1170,27 @@ impl AppState {
         if !self.wrap_enabled && !has_hard {
             return None;
         }
-        Some(crate::ui::row_display_height_with_edit(
-            sheet,
-            row,
-            left,
-            cols,
-            self.wrap_enabled,
-            self.vis_lines.max(1),
-            edit,
-        ))
+        let display = if edit.is_some() {
+            crate::ui::row_display_height_with_edit(
+                sheet,
+                row,
+                left,
+                cols,
+                self.wrap_enabled,
+                self.vis_lines.max(1),
+                edit,
+            )
+        } else {
+            crate::ui::row_display_height(
+                sheet,
+                row,
+                left,
+                cols,
+                self.wrap_enabled,
+                self.vis_lines.max(1),
+            )
+        };
+        Some(display)
     }
 
     /// 目前狀態快照（command pattern 前快照）。
