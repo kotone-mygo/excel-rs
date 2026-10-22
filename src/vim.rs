@@ -160,83 +160,25 @@ pub enum InsertAction {
 pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertAction> {
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let alt = mods.contains(KeyModifiers::ALT);
+    let plain = !ctrl && !alt;
     match code {
-        KeyCode::Esc => return Some(InsertAction::ConfirmStay),
-        KeyCode::Enter => {
-            if ctrl && alt {
-                return None;
-            }
-            if alt {
-                return Some(InsertAction::Newline);
-            }
-            return Some(InsertAction::ConfirmDown);
-        }
-        KeyCode::Tab => {
-            if !ctrl && !alt {
-                return Some(InsertAction::ConfirmRight);
-            }
-            return None;
-        }
-        KeyCode::Left => {
-            if !ctrl && !alt {
-                return Some(InsertAction::MoveLeft);
-            }
-            return None;
-        }
-        KeyCode::Right => {
-            if !ctrl && !alt {
-                return Some(InsertAction::MoveRight);
-            }
-            return None;
-        }
-        KeyCode::Up => {
-            if !ctrl && !alt {
-                return Some(InsertAction::MoveUp);
-            }
-            return None;
-        }
-        KeyCode::Down => {
-            if !ctrl && !alt {
-                return Some(InsertAction::MoveDown);
-            }
-            return None;
-        }
-        KeyCode::Home => {
-            if !ctrl && !alt {
-                return Some(InsertAction::Home);
-            }
-            return None;
-        }
-        KeyCode::End => {
-            if !ctrl && !alt {
-                return Some(InsertAction::End);
-            }
-            return None;
-        }
-        KeyCode::Backspace => {
-            if !ctrl && !alt {
-                return Some(InsertAction::Backspace);
-            }
-            return None;
-        }
-        KeyCode::Delete => {
-            if !ctrl && !alt {
-                return Some(InsertAction::Delete);
-            }
-            return None;
-        }
-        _ => {}
+        KeyCode::Esc => Some(InsertAction::ConfirmStay),
+        KeyCode::Enter if ctrl && alt => None,
+        KeyCode::Enter if alt => Some(InsertAction::Newline),
+        KeyCode::Enter => Some(InsertAction::ConfirmDown),
+        KeyCode::Tab if plain => Some(InsertAction::ConfirmRight),
+        KeyCode::Left if plain => Some(InsertAction::MoveLeft),
+        KeyCode::Right if plain => Some(InsertAction::MoveRight),
+        KeyCode::Up if plain => Some(InsertAction::MoveUp),
+        KeyCode::Down if plain => Some(InsertAction::MoveDown),
+        KeyCode::Home if plain => Some(InsertAction::Home),
+        KeyCode::End if plain => Some(InsertAction::End),
+        KeyCode::Backspace if plain => Some(InsertAction::Backspace),
+        KeyCode::Delete if plain => Some(InsertAction::Delete),
+        KeyCode::Char(ch) if ctrl && !alt && (ch == 'c' || ch == 'C') => Some(InsertAction::Cancel),
+        KeyCode::Char(ch) if plain => Some(InsertAction::Type(ch)),
+        _ => None,
     }
-    if let KeyCode::Char(ch) = code {
-        if ctrl && !alt && (ch == 'c' || ch == 'C') {
-            return Some(InsertAction::Cancel);
-        }
-        if ctrl || alt {
-            return None;
-        }
-        return Some(InsertAction::Type(ch));
-    }
-    None
 }
 
 /// 命令列 / 搜尋輸入編輯命令（#18）。

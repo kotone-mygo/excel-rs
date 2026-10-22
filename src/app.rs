@@ -95,22 +95,10 @@ fn is_paste_char(ch: char) -> bool {
 /// 貼上文字的換行正規化與控制字元過濾（#41）：`\r\n` 與孤立 `\r` 一律視為
 /// 一次換行；`\t`／`\n` 保留為分段鍵義，其餘控制字元（C0、C1、DEL）丟棄。
 fn normalize_paste(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                out.push('\n');
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-            }
-            '\t' | '\n' => out.push(ch),
-            _ if is_paste_char(ch) => out.push(ch),
-            _ => {}
-        }
-    }
-    out
+    crate::text::normalize_line_endings(text)
+        .chars()
+        .filter(|ch| matches!(ch, '\t' | '\n') || is_paste_char(*ch))
+        .collect()
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + dirty 集）。
@@ -282,6 +270,18 @@ impl AppState {
         crate::ui::visible_cols(area_width)
     }
 
+    /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
+    fn edit_scope(&self, row: usize) -> Option<crate::ui::EditScope<'_>> {
+        if self.mode == Mode::Insert && row == self.cursor_row {
+            Some(crate::ui::EditScope {
+                col: self.cursor_col,
+                buffer: self.edit_buffer.as_slice(),
+            })
+        } else {
+            None
+        }
+    }
+
     /// 視窗預算（高度感知，ADR-0005）：回傳 `(top, left, vis_cols)`，保證游標列整列可見。
     ///
     /// 列高由 [`crate::ui::row_display_height`] 單一實作（換行顯示列高／存量列高），
@@ -304,22 +304,16 @@ impl AppState {
             crate::ui::viewport_left_for_sheet(grid_w, self.cursor_col, self.viewport_left, sheet);
         let cols = crate::ui::visible_cols_for_sheet(grid_w, left, sheet).max(1);
         // #49：編輯中列以緩衝計算顯示列高，與渲染層同一支實作。
-        let edit = if self.mode == Mode::Insert {
-            Some((self.cursor_col, self.edit_buffer.as_slice()))
-        } else {
-            None
-        };
         let top =
             crate::ui::viewport_origin_height_aware(self.cursor_row, self.viewport_top, vis, |r| {
-                let edit_here = if r == self.cursor_row { edit } else { None };
-                crate::ui::row_display_height_with_edit(
+                crate::ui::row_display_height(
                     sheet,
                     r,
                     left,
                     cols,
                     self.wrap_enabled,
                     vis,
-                    edit_here,
+                    self.edit_scope(r),
                 )
             });
         (top, left, cols)
@@ -1161,35 +1155,20 @@ impl AppState {
         let sheet = self.workbook.sheets.get(si)?;
         let (_, left, cols) = self.viewport_budget();
         // #49：編輯中列以緩衝判定硬換行與列高。
-        let edit = if self.mode == Mode::Insert && row == self.cursor_row {
-            Some((self.cursor_col, self.edit_buffer.as_slice()))
-        } else {
-            None
-        };
+        let edit = self.edit_scope(row);
         let has_hard = crate::ui::row_has_hard_break(sheet, row, left, cols, edit);
         if !self.wrap_enabled && !has_hard {
             return None;
         }
-        let display = if edit.is_some() {
-            crate::ui::row_display_height_with_edit(
-                sheet,
-                row,
-                left,
-                cols,
-                self.wrap_enabled,
-                self.vis_lines.max(1),
-                edit,
-            )
-        } else {
-            crate::ui::row_display_height(
-                sheet,
-                row,
-                left,
-                cols,
-                self.wrap_enabled,
-                self.vis_lines.max(1),
-            )
-        };
+        let display = crate::ui::row_display_height(
+            sheet,
+            row,
+            left,
+            cols,
+            self.wrap_enabled,
+            self.vis_lines.max(1),
+            edit,
+        );
         Some(display)
     }
 
@@ -2983,22 +2962,16 @@ mod tests {
         let vis = h.state.vis_lines.max(1);
         let sheet = &h.state.workbook.sheets[h.state.sheet];
         // #49：編輯中游標列以緩衝計算，與渲染層同源。
-        let edit = if h.state.mode == Mode::Insert {
-            Some((h.state.cursor_col, h.state.edit_buffer.as_slice()))
-        } else {
-            None
-        };
         let heights: Vec<usize> = (top..=h.state.cursor_row)
             .map(|r| {
-                let edit_here = if r == h.state.cursor_row { edit } else { None };
-                crate::ui::row_display_height_with_edit(
+                crate::ui::row_display_height(
                     sheet,
                     r,
                     left,
                     cols,
                     h.state.wrap_enabled,
                     vis,
-                    edit_here,
+                    h.state.edit_scope(r),
                 )
             })
             .collect();

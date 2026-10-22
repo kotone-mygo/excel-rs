@@ -68,6 +68,29 @@ pub struct RenderState<'a> {
     pub wrap_enabled: bool,
 }
 
+/// 編輯中格的緩衝覆蓋：欄位 + 目前編輯緩衝。
+#[derive(Debug, Clone, Copy)]
+pub struct EditScope<'a> {
+    /// 編輯格欄索引。
+    pub col: usize,
+    /// 編輯緩衝（字元列）。
+    pub buffer: &'a [char],
+}
+
+impl<'a> RenderState<'a> {
+    /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
+    fn edit_scope(&self, row: usize) -> Option<EditScope<'a>> {
+        if self.mode == Mode::Insert && row == self.cursor_row {
+            self.edit_buffer.map(|buffer| EditScope {
+                col: self.cursor_col,
+                buffer,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
 pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> {
     use ratatui::style::{Color, Style};
@@ -187,27 +210,8 @@ pub fn edit_line_scrolled(
     Line::from(spans)
 }
 
-/// 編輯緩衝的硬行數（至少 1；尾端 `\n` 也形成一個空硬行）。
-pub fn edit_line_count(chars: &[char]) -> usize {
-    1 + chars.iter().filter(|&&c| c == '\n').count()
-}
-
-/// 依 `\n` 切出硬行（保留尾端空行），供多行編輯與列高量測。
-pub fn edit_hard_lines(chars: &[char]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '\n' {
-            out.push(chars[start..i].iter().collect());
-            start = i + 1;
-        }
-    }
-    out.push(chars[start..].iter().collect());
-    out
-}
-
-/// 所有硬行的 `(start, end)`；`end` 不含 `\n`。
-fn edit_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+/// 所有硬行的 `(start, end)`；`end` 不含 `\n`。尾端 `\n` 也形成一個空硬行。
+fn hard_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, &c) in chars.iter().enumerate() {
@@ -218,6 +222,24 @@ fn edit_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     }
     out.push((start, chars.len()));
     out
+}
+
+/// 編輯緩衝的硬行數（至少 1；尾端 `\n` 也形成一個空硬行）。
+pub fn edit_line_count(chars: &[char]) -> usize {
+    hard_line_ranges(chars).len()
+}
+
+/// 依 `\n` 切出硬行（保留尾端空行），供多行編輯與列高量測。
+pub fn edit_hard_lines(chars: &[char]) -> Vec<String> {
+    hard_line_ranges(chars)
+        .into_iter()
+        .map(|(start, end)| chars[start..end].iter().collect())
+        .collect()
+}
+
+/// 字串版硬行切分（保留尾端空行），供折行與自動適寬共用。
+fn hard_line_slices(text: &str) -> Vec<&str> {
+    text.split('\n').collect()
 }
 
 /// 游標所在硬行索引（游標停在 `\n` 上時仍屬該行）。
@@ -272,7 +294,7 @@ fn edit_cursor_at_col(chars: &[char], line_start: usize, line_end: usize, goal: 
 /// 垂直移動 `dir` 個硬行（-1 上、+1 下），保留目標顯示欄；到邊界回原游標。
 pub fn edit_move_vertical(chars: &[char], cursor: usize, dir: isize, goal: usize) -> usize {
     let c = cursor.min(chars.len());
-    let ranges = edit_line_ranges(chars);
+    let ranges = hard_line_ranges(chars);
     let line = edit_cursor_line(chars, c);
     let target = line as isize + dir;
     if target < 0 || target as usize >= ranges.len() {
@@ -306,7 +328,7 @@ pub fn edit_lines_scrolled(
     height: usize,
 ) -> ratatui::text::Text<'static> {
     use ratatui::text::{Line, Text};
-    let ranges = edit_line_ranges(chars);
+    let ranges = hard_line_ranges(chars);
     let cursor = cursor.min(chars.len());
     let cursor_line = edit_cursor_line(chars, cursor);
     let (vstart, vend) = edit_vertical_window(ranges.len(), cursor_line, height);
@@ -431,10 +453,36 @@ pub fn viewport_origin(
     (top, left)
 }
 
-/// 單列顯示列高（與渲染層同算法）：換行開啟或含格內換行時取內容高度，否則為存量列高。
+/// 該列可見欄是否含格內換行；編輯中格以緩衝取代模型內容（#49）。
+pub fn row_has_hard_break(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    cols: usize,
+    edit: Option<EditScope<'_>>,
+) -> bool {
+    let end = (left + cols).min(MAX_COLS);
+    (left..end).any(|c| {
+        if let Some(edit) = edit
+            && c == edit.col
+        {
+            return edit.buffer.contains(&'\n');
+        }
+        cell_text(&sheet.get(row, c)).contains('\n')
+    })
+}
+
+/// 單列顯示列高（與渲染層同算法；含編輯緩衝覆蓋，#49）。
 ///
 /// 量測欄區間為 `left..left+cols`（可視欄預算）；供視窗原點與狀態列共用，
 /// 上限由 [`wrap_display_height`] 保證「游標列整列可見」恆可達成（存量列高除外）。
+///
+/// - `W` 開啟：`min(各欄折行/硬行數最大值, vis_lines)`（存量列高不參與，沿用 ADR-0004）。
+/// - `W` 關閉且含格內換行：`min(max(存量列高, 行數), vis_lines)`；存量列高是地板，不壓縮。
+/// - `W` 關閉的編輯列：只看編輯緩衝硬行數（`max(存量列高, 硬行數)`），
+///   不因同列鄰格折行而再增高；鄰格在列高內截斷。
+/// - 其餘：存量列高（即使超過 `vis_lines`，沿用 ADR-0005 的置頂裁剪降級）。
+/// - `W` 開啟的編輯列：沿用全列內容高度（含鄰格折行）。
 pub fn row_display_height(
     sheet: &Worksheet,
     row: usize,
@@ -442,56 +490,23 @@ pub fn row_display_height(
     cols: usize,
     wrap_enabled: bool,
     vis_lines: usize,
-) -> usize {
-    row_display_height_with_edit(sheet, row, left, cols, wrap_enabled, vis_lines, None)
-}
-
-/// 該列可見欄是否含格內換行；編輯中格以緩衝取代模型內容（#49）。
-pub fn row_has_hard_break(
-    sheet: &Worksheet,
-    row: usize,
-    left: usize,
-    cols: usize,
-    edit: Option<(usize, &[char])>,
-) -> bool {
-    let end = (left + cols).min(MAX_COLS);
-    (left..end).any(|c| {
-        if let Some((edit_col, buf)) = edit
-            && c == edit_col
-        {
-            return buf.contains(&'\n');
-        }
-        cell_text(&sheet.get(row, c)).contains('\n')
-    })
-}
-
-/// 單列顯示列高（含編輯緩衝覆蓋，#49）。
-///
-/// - `W` 開啟：`min(各欄折行/硬行數最大值, vis_lines)`（存量列高不參與，沿用 ADR-0004）。
-/// - `W` 關閉且含格內換行：`min(max(存量列高, 行數), vis_lines)`；存量列高是地板，不壓縮。
-/// - 其餘：存量列高（即使超過 `vis_lines`，沿用 ADR-0005 的置頂裁剪降級）。
-/// - 編輯格只看硬行數（編輯時不依欄寬折行），其他格照上述規則。
-pub fn row_display_height_with_edit(
-    sheet: &Worksheet,
-    row: usize,
-    left: usize,
-    cols: usize,
-    wrap_enabled: bool,
-    vis_lines: usize,
-    edit: Option<(usize, &[char])>,
+    edit: Option<EditScope<'_>>,
 ) -> usize {
     let stored = sheet.row_height(row) as usize;
     let has_hard = row_has_hard_break(sheet, row, left, cols, edit);
     if !wrap_enabled && !has_hard {
         return stored;
     }
+    if !wrap_enabled && let Some(edit) = edit {
+        return wrap_display_height(stored.max(edit_line_count(edit.buffer)), vis_lines);
+    }
     let end = (left + cols).min(MAX_COLS);
     let mut needed = if wrap_enabled { 1 } else { stored };
     for c in left..end {
-        if let Some((edit_col, buf)) = edit
-            && c == edit_col
+        if let Some(edit) = edit
+            && c == edit.col
         {
-            needed = needed.max(edit_line_count(buf));
+            needed = needed.max(edit_line_count(edit.buffer));
             continue;
         }
         let text = cell_text(&sheet.get(row, c));
@@ -664,11 +679,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     for r in top..end_row {
         let sheet = &state.workbook.sheets[si];
         // #49：編輯中列以緩衝取代模型內容參與換行/列高判定。
-        let edit_here = if state.mode == Mode::Insert && r == state.cursor_row {
-            state.edit_buffer.map(|b| (state.cursor_col, b))
-        } else {
-            None
-        };
+        let edit_here = state.edit_scope(r);
         let row_has_hard =
             row_has_hard_break(sheet, r, left, end_col.saturating_sub(left), edit_here);
         let row_wrapped = state.wrap_enabled || row_has_hard;
@@ -748,7 +759,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         }
         let spilled = spill_row_display(&texts, &widths_row, &actives);
         // 顯示列高（#14/#35/#49）：W 開啟或含格內換行時由內容決定，否則存量。
-        let h = row_display_height_with_edit(
+        let h = row_display_height(
             sheet,
             r,
             left,
@@ -766,10 +777,10 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             let mut per_col: Vec<Vec<String>> = Vec::with_capacity(texts.len());
             for (idx, t) in texts.iter().enumerate() {
                 let c = left + idx;
-                if let Some((edit_col, buf)) = edit_here
-                    && c == edit_col
+                if let Some(edit) = edit_here
+                    && c == edit.col
                 {
-                    per_col.push(edit_hard_lines(buf));
+                    per_col.push(edit_hard_lines(edit.buffer));
                 } else {
                     let w = widths_row[idx] as usize;
                     per_col.push(wrap_cell_text(t, w));
@@ -783,16 +794,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         for (gi, c) in (prefix_len..texts.len()).zip(left..end_col) {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             // Insert 編輯格：多行時走垂直窗 + 逐硬行捲動；單行沿用既有捲動游標行。
-            if state.mode == Mode::Insert
-                && is_cursor
-                && let Some(buf) = state.edit_buffer
-            {
+            if is_cursor && let Some(edit) = edit_here {
                 let w = widths_row[gi] as usize;
-                if buf.contains(&'\n') {
-                    let text = edit_lines_scrolled(buf, state.edit_cursor, w, h);
+                if edit.buffer.contains(&'\n') {
+                    let text = edit_lines_scrolled(edit.buffer, state.edit_cursor, w, h);
                     cells.push(CellWidget::from(text).style(styles[gi]));
                 } else {
-                    let line = edit_line_scrolled(buf, state.edit_cursor, w);
+                    let line = edit_line_scrolled(edit.buffer, state.edit_cursor, w);
                     cells.push(CellWidget::from(line).style(styles[gi]));
                 }
                 continue;
@@ -843,7 +851,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             }
             cells.push(CellWidget::from(spilled[gi].clone()).style(style));
         }
-        // 列高已由 `row_display_height_with_edit` 統一計算（含編輯/硬換行覆蓋）。
+        // 列高已由 `row_display_height` 統一計算（含編輯/硬換行覆蓋）。
         heights.push(h);
         table_rows.push(Row::new(cells).height(h as u16));
     }
@@ -1127,7 +1135,7 @@ pub fn spill_row_display(texts: &[String], widths: &[u16], active: &[bool]) -> V
 /// - 超長不截斷（截斷由 [`wrap_display_height`] + 呼叫端切片負責，無省略號）。
 pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    for hard in text.split('\n') {
+    for hard in hard_line_slices(text) {
         if hard.is_empty() {
             lines.push(String::new());
             continue;
@@ -1159,7 +1167,11 @@ pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
 
 /// 自動適寬量測（#49）：含格內換行時取最長硬行的顯示寬。
 pub fn autofit_width(text: &str) -> usize {
-    text.split('\n').map(display_width).max().unwrap_or(0)
+    hard_line_slices(text)
+        .into_iter()
+        .map(display_width)
+        .max()
+        .unwrap_or(0)
 }
 
 /// 折行顯示高度（#35，ADR-0004）：`min(needed, vis_lines)`，至少一行。
@@ -1436,35 +1448,47 @@ mod tests {
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("a\nb")).unwrap();
         // W 關：內容行數成長，存量列高是地板。
-        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10), 2);
+        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, None), 2);
         ws.set_row_height(0, 4).unwrap();
-        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10), 4);
+        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, None), 4);
         // W 開：忽略存量，取內容高度。
-        assert_eq!(row_display_height(&ws, 0, 0, 8, true, 10), 2);
+        assert_eq!(row_display_height(&ws, 0, 0, 8, true, 10, None), 2);
         // 超過 vis_lines 封頂。
         ws.set(1, 0, Cell::from_input("1\n2\n3\n4\n5")).unwrap();
-        assert_eq!(row_display_height(&ws, 1, 0, 8, false, 3), 3);
+        assert_eq!(row_display_height(&ws, 1, 0, 8, false, 3, None), 3);
         // 無硬換行：存量列高原樣返回（即使超過 vis）。
         ws.set(2, 0, Cell::from_input("plain")).unwrap();
         ws.set_row_height(2, 8).unwrap();
-        assert_eq!(row_display_height(&ws, 2, 0, 8, false, 3), 8);
-        // 編輯緩衝：W 關取 max(存量, 硬行數)，W 開取硬行數。
+        assert_eq!(row_display_height(&ws, 2, 0, 8, false, 3, None), 8);
+        // 編輯緩衝：W 關取 max(存量, 硬行數)，W 開取全列內容高度。
         let buf: Vec<char> = "x\ny\nz".chars().collect();
-        assert_eq!(
-            row_display_height_with_edit(&ws, 3, 0, 8, false, 10, Some((0, &buf))),
-            3
-        );
+        let edit = EditScope {
+            col: 0,
+            buffer: &buf,
+        };
+        assert_eq!(row_display_height(&ws, 3, 0, 8, false, 10, Some(edit)), 3);
         ws.set_row_height(3, 5).unwrap();
-        assert_eq!(
-            row_display_height_with_edit(&ws, 3, 0, 8, false, 10, Some((0, &buf))),
-            5
-        );
-        assert_eq!(
-            row_display_height_with_edit(&ws, 3, 0, 8, true, 10, Some((0, &buf))),
-            3
-        );
+        assert_eq!(row_display_height(&ws, 3, 0, 8, false, 10, Some(edit)), 5);
+        assert_eq!(row_display_height(&ws, 3, 0, 8, true, 10, Some(edit)), 3);
         // 緩衝取代模型內容：模型無硬換行，緩衝有 → 仍成長。
-        assert!(row_has_hard_break(&ws, 3, 0, 8, Some((0, &buf))));
+        assert!(row_has_hard_break(&ws, 3, 0, 8, Some(edit)));
+    }
+
+    #[test]
+    fn edit_row_height_ignores_neighbor_wrap_when_w_off() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("plain")).unwrap();
+        ws.set(0, 1, Cell::from_input("a\nb\nc\nd\ne\nf")).unwrap();
+        let buf: Vec<char> = "x\ny\nz".chars().collect();
+        let edit = EditScope {
+            col: 0,
+            buffer: &buf,
+        };
+        // 編輯列高只取緩衝硬行數；鄰格折行不把它推到 6。
+        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, Some(edit)), 3);
+        // W 開啟時仍取全列內容高度。
+        assert_eq!(row_display_height(&ws, 0, 0, 8, true, 10, Some(edit)), 6);
     }
 
     #[test]

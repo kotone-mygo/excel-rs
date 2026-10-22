@@ -33,14 +33,6 @@ pub enum IoError {
     Write(String),
 }
 
-/// 文字值換行正規化：CRLF / 孤立 CR → LF（#49；xlsx 文字以 LF 為準）。
-fn normalize_newlines(s: &str) -> String {
-    if !s.contains('\r') {
-        return s.to_string();
-    }
-    s.replace("\r\n", "\n").replace('\r', "\n")
-}
-
 /// calamine `Data` → 模型 [`Value`]（樣式丟棄，只留值語義）。
 fn data_to_value(data: &Data) -> Value {
     match data {
@@ -53,7 +45,7 @@ fn data_to_value(data: &Data) -> Value {
                 Value::Text(f.to_string())
             }
         }
-        Data::String(s) => Value::Text(normalize_newlines(s)),
+        Data::String(s) => Value::Text(crate::text::normalize_line_endings(s)),
         Data::Bool(b) => Value::Bool(*b),
         Data::DateTime(dt) => {
             let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
@@ -507,16 +499,26 @@ mod tests {
     }
 
     #[test]
-    fn normalize_newlines_crlf_and_cr_to_lf() {
-        // #49：xlsx 文字值 CRLF / 孤立 CR → LF。
-        assert_eq!(normalize_newlines("a\r\nb\rc\n"), "a\nb\nc\n");
-        assert_eq!(normalize_newlines("plain"), "plain");
-        assert_eq!(normalize_newlines(""), "");
+    fn load_crlf_string_normalized_to_lf() {
+        // #49：真正含 CRLF / 孤立 CR 的 xlsx 文字值讀入後統一為 LF。
+        let path = tmp_path("crlf.xlsx");
+        let mut xw = XlsxWorkbook::new();
+        let ws = xw.add_worksheet();
+        ws.write_string(0, 0, "a\r\nb\rc")
+            .expect("write CRLF string");
+        xw.save(&path).expect("save fixture");
+        let back = load_workbook(&path).expect("load workbook");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("a\nb\nc".to_string())
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn roundtrip_in_cell_newline_text() {
-        // #49：含 LF 的文字格寫出後可讀回，換行保留。
+        // #49：含 LF 的文字格寫出後可讀回，格內換行保留。
+
         use crate::model::Workbook;
         let mut wb = Workbook::new();
         wb.sheets[0].set(0, 0, Cell::from_input("a\nb\n")).unwrap();
@@ -527,6 +529,32 @@ mod tests {
             back.sheets[0].get(0, 0).value,
             Value::Text("a\nb\n".to_string()),
             "in-cell LF must survive roundtrip"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_newline_text_sets_wrap_text() {
+        // #49：只有含格內換行的文字格寫入 wrapText 樣式。
+        use crate::model::Workbook;
+        use std::io::Read;
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("a\nb")).unwrap();
+        wb.sheets[0].set(0, 1, Cell::from_input("plain")).unwrap();
+        let path = tmp_path("wrap.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let file = std::fs::File::open(&path).expect("open xlsx");
+        let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+        let mut styles = String::new();
+        archive
+            .by_name("xl/styles.xml")
+            .expect("styles.xml exists")
+            .read_to_string(&mut styles)
+            .expect("read styles.xml");
+        assert_eq!(
+            styles.matches("wrapText=\"1\"").count(),
+            1,
+            "expected exactly one wrapText style; styles.xml: {styles}"
         );
         let _ = std::fs::remove_file(&path);
     }
