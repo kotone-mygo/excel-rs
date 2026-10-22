@@ -95,22 +95,10 @@ fn is_paste_char(ch: char) -> bool {
 /// 貼上文字的換行正規化與控制字元過濾（#41）：`\r\n` 與孤立 `\r` 一律視為
 /// 一次換行；`\t`／`\n` 保留為分段鍵義，其餘控制字元（C0、C1、DEL）丟棄。
 fn normalize_paste(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                out.push('\n');
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-            }
-            '\t' | '\n' => out.push(ch),
-            _ if is_paste_char(ch) => out.push(ch),
-            _ => {}
-        }
-    }
-    out
+    crate::text::normalize_line_endings(text)
+        .chars()
+        .filter(|ch| matches!(ch, '\t' | '\n') || is_paste_char(*ch))
+        .collect()
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + dirty 集）。
@@ -170,6 +158,8 @@ pub struct AppState {
     pub edit_buffer: Vec<char>,
     /// Insert 文字游標（字元索引 `0..=len`）。
     pub edit_cursor: usize,
+    /// Insert 垂直移動的黏性目標顯示欄（#49；水平移動/輸入後清除）。
+    pub edit_goal_col: Option<usize>,
     /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
     /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
     pub paste_unconfirmed: bool,
@@ -229,6 +219,7 @@ impl AppState {
             last_grid_height: 0,
             edit_buffer: Vec::new(),
             edit_cursor: 0,
+            edit_goal_col: None,
             paste_unconfirmed: false,
             file_path: None,
             file_dirty: false,
@@ -279,6 +270,18 @@ impl AppState {
         crate::ui::visible_cols(area_width)
     }
 
+    /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
+    fn edit_scope(&self, row: usize) -> Option<crate::ui::EditScope<'_>> {
+        if self.mode == Mode::Insert && row == self.cursor_row {
+            Some(crate::ui::EditScope {
+                col: self.cursor_col,
+                buffer: self.edit_buffer.as_slice(),
+            })
+        } else {
+            None
+        }
+    }
+
     /// 視窗預算（高度感知，ADR-0005）：回傳 `(top, left, vis_cols)`，保證游標列整列可見。
     ///
     /// 列高由 [`crate::ui::row_display_height`] 單一實作（換行顯示列高／存量列高），
@@ -300,9 +303,18 @@ impl AppState {
         let left =
             crate::ui::viewport_left_for_sheet(grid_w, self.cursor_col, self.viewport_left, sheet);
         let cols = crate::ui::visible_cols_for_sheet(grid_w, left, sheet).max(1);
+        // #49：編輯中列以緩衝計算顯示列高，與渲染層同一支實作。
         let top =
             crate::ui::viewport_origin_height_aware(self.cursor_row, self.viewport_top, vis, |r| {
-                crate::ui::row_display_height(sheet, r, left, cols, self.wrap_enabled, vis)
+                crate::ui::row_display_height(
+                    sheet,
+                    r,
+                    left,
+                    cols,
+                    self.wrap_enabled,
+                    vis,
+                    self.edit_scope(r),
+                )
             });
         (top, left, cols)
     }
@@ -1033,10 +1045,10 @@ impl AppState {
     /// `g=` 依整欄顯示文字自動適寬（#44、#45）。
     ///
     /// Normal 作用於游標欄；Visual 作用於正規化選取涵蓋的每一欄，列選取
-    /// 不限制量測範圍。量測使用 `ui::cell_text` + `ui::display_width`（公式
-    /// 取結果、CJK 佔 2 欄），空欄回預設寬、其餘為 `max(最長顯示寬,
-    /// MIN_COL_WIDTH)`。所有實際變更合併為一筆 undo，無變更不入棧。游標、
-    /// `file_dirty` 與換行旗標皆不動，且一律退出 Visual／清除前綴。
+    /// 不限制量測範圍。量測使用 `ui::cell_text` + `ui::autofit_width`（公式
+    /// 取結果、CJK 佔 2 欄、格內換行取最長硬行），空欄回預設寬、其餘為
+    /// `max(最長顯示寬, MIN_COL_WIDTH)`。所有實際變更合併為一筆 undo，無變更不入棧。
+    /// 游標、`file_dirty` 與換行旗標皆不動，且一律退出 Visual／清除前綴。
     fn autofit_cols(&mut self) {
         let targets: Vec<usize> = if self.is_visual() {
             let (_, left, _, right) = self.selected_bounds();
@@ -1050,7 +1062,7 @@ impl AppState {
             let max_display_width = self.workbook.sheets[self.sheet]
                 .iter_cells()
                 .filter(|((_, c), _)| *c == col)
-                .map(|(_, cell)| crate::ui::display_width(&crate::ui::cell_text(cell)))
+                .map(|(_, cell)| crate::ui::autofit_width(&crate::ui::cell_text(cell)))
                 .max()
                 .unwrap_or(0);
             let target_width = if max_display_width == 0 {
@@ -1125,34 +1137,39 @@ impl AppState {
         }
     }
 
-    /// 列高狀態文案：換行開啟時同時揭露存量與顯示值（#36），否則沿用 `列高 {h}`。
+    /// 列高狀態：內容驅動顯示列高時揭露雙值（`列高 N（顯示 M）`）。
+    ///
+    /// W 開啟或列含格內換行（含編輯緩衝）一律雙值；其餘單值。
     fn row_height_status(&self, stored: u16) -> String {
-        if self.wrap_enabled
-            && let Some(display) = self.wrap_row_display_height(self.cursor_row)
-        {
+        if let Some(display) = self.display_height_for_row(self.cursor_row) {
             return format!("列高 {stored}（顯示 {display}）");
         }
         format!("列高 {stored}")
     }
 
-    /// 游標列在換行開啟時的顯示列高（與渲染層同算法，單一實作來源）。
+    /// 內容驅動的顯示列高（與渲染層同算法，單一實作來源）；非內容驅動回 `None`。
     ///
     /// 尚未渲染（無 grid 尺寸）時以已知欄區間估算，保證開啟即揭露雙值。
-    fn wrap_row_display_height(&self, row: usize) -> Option<usize> {
-        if !self.wrap_enabled {
-            return None;
-        }
+    fn display_height_for_row(&self, row: usize) -> Option<usize> {
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         let sheet = self.workbook.sheets.get(si)?;
         let (_, left, cols) = self.viewport_budget();
-        Some(crate::ui::row_display_height(
+        // #49：編輯中列以緩衝判定硬換行與列高。
+        let edit = self.edit_scope(row);
+        let has_hard = crate::ui::row_has_hard_break(sheet, row, left, cols, edit);
+        if !self.wrap_enabled && !has_hard {
+            return None;
+        }
+        let display = crate::ui::row_display_height(
             sheet,
             row,
             left,
             cols,
-            true,
+            self.wrap_enabled,
             self.vis_lines.max(1),
-        ))
+            edit,
+        );
+        Some(display)
     }
 
     /// 目前狀態快照（command pattern 前快照）。
@@ -1492,9 +1509,10 @@ impl AppState {
         }
     }
 
-    /// 進入 Insert 的共同收尾：設模式、清待定前綴。
+    /// 進入 Insert 的共同收尾：設模式、清待定前綴、清垂直目標欄。
     fn start_insert(&mut self) {
         self.mode = Mode::Insert;
+        self.edit_goal_col = None;
         self.clear_pending();
     }
 
@@ -1529,11 +1547,14 @@ impl AppState {
             self.mode = Mode::Normal;
             self.edit_buffer.clear();
             self.edit_cursor = 0;
+            self.edit_goal_col = None;
             if drow != 0 || dcol != 0 {
                 self.move_cursor(drow, dcol);
             } else {
                 self.clear_pending();
             }
+            // 緩衝列高消失/還原後，視窗原點可能需回退（#49）。
+            self.keep_visible();
             return;
         }
         let before = self.snapshot();
@@ -1552,11 +1573,14 @@ impl AppState {
         self.mode = Mode::Normal;
         self.edit_buffer.clear();
         self.edit_cursor = 0;
+        self.edit_goal_col = None;
         if drow != 0 || dcol != 0 {
             self.move_cursor(drow, dcol);
         } else {
             self.clear_pending();
         }
+        // 緩衝列高消失/還原後，視窗原點可能需回退（#49）。
+        self.keep_visible();
     }
 
     /// 取消編輯：丟棄緩衝、原文保留（模型未動）、回 Normal 停留。
@@ -1565,13 +1589,38 @@ impl AppState {
         self.mode = Mode::Normal;
         self.edit_buffer.clear();
         self.edit_cursor = 0;
+        self.edit_goal_col = None;
         self.clear_pending();
+        // 緩衝列高消失後，視窗原點可能需回退（#49）。
+        self.keep_visible();
     }
 
-    /// 在文字游標處插入一個字元並推進游標。
+    /// 在文字游標處插入一個字元並推進游標（水平輸入清除垂直目標欄）。
     fn insert_edit_char(&mut self, ch: char) {
         self.edit_buffer.insert(self.edit_cursor, ch);
         self.edit_cursor += 1;
+        self.edit_goal_col = None;
+    }
+
+    /// `Alt+Enter`：插入格內換行；公式緩衝忽略並提示（#49）。
+    fn insert_edit_newline(&mut self) {
+        if self.edit_text().trim_start().starts_with('=') {
+            self.set_status("公式不支援格內換行".to_string());
+            return;
+        }
+        self.insert_edit_char('\n');
+        // 列高可能成長，立即重算視窗保證游標列可見。
+        self.keep_visible();
+    }
+
+    /// Insert 垂直移動：保留黏性目標顯示欄（#49）。
+    fn move_edit_vertical(&mut self, dir: isize) {
+        let goal = self
+            .edit_goal_col
+            .unwrap_or_else(|| crate::ui::edit_cursor_col(&self.edit_buffer, self.edit_cursor));
+        self.edit_goal_col = Some(goal);
+        self.edit_cursor =
+            crate::ui::edit_move_vertical(&self.edit_buffer, self.edit_cursor, dir, goal);
     }
 
     /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。
@@ -1585,22 +1634,41 @@ impl AppState {
         match translate_insert(code, mods) {
             Some(InsertAction::Type(ch)) => self.insert_edit_char(ch),
             Some(InsertAction::MoveLeft) => {
+                self.edit_goal_col = None;
                 self.edit_cursor = self.edit_cursor.saturating_sub(1);
             }
             Some(InsertAction::MoveRight) => {
+                self.edit_goal_col = None;
                 self.edit_cursor = (self.edit_cursor + 1).min(self.edit_buffer.len());
             }
+            Some(InsertAction::MoveUp) => self.move_edit_vertical(-1),
+            Some(InsertAction::MoveDown) => self.move_edit_vertical(1),
+            Some(InsertAction::Home) => {
+                self.edit_goal_col = None;
+                self.edit_cursor = crate::ui::edit_line_start(&self.edit_buffer, self.edit_cursor);
+            }
+            Some(InsertAction::End) => {
+                self.edit_goal_col = None;
+                self.edit_cursor = crate::ui::edit_line_end(&self.edit_buffer, self.edit_cursor);
+            }
             Some(InsertAction::Backspace) => {
+                self.edit_goal_col = None;
                 if self.edit_cursor > 0 {
                     self.edit_cursor -= 1;
                     self.edit_buffer.remove(self.edit_cursor);
+                    // 可能刪掉 `\n` 使列高縮回。
+                    self.keep_visible();
                 }
             }
             Some(InsertAction::Delete) => {
+                self.edit_goal_col = None;
                 if self.edit_cursor < self.edit_buffer.len() {
                     self.edit_buffer.remove(self.edit_cursor);
+                    // 可能刪掉 `\n` 使列高縮回。
+                    self.keep_visible();
                 }
             }
+            Some(InsertAction::Newline) => self.insert_edit_newline(),
             Some(InsertAction::ConfirmStay) => self.confirm_edit(0, 0),
             Some(InsertAction::ConfirmDown) => self.confirm_edit(1, 0),
             Some(InsertAction::ConfirmRight) => self.confirm_edit(0, 1),
@@ -2893,8 +2961,19 @@ mod tests {
         let (top, left, cols) = h.state.viewport_budget();
         let vis = h.state.vis_lines.max(1);
         let sheet = &h.state.workbook.sheets[h.state.sheet];
+        // #49：編輯中游標列以緩衝計算，與渲染層同源。
         let heights: Vec<usize> = (top..=h.state.cursor_row)
-            .map(|r| crate::ui::row_display_height(sheet, r, left, cols, h.state.wrap_enabled, vis))
+            .map(|r| {
+                crate::ui::row_display_height(
+                    sheet,
+                    r,
+                    left,
+                    cols,
+                    h.state.wrap_enabled,
+                    vis,
+                    h.state.edit_scope(r),
+                )
+            })
             .collect();
         assert!(
             crate::ui::cursor_row_visible(top, h.state.cursor_row, &heights, vis),
@@ -3768,6 +3847,224 @@ mod tests {
         h.press(KeyCode::Backspace);
         assert_eq!(h.state.edit_text(), "HX");
         h.press(KeyCode::Esc);
+    }
+
+    #[test]
+    fn alt_enter_inserts_newline_and_confirm_keeps_it() {
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "alpha");
+        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        type_str(&mut h, "beta");
+        assert_eq!(h.state.edit_text(), "alpha\nbeta");
+        assert_eq!(h.state.edit_cursor, 10);
+        assert_eq!(h.state.mode, Mode::Insert);
+        h.render();
+        // 編輯中 W 關也成長為 2 行（存量 1）。
+        assert_eq!(h.state.display_height_for_row(0), Some(2));
+        let editing = h.buffer_text();
+        let lines: Vec<&str> = editing.lines().collect();
+        let a = lines
+            .iter()
+            .position(|l| l.contains("alpha"))
+            .expect("editing must show first hard line");
+        let b = lines
+            .iter()
+            .position(|l| l.contains("beta"))
+            .expect("editing must show second hard line");
+        assert_ne!(a, b, "hard lines must render separately:\n{editing}");
+
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Text("alpha\nbeta".to_string())
+        );
+        assert!(h.state.file_dirty);
+        assert!(!h.state.wrap_enabled);
+        // 顯示列高不寫回存量。
+        assert_eq!(h.state.workbook.sheets[0].row_height(0), 1);
+        h.render();
+        let after = h.buffer_text();
+        let lines: Vec<&str> = after.lines().collect();
+        let a = lines
+            .iter()
+            .position(|l| l.contains("alpha"))
+            .expect("confirmed must show first hard line");
+        let b = lines
+            .iter()
+            .position(|l| l.contains("beta"))
+            .expect("confirmed must show second hard line");
+        assert_ne!(
+            a, b,
+            "confirmed hard lines must render separately:\n{after}"
+        );
+        assert_eq!(h.state.display_height_for_row(0), Some(2));
+        assert!(h.state.row_height_status(1).contains("顯示 2"));
+
+        // 存量列高是地板：手動加高後不壓縮。
+        h.state.workbook.sheets[0]
+            .set_row_height(0, 4)
+            .expect("stored row height");
+        h.render();
+        assert_eq!(h.state.display_height_for_row(0), Some(4));
+    }
+
+    #[test]
+    fn hard_break_row_wraps_without_w_flag_and_does_not_spill() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "0123456789ABCDEF\nsecond");
+        h.state.workbook.sheets[0]
+            .set_col_width(0, 10)
+            .expect("narrow col");
+        assert!(!h.state.wrap_enabled);
+        h.render();
+        let text = h.buffer_text();
+        let lines: Vec<&str> = text.lines().collect();
+        let head = lines
+            .iter()
+            .position(|l| l.contains("0123456789"))
+            .unwrap_or_else(|| panic!("head must render:\n{text}"));
+        let tail = lines
+            .iter()
+            .position(|l| l.contains("ABCDEF"))
+            .unwrap_or_else(|| panic!("wrapped tail must render:\n{text}"));
+        let second = lines
+            .iter()
+            .position(|l| l.contains("second"))
+            .unwrap_or_else(|| panic!("hard-line tail must render:\n{text}"));
+        assert_ne!(head, tail, "W off hard-break row must wrap:\n{text}");
+        assert_ne!(head, second, "hard lines must render separately:\n{text}");
+        assert!(
+            !lines[head].contains("ABCDEF"),
+            "hard-break row must not spill into the right column:\n{text}"
+        );
+        assert_eq!(h.state.display_height_for_row(0), Some(3));
+    }
+
+    #[test]
+    fn alt_enter_ignored_in_formula_buffer() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "=1+1");
+        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(h.state.edit_text(), "=1+1");
+        assert_eq!(
+            h.state.status_message.as_deref(),
+            Some("公式不支援格內換行")
+        );
+        assert_eq!(h.state.mode, Mode::Insert);
+        // 一般 Enter 仍確認下移。
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cursor_row, 1);
+        assert!(h.state.workbook.sheets[0].get(0, 0).is_formula());
+    }
+
+    #[test]
+    fn insert_up_down_home_end_and_join_lines() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "ab\ncde\nf");
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::End);
+        assert_eq!(h.state.edit_cursor, 2);
+        h.press(KeyCode::Down);
+        assert_eq!(h.state.edit_cursor, 5, "goal col 2 on cde -> index 5");
+        h.press(KeyCode::Down);
+        assert_eq!(h.state.edit_cursor, 8, "short last line clamps to end");
+        h.press(KeyCode::Up);
+        assert_eq!(h.state.edit_cursor, 5);
+        h.press(KeyCode::Home);
+        assert_eq!(h.state.edit_cursor, 3);
+        h.press(KeyCode::End);
+        assert_eq!(h.state.edit_cursor, 6, "End lands on the hard newline");
+
+        // 行首 Backspace 刪 `\n` 合併。
+        h.press(KeyCode::Home);
+        h.press(KeyCode::Backspace);
+        assert_eq!(h.state.edit_text(), "abcde\nf");
+        assert_eq!(h.state.edit_cursor, 2);
+        // 行尾 Delete 刪 `\n` 合併。
+        h.press(KeyCode::End);
+        assert_eq!(h.state.edit_cursor, 5);
+        h.press(KeyCode::Delete);
+        assert_eq!(h.state.edit_text(), "abcdef");
+        assert_eq!(h.state.edit_cursor, 5);
+
+        // Ctrl-C 取消：還原原格。
+        h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            crate::model::Value::Text("ab\ncde\nf".to_string())
+        );
+    }
+
+    #[test]
+    fn alt_enter_newline_survives_tab_and_enter_confirms() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "one");
+        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        type_str(&mut h, "two");
+        // Tab 確認右移，換行保留。
+        h.press(KeyCode::Tab);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 1));
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            crate::model::Value::Text("one\ntwo".to_string())
+        );
+        // Enter 確認下移，換行保留。
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "x");
+        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        type_str(&mut h, "y");
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 1).value,
+            crate::model::Value::Text("x\ny".to_string())
+        );
+    }
+
+    #[test]
+    fn multiline_edit_scrolls_vertically_when_vis_capped() {
+        let mut h = Harness::new(80, 10);
+        let long = (0..10)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        put_text(&mut h, 0, 0, &long);
+        h.press(KeyCode::Char('i'));
+        h.press(KeyCode::End);
+        for _ in 0..9 {
+            h.press(KeyCode::Down);
+        }
+        h.render();
+        let vis = h.state.vis_lines;
+        assert!(vis < 10, "test needs a capped height, vis={vis}");
+        assert_eq!(h.state.display_height_for_row(0), Some(vis));
+        let text = h.buffer_text();
+        assert!(
+            text.contains("line9"),
+            "cursor hard line must stay visible:\n{text}"
+        );
+        assert!(
+            !text.contains("line0"),
+            "window must scroll past the first hard line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn autofit_uses_longest_hard_line() {
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 0, 0, "abc\ndefgh");
+        h.press(KeyCode::Char('g'));
+        h.press(KeyCode::Char('='));
+        assert_eq!(h.state.workbook.sheets[0].col_width(0), 5);
     }
 
     #[test]

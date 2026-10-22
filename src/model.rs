@@ -208,6 +208,7 @@ impl Cell {
     ///
     /// - 空白（`trim` 後空）→ 空儲存格（寫入時刪除）。
     /// - `=` 起頭 → 公式格（原文存 `trim` 後字串，值空，`dirty` 待 #15 重算）。
+    /// - 含 LF → 字串（#49 格內換行；不因 `trim` 分類吃掉尾端換行）。
     /// - `TRUE`/`FALSE`（大小寫無關）→ 布林。
     /// - 有限 `f64`（拒 `NaN`/`inf` 系）→ 數字。
     /// - `YYYY-MM-DD` 有效日期 → 日期（無時區）。
@@ -222,6 +223,13 @@ impl Cell {
                 formula: Some(Formula::new(trimmed.to_string())),
                 value: Value::Empty,
                 dirty: true,
+            };
+        }
+        if s.contains('\n') {
+            return Self {
+                formula: None,
+                value: Value::Text(s.to_string()),
+                dirty: false,
             };
         }
         if trimmed.eq_ignore_ascii_case("true") {
@@ -1614,6 +1622,29 @@ mod tests {
     }
 
     #[test]
+    fn from_input_keeps_in_cell_line_breaks_as_text() {
+        // #49：含 LF 一律文字，尾端換行不被 trim 分類吃掉。
+        for s in ["a\nb", "42\n", "TRUE\n", "2024-01-02\n", "\n42"] {
+            assert_eq!(
+                Cell::from_input(s),
+                Cell {
+                    formula: None,
+                    value: Value::Text(s.to_string()),
+                    dirty: false,
+                },
+                "{s:?} must stay Text with LF"
+            );
+        }
+        // 只有換行/空白仍是空儲存格（trim 後空）。
+        assert_eq!(Cell::from_input("\n"), Cell::default());
+        assert_eq!(Cell::from_input(" \n "), Cell::default());
+        // `=` 起頭仍公式（含前導空白）。
+        let f = Cell::from_input("  =1+1");
+        assert_eq!(f.formula, Some(Formula::new("=1+1")));
+        assert!(f.dirty);
+    }
+
+    #[test]
     fn editable_text_prefers_formula_then_display() {
         let mut c = Cell {
             formula: Some(Formula::new("=1+1")),
@@ -1633,6 +1664,12 @@ mod tests {
             dirty: false,
         };
         assert_eq!(c.editable_text(), "TRUE");
+        c = Cell {
+            formula: None,
+            value: Value::Text("a\nb".to_string()),
+            dirty: false,
+        };
+        assert_eq!(c.editable_text(), "a\nb");
         assert_eq!(Cell::default().editable_text(), "");
     }
 
