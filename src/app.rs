@@ -7942,556 +7942,605 @@ mod tests {
             );
         }
     }
-}
 
-#[cfg(test)]
-mod spill_left_tests {
-    //! #47：溢出來源欄捲出視窗左緣後，可見空欄仍按絕對欄位顯示正確片段。
-    use super::*;
+    mod spill_left_tests {
+        //! #47：溢出來源欄捲出視窗左緣後，可見空欄仍按絕對欄位顯示正確片段。
+        use super::*;
 
-    fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
-        use crate::model::{Cell, Value};
-        h.state.workbook.sheets[h.state.sheet]
-            .set(
-                row,
-                col,
-                Cell {
-                    formula: None,
-                    value: Value::Text(s.to_string()),
-                    dirty: false,
-                },
-            )
-            .expect("in-bounds put");
-    }
-
-    fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
-        use crate::model::Cell;
-        h.state.workbook.sheets[h.state.sheet]
-            .set(row, col, Cell::from_input(s))
-            .expect("in-bounds put");
-    }
-
-    fn type_str(h: &mut Harness, s: &str) {
-        for ch in s.chars() {
-            h.press(KeyCode::Char(ch));
+        fn row_line(text: &str, row: usize) -> &str {
+            let marker = format!("│{} ", row + 1);
+            text.lines()
+                .find(|line| line.contains(&marker))
+                .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1))
         }
-    }
 
-    fn row_line(text: &str, row: usize) -> &str {
-        let marker = format!("│{} ", row + 1);
-        text.lines()
-            .find(|line| line.contains(&marker))
-            .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1))
-    }
-
-    #[test]
-    fn spill_off_left_at_left_two_continues_previous_slice() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 2;
-        h.state.viewport_left = 2;
-        h.render();
-        assert_eq!(h.state.viewport_left, 2);
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            line.contains("OPQRSTUVWXYZ"),
-            "C must show the slice after B's middle slice:\n{text}"
-        );
-        assert!(
-            !line.contains("CDEFGHIJKLMN"),
-            "C must not repeat B's slice:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_blocked_by_offscreen_value() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        put_text(&mut h, 0, 3, "BLOCK");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 4;
-        h.state.viewport_left = 4;
-        h.render();
-        assert_eq!(h.state.viewport_left, 4);
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            !line.contains("KLMNOPQRSTUVWXYZ") && !line.contains("0123456789AB"),
-            "offscreen blocker must stop spill before visible E:\n{text}"
-        );
-        assert!(
-            !line.contains("BLOCK"),
-            "offscreen blocker itself must stay offscreen:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_stops_at_visible_value() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        put_text(&mut h, 0, 1, "VISIBLE");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(line.contains("VISIBLE"), "blocker must render:\n{text}");
-        assert!(
-            !line.contains("CDEFGHIJKLMN"),
-            "visible blocker must stop the offscreen source:\n{text}"
-        );
-        assert!(
-            !line.contains("OPQRSTUVWXYZ"),
-            "nothing may spill past the visible blocker:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_stops_at_cursor_and_fills_after_it_moves_right() {
-        let source = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, source);
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 5; // F blocks.
-        h.state.viewport_left = 2;
-        h.render();
-        assert_eq!(h.state.viewport_left, 2);
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        for want in ["OPQRSTUVWXYZ", "abcdefghijkl", "mnopqrstuvwx"] {
-            assert!(line.contains(want), "C..E must show {want}:\n{text}");
-        }
-        assert!(
-            !line.contains("yz"),
-            "F cursor cell must block its own slice:\n{text}"
-        );
-
-        h.state.cursor_col = 6; // G blocks; F is now empty and gets filled.
-        h.render();
-        assert_eq!(h.state.viewport_left, 2);
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        for want in ["OPQRSTUVWXYZ", "abcdefghijkl", "mnopqrstuvwx", "yz"] {
-            assert!(line.contains(want), "C..F must show {want}:\n{text}");
-        }
-    }
-
-    #[test]
-    fn spill_off_left_blocked_by_visual_selection() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.anchor = Some((0, 0));
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 5;
-        h.state.mode = Mode::Visual;
-        h.state.viewport_left = 2;
-        h.render();
-        assert_eq!(h.state.viewport_left, 2);
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            !line.contains("OPQRSTUVWXYZ"),
-            "selected offscreen/visible cells must block spill:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_disabled_by_wrap_and_restored_when_off() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.state.wrap_enabled = true;
-        h.render();
-        let wrapped = h.buffer_text();
-        assert!(
-            !row_line(&wrapped, 0).contains("CDEFGHIJKLMN"),
-            "wrap on must not borrow offscreen columns:\n{wrapped}"
-        );
-        h.state.wrap_enabled = false;
-        h.render();
-        let off = h.buffer_text();
-        assert!(
-            row_line(&off, 0).contains("CDEFGHIJKLMN"),
-            "wrap off must restore cross-window spill:\n{off}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_cjk_never_splits_wide_char() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "中文測試長文本內容繼續延伸更多字元");
-        h.state.workbook.sheets[0].set_col_width(0, 5).unwrap();
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        assert_eq!(h.state.viewport_left, 1);
-        let text = h.buffer_text();
-        let compact_line: String = row_line(&text, 0).chars().filter(|c| *c != ' ').collect();
-        assert!(
-            compact_line.contains("測試長文本內容"),
-            "B must show whole CJK characters after the boundary:\n{text}"
-        );
-        assert!(
-            !compact_line.contains("中測"),
-            "a half-character boundary must not shift or duplicate text:\n{text}"
-        );
-
-        // 來源可見時 B 的續行片段必須相同，證明切分規則只有一套。
-        let mut visible = Harness::new(100, 20);
-        put_text(&mut visible, 0, 0, "中文測試長文本內容繼續延伸更多字元");
-        visible.state.workbook.sheets[0]
-            .set_col_width(0, 5)
-            .unwrap();
-        visible.state.cursor_row = 2;
-        visible.state.cursor_col = 0;
-        visible.render();
-        let visible_text = visible.buffer_text();
-        let visible_line: String = row_line(&visible_text, 0)
-            .chars()
-            .filter(|c| *c != ' ')
-            .collect();
-        assert!(
-            visible_line.contains("測試長文本內容"),
-            "source-visible spill must match the offscreen slice:\n{visible_text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_source_ending_before_viewport_stays_blank() {
-        let mut short = Harness::new(100, 20);
-        put_text(&mut short, 0, 0, "0123456789XYABC");
-        short.state.cursor_row = 2;
-        short.state.cursor_col = 1;
-        short.state.viewport_left = 1;
-        short.render();
-        assert!(
-            row_line(&short.buffer_text(), 0).contains("ABC"),
-            "left=1 should show the tail in offscreen B"
-        );
-
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789XYABC");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 2;
-        h.state.viewport_left = 2;
-        h.render();
-        let text = h.buffer_text();
-        assert!(
-            !text.contains("ABC"),
-            "source must end before the viewport and leave it blank:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_short_source_never_borrows() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "short");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let text = h.buffer_text();
-        assert!(
-            !text.contains("short"),
-            "source fitting its column must not appear when offscreen:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_rows_continue_independently() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "ROWONE012345ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        put_text(&mut h, 1, 0, "ROWTWO987654ZYXWVUTSRQPONMLKJIHGFEDCBA");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let text = h.buffer_text();
-        let first = row_line(&text, 0);
-        let second = row_line(&text, 1);
-        assert!(first.contains("ABCDEFGHIJKL"), "row1 slice:\n{text}");
-        assert!(second.contains("ZYXWVUTSRQPO"), "row2 slice:\n{text}");
-        assert!(
-            !first.contains("ZYXWVUTSRQPO") && !second.contains("ABCDEFGHIJKL"),
-            "rows must not share continuation:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_uses_actual_column_widths() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.workbook.sheets[0].set_col_width(0, 10).unwrap();
-        h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
-        h.state.workbook.sheets[0].set_col_width(2, 12).unwrap();
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(line.contains("ABCD"), "B width 4:\n{text}");
-        assert!(line.contains("EFGHIJKLMNOP"), "C width 12:\n{text}");
-        assert!(
-            !line.contains("ABCDE"),
-            "B must not take C's wider slice:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_uses_computed_formula_value() {
-        let mut h = Harness::new(100, 20);
-        put_cell(
-            &mut h,
-            0,
-            0,
-            "=\"0123456789\"&\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\"",
-        );
-        h.state.mark_dirty(crate::model::Address::new(0, 0, 0));
-        h.state.recalc();
-        assert_eq!(
-            h.state.cell_display(0, 0),
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        );
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(line.contains("CDEFGHIJKLMN"), "computed tail:\n{text}");
-        assert!(
-            !line.contains("&"),
-            "formula source must not render literally:\n{text}"
-        );
-    }
-
-    #[test]
-    fn spill_off_left_right_edge_truncates_inside_grid() {
-        let mut h = Harness::new(100, 20);
-        let source =
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()_+[]{}";
-        put_text(&mut h, 0, 0, source);
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 0;
-        h.render();
-        let vis = h.state.vis_cols;
-        assert!(vis >= 2, "need several visible columns, got {vis}");
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        let last_start = (vis - 1) * 12;
-        let last: String = source.chars().skip(last_start).take(12).collect();
-        assert!(
-            line.contains(&last),
-            "last visible column must show its slice {last:?}:\n{text}"
-        );
-        let beyond_start = vis * 12;
-        let beyond: String = source.chars().skip(beyond_start).take(6).collect();
-        if !beyond.is_empty() {
+        #[test]
+        fn spill_off_left_at_left_two_continues_previous_slice() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 2;
+            h.state.viewport_left = 2;
+            h.render();
+            assert_eq!(h.state.viewport_left, 2);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
             assert!(
-                !line.contains(&beyond),
-                "text past the right edge must stay unrendered: {beyond:?}\n{text}"
+                line.contains("OPQRSTUVWXYZ"),
+                "C must show the slice after B's middle slice:\n{text}"
+            );
+            assert!(
+                !line.contains("CDEFGHIJKLMN"),
+                "C must not repeat B's slice:\n{text}"
             );
         }
-    }
 
-    #[test]
-    fn spill_off_left_render_keeps_viewport_cursor_and_vis_cols() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let before = (
-            h.state.viewport_left,
-            h.state.viewport_top,
-            h.state.cursor_row,
-            h.state.cursor_col,
-            h.state.vis_cols,
-        );
-        h.render();
-        let after = (
-            h.state.viewport_left,
-            h.state.viewport_top,
-            h.state.cursor_row,
-            h.state.cursor_col,
-            h.state.vis_cols,
-        );
-        assert_eq!(before, after, "render must not change viewport/cursor");
-    }
+        #[test]
+        fn spill_off_left_blocked_by_offscreen_value() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            put_text(&mut h, 0, 3, "BLOCK");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 4;
+            h.state.viewport_left = 4;
+            h.render();
+            assert_eq!(h.state.viewport_left, 4);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(
+                !line.contains("KLMNOPQRSTUVWXYZ") && !line.contains("0123456789AB"),
+                "offscreen blocker must stop spill before visible E:\n{text}"
+            );
+            assert!(
+                !line.contains("BLOCK"),
+                "offscreen blocker itself must stay offscreen:\n{text}"
+            );
+        }
 
-    #[test]
-    fn spill_off_left_resize_recomputes_slices() {
-        let mut h = Harness::new(100, 20);
-        put_text(
-            &mut h,
-            0,
-            0,
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-        );
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
+        #[test]
+        fn spill_off_left_stops_at_visible_value() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            put_text(&mut h, 0, 1, "VISIBLE");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(line.contains("VISIBLE"), "blocker must render:\n{text}");
+            assert!(
+                !line.contains("CDEFGHIJKLMN"),
+                "visible blocker must stop the offscreen source:\n{text}"
+            );
+            assert!(
+                !line.contains("OPQRSTUVWXYZ"),
+                "nothing may spill past the visible blocker:\n{text}"
+            );
+        }
 
-        h.resize(60, 20);
-        h.render();
-        assert_eq!(h.state.viewport_left, 1);
-        let small = h.buffer_text();
-        assert!(
-            row_line(&small, 0).contains("CDEFGHIJKLMN"),
-            "resize must keep absolute slice:\n{small}"
-        );
-        assert!(
-            h.state.vis_cols < 7,
-            "narrow resize must reduce visible columns, got {}",
-            h.state.vis_cols
-        );
+        #[test]
+        fn spill_off_left_stops_at_cursor_and_fills_after_it_moves_right() {
+            let source = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, source);
+            h.state.cursor_row = 0;
+            h.state.cursor_col = 5; // F blocks.
+            h.state.viewport_left = 2;
+            h.render();
+            assert_eq!(h.state.viewport_left, 2);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            for want in ["OPQRSTUVWXYZ", "abcdefghijkl", "mnopqrstuvwx"] {
+                assert!(line.contains(want), "C..E must show {want}:\n{text}");
+            }
+            assert!(
+                !line.contains("yz"),
+                "F cursor cell must block its own slice:\n{text}"
+            );
 
-        h.resize(100, 20);
-        h.render();
-        let large = h.buffer_text();
-        assert!(
-            row_line(&large, 0).contains("OPQRSTUVWXYZ"),
-            "wider resize must reveal later slice:\n{large}"
-        );
-    }
+            h.state.cursor_col = 6; // G blocks; F is now empty and gets filled.
+            h.render();
+            assert_eq!(h.state.viewport_left, 2);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            for want in ["OPQRSTUVWXYZ", "abcdefghijkl", "mnopqrstuvwx", "yz"] {
+                assert!(line.contains(want), "C..F must show {want}:\n{text}");
+            }
+        }
 
-    #[test]
-    fn spill_off_left_does_not_leak_across_sheet_switch() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
+        #[test]
+        fn spill_off_left_blocked_by_visual_selection() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.anchor = Some((0, 0));
+            h.state.cursor_row = 0;
+            h.state.cursor_col = 5;
+            h.state.mode = Mode::Visual;
+            h.state.viewport_left = 2;
+            h.render();
+            assert_eq!(h.state.viewport_left, 2);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(
+                !line.contains("OPQRSTUVWXYZ"),
+                "selected offscreen/visible cells must block spill:\n{text}"
+            );
+        }
 
-        h.state.add_sheet("Data");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let other = h.buffer_text();
-        assert!(
-            !row_line(&other, 0).contains("CDEFGHIJKLMN"),
-            "new sheet must not inherit prior spill:\n{other}"
-        );
+        #[test]
+        fn spill_off_left_disabled_by_wrap_and_restored_when_off() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.state.wrap_enabled = true;
+            h.render();
+            let wrapped = h.buffer_text();
+            assert!(
+                !row_line(&wrapped, 0).contains("CDEFGHIJKLMN"),
+                "wrap on must not borrow offscreen columns:\n{wrapped}"
+            );
+            h.state.wrap_enabled = false;
+            h.render();
+            let off = h.buffer_text();
+            assert!(
+                row_line(&off, 0).contains("CDEFGHIJKLMN"),
+                "wrap off must restore cross-window spill:\n{off}"
+            );
+        }
 
-        h.state.switch_to_sheet(0);
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let back = h.buffer_text();
-        assert!(
-            row_line(&back, 0).contains("CDEFGHIJKLMN"),
-            "returning to the source sheet must restore spill:\n{back}"
-        );
-    }
+        #[test]
+        fn spill_off_left_cjk_never_splits_wide_char() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "中文測試長文本內容繼續延伸更多字元");
+            h.state.workbook.sheets[0].set_col_width(0, 5).unwrap();
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            assert_eq!(h.state.viewport_left, 1);
+            let text = h.buffer_text();
+            let compact_line = compact(row_line(&text, 0));
+            assert!(
+                compact_line.contains("測試長文本內容"),
+                "B must show whole CJK characters after the boundary:\n{text}"
+            );
+            assert!(
+                !compact_line.contains("中測"),
+                "a half-character boundary must not shift or duplicate text:\n{text}"
+            );
 
-    #[test]
-    fn spill_off_left_near_max_col_does_not_panic() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 0;
-        h.state.cursor_col = crate::model::MAX_COLS - 1;
-        h.state.viewport_left = crate::model::MAX_COLS - 1;
-        h.render();
-        assert_eq!(h.state.cursor_col, crate::model::MAX_COLS - 1);
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            !line.contains("0123456789AB"),
-            "far-right viewport must not show the source head:\n{text}"
-        );
-    }
+            // 來源可見時 B 的續行片段必須相同，證明切分規則只有一套。
+            let mut visible = Harness::new(100, 20);
+            put_text(&mut visible, 0, 0, "中文測試長文本內容繼續延伸更多字元");
+            visible.state.workbook.sheets[0]
+                .set_col_width(0, 5)
+                .unwrap();
+            visible.state.cursor_row = 2;
+            visible.state.cursor_col = 0;
+            visible.render();
+            let visible_text = visible.buffer_text();
+            let visible_line = compact(row_line(&visible_text, 0));
+            assert!(
+                visible_line.contains("測試長文本內容"),
+                "source-visible spill must match the offscreen slice:\n{visible_text}"
+            );
+        }
 
-    #[test]
-    fn spill_off_left_insert_edit_line_does_not_leak_buffer() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 2;
-        h.state.viewport_left = 1;
-        h.press(KeyCode::Char('i'));
-        type_str(&mut h, "EDITBUFFERLONGTEXT");
-        assert_eq!(h.state.mode, Mode::Insert);
-        h.render();
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            line.contains("CDEFGHIJKLMN"),
-            "spill may fill columns before the editing cell:\n{text}"
-        );
-        assert!(
-            line.contains("LONGTEXT"),
-            "edit cell must show its in-cell scroll window:\n{text}"
-        );
-        assert_eq!(
-            line.matches("LONGTEXT").count(),
-            1,
-            "edit buffer must render only in its own cell:\n{text}"
-        );
-        assert!(
-            !line.contains("CDEFGHIJKLMNOP"),
-            "editing active cell must stop spill after its left neighbor:\n{text}"
-        );
-    }
+        #[test]
+        fn spill_off_left_source_ending_before_viewport_stays_blank() {
+            let mut short = Harness::new(100, 20);
+            put_text(&mut short, 0, 0, "0123456789XYABC");
+            short.state.cursor_row = 2;
+            short.state.cursor_col = 1;
+            short.state.viewport_left = 1;
+            short.render();
+            assert!(
+                row_line(&short.buffer_text(), 0).contains("ABC"),
+                "left=1 should show the tail in offscreen B"
+            );
 
-    #[test]
-    fn spill_off_left_borrowed_cells_keep_inactive_style() {
-        use ratatui::style::Color;
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        let text = h.buffer_text();
-        let line_y = text
-            .lines()
-            .position(|line| line.contains("CDEFGHIJKLMN"))
-            .expect("continuation row");
-        let line = text.lines().nth(line_y).unwrap();
-        let byte_x = line.find("CDEFGHIJKLMN").expect("continuation offset");
-        let x = line[..byte_x].chars().count() as u16;
-        let buf = h.terminal.backend().buffer();
-        let cell = &buf[(x, line_y as u16)];
-        assert_eq!(cell.fg, Color::Reset, "borrowed cell fg must stay default");
-        assert_eq!(cell.bg, Color::Reset, "borrowed cell bg must stay default");
-        assert!(
-            cell.modifier.is_empty(),
-            "borrowed cell must not inherit offscreen source modifiers"
-        );
-    }
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789XYABC");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 2;
+            h.state.viewport_left = 2;
+            h.render();
+            let text = h.buffer_text();
+            assert!(
+                !text.contains("ABC"),
+                "source must end before the viewport and leave it blank:\n{text}"
+            );
+        }
 
-    #[test]
-    fn spill_off_left_shows_middle_slice_not_head() {
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
-        h.state.viewport_left = 1;
-        h.render();
-        assert_eq!(h.state.viewport_left, 1, "test must scroll source off left");
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            line.contains("CDEFGHIJKLMN"),
-            "B must show the absolute middle slice:\n{text}"
-        );
-        assert!(
-            !line.contains("0123456789AB"),
-            "B must not re-paste the source head:\n{text}"
-        );
+        #[test]
+        fn spill_off_left_short_source_never_borrows() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "short");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            assert!(
+                !text.contains("short"),
+                "source fitting its column must not appear when offscreen:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_rows_continue_independently() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "ROWONE012345ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            put_text(&mut h, 1, 0, "ROWTWO987654ZYXWVUTSRQPONMLKJIHGFEDCBA");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            let first = row_line(&text, 0);
+            let second = row_line(&text, 1);
+            assert!(first.contains("ABCDEFGHIJKL"), "row1 slice:\n{text}");
+            assert!(second.contains("ZYXWVUTSRQPO"), "row2 slice:\n{text}");
+            assert!(
+                !first.contains("ZYXWVUTSRQPO") && !second.contains("ABCDEFGHIJKL"),
+                "rows must not share continuation:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_uses_actual_column_widths() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.workbook.sheets[0].set_col_width(0, 10).unwrap();
+            h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
+            h.state.workbook.sheets[0].set_col_width(2, 12).unwrap();
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(line.contains("ABCD"), "B width 4:\n{text}");
+            assert!(line.contains("EFGHIJKLMNOP"), "C width 12:\n{text}");
+            assert!(
+                !line.contains("ABCDE"),
+                "B must not take C's wider slice:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_uses_computed_formula_value() {
+            let mut h = Harness::new(100, 20);
+            put_cell(
+                &mut h,
+                0,
+                0,
+                "=\"0123456789\"&\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\"",
+            );
+            h.state.mark_dirty(crate::model::Address::new(0, 0, 0));
+            h.state.recalc();
+            assert_eq!(
+                h.state.cell_display(0, 0),
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            );
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(line.contains("CDEFGHIJKLMN"), "computed tail:\n{text}");
+            assert!(
+                !line.contains("&"),
+                "formula source must not render literally:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_empty_display_formula_is_not_a_blocker() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            put_cell(&mut h, 0, 1, "=\"\"");
+            h.state.mark_dirty(crate::model::Address::new(0, 0, 1));
+            h.state.recalc();
+            assert_eq!(
+                h.state.cell_display(0, 1),
+                "",
+                "empty formula result must be empty display"
+            );
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 2;
+            h.state.viewport_left = 2;
+            h.render();
+            assert_eq!(h.state.viewport_left, 2);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            // A (12) + B (12) prefix offscreen; C starts at source index 24.
+            assert!(
+                line.contains("OPQRSTUVWXYZ"),
+                "C must show the absolute slice, not treat B's empty formula as a blocker:\n{text}"
+            );
+            assert!(
+                !line.contains("=\"\""),
+                "empty formula source must not render literally:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_number_bool_error_follow_absolute_positions() {
+            let mut h = Harness::new(100, 20);
+            put_cell(&mut h, 0, 0, "1234567890");
+            put_cell(&mut h, 1, 0, "FALSE");
+            put_cell(&mut h, 2, 0, "=1/0");
+            h.state.mark_dirty(crate::model::Address::new(0, 2, 0));
+            h.state.recalc();
+            assert_eq!(h.state.cell_display(0, 0), "1234567890");
+            assert_eq!(h.state.cell_display(1, 0), "FALSE");
+            assert_eq!(h.state.cell_display(2, 0), "#DIV/0!");
+            h.state.workbook.sheets[0].set_col_width(0, 4).unwrap();
+            h.state.cursor_row = 5;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            // left=1: B is the first visible column at x=7, width 12.
+            let col_b = |row: usize| -> String {
+                row_line(&text, row)
+                    .chars()
+                    .skip(7)
+                    .take(12)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            };
+            assert_eq!(col_b(0), "567890", "number continuation:\n{text}");
+            assert_eq!(col_b(1), "E", "boolean continuation past width 4:\n{text}");
+            assert_eq!(col_b(2), "/0!", "error continuation:\n{text}");
+            assert!(
+                !text.contains("1234567890") && !text.contains("FALSE"),
+                "sources must stay offscreen, not re-pasted:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_right_edge_truncates_inside_grid() {
+            // 12-char blocks are unique so a repeated chunk cannot fake either assertion.
+            let source = concat!(
+                "HEAD00000001",
+                "ABCDEFGHIJ02",
+                "KLMNOPQRST03",
+                "UVWXYZabcd04",
+                "efghijklmn05",
+                "opqrstuvwx06",
+                "yz0123456707",
+                "MIDDLE000008",
+                "SENTINELZZZ9",
+            );
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, source);
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            assert_eq!(h.state.viewport_left, 1);
+            assert_eq!(h.state.vis_cols, 7, "test assumes B..H are visible");
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            // left=1: offscreen A is the prefix; B..H consume blocks 1..7.
+            assert!(
+                line.contains("MIDDLE000008"),
+                "last visible column H must show its exact slice:\n{text}"
+            );
+            assert!(
+                !line.contains("SENTINELZZZ9"),
+                "text past the right edge must stay unrendered:\n{text}"
+            );
+            assert!(
+                !line.contains("HEAD00000001"),
+                "offscreen source head must not be re-pasted:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_render_keeps_viewport_cursor_and_vis_cols() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            // 第一次 render 執行正常的 viewport sync；之後的 spill 路徑不得再改動狀態。
+            h.render();
+            assert_eq!(h.state.viewport_left, 1);
+            let before = (
+                h.state.viewport_left,
+                h.state.viewport_top,
+                h.state.cursor_row,
+                h.state.cursor_col,
+                h.state.vis_cols,
+            );
+            h.render();
+            let after = (
+                h.state.viewport_left,
+                h.state.viewport_top,
+                h.state.cursor_row,
+                h.state.cursor_col,
+                h.state.vis_cols,
+            );
+            assert_eq!(
+                before, after,
+                "settled render must not change viewport/cursor"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_resize_recomputes_slices() {
+            let mut h = Harness::new(100, 20);
+            put_text(
+                &mut h,
+                0,
+                0,
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            );
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
+
+            h.resize(60, 20);
+            h.render();
+            assert_eq!(h.state.viewport_left, 1);
+            let small = h.buffer_text();
+            assert!(
+                row_line(&small, 0).contains("CDEFGHIJKLMN"),
+                "resize must keep absolute slice:\n{small}"
+            );
+            assert!(
+                h.state.vis_cols < 7,
+                "narrow resize must reduce visible columns, got {}",
+                h.state.vis_cols
+            );
+
+            h.resize(100, 20);
+            h.render();
+            let large = h.buffer_text();
+            assert!(
+                row_line(&large, 0).contains("OPQRSTUVWXYZ"),
+                "wider resize must reveal later slice:\n{large}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_does_not_leak_across_sheet_switch() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
+
+            h.state.add_sheet("Data");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let other = h.buffer_text();
+            assert!(
+                !row_line(&other, 0).contains("CDEFGHIJKLMN"),
+                "new sheet must not inherit prior spill:\n{other}"
+            );
+
+            h.state.switch_to_sheet(0);
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let back = h.buffer_text();
+            assert!(
+                row_line(&back, 0).contains("CDEFGHIJKLMN"),
+                "returning to the source sheet must restore spill:\n{back}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_near_max_col_does_not_panic() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 0;
+            h.state.cursor_col = crate::model::MAX_COLS - 1;
+            h.state.viewport_left = crate::model::MAX_COLS - 1;
+            h.render();
+            assert_eq!(h.state.cursor_col, crate::model::MAX_COLS - 1);
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(
+                !line.contains("0123456789AB"),
+                "far-right viewport must not show the source head:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_insert_edit_line_does_not_leak_buffer() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 0;
+            h.state.cursor_col = 2;
+            h.state.viewport_left = 1;
+            h.press(KeyCode::Char('i'));
+            type_str(&mut h, "EDITBUFFERLONGTEXT");
+            assert_eq!(h.state.mode, Mode::Insert);
+            h.render();
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(
+                line.contains("CDEFGHIJKLMN"),
+                "spill may fill columns before the editing cell:\n{text}"
+            );
+            assert!(
+                line.contains("LONGTEXT"),
+                "edit cell must show its in-cell scroll window:\n{text}"
+            );
+            assert_eq!(
+                line.matches("LONGTEXT").count(),
+                1,
+                "edit buffer must render only in its own cell:\n{text}"
+            );
+            assert!(
+                !line.contains("CDEFGHIJKLMNOP"),
+                "editing active cell must stop spill after its left neighbor:\n{text}"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_borrowed_cells_keep_inactive_style() {
+            use ratatui::style::Color;
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            let text = h.buffer_text();
+            let line_y = text
+                .lines()
+                .position(|line| line.contains("CDEFGHIJKLMN"))
+                .expect("continuation row");
+            let line = text.lines().nth(line_y).unwrap();
+            let byte_x = line.find("CDEFGHIJKLMN").expect("continuation offset");
+            let x = line[..byte_x].chars().count() as u16;
+            let buf = h.terminal.backend().buffer();
+            let cell = &buf[(x, line_y as u16)];
+            assert_eq!(cell.fg, Color::Reset, "borrowed cell fg must stay default");
+            assert_eq!(cell.bg, Color::Reset, "borrowed cell bg must stay default");
+            assert!(
+                cell.modifier.is_empty(),
+                "borrowed cell must not inherit offscreen source modifiers"
+            );
+        }
+
+        #[test]
+        fn spill_off_left_shows_middle_slice_not_head() {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.state.cursor_row = 2;
+            h.state.cursor_col = 1;
+            h.state.viewport_left = 1;
+            h.render();
+            assert_eq!(h.state.viewport_left, 1, "test must scroll source off left");
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(
+                line.contains("CDEFGHIJKLMN"),
+                "B must show the absolute middle slice:\n{text}"
+            );
+            assert!(
+                !line.contains("0123456789AB"),
+                "B must not re-paste the source head:\n{text}"
+            );
+        }
     }
 }
