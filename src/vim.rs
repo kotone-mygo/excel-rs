@@ -137,7 +137,7 @@ pub enum InsertAction {
     Backspace,
     /// 刪游標處一字。
     Delete,
-    /// `Alt+Enter` 插入格內換行（#49）。
+    /// `Ctrl+J` 插入格內換行（#49、ADR-0010）。
     Newline,
     /// `Esc` 確認停留。
     ConfirmStay,
@@ -152,7 +152,8 @@ pub enum InsertAction {
 /// 將 Insert 按鍵譯為編輯命令（`None` = 忽略）。
 ///
 /// - `Esc`：無修飾亦認（`vim` 開關無關）。
-/// - `Enter`：`ALT`（不可混 `CONTROL`）→ 格內換行；其餘 → 確認下移。
+/// - `Ctrl+J`：插入格內換行（LF，ADR-0010）。
+/// - `Enter`：`ALT` → 忽略（ADR-0010）；其餘 → 確認下移。
 /// - `Tab`/`Left`/`Right`/`Up`/`Down`/`Home`/`End`：需無 `CONTROL`/`ALT`
 ///   （`SHIFT` 可）。
 /// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
@@ -164,7 +165,8 @@ pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertActio
     match code {
         KeyCode::Esc => Some(InsertAction::ConfirmStay),
         KeyCode::Enter if ctrl && alt => None,
-        KeyCode::Enter if alt => Some(InsertAction::Newline),
+        // ADR-0010：Alt+Enter 已移除；即使終端送得到也不換行、不確認。
+        KeyCode::Enter if alt => None,
         KeyCode::Enter => Some(InsertAction::ConfirmDown),
         KeyCode::Tab if plain => Some(InsertAction::ConfirmRight),
         KeyCode::Left if plain => Some(InsertAction::MoveLeft),
@@ -175,6 +177,10 @@ pub fn translate_insert(code: KeyCode, mods: KeyModifiers) -> Option<InsertActio
         KeyCode::End if plain => Some(InsertAction::End),
         KeyCode::Backspace if plain => Some(InsertAction::Backspace),
         KeyCode::Delete if plain => Some(InsertAction::Delete),
+        // ADR-0010：Ctrl+J 是 LF（0x0A），raw mode 下與 Enter 的 CR（0x0D）不同。
+        KeyCode::Char(ch) if ctrl && !alt && (ch == 'j' || ch == 'J') => {
+            Some(InsertAction::Newline)
+        }
         KeyCode::Char(ch) if ctrl && !alt && (ch == 'c' || ch == 'C') => Some(InsertAction::Cancel),
         KeyCode::Char(ch) if plain => Some(InsertAction::Type(ch)),
         _ => None,
@@ -201,7 +207,7 @@ pub enum CmdlineAction {
 /// 將命令列 / 搜尋輸入按鍵譯為編輯命令（`None` = 忽略）。
 ///
 /// - `Esc`：無修飾亦認取消（`vim` 開關無關）。
-/// - `Enter`：需無 `CONTROL`/`ALT` 才執行（#49：讓 `Alt+Enter` 不誤送）。
+/// - `Enter`：需無 `CONTROL`/`ALT` 才執行（#49：修飾鍵不誤送）。
 /// - `Backspace` / `Left` / `Right`：需無 `CONTROL`/`ALT`。
 /// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
 /// - 其餘 `Char`：需無 `CONTROL`/`ALT` 才視為輸入（含中文 queries）。
@@ -723,7 +729,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "Insert",
-            key: "Alt+Enter",
+            key: "Ctrl-J",
             action: "格內換行",
             desc: "同格插入換行",
             needs_vim: false,
@@ -1200,20 +1206,40 @@ mod tests {
         assert_eq!(translate_insert(KeyCode::Backspace, m), Some(I::Backspace));
         assert_eq!(translate_insert(KeyCode::Delete, m), Some(I::Delete));
         assert_eq!(translate_insert(KeyCode::Char('x'), m), Some(I::Type('x')));
-        // #49：Alt+Enter（SHIFT 可）插入格內換行；Ctrl+Alt+Enter 不認。
+        // ADR-0010：Ctrl+J（大小寫皆可）插入格內換行；Ctrl+Alt+J 不認。
         assert_eq!(
-            translate_insert(KeyCode::Enter, KeyModifiers::ALT),
+            translate_insert(KeyCode::Char('j'), KeyModifiers::CONTROL),
             Some(I::Newline)
         );
         assert_eq!(
-            translate_insert(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            translate_insert(
+                KeyCode::Char('J'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
             Some(I::Newline)
+        );
+        assert_eq!(
+            translate_insert(
+                KeyCode::Char('j'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            None
+        );
+        // Alt+Enter 已移除：不換行、也不確認。
+        assert_eq!(translate_insert(KeyCode::Enter, KeyModifiers::ALT), None);
+        assert_eq!(
+            translate_insert(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            None
         );
         assert_eq!(
             translate_insert(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::CONTROL),
             None
         );
-        // Ctrl+Enter 沿用既有確認下移。
+        // Shift/Ctrl+Enter 維持確認下移（Shift 在傳統終端與 Enter 同碼）。
+        assert_eq!(
+            translate_insert(KeyCode::Enter, KeyModifiers::SHIFT),
+            Some(I::ConfirmDown)
+        );
         assert_eq!(
             translate_insert(KeyCode::Enter, KeyModifiers::CONTROL),
             Some(I::ConfirmDown)
@@ -1497,10 +1523,20 @@ mod tests {
         use CmdlineAction as C;
         let m = KeyModifiers::empty();
         assert_eq!(translate_commandline(KeyCode::Enter, m), Some(C::Confirm));
-        // #49：Enter 收緊為無 Ctrl/Alt；Alt+Enter 不確認。
+        // #49：Enter 收緊為無 Ctrl/Alt；修飾鍵不誤送。
         assert_eq!(
             translate_commandline(KeyCode::Enter, KeyModifiers::ALT),
             None
+        );
+        // Ctrl+J 不是命令列換行或執行鍵。
+        assert_eq!(
+            translate_commandline(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            None
+        );
+        // Shift+Enter 在命令列仍等同 Enter（ADR-0010）。
+        assert_eq!(
+            translate_commandline(KeyCode::Enter, KeyModifiers::SHIFT),
+            Some(C::Confirm)
         );
         assert_eq!(
             translate_commandline(KeyCode::Enter, KeyModifiers::CONTROL),
@@ -1644,7 +1680,7 @@ mod tests {
                 InsertAction::End => has("End"),
                 InsertAction::Backspace => has("Backspace"),
                 InsertAction::Delete => has("Delete"),
-                InsertAction::Newline => has("Alt+Enter"),
+                InsertAction::Newline => has("Ctrl-J"),
                 InsertAction::ConfirmStay => has("Esc"),
                 InsertAction::ConfirmDown => has("Enter"),
                 InsertAction::ConfirmRight => has("Tab"),

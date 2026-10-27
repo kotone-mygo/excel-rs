@@ -1602,7 +1602,7 @@ impl AppState {
         self.edit_goal_col = None;
     }
 
-    /// `Alt+Enter`：插入格內換行；公式緩衝忽略並提示（#49）。
+    /// `Ctrl+J`：插入格內換行；公式緩衝忽略並提示（#49、ADR-0010）。
     fn insert_edit_newline(&mut self) {
         if self.edit_text().trim_start().starts_with('=') {
             self.set_status("公式不支援格內換行".to_string());
@@ -3850,12 +3850,12 @@ mod tests {
     }
 
     #[test]
-    fn alt_enter_inserts_newline_and_confirm_keeps_it() {
+    fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
         use crate::model::Value;
         let mut h = Harness::new(80, 20);
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "alpha");
-        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
         type_str(&mut h, "beta");
         assert_eq!(h.state.edit_text(), "alpha\nbeta");
         assert_eq!(h.state.edit_cursor, 10);
@@ -3944,11 +3944,11 @@ mod tests {
     }
 
     #[test]
-    fn alt_enter_ignored_in_formula_buffer() {
+    fn ctrl_j_ignored_in_formula_buffer() {
         let mut h = Harness::new(80, 20);
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "=1+1");
-        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
         assert_eq!(h.state.edit_text(), "=1+1");
         assert_eq!(
             h.state.status_message.as_deref(),
@@ -4002,11 +4002,11 @@ mod tests {
     }
 
     #[test]
-    fn alt_enter_newline_survives_tab_and_enter_confirms() {
+    fn ctrl_j_newline_survives_tab_and_enter_confirms() {
         let mut h = Harness::new(80, 20);
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "one");
-        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
         type_str(&mut h, "two");
         // Tab 確認右移，換行保留。
         h.press(KeyCode::Tab);
@@ -4019,7 +4019,7 @@ mod tests {
         // Enter 確認下移，換行保留。
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "x");
-        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
         type_str(&mut h, "y");
         h.press(KeyCode::Enter);
         assert_eq!(h.state.mode, Mode::Normal);
@@ -4028,6 +4028,32 @@ mod tests {
             h.state.workbook.sheets[0].get(0, 1).value,
             crate::model::Value::Text("x\ny".to_string())
         );
+    }
+
+    #[test]
+    fn alt_enter_is_ignored_after_rebind() {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "alpha");
+        h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(h.state.edit_text(), "alpha");
+        assert_eq!(h.state.edit_cursor, 5);
+        assert_eq!(h.state.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn shift_enter_confirms_down_not_newline() {
+        use crate::model::Value;
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, "alpha");
+        h.press_with_mods(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(
+            h.state.workbook.sheets[0].get(0, 0).value,
+            Value::Text("alpha".to_string())
+        );
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
     }
 
     #[test]
