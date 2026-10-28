@@ -144,7 +144,6 @@ pub fn splice_refs(
 ///
 /// 站點內只置換兩端文字，表前綴、冒號與空白原樣保留；任一端越界時整段
 /// 參照換成裸 `#REF!`（不保留表前綴，與結構調整一致）。
-#[allow(dead_code)] // #58 先提供 primitive；#57 commit 2 的貼上路徑接上後移除。
 pub fn shift_refs(formula: &str, drow: isize, dcol: isize) -> String {
     if drow == 0 && dcol == 0 {
         return formula.to_string();
