@@ -18,10 +18,7 @@ use ratatui::{
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
 use crate::vim::Mode;
 
-use self::viewport::{
-    COLUMN_SPACING, cursor_row_visible, row_display_height, row_has_hard_break, visible_cols,
-    visible_cols_for_sheet, visible_lines, wrap_cell_text,
-};
+use self::viewport::{COLUMN_SPACING, Slice};
 
 /// 儲存格寬（字元列數，預設值；可視欄數以各欄實際欄寬預算為準）。
 pub const CELL_W: u16 = 12;
@@ -53,10 +50,8 @@ pub struct RenderState<'a> {
     pub status: Option<&'a str>,
     /// 待定數字前綴（#29：狀態列可見，執行或清除後消失）。
     pub pending_prefix: Option<String>,
-    /// 視窗原點（列）。
-    pub viewport_top: usize,
-    /// 視窗原點（欄）。
-    pub viewport_left: usize,
+    /// 當幀視窗與列切片（由 `app` 每幀推導一次，ADR-0011）。
+    pub slice: &'a Slice,
     /// Insert 編輯緩衝（`mode == Insert` 時 `Some`，否則 `None`）。
     pub edit_buffer: Option<&'a [char]>,
     /// Insert 文字游標（字元索引）。
@@ -71,22 +66,6 @@ pub struct RenderState<'a> {
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
     pub help_scroll: usize,
-    /// 全域自動換行旗標（#35 欄內折行顯示；預設關，關時走溢出顯示）。
-    pub wrap_enabled: bool,
-}
-
-impl<'a> RenderState<'a> {
-    /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
-    fn edit_scope(&self, row: usize) -> Option<viewport::EditScope<'a>> {
-        if self.mode == Mode::Insert && row == self.cursor_row {
-            self.edit_buffer.map(|buffer| viewport::EditScope {
-                col: self.cursor_col,
-                buffer,
-            })
-        } else {
-            None
-        }
-    }
 }
 
 /// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
@@ -359,12 +338,6 @@ pub fn cell_text(cell: &ModelCell) -> String {
     cell.value.to_string()
 }
 
-/// 由整幅 `Frame` 面積推可見行欄數（含垂直切分，扣狀態列）。
-///
-/// 與 [`draw`] 內切分一致：全高扣 3 列狀態列後為 grid 高，再扣
-/// 表頭/邊框 3 列得 `vis_lines`；全寬扣行首欄 7 列後按欄寬得 `vis_cols`。
-/// `app` 於每幀先以此同步 `vis_*` 與視窗原點，保證縮放終端機後
-/// 可見範圍跟著變（原型已驗證做法）。
 /// 將整幅面積切為 grid 區與狀態列區（與原型一致：下 3 列為狀態列）。
 pub(crate) fn split_areas(
     area: ratatui::layout::Rect,
@@ -376,7 +349,7 @@ pub(crate) fn split_areas(
     (rows[0], rows[1])
 }
 
-/// 整幅面積的 grid 區尺寸（供 `app` 同步寬度預算；與 [`draw`] 內切分一致）。
+/// 整幅面積的 grid 區尺寸（供 `app` 每幀推導視窗；與 [`draw`] 內切分一致）。
 pub fn grid_dimensions(area: ratatui::layout::Rect) -> (u16, u16) {
     let (grid, _) = split_areas(area);
     (grid.width, grid.height)
@@ -398,17 +371,10 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     let si = state
         .sheet
         .min(state.workbook.sheets.len().saturating_sub(1));
-    let vis_lines = visible_lines(grid_area.height);
-    // 視窗原點（含游標列可見保證）由 `app` 每幀同步（單一實作來源，ADR-0005）；
-    // 此處只做防禦夾取，夾取方向保證游標列／欄仍可見。
-    let top = state.viewport_top.min(state.cursor_row);
-    let left = state.viewport_left.min(state.cursor_col);
-    let vis_cols = match state.workbook.sheets.get(si) {
-        Some(sheet) => visible_cols_for_sheet(grid_area.width, left, sheet),
-        None => visible_cols(grid_area.width),
-    };
-    let end_row = (top + vis_lines).min(crate::model::MAX_ROWS);
-    let end_col = (left + vis_cols).min(crate::model::MAX_COLS);
+    // 視窗與列切片由 `app` 每幀推導一次（ADR-0011）；此處只畫，不重算、不夾取。
+    let top = state.slice.viewport.top;
+    let left = state.slice.viewport.left;
+    let end_col = (left + state.slice.viewport.cols).min(MAX_COLS);
     let sheet_total = state.workbook.sheet_count();
     let sheet_name: &str = state
         .workbook
@@ -437,15 +403,12 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         header.push(CellWidget::from(col_name(c)));
     }
     let mut table_rows: Vec<Row> = vec![Row::new(header)];
-    // 顯示列高序列（自 `top` 起算）：供游標列可見不變式檢查。
-    let mut heights: Vec<usize> = Vec::with_capacity(end_row.saturating_sub(top));
-    for r in top..end_row {
+    for (offset, layout) in state.slice.rows.iter().enumerate() {
+        let r = top + offset;
         let sheet = &state.workbook.sheets[si];
-        // #49：編輯中列以緩衝取代模型內容參與換行/列高判定。
-        let edit_here = state.edit_scope(r);
-        let row_has_hard =
-            row_has_hard_break(sheet, r, left, end_col.saturating_sub(left), edit_here);
-        let row_wrapped = state.wrap_enabled || row_has_hard;
+        // #49：編輯中列以緩衝取代模型內容參與換行/列高判定，已於推導時結算。
+        let row_wrapped = layout.wrapped.is_some();
+        let h = layout.height;
         // 本列作用中格：游標或選取；編輯中必為游標格，故不需另列條件。
         let active_at = |c: usize| (r == state.cursor_row && c == state.cursor_col) || in_sel(r, c);
         // #47：來源欄在視窗左側外時，從左緣往左找最近候選（顯示非空或作用中），
@@ -521,54 +484,33 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             actives.push(active_at(c));
         }
         let spilled = spill_row_display(&texts, &widths_row, &actives);
-        // 顯示列高（#14/#35/#49）：W 開啟或含格內換行時由內容決定，否則存量。
-        let h = row_display_height(
-            sheet,
-            r,
-            left,
-            end_col.saturating_sub(left),
-            state.wrap_enabled,
-            vis_lines,
-            edit_here,
-        );
-        // 折行顯示（#35/#49）：W 開啟或含格內換行時每欄只顯自身折行，不借欄。
-        let wrapped: Option<Vec<Vec<String>>> = if row_wrapped {
+        // 折行文字與顯示列高已於推導時算好（ADR-0011）：本列只取切片。
+        let wrapped = layout.wrapped.as_ref();
+        if wrapped.is_some() {
             debug_assert_eq!(
                 prefix_len, 0,
                 "wrapped row must not carry off-screen prefix"
             );
-            let mut per_col: Vec<Vec<String>> = Vec::with_capacity(texts.len());
-            for (idx, t) in texts.iter().enumerate() {
-                let c = left + idx;
-                if let Some(edit) = edit_here
-                    && c == edit.col
-                {
-                    per_col.push(edit_hard_lines(edit.buffer));
-                } else {
-                    let w = widths_row[idx] as usize;
-                    per_col.push(wrap_cell_text(t, w));
-                }
-            }
-            Some(per_col)
-        } else {
-            None
-        };
+        }
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (gi, c) in (prefix_len..texts.len()).zip(left..end_col) {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             // Insert 編輯格：多行時走垂直窗 + 逐硬行捲動；單行沿用既有捲動游標行。
-            if is_cursor && let Some(edit) = edit_here {
+            if is_cursor
+                && state.mode == Mode::Insert
+                && let Some(edit) = state.edit_buffer
+            {
                 let w = widths_row[gi] as usize;
-                if edit.buffer.contains(&'\n') {
-                    let text = edit_lines_scrolled(edit.buffer, state.edit_cursor, w, h);
+                if edit.contains(&'\n') {
+                    let text = edit_lines_scrolled(edit, state.edit_cursor, w, h);
                     cells.push(CellWidget::from(text).style(styles[gi]));
                 } else {
-                    let line = edit_line_scrolled(edit.buffer, state.edit_cursor, w);
+                    let line = edit_line_scrolled(edit, state.edit_cursor, w);
                     cells.push(CellWidget::from(line).style(styles[gi]));
                 }
                 continue;
             }
-            if let Some(per_col) = wrapped.as_ref() {
+            if let Some(per_col) = wrapped {
                 // 折行分支：只顯自身折行，右空保持空白；游標/選取底色保留，借欄樣式短路。
                 let lines = &per_col[gi];
                 let take = h.min(lines.len());
@@ -614,16 +556,8 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             }
             cells.push(CellWidget::from(spilled[gi].clone()).style(style));
         }
-        // 列高已由 `row_display_height` 統一計算（含編輯/硬換行覆蓋）。
-        heights.push(h);
         table_rows.push(Row::new(cells).height(h as u16));
     }
-    // 不變式（ADR-0005）：游標列整列可見（存量列高超過可用行數時置頂裁剪）。
-    debug_assert!(
-        cursor_row_visible(top, state.cursor_row, &heights, vis_lines),
-        "游標列必須在可視範圍內：top={top}, cursor_row={}, vis_lines={vis_lines}, heights={heights:?}",
-        state.cursor_row
-    );
 
     let mut widths = vec![Constraint::Length(5)];
     widths.extend(
