@@ -12,6 +12,16 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `repeat_word_motion`, `go_absolute`. A third copy of a consume/discard
   pattern is the signal to extract, not duplicate.
 
+## Structural changes (`src/structural.rs`)
+
+- Operations that move rows or columns, or rename a sheet, go through
+  `src/structural.rs`. It owns the reference rewrite, the workbook-wide stale
+  marking and the recalc; `model` keeps cells, sizes and the moving primitives.
+- `model` never reads or rewrites formula text. Reference syntax lives in
+  `formula`; the paste path shifts clipboard formulas before `paste_clipboard`.
+- A new structural operation is one entry in `StructuralChange`, not a new
+  per-sheet loop. Cursor moves reuse `StructuralShift::map_row`/`map_col`.
+
 ## Help directory (`src/vim.rs`)
 
 - Keep `help_entries()` `key` values stable; only amend `desc`. Renaming a
