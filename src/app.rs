@@ -17,6 +17,7 @@ use crate::model::{
     Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH,
     Workbook, col_name,
 };
+use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
     CmdlineAction, GPrefixAction, InsertAction, Mode, NormalAction, translate_commandline,
     translate_g_prefix, translate_insert, translate_normal,
@@ -698,105 +699,37 @@ impl AppState {
         self.mode = Mode::Normal;
     }
 
-    fn remap_dirty_for_insert_row(&mut self, at: usize) {
-        // 結構後 `Worksheet` 已標 cell 旗 dirty；此處僅 remap `app.dirty` 集
-        // （#15 增量重算以 cell 旗為準時足夠）。
-        let mut next: HashSet<Address> = HashSet::new();
-        for a in self.dirty.drain() {
-            if a.sheet != self.sheet {
-                next.insert(a);
-                continue;
-            }
-            if a.row >= at {
-                if a.row + 1 < MAX_ROWS {
-                    next.insert(Address::new(a.sheet, a.row + 1, a.col));
-                }
-            } else {
-                next.insert(a);
-            }
+    /// 依接縫回傳的位移映射格游標與錨點（`unwrap_or` 原值後夾取 grid）。
+    fn apply_shift(&mut self, shift: &StructuralShift) {
+        self.cursor_row = shift
+            .map_row(self.cursor_row)
+            .unwrap_or(self.cursor_row)
+            .min(MAX_ROWS - 1);
+        self.cursor_col = shift
+            .map_col(self.cursor_col)
+            .unwrap_or(self.cursor_col)
+            .min(MAX_COLS - 1);
+        if let Some((row, col)) = self.anchor {
+            self.anchor = Some((
+                shift.map_row(row).unwrap_or(row).min(MAX_ROWS - 1),
+                shift.map_col(col).unwrap_or(col).min(MAX_COLS - 1),
+            ));
         }
-        self.dirty = next;
     }
 
-    fn remap_dirty_for_delete_row(&mut self, at: usize) {
-        let mut next: HashSet<Address> = HashSet::new();
-        for a in self.dirty.drain() {
-            if a.sheet != self.sheet {
-                next.insert(a);
-                continue;
-            }
-            if a.row == at {
-                continue;
-            }
-            if a.row > at {
-                next.insert(Address::new(a.sheet, a.row - 1, a.col));
-            } else {
-                next.insert(a);
-            }
-        }
-        self.dirty = next;
-    }
-
-    fn remap_dirty_for_insert_col(&mut self, at: usize) {
-        let mut next: HashSet<Address> = HashSet::new();
-        for a in self.dirty.drain() {
-            if a.sheet != self.sheet {
-                next.insert(a);
-                continue;
-            }
-            if a.col >= at {
-                if a.col + 1 < MAX_COLS {
-                    next.insert(Address::new(a.sheet, a.row, a.col + 1));
-                }
-            } else {
-                next.insert(a);
-            }
-        }
-        self.dirty = next;
-    }
-
-    fn remap_dirty_for_delete_col(&mut self, at: usize) {
-        let mut next: HashSet<Address> = HashSet::new();
-        for a in self.dirty.drain() {
-            if a.sheet != self.sheet {
-                next.insert(a);
-                continue;
-            }
-            if a.col == at {
-                continue;
-            }
-            if a.col > at {
-                next.insert(Address::new(a.sheet, a.row, a.col - 1));
-            } else {
-                next.insert(a);
-            }
-        }
-        self.dirty = next;
-    }
-
-    /// 在 `at` 列前插入一列（含 dirty remap + 狀態列）。
-    pub fn insert_row_at(&mut self, at: usize) {
+    /// 四個列／欄命令的共同路徑：接縫、游標／錨點、歷史、狀態與 Visual 收尾。
+    fn apply_structural(&mut self, change: StructuralChange, label: &str, status: &str) {
         let before = self.snapshot();
-        match self.workbook.sheets[self.sheet].insert_row(at) {
-            Ok(()) => {
+        match structural::apply(&mut self.workbook, change) {
+            Ok(shift) => {
                 self.file_dirty = true;
-                self.remap_dirty_for_insert_row(at);
-                self.recalc();
-                // 游標若在插入點下須跟著下移一位址連貫。
-                if self.cursor_row >= at {
-                    self.cursor_row += 1;
-                    if let Some((ar, ac)) = self.anchor {
-                        if ar >= at {
-                            self.anchor = Some((ar + 1, ac));
-                        }
-                    }
-                }
-                self.push_history("插入一列", before);
-                self.set_status("已插入一列".to_string());
+                // 接縫已在全簿標 dirty 並重算，app 的位址集不再需要。
+                self.dirty.clear();
+                self.apply_shift(&shift);
+                self.push_history(label, before);
+                self.set_skipped_status(status, shift.skipped);
             }
-            Err(e) => {
-                self.report_error(e.to_string());
-            }
+            Err(e) => self.report_error(e.to_string()),
         }
         // 結構操作後復位 Visual（無殘留），留 Normal。
         if self.mode == Mode::Visual {
@@ -807,91 +740,60 @@ impl AppState {
         self.mode = Mode::Normal;
     }
 
-    /// 刪除 `at` 列。
+    /// 在 `at` 列前插入一列。
+    pub fn insert_row_at(&mut self, at: usize) {
+        self.apply_structural(
+            StructuralChange {
+                sheet: self.sheet,
+                axis: Axis::Row,
+                at,
+                kind: StructuralKind::Insert,
+            },
+            "插入一列",
+            "已插入一列",
+        );
+    }
+
+    /// 刪除 `at` 列（游標若在刪除列留在原位）。
     pub fn delete_row_at(&mut self, at: usize) {
-        let before = self.snapshot();
-        match self.workbook.sheets[self.sheet].delete_row(at) {
-            Ok(()) => {
-                self.file_dirty = true;
-                self.remap_dirty_for_delete_row(at);
-                self.recalc();
-                if self.cursor_row > at {
-                    self.cursor_row -= 1;
-                }
-                // 游標夾取（刪末列時不超界）。
-                if self.cursor_row >= MAX_ROWS {
-                    self.cursor_row = MAX_ROWS - 1;
-                }
-                self.push_history("刪除一列", before);
-                self.set_status("已刪除一列".to_string());
-            }
-            Err(e) => {
-                self.report_error(e.to_string());
-            }
-        }
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        } else {
-            self.clear_pending();
-        }
-        self.mode = Mode::Normal;
+        self.apply_structural(
+            StructuralChange {
+                sheet: self.sheet,
+                axis: Axis::Row,
+                at,
+                kind: StructuralKind::Delete,
+            },
+            "刪除一列",
+            "已刪除一列",
+        );
     }
 
     /// 在 `at` 欄前插入一欄。
     pub fn insert_col_at(&mut self, at: usize) {
-        let before = self.snapshot();
-        match self.workbook.sheets[self.sheet].insert_col(at) {
-            Ok(()) => {
-                self.file_dirty = true;
-                self.remap_dirty_for_insert_col(at);
-                self.recalc();
-                if self.cursor_col >= at {
-                    self.cursor_col += 1;
-                    if let Some((ar, ac)) = self.anchor {
-                        if ac >= at {
-                            self.anchor = Some((ar, ac + 1));
-                        }
-                    }
-                }
-                self.push_history("插入一欄", before);
-                self.set_status("已插入一欄".to_string());
-            }
-            Err(e) => {
-                self.report_error(e.to_string());
-            }
-        }
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        } else {
-            self.clear_pending();
-        }
-        self.mode = Mode::Normal;
+        self.apply_structural(
+            StructuralChange {
+                sheet: self.sheet,
+                axis: Axis::Col,
+                at,
+                kind: StructuralKind::Insert,
+            },
+            "插入一欄",
+            "已插入一欄",
+        );
     }
 
-    /// 刪除 `at` 欄。
+    /// 刪除 `at` 欄（游標若在刪除欄留在原位）。
     pub fn delete_col_at(&mut self, at: usize) {
-        let before = self.snapshot();
-        match self.workbook.sheets[self.sheet].delete_col(at) {
-            Ok(()) => {
-                self.file_dirty = true;
-                self.remap_dirty_for_delete_col(at);
-                self.recalc();
-                if self.cursor_col > at {
-                    self.cursor_col -= 1;
-                }
-                self.push_history("刪除一欄", before);
-                self.set_status("已刪除一欄".to_string());
-            }
-            Err(e) => {
-                self.report_error(e.to_string());
-            }
-        }
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        } else {
-            self.clear_pending();
-        }
-        self.mode = Mode::Normal;
+        self.apply_structural(
+            StructuralChange {
+                sheet: self.sheet,
+                axis: Axis::Col,
+                at,
+                kind: StructuralKind::Delete,
+            },
+            "刪除一欄",
+            "已刪除一欄",
+        );
     }
 
     /// 加寬游標欄。
@@ -1102,6 +1004,18 @@ impl AppState {
     /// 一般狀態（成功/提示，不寫 log）。
     fn set_status(&mut self, msg: String) {
         self.status_message = Some(msg);
+    }
+
+    /// 結構調整成功狀態：`skipped > 0` 時在狀態列加尾註並寫 log。
+    ///
+    /// #60（貼上）與 #61（工作表改名）重用同一條警示路徑。
+    fn set_skipped_status(&mut self, base: &str, skipped: usize) {
+        if skipped == 0 {
+            self.set_status(base.to_string());
+            return;
+        }
+        self.set_status(format!("{base}（{skipped} 條公式無法解析，未改寫）"));
+        append_log_line(&format!("WARN {base}：{skipped} 條公式無法解析，原文保留"));
     }
 
     /// 復原一步（`u`；空棧則報錯可見）。
@@ -5647,6 +5561,19 @@ mod tests {
             compact.contains("非法"),
             "status bar must render error:\n{rendered}"
         );
+        // 結構調整 skipped：狀態列尾註 + log 一行。
+        put_cell(&mut h, 0, 1, "=SUMIF(A:A,A1,B:B)");
+        h.state.insert_row_at(0);
+        let msg_skip = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg_skip.contains("未改寫") && msg_skip.contains('1'),
+            "skipped 須上狀態列，實得 {msg_skip}"
+        );
+        let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+        assert!(
+            log_text.contains("WARN") && log_text.contains("1 條公式無法解析"),
+            "skipped 須寫 log，got:\n{log_text}"
+        );
         // 還原 env。
         unsafe {
             if let Some(v) = prev {
@@ -6494,6 +6421,199 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         let n = lines.len();
         lines[n.saturating_sub(3)..].join("\n")
+    }
+
+    #[test]
+    fn six_structural_commands_move_cells_and_keep_status() {
+        // 列：A 在第 2 列、B 在第 4 列；游標第 2 列。
+        for (key, status, a_row, b_row, cursor) in [
+            ('i', "已插入一列", Some(2), 4, 2),
+            ('o', "已插入一列", Some(1), 4, 1),
+            ('d', "已刪除一列", None, 2, 1),
+        ] {
+            let mut h = Harness::new(80, 20);
+            put_cell(&mut h, 1, 0, "A");
+            put_cell(&mut h, 3, 0, "B");
+            h.state.cursor_row = 1;
+            h.press(KeyCode::Char('r'));
+            h.press(KeyCode::Char(key));
+            assert_eq!(h.state.status_message.as_deref(), Some(status), "r{key}");
+            match a_row {
+                Some(row) => assert_eq!(h.state.cell_display(row, 0), "A", "r{key} 的 A"),
+                None => assert_eq!(h.state.cell_display(1, 0), "", "r{key} 刪除 A"),
+            }
+            assert_eq!(h.state.cell_display(b_row, 0), "B", "r{key} 的 B");
+            assert_eq!(h.state.cursor_row, cursor, "r{key} 的游標");
+            assert_eq!(h.state.mode, Mode::Normal);
+            assert!(h.state.dirty.is_empty(), "r{key} 後接縫已重算");
+            assert!(h.state.file_dirty);
+            assert_eq!(h.state.undo_stack.len(), 1, "r{key} 入棧一步");
+        }
+        // 欄：A 在第 2 欄、B 在第 4 欄；游標第 2 欄。
+        for (key, status, a_col, b_col, cursor) in [
+            ('i', "已插入一欄", Some(2), 4, 2),
+            ('o', "已插入一欄", Some(1), 4, 1),
+            ('d', "已刪除一欄", None, 2, 1),
+        ] {
+            let mut h = Harness::new(80, 20);
+            put_cell(&mut h, 0, 1, "A");
+            put_cell(&mut h, 0, 3, "B");
+            h.state.cursor_col = 1;
+            h.press(KeyCode::Char('c'));
+            h.press(KeyCode::Char(key));
+            assert_eq!(h.state.status_message.as_deref(), Some(status), "c{key}");
+            match a_col {
+                Some(col) => assert_eq!(h.state.cell_display(0, col), "A", "c{key} 的 A"),
+                None => assert_eq!(h.state.cell_display(0, 1), "", "c{key} 刪除 A"),
+            }
+            assert_eq!(h.state.cell_display(0, b_col), "B", "c{key} 的 B");
+            assert_eq!(h.state.cursor_col, cursor, "c{key} 的游標");
+            assert_eq!(h.state.mode, Mode::Normal);
+            assert!(h.state.dirty.is_empty());
+        }
+    }
+
+    #[test]
+    fn structural_change_recalcs_cross_sheet_value_and_undo_restores() {
+        // 跨表快取值：Data 刪列後 Sheet1 的 SUM 範圍收縮並重算。
+        let mut h = Harness::new(80, 20);
+        h.state.workbook.add_sheet("Data").unwrap();
+        h.state.workbook.sheets[1]
+            .set(0, 0, ModelCell::from_input("7"))
+            .unwrap();
+        h.state.workbook.sheets[1]
+            .set(1, 0, ModelCell::from_input("20"))
+            .unwrap();
+        put_cell(&mut h, 0, 0, "=SUM(Data!A1:A2)");
+        h.state.recalc();
+        assert_eq!(h.state.cell_display(0, 0), "27");
+
+        h.state.switch_to_sheet(1);
+        h.state.cursor_row = 0;
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('r'));
+        h.press(KeyCode::Char('d'));
+        assert_eq!(h.state.status_message.as_deref(), Some("已刪除一列"));
+        assert!(h.state.dirty.is_empty(), "接縫重算後 app dirty 已清");
+        let f = h.state.workbook.sheets[0].get(0, 0);
+        assert_eq!(f.formula.unwrap().as_str(), "=SUM(Data!A1:A1)");
+        assert_eq!(f.value, crate::model::Value::Number(20.0));
+        assert_eq!(
+            h.state.workbook.sheets[1].get(0, 0).value,
+            crate::model::Value::Number(20.0)
+        );
+
+        // undo：文字、快取值與游標一起回來。
+        h.press(KeyCode::Char('u'));
+        assert_eq!(h.state.sheet, 1);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+        let back = h.state.workbook.sheets[0].get(0, 0);
+        assert_eq!(back.formula.unwrap().as_str(), "=SUM(Data!A1:A2)");
+        assert_eq!(back.value, crate::model::Value::Number(27.0));
+        assert_eq!(
+            h.state.workbook.sheets[1].get(0, 0).value,
+            crate::model::Value::Number(7.0)
+        );
+    }
+
+    #[test]
+    fn structural_shift_moves_cursor_and_anchor_and_clamps_overflow() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, 0, 0, "x");
+        h.state.cursor_row = 3;
+        h.state.cursor_col = 1;
+        h.state.anchor = Some((2, 1));
+        h.state.insert_row_at(2);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 1));
+        assert_eq!(h.state.anchor, Some((3, 1)), "錨點走同一條 map_row");
+
+        // 刪除命中游標／錨點：留在原位；上方錨點不動。
+        h.state.cursor_row = 3;
+        h.state.cursor_col = 1;
+        h.state.anchor = Some((0, 0));
+        h.state.delete_row_at(3);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 1));
+        assert_eq!(h.state.anchor, Some((0, 0)));
+
+        // 插入導致游標越界：夾取回 grid 末列。
+        h.state.cursor_row = MAX_ROWS - 1;
+        h.state.insert_row_at(MAX_ROWS - 1);
+        assert_eq!(h.state.cursor_row, MAX_ROWS - 1);
+
+        // Visual 收尾行為不變：退出並清錨點。
+        let mut v = Harness::new(80, 20);
+        v.press(KeyCode::Char('v'));
+        v.press(KeyCode::Char('l'));
+        v.press(KeyCode::Char('j'));
+        v.press(KeyCode::Char('r'));
+        v.press(KeyCode::Char('i'));
+        assert_eq!(v.state.mode, Mode::Normal);
+        assert_eq!(v.state.anchor, None);
+        assert_eq!((v.state.cursor_row, v.state.cursor_col), (2, 1));
+    }
+
+    #[test]
+    fn refused_structural_insert_leaves_workbook_untouched() {
+        let mut h = Harness::new(80, 20);
+        put_cell(&mut h, MAX_ROWS - 1, 0, "last");
+        put_cell(&mut h, 0, 1, "=A5+1");
+        let before = h.state.workbook.clone();
+        h.state.cursor_row = 0;
+        h.press(KeyCode::Char('r'));
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.workbook, before, "被拒絕的插入不得改寫或重算");
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("超出範圍")),
+            "狀態列須報超界，實得 {:?}",
+            h.state.status_message
+        );
+        assert!(h.state.undo_stack.is_empty());
+        assert!(h.state.dirty.is_empty());
+
+        // 欄鏡射。
+        let mut c = Harness::new(80, 20);
+        c.state.workbook.sheets[0]
+            .set(0, MAX_COLS - 1, ModelCell::from_input("last"))
+            .unwrap();
+        let before = c.state.workbook.clone();
+        c.press(KeyCode::Char('c'));
+        c.press(KeyCode::Char('i'));
+        assert_eq!(c.state.workbook, before);
+    }
+
+    #[test]
+    fn structural_skipped_formula_warns_on_status_and_neighbours_shift() {
+        let mut h = Harness::new(120, 20);
+        put_cell(&mut h, 0, 0, "=SUMIF(A:A,A1,B:B)");
+        put_cell(&mut h, 0, 1, "=A5+1");
+        put_cell(&mut h, 4, 0, "1");
+        h.state.cursor_row = 2;
+        h.press(KeyCode::Char('r'));
+        h.press(KeyCode::Char('i'));
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("已插入一列") && msg.contains('1') && msg.contains("未改寫"),
+            "狀態列須帶 skipped 尾註，實得 {msg}"
+        );
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(0, 0)
+                .formula
+                .unwrap()
+                .as_str(),
+            "=SUMIF(A:A,A1,B:B)",
+            "語法外公式原文不得改寫"
+        );
+        assert_eq!(h.state.cell_display(0, 1), "2", "鄰居照常改寫與重算");
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            compact(&text).contains(&compact(&msg)),
+            "狀態列渲染須看見尾註:\n{text}"
+        );
     }
 
     fn press_digits(h: &mut Harness, digits: &str) {
