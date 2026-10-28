@@ -260,20 +260,20 @@ impl AppState {
         crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
     }
 
-    /// 由可用高度推可見行數（轉交 `ui`，單向 `app → ui`）。
+    /// 由可用高度推可見行數（轉交 `ui::viewport`，單向 `app → ui`）。
     pub fn visible_lines(&self, area_height: u16) -> usize {
-        crate::ui::visible_lines(area_height)
+        crate::ui::viewport::visible_lines(area_height)
     }
 
     /// 由可用寬度推可見欄數（固定預設寬回退；實際以寬度預算為準）。
     pub fn visible_cols(&self, area_width: u16) -> usize {
-        crate::ui::visible_cols(area_width)
+        crate::ui::viewport::visible_cols(area_width)
     }
 
     /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
-    fn edit_scope(&self, row: usize) -> Option<crate::ui::EditScope<'_>> {
+    fn edit_scope(&self, row: usize) -> Option<crate::ui::viewport::EditScope<'_>> {
         if self.mode == Mode::Insert && row == self.cursor_row {
-            Some(crate::ui::EditScope {
+            Some(crate::ui::viewport::EditScope {
                 col: self.cursor_col,
                 buffer: self.edit_buffer.as_slice(),
             })
@@ -284,7 +284,7 @@ impl AppState {
 
     /// 視窗預算（高度感知，ADR-0005）：回傳 `(top, left, vis_cols)`，保證游標列整列可見。
     ///
-    /// 列高由 [`crate::ui::row_display_height`] 單一實作（換行顯示列高／存量列高），
+    /// 列高由 [`crate::ui::viewport::row_display_height`] 單一實作（換行顯示列高／存量列高），
     /// 欄仍為左錨定寬度預算；尚未渲染（無 grid 寬）時回退邏輯列與已知欄區間。
     fn viewport_budget(&self) -> (usize, usize, usize) {
         let vis = self.vis_lines.max(1);
@@ -300,13 +300,20 @@ impl AppState {
             return (top, left, vis_cols);
         };
         let grid_w = self.last_grid_width;
-        let left =
-            crate::ui::viewport_left_for_sheet(grid_w, self.cursor_col, self.viewport_left, sheet);
-        let cols = crate::ui::visible_cols_for_sheet(grid_w, left, sheet).max(1);
+        let left = crate::ui::viewport::viewport_left_for_sheet(
+            grid_w,
+            self.cursor_col,
+            self.viewport_left,
+            sheet,
+        );
+        let cols = crate::ui::viewport::visible_cols_for_sheet(grid_w, left, sheet).max(1);
         // #49：編輯中列以緩衝計算顯示列高，與渲染層同一支實作。
-        let top =
-            crate::ui::viewport_origin_height_aware(self.cursor_row, self.viewport_top, vis, |r| {
-                crate::ui::row_display_height(
+        let top = crate::ui::viewport::viewport_origin_height_aware(
+            self.cursor_row,
+            self.viewport_top,
+            vis,
+            |r| {
+                crate::ui::viewport::row_display_height(
                     sheet,
                     r,
                     left,
@@ -315,13 +322,14 @@ impl AppState {
                     vis,
                     self.edit_scope(r),
                 )
-            });
+            },
+        );
         (top, left, cols)
     }
 
-    /// 視窗原點（保證游標可見，轉交 `ui`，固定寬回退）。
+    /// 視窗原點（保證游標可見，轉交 `ui::viewport`，固定寬回退）。
     pub fn viewport_origin(&self, vis_lines: usize, vis_cols: usize) -> (usize, usize) {
-        crate::ui::viewport_origin(
+        crate::ui::viewport::viewport_origin(
             self.cursor_row,
             self.cursor_col,
             self.viewport_top,
@@ -344,7 +352,7 @@ impl AppState {
         let (grid_w, grid_h) = crate::ui::grid_dimensions(area);
         self.last_grid_width = grid_w;
         self.last_grid_height = grid_h;
-        self.vis_lines = crate::ui::visible_lines(grid_h).max(1);
+        self.vis_lines = crate::ui::viewport::visible_lines(grid_h).max(1);
         let (new_top, new_left, new_cols) = self.viewport_budget();
         self.viewport_top = new_top;
         self.viewport_left = new_left;
@@ -1156,11 +1164,11 @@ impl AppState {
         let (_, left, cols) = self.viewport_budget();
         // #49：編輯中列以緩衝判定硬換行與列高。
         let edit = self.edit_scope(row);
-        let has_hard = crate::ui::row_has_hard_break(sheet, row, left, cols, edit);
+        let has_hard = crate::ui::viewport::row_has_hard_break(sheet, row, left, cols, edit);
         if !self.wrap_enabled && !has_hard {
             return None;
         }
-        let display = crate::ui::row_display_height(
+        let display = crate::ui::viewport::row_display_height(
             sheet,
             row,
             left,
@@ -2964,7 +2972,7 @@ mod tests {
         // #49：編輯中游標列以緩衝計算，與渲染層同源。
         let heights: Vec<usize> = (top..=h.state.cursor_row)
             .map(|r| {
-                crate::ui::row_display_height(
+                crate::ui::viewport::row_display_height(
                     sheet,
                     r,
                     left,
@@ -2976,7 +2984,7 @@ mod tests {
             })
             .collect();
         assert!(
-            crate::ui::cursor_row_visible(top, h.state.cursor_row, &heights, vis),
+            crate::ui::viewport::cursor_row_visible(top, h.state.cursor_row, &heights, vis),
             "游標列必須在可視範圍內：top={top}, cursor_row={}, vis={vis}, heights={heights:?}",
             h.state.cursor_row
         );
