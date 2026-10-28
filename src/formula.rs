@@ -106,8 +106,13 @@ pub struct ReferenceSite {
     /// 整段參照的 span（含表前綴；範圍含冒號與其間空白）。
     pub span: Range<usize>,
     /// 表前綴；無前綴（同表）為 `None`。範圍取兩端中實際出現的前綴。
-    #[allow(dead_code)] // #58 只回報；#57 的結構調整讀取。
     pub sheet: Option<SheetPrefix>,
+    /// 範圍第二端自己的表前綴；單格或第二端無前綴為 `None`。
+    ///
+    /// 範圍兩端可各帶一次前綴（`Data!A1:Data!B2`），改名時兩段都要替換，
+    /// 否則改寫後的範圍會被語法判成跨表而歸 `#REF!`。只有第二端帶前綴時，
+    /// 此值與 [`Self::sheet`] 是同一個 span。
+    pub sheet_end: Option<SheetPrefix>,
     /// 書寫順序的第一端（範圍不保證是左上角）。
     pub start: RefEndpoint,
     /// 範圍的第二端；單格為 `None`。
@@ -306,6 +311,9 @@ fn offset_into_formula(site: &mut ReferenceSite) {
         offset(&mut end.span);
     }
     if let Some(sheet) = &mut site.sheet {
+        offset(&mut sheet.span);
+    }
+    if let Some(sheet) = &mut site.sheet_end {
         offset(&mut sheet.span);
     }
 }
@@ -507,6 +515,7 @@ fn expr_parser_with<'src>(
                             let site = ReferenceSite {
                                 span,
                                 sheet: a.site_sheet(),
+                                sheet_end: None,
                                 start: a.endpoint(),
                                 end: None,
                             };
@@ -529,6 +538,7 @@ fn expr_parser_with<'src>(
                             let site = ReferenceSite {
                                 span,
                                 sheet: a.site_sheet().or_else(|| b.site_sheet()),
+                                sheet_end: b.site_sheet(),
                                 start: a.endpoint(),
                                 end: Some(b.endpoint()),
                             };
@@ -1664,8 +1674,8 @@ mod tests {
     }
 
     #[test]
-    fn cross_sheet_range_and_rename_stay_correct() {
-        // 跨表範圍求值 + 改名後範圍首前綴改寫仍歸新表。
+    fn cross_sheet_range_ref_evaluates() {
+        // 跨表範圍求值；改名後前綴改寫與重算由 structural 的改名測試覆蓋。
         let mut wb = Workbook::new();
         wb.add_sheet("Data").expect("add");
         wb.sheets[1].set(0, 0, Cell::from_input("1")).unwrap();
@@ -1674,14 +1684,6 @@ mod tests {
         wb.sheets[0]
             .set(0, 0, Cell::from_input("=SUM(Data!A1:A3)"))
             .unwrap();
-        recalc_all(&mut wb);
-        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(6.0));
-        wb.rename_sheet(1, "Nums").expect("rename");
-        // 改名改寫為 `Nums!A1:A3`（尾端繼承），求值仍 6。
-        assert_eq!(
-            wb.sheets[0].get(0, 0).formula,
-            Some(crate::model::Formula::new("=SUM(Nums!A1:A3)"))
-        );
         recalc_all(&mut wb);
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(6.0));
     }
@@ -1734,6 +1736,35 @@ mod tests {
         assert_eq!(sheet.name, "O'Brien");
         assert!(sites[1].start.col_abs);
         assert!(sites[1].start.row_abs);
+    }
+
+    #[test]
+    fn reference_sites_report_both_range_endpoint_prefixes() {
+        let formula = "=SUM(Data!A1:Data!B2)";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 1);
+        let first = sites[0].sheet.as_ref().expect("first prefix");
+        assert_eq!(&formula[first.span.clone()], "Data!");
+        assert_eq!(first.name, "Data");
+        let second = sites[0].sheet_end.as_ref().expect("second prefix");
+        assert_eq!(&formula[second.span.clone()], "Data!");
+        assert_eq!(second.name, "Data");
+        assert_ne!(first.span, second.span);
+
+        // 只有第二端帶前綴時，`sheet` 是該前綴（沿用既有語意），`sheet_end`
+        // 指向同一個 span。
+        let formula = "=SUM(A1:Data!B2)";
+        let sites = reference_sites(formula);
+        let end = sites[0].sheet_end.as_ref().expect("end prefix");
+        assert_eq!(&formula[end.span.clone()], "Data!");
+        assert_eq!(
+            sites[0].sheet.as_ref().map(|prefix| prefix.span.clone()),
+            Some(end.span.clone())
+        );
+
+        // 單格沒有第二端前綴。
+        let sites = reference_sites("=A1");
+        assert!(sites[0].sheet_end.is_none());
     }
 
     #[test]

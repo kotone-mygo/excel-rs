@@ -1176,26 +1176,22 @@ impl AppState {
         }
     }
 
-    /// 工作表改名（跨表公式跟著改並重算；違規則報錯）。
+    /// 工作表改名（接縫改寫全簿前綴並重算；違規則報錯）。
     /// 尚未接上命令列，現由測試覆蓋。
     #[allow(dead_code)]
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) {
         let new_str = new_name.into();
         let before = self.snapshot();
-        let changed = self
-            .workbook
-            .sheets
-            .get(index)
-            .is_some_and(|s| s.name != new_str);
-        match self.workbook.rename_sheet(index, new_str.clone()) {
-            Ok(()) => {
-                if changed {
+        match structural::rename_sheet(&mut self.workbook, index, new_str.clone()) {
+            Ok(outcome) => {
+                if outcome.changed {
                     self.file_dirty = true;
                 }
-                self.recalc();
+                // 接縫已在全簿標 dirty 並重算，app 的位址集不再需要。
+                self.dirty.clear();
                 // 大小寫僅差異等 no-op 不入棧（push_history 內比對過濾）。
                 self.push_history(format!("改名工作表 {new_str}"), before);
-                self.set_status(format!("工作表 {new_str}"));
+                self.set_skipped_status(&format!("工作表 {new_str}"), outcome.skipped);
                 self.clear_pending();
             }
             Err(e) => {
@@ -5574,8 +5570,25 @@ mod tests {
         h.state.redo_stack.clear();
         h.state.rename_sheet(n0, "Renamed");
         assert_eq!(h.state.workbook.sheets[n0].name, "Renamed");
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(2, 0)
+                .formula
+                .unwrap()
+                .as_str(),
+            "=Renamed!A1"
+        );
         h.state.undo();
         assert_eq!(h.state.workbook.sheets[n0].name, "Tmp");
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(2, 0)
+                .formula
+                .unwrap()
+                .as_str(),
+            "=Tmp!A1",
+            "undo 須把名稱與改寫後的跨表前綴一起還原"
+        );
         // 刪表 undo：表與值同回。
         h.state.delete_sheet(n0);
         assert_eq!(h.state.workbook.sheet_count(), n0);
@@ -6709,6 +6722,58 @@ mod tests {
             "語法外公式原文不得改寫"
         );
         assert_eq!(h.state.cell_display(0, 1), "2", "鄰居照常改寫與重算");
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            compact(&text).contains(&compact(&msg)),
+            "狀態列渲染須看見尾註:\n{text}"
+        );
+    }
+
+    #[test]
+    fn rename_sheet_sets_file_dirty_only_when_name_changes() {
+        let mut h = Harness::new(80, 20);
+        assert!(!h.state.file_dirty);
+        h.state.rename_sheet(0, "Sheet1");
+        assert!(!h.state.file_dirty, "同名 no-op 不得標未存檔");
+        assert_eq!(h.state.status_message.as_deref(), Some("工作表 Sheet1"));
+        h.state.rename_sheet(0, "SHEET1");
+        assert!(h.state.file_dirty, "大小寫改名是真變更");
+        assert_eq!(h.state.workbook.sheets[0].name, "SHEET1");
+        assert_eq!(h.state.status_message.as_deref(), Some("工作表 SHEET1"));
+    }
+
+    #[test]
+    fn rename_skipped_formula_warns_and_neighbour_prefix_rewrites() {
+        let mut h = Harness::new(120, 20);
+        h.state.add_sheet("Data");
+        h.state.switch_to_sheet(0);
+        put_cell(&mut h, 0, 0, "=SUMIF(A:A,A1,B:B)");
+        put_cell(&mut h, 0, 1, "=Data!A1");
+        h.state.rename_sheet(1, "Nums");
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("工作表 Nums") && msg.contains('1') && msg.contains("未改寫"),
+            "狀態列須帶 skipped 尾註，實得 {msg}"
+        );
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(0, 0)
+                .formula
+                .unwrap()
+                .as_str(),
+            "=SUMIF(A:A,A1,B:B)",
+            "語法外公式原文不得改寫"
+        );
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(0, 1)
+                .formula
+                .unwrap()
+                .as_str(),
+            "=Nums!A1",
+            "可解析鄰居照常改寫"
+        );
         h.render();
         let text = h.buffer_text();
         assert!(
