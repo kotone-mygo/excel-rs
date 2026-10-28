@@ -5,6 +5,7 @@ mod config;
 mod formula;
 mod io;
 mod model;
+mod structural;
 mod text;
 mod ui;
 mod vim;

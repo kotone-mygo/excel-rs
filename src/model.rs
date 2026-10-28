@@ -1,7 +1,7 @@
 //! 活頁簿 / 工作表 / 位址 / 儲存格 / 公式 / 值 / 範圍 / 選取 / 視窗。
 //!
 //! 架構約束：`model` 不依賴任何兄弟 module（`formula` / `io` / `ui` /
-//! `vim` / `config` / `app`）。本檔只許用 `std`。
+//! `vim` / `config` / `app` / `structural`）。本檔只許用 `std`。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -436,6 +436,8 @@ impl Worksheet {
     }
 
     /// 在 `at` 列前插入一列（`at` 上既有列下移；末列有格則拒絕防丟失）。
+    ///
+    /// 只搬格與列高；參照改寫與 dirty 由 `structural::apply` 負責。
     pub fn insert_row(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_ROWS {
             return Err(ModelError::OutOfBounds { row: at, col: 0 });
@@ -481,12 +483,10 @@ impl Worksheet {
                 }
             }
         }
-        self.adjust_formulas_for_insert_row(at);
-        self.mark_all_formulas_dirty();
         Ok(())
     }
 
-    /// 刪除 `at` 列（下方位址上移連貫；公式同表參照跟著調）。
+    /// 刪除 `at` 列（下方位址上移連貫；只搬格與列高）。
     pub fn delete_row(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_ROWS {
             return Err(ModelError::OutOfBounds { row: at, col: 0 });
@@ -524,8 +524,6 @@ impl Worksheet {
                 self.row_heights.insert(r - 1, h);
             }
         }
-        self.adjust_formulas_for_delete_row(at);
-        self.mark_all_formulas_dirty();
         Ok(())
     }
 
@@ -570,8 +568,6 @@ impl Worksheet {
                 self.col_widths.insert(c + 1, w);
             }
         }
-        self.adjust_formulas_for_insert_col(at);
-        self.mark_all_formulas_dirty();
         Ok(())
     }
 
@@ -613,8 +609,6 @@ impl Worksheet {
                 self.col_widths.insert(c - 1, w);
             }
         }
-        self.adjust_formulas_for_delete_col(at);
-        self.mark_all_formulas_dirty();
         Ok(())
     }
 
@@ -694,58 +688,11 @@ impl Worksheet {
         Ok(pasted)
     }
 
-    fn mark_all_formulas_dirty(&mut self) {
+    /// 全表公式標 dirty（`structural` 與 `remove_sheet`／`rename_sheet` 共用）。
+    pub(crate) fn mark_all_formulas_dirty(&mut self) {
         for cell in self.cells.values_mut() {
             if cell.is_formula() {
                 cell.dirty = true;
-            }
-        }
-    }
-
-    fn adjust_formulas_for_insert_row(&mut self, at: usize) {
-        let own = self.name.clone();
-        for cell in self.cells.values_mut() {
-            if let Some(f) = &cell.formula {
-                if Formula::is_formula_str(f.as_str()) {
-                    let next = adjust_formula_for_insert_row(f.as_str(), at, &own);
-                    cell.formula = Some(Formula::new(next));
-                }
-            }
-        }
-    }
-
-    fn adjust_formulas_for_delete_row(&mut self, at: usize) {
-        let own = self.name.clone();
-        for cell in self.cells.values_mut() {
-            if let Some(f) = &cell.formula {
-                if Formula::is_formula_str(f.as_str()) {
-                    let next = adjust_formula_for_delete_row(f.as_str(), at, &own);
-                    cell.formula = Some(Formula::new(next));
-                }
-            }
-        }
-    }
-
-    fn adjust_formulas_for_insert_col(&mut self, at: usize) {
-        let own = self.name.clone();
-        for cell in self.cells.values_mut() {
-            if let Some(f) = &cell.formula {
-                if Formula::is_formula_str(f.as_str()) {
-                    let next = adjust_formula_for_insert_col(f.as_str(), at, &own);
-                    cell.formula = Some(Formula::new(next));
-                }
-            }
-        }
-    }
-
-    fn adjust_formulas_for_delete_col(&mut self, at: usize) {
-        let own = self.name.clone();
-        for cell in self.cells.values_mut() {
-            if let Some(f) = &cell.formula {
-                if Formula::is_formula_str(f.as_str()) {
-                    let next = adjust_formula_for_delete_col(f.as_str(), at, &own);
-                    cell.formula = Some(Formula::new(next));
-                }
             }
         }
     }
@@ -1382,90 +1329,6 @@ pub fn shift_formula(formula: &str, drow: isize, dcol: isize) -> String {
     })
 }
 
-/// 列插入公式調整（同表參照無視 `$` 一律跟著移；`at` 列上參照後移）。
-pub fn adjust_formula_for_insert_row(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
-        let same = match &sheet {
-            None => true,
-            Some(p) => sheet_prefix_matches(p, own_sheet),
-        };
-        if !same {
-            return Some((col, row));
-        }
-        if row >= at {
-            if row + 1 >= MAX_ROWS {
-                return None;
-            }
-            Some((col, row + 1))
-        } else {
-            Some((col, row))
-        }
-    })
-}
-
-/// 列刪除公式調整（命中刪除列轉 `#REF!`，之後前移）。
-pub fn adjust_formula_for_delete_row(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
-        let same = match &sheet {
-            None => true,
-            Some(p) => sheet_prefix_matches(p, own_sheet),
-        };
-        if !same {
-            return Some((col, row));
-        }
-        if row == at {
-            return None;
-        }
-        if row > at {
-            Some((col, row - 1))
-        } else {
-            Some((col, row))
-        }
-    })
-}
-
-/// 欄插入公式調整。
-pub fn adjust_formula_for_insert_col(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
-        let same = match &sheet {
-            None => true,
-            Some(p) => sheet_prefix_matches(p, own_sheet),
-        };
-        if !same {
-            return Some((col, row));
-        }
-        if col >= at {
-            if col + 1 >= MAX_COLS {
-                return None;
-            }
-            Some((col + 1, row))
-        } else {
-            Some((col, row))
-        }
-    })
-}
-
-/// 欄刪除公式調整。
-pub fn adjust_formula_for_delete_col(formula: &str, at: usize, own_sheet: &str) -> String {
-    map_formula_refs(formula, &mut |sheet, _col_abs, col, _row_abs, row| {
-        let same = match &sheet {
-            None => true,
-            Some(p) => sheet_prefix_matches(p, own_sheet),
-        };
-        if !same {
-            return Some((col, row));
-        }
-        if col == at {
-            return None;
-        }
-        if col > at {
-            Some((col - 1, row))
-        } else {
-            Some((col, row))
-        }
-    })
-}
-
 /// 領域錯誤（邊界 `thiserror` 風格，此處手寫以避開外部依賴）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
@@ -1534,7 +1397,7 @@ mod tests {
     #[test]
     fn model_has_no_sibling_dependency() {
         let src = include_str!("model.rs");
-        for sibling in ["formula", "io", "ui", "vim", "config", "app"] {
+        for sibling in ["formula", "io", "ui", "vim", "config", "app", "structural"] {
             assert!(
                 !src.contains(&format!("crate::{sibling}")),
                 "model.rs must not depend on sibling `{sibling}`"
@@ -1711,36 +1574,32 @@ mod tests {
     }
 
     #[test]
-    fn insert_delete_row_shifts_cells_and_formulas() {
+    fn insert_delete_row_moves_cells_and_heights() {
+        // primitive 只搬格與列高；公式原文不改寫（`structural` 擁有改寫）。
         let mut ws = Worksheet::new("Sheet1");
         ws.set(0, 0, Cell::from_input("top")).unwrap();
         ws.set(1, 0, Cell::from_input("=A1")).unwrap();
+        ws.set_row_height(1, 3).unwrap();
         ws.insert_row(0).unwrap();
-        // 原 A1→A2，原 A2(=A1)→A3(=A2)。
         assert_eq!(ws.get(1, 0).value, Value::Text("top".to_string()));
-        assert_eq!(ws.get(2, 0).formula, Some(Formula::new("=A2".to_string())));
+        assert_eq!(ws.get(2, 0).formula, Some(Formula::new("=A1".to_string())));
+        assert_eq!(ws.row_height(2), 3);
         ws.delete_row(0).unwrap();
         assert_eq!(ws.get(0, 0).value, Value::Text("top".to_string()));
         assert_eq!(ws.get(1, 0).formula, Some(Formula::new("=A1".to_string())));
-        // 刪命中列轉 #REF!（參照列被刪，公式格本身下移）。
-        let mut ws2 = Worksheet::new("Sheet1");
-        ws2.set(1, 1, Cell::from_input("=A1")).unwrap();
-        ws2.delete_row(0).unwrap();
-        assert_eq!(
-            ws2.get(0, 1).formula,
-            Some(Formula::new("=#REF!".to_string()))
-        );
+        assert_eq!(ws.row_height(1), 3);
     }
 
     #[test]
-    fn insert_delete_col_shifts_cells_and_widths() {
+    fn insert_delete_col_moves_cells_and_widths() {
         let mut ws = Worksheet::new("Sheet1");
         ws.set(0, 0, Cell::from_input("L")).unwrap();
         ws.set(0, 1, Cell::from_input("=A1")).unwrap();
         ws.set_col_width(1, 20).unwrap();
         ws.insert_col(0).unwrap();
         assert_eq!(ws.get(0, 1).value, Value::Text("L".to_string()));
-        assert_eq!(ws.get(0, 2).formula, Some(Formula::new("=B1".to_string())));
+        // 公式原文原樣搬移（改寫由 `structural` 負責）。
+        assert_eq!(ws.get(0, 2).formula, Some(Formula::new("=A1".to_string())));
         assert_eq!(ws.col_width(2), 20);
         ws.delete_col(0).unwrap();
         assert_eq!(ws.get(0, 0).value, Value::Text("L".to_string()));
