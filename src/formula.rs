@@ -10,7 +10,9 @@
 //!   只重算 dirty 閉包，回傳 `evaluated` 計數供可觀測斷言。
 //! - formualizer 僅作語義 oracle，不進依賴（ADR-0001）。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 
 use chumsky::pratt::{infix, left, postfix, prefix, right};
 use chumsky::prelude::*;
@@ -18,7 +20,7 @@ use petgraph::algo::{tarjan_scc, toposort};
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
 
-use crate::model::{Address, CellError, Formula, MAX_COLS, MAX_ROWS, Value, Workbook};
+use crate::model::{Address, CellError, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, col_name};
 
 // ── 錯誤 ──────────────────────────────────────────────
 
@@ -72,6 +74,140 @@ pub struct RangeRef {
     pub er: usize,
 }
 
+// ── 參照站點（ADR-0012） ──────────────────────────────
+
+/// 參照的表前綴：原文 span 與正規化表名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetPrefix {
+    /// 前綴在公式原文中的 byte span（含結尾 `!`）。
+    pub span: Range<usize>,
+    /// 正規化表名（引號已去除、`''` 已還原，大小寫照原文）。
+    pub name: String,
+}
+
+/// 參照的一端：座標、`$` 旗標與該端 A1 文字的 span。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefEndpoint {
+    /// A1 文字（含 `$`、不含表前綴）在公式原文中的 byte span。
+    pub span: Range<usize>,
+    /// 欄（0-based）。
+    pub col: usize,
+    /// 列（0-based）。
+    pub row: usize,
+    /// 欄前的 `$`。
+    pub col_abs: bool,
+    /// 列前的 `$`。
+    pub row_abs: bool,
+}
+
+/// 公式中的一個參照站點（單格或範圍）；span 皆為原文 byte 位移。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceSite {
+    /// 整段參照的 span（含表前綴；範圍含冒號與其間空白）。
+    pub span: Range<usize>,
+    /// 表前綴；無前綴（同表）為 `None`。範圍取兩端中實際出現的前綴。
+    #[allow(dead_code)] // #58 只回報；#57 的結構調整讀取。
+    pub sheet: Option<SheetPrefix>,
+    /// 書寫順序的第一端（範圍不保證是左上角）。
+    pub start: RefEndpoint,
+    /// 範圍的第二端；單格為 `None`。
+    pub end: Option<RefEndpoint>,
+}
+
+/// 依 `sites` 把 `formula` 拼接成新字串：`rewrite` 回 `Some` 取代該站點、
+/// `None` 原樣保留；站點以外的位元組（`$`、空白、大小寫、引號、括號）原樣搬移。
+///
+/// `sites` 須依 `span.start` 遞增且不重疊；[`reference_sites`] 的輸出即是。
+pub fn splice_refs(
+    formula: &str,
+    sites: &[ReferenceSite],
+    mut rewrite: impl FnMut(&ReferenceSite) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(formula.len());
+    let mut cursor = 0usize;
+    for site in sites {
+        if site.span.start < cursor || site.span.end > formula.len() {
+            continue;
+        }
+        out.push_str(&formula[cursor..site.span.start]);
+        match rewrite(site) {
+            Some(text) => out.push_str(&text),
+            None => out.push_str(&formula[site.span.clone()]),
+        }
+        cursor = site.span.end;
+    }
+    out.push_str(&formula[cursor..]);
+    out
+}
+
+/// 貼上位移：相對分量跟 `drow`／`dcol` 走，`$` 分量不動。
+///
+/// 站點內只置換兩端文字，表前綴、冒號與空白原樣保留；任一端越界時整段
+/// 參照換成裸 `#REF!`（不保留表前綴，與結構調整一致）。
+#[allow(dead_code)] // #58 先提供 primitive；#57 commit 2 的貼上路徑接上後移除。
+pub fn shift_refs(formula: &str, drow: isize, dcol: isize) -> String {
+    if drow == 0 && dcol == 0 {
+        return formula.to_string();
+    }
+    let sites = reference_sites(formula);
+    splice_refs(formula, &sites, |site| {
+        Some(shift_site_text(formula, site, drow, dcol))
+    })
+}
+
+/// 站點內替換兩端 A1 文字；其餘 byte 原樣保留。
+fn shift_site_text(formula: &str, site: &ReferenceSite, drow: isize, dcol: isize) -> String {
+    let mut replacements = vec![(
+        site.start.span.clone(),
+        shifted_endpoint_text(&site.start, drow, dcol),
+    )];
+    if let Some(end) = &site.end {
+        replacements.push((end.span.clone(), shifted_endpoint_text(end, drow, dcol)));
+    }
+    if replacements.iter().any(|(_, text)| text.is_none()) {
+        return "#REF!".to_string();
+    }
+    let raw = &formula[site.span.clone()];
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (span, text) in replacements {
+        let start = span.start - site.span.start;
+        let end = span.end - site.span.start;
+        out.push_str(&raw[cursor..start]);
+        out.push_str(&text.expect("已檢查非 None"));
+        cursor = end;
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
+/// 相對分量位移後的 A1 文字；越界回 `None`。
+fn shifted_endpoint_text(endpoint: &RefEndpoint, drow: isize, dcol: isize) -> Option<String> {
+    let col = if endpoint.col_abs {
+        endpoint.col as isize
+    } else {
+        endpoint.col as isize + dcol
+    };
+    let row = if endpoint.row_abs {
+        endpoint.row as isize
+    } else {
+        endpoint.row as isize + drow
+    };
+    if col < 0 || row < 0 || col >= MAX_COLS as isize || row >= MAX_ROWS as isize {
+        return None;
+    }
+    let mut out = String::new();
+    if endpoint.col_abs {
+        out.push('$');
+    }
+    out.push_str(&col_name(col as usize));
+    if endpoint.row_abs {
+        out.push('$');
+    }
+    out.push_str(&(row as usize + 1).to_string());
+    Some(out)
+}
+
 /// 公式 AST（擁有制，無生命期）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -121,6 +257,14 @@ fn resolve_sheet(workbook: &Workbook, name: &str) -> Option<usize> {
 
 /// 解析公式字串（含 `=` 頭）為 AST。
 pub fn parse(input: &str) -> Result<Expr, FormulaError> {
+    parse_with_sink(input, None)
+}
+
+/// [`parse`] 的共用入口：可同時把參照站點推進 `sink`（語法與接受度不變）。
+fn parse_with_sink(
+    input: &str,
+    sink: Option<&RefCell<Vec<ReferenceSite>>>,
+) -> Result<Expr, FormulaError> {
     if !is_formula(input) {
         return Err(FormulaError::Parse("公式須以 = 起頭".to_string()));
     }
@@ -128,15 +272,113 @@ pub fn parse(input: &str) -> Result<Expr, FormulaError> {
     if body.trim().is_empty() {
         return Err(FormulaError::Parse("公式為空".to_string()));
     }
-    expr_parser()
+    expr_parser_with(sink)
         .parse(body)
         .into_result()
         .map_err(|_| FormulaError::Parse("公式語法錯誤".to_string()))
 }
 
-/// 頂層 chumsky 解析器（`&str → Expr`，Pratt 處理優先序）。
-fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
-    recursive(|expr| {
+/// 回報公式中的每個參照站點；解析失敗（語法外公式）回空。
+///
+/// 站點 span 皆為 `formula` 的 byte 位移（含開頭 `=`），供 [`splice_refs`] 拼接。
+pub fn reference_sites(formula: &str) -> Vec<ReferenceSite> {
+    let sink = RefCell::new(Vec::new());
+    if parse_with_sink(formula, Some(&sink)).is_err() {
+        return Vec::new();
+    }
+    let mut sites = sink.into_inner();
+    for site in &mut sites {
+        offset_into_formula(site);
+    }
+    sites.sort_by_key(|site| site.span.start);
+    sites.dedup();
+    sites
+}
+
+/// 站點 span 由 body 位移換算為整條公式位移（`=` 佔 1 byte）。
+fn offset_into_formula(site: &mut ReferenceSite) {
+    fn offset(span: &mut Range<usize>) {
+        span.start += 1;
+        span.end += 1;
+    }
+    offset(&mut site.span);
+    offset(&mut site.start.span);
+    if let Some(end) = &mut site.end {
+        offset(&mut end.span);
+    }
+    if let Some(sheet) = &mut site.sheet {
+        offset(&mut sheet.span);
+    }
+}
+
+/// 語法內部的原文細胞：尚無 Expr，供站點與範圍組合。
+#[derive(Clone)]
+struct RawSheetPrefix {
+    name: String,
+    span: SimpleSpan<usize>,
+}
+
+/// 裸細胞解析器的中繼輸出：表前綴、欄／列 `$`、欄字母、列數字。
+type RawCellParts<'src> = (
+    (
+        ((Option<RawSheetPrefix>, Option<char>), &'src str),
+        Option<char>,
+    ),
+    &'src str,
+);
+
+#[derive(Clone)]
+struct RawCell {
+    sheet: Option<RawSheetPrefix>,
+    col: usize,
+    col_abs: bool,
+    row: usize,
+    row_abs: bool,
+    /// A1 文字（含 `$`、不含表前綴）的 span。
+    span: SimpleSpan<usize>,
+}
+
+/// 把語法解析到的細胞記為公開站點（僅在收到 sink 時）。
+fn record_site(sink: Option<&RefCell<Vec<ReferenceSite>>>, site: ReferenceSite) {
+    if let Some(sink) = sink {
+        sink.borrow_mut().push(site);
+    }
+}
+
+impl RawCell {
+    fn endpoint(&self) -> RefEndpoint {
+        RefEndpoint {
+            span: self.span.into_range(),
+            col: self.col,
+            row: self.row,
+            col_abs: self.col_abs,
+            row_abs: self.row_abs,
+        }
+    }
+
+    fn site_sheet(&self) -> Option<SheetPrefix> {
+        self.sheet.as_ref().map(|sheet| SheetPrefix {
+            span: sheet.span.into_range(),
+            name: sheet.name.clone(),
+        })
+    }
+}
+
+/// 整段參照的 span：起於首端（含其表前綴），迄於末端 A1 文字結尾。
+fn raw_site_span(a: &RawCell, b: Option<&RawCell>) -> Range<usize> {
+    let start = a
+        .sheet
+        .as_ref()
+        .map_or(a.span.start, |prefix| prefix.span.start);
+    let end = b.map_or(a.span.end, |end| end.span.end);
+    start..end
+}
+
+/// 頂層 chumsky 解析器（`&str → Expr`，Pratt 處理優先序），可把參照站點推進 `sink`。
+fn expr_parser_with<'src>(
+    sink: Option<&'src RefCell<Vec<ReferenceSite>>>,
+) -> impl Parser<'src, &'src str, Expr> + 'src {
+    recursive(move |expr| {
         // — 數字：`digits[.digits][e[+-]digits]` / `.digits[e...]` —
         let num = {
             let digits = chumsky::text::digits(10);
@@ -188,7 +430,7 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
         ))
         .map(Expr::Error);
 
-        // — 表前綴：`'My Sheet'!` / `Sheet2!`（回正規化名）—
+        // — 表前綴：`'My Sheet'!` / `Sheet2!`（回正規化名 + 原文 span）—
         let sheet_prefix = {
             let quoted = just('\'')
                 .ignore_then(
@@ -206,12 +448,15 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
                 .to_slice()
                 .then_ignore(just('!'))
                 .map(|s: &str| s.to_string());
-            quoted.or(unquoted)
+            quoted.or(unquoted).map_with(|name, extra| RawSheetPrefix {
+                name,
+                span: extra.span(),
+            })
         };
 
         // — 範圍：`cell(:cell)?`（雙前綴相異轉 `#REF!` 語義）—
         let cell_or_range = {
-            // 先取不含 Expr 的裸 CellRef 解析器（供範圍組合）。
+            // 先取不含 Expr 的裸細胞解析器（供範圍組合與站點回報）。
             let bare_cell = sheet_prefix
                 .clone()
                 .or_not()
@@ -231,44 +476,72 @@ fn expr_parser<'src>() -> impl Parser<'src, &'src str, Expr> {
                         .at_least(1)
                         .to_slice(),
                 )
-                .filter_map(
-                    |((((sheet, _d1), col_s), _d2), row_s): (
-                        (((Option<String>, Option<char>), &str), Option<char>),
-                        &str,
-                    )| {
-                        let col = col_letters_to_index(col_s)?;
-                        let row_num: usize = row_s.parse().ok()?;
-                        if row_num == 0 {
-                            return None;
-                        }
-                        Some(CellRef {
-                            sheet,
-                            col,
-                            row: row_num - 1,
-                        })
-                    },
-                );
+                .map_with(|raw: RawCellParts<'_>, extra| (raw, extra.span()))
+                .filter_map(|(raw, span): (RawCellParts<'_>, SimpleSpan<usize>)| {
+                    let ((((sheet, col_abs), col_s), row_abs), row_s) = raw;
+                    let col = col_letters_to_index(col_s)?;
+                    let row_num: usize = row_s.parse().ok()?;
+                    if row_num == 0 {
+                        return None;
+                    }
+                    // 表前綴在細胞開頭；端點 span 只取 A1 文字（含 `$`）。
+                    let prefix_len = sheet
+                        .as_ref()
+                        .map_or(0, |prefix| prefix.span.end - prefix.span.start);
+                    let span = SimpleSpan::from(span.start + prefix_len..span.end);
+                    Some(RawCell {
+                        sheet,
+                        col,
+                        col_abs: col_abs.is_some(),
+                        row: row_num - 1,
+                        row_abs: row_abs.is_some(),
+                        span,
+                    })
+                });
             bare_cell
                 .clone()
                 .then(just(':').padded().ignore_then(bare_cell).or_not())
-                .map(|(a, b_opt)| match b_opt {
-                    None => Expr::Cell(a),
-                    Some(b) => {
-                        // 雙表前綴相異 → `#REF!`（Excel 無跨表矩形）。
-                        match (&a.sheet, &b.sheet) {
-                            (Some(s1), Some(s2)) if !s1.eq_ignore_ascii_case(s2) => {
-                                Expr::Error(CellError::Ref)
+                .map(move |(a, b_opt)| {
+                    let span = raw_site_span(&a, b_opt.as_ref());
+                    match b_opt {
+                        None => {
+                            let site = ReferenceSite {
+                                span,
+                                sheet: a.site_sheet(),
+                                start: a.endpoint(),
+                                end: None,
+                            };
+                            record_site(sink, site);
+                            Expr::Cell(CellRef {
+                                sheet: a.sheet.map(|prefix| prefix.name),
+                                col: a.col,
+                                row: a.row,
+                            })
+                        }
+                        Some(b) => {
+                            // 雙表前綴相異 → `#REF!`（Excel 無跨表矩形）。
+                            let same_sheet = match (&a.sheet, &b.sheet) {
+                                (Some(s1), Some(s2)) => s1.name.eq_ignore_ascii_case(&s2.name),
+                                _ => true,
+                            };
+                            if !same_sheet {
+                                return Expr::Error(CellError::Ref);
                             }
-                            _ => {
-                                let sheet = a.sheet.clone().or(b.sheet.clone());
-                                Expr::Range(RangeRef {
-                                    sheet,
-                                    sc: a.col.min(b.col),
-                                    sr: a.row.min(b.row),
-                                    ec: a.col.max(b.col),
-                                    er: a.row.max(b.row),
-                                })
-                            }
+                            let site = ReferenceSite {
+                                span,
+                                sheet: a.site_sheet().or_else(|| b.site_sheet()),
+                                start: a.endpoint(),
+                                end: Some(b.endpoint()),
+                            };
+                            record_site(sink, site);
+                            let sheet = a.sheet.clone().or(b.sheet.clone());
+                            Expr::Range(RangeRef {
+                                sheet: sheet.map(|prefix| prefix.name),
+                                sc: a.col.min(b.col),
+                                sr: a.row.min(b.row),
+                                ec: a.col.max(b.col),
+                                er: a.row.max(b.row),
+                            })
                         }
                     }
                 })
@@ -1412,5 +1685,225 @@ mod tests {
         );
         recalc_all(&mut wb);
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(6.0));
+    }
+
+    // ── 參照站點（#58） ──────────────────────────────────
+
+    fn site_text<'a>(formula: &'a str, site: &ReferenceSite) -> &'a str {
+        &formula[site.span.clone()]
+    }
+
+    #[test]
+    fn reference_sites_report_single_cell_and_range_spans() {
+        let formula = "=SUM(A1:B2,$C$3)";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 2, "one range and one cell");
+        // 範圍：整段含冒號，兩端各自的座標與 `$` 旗標。
+        assert_eq!(site_text(formula, &sites[0]), "A1:B2");
+        assert!(sites[0].sheet.is_none());
+        assert_eq!((sites[0].start.col, sites[0].start.row), (0, 0));
+        assert!(!sites[0].start.col_abs);
+        assert!(!sites[0].start.row_abs);
+        let end = sites[0].end.as_ref().expect("range end");
+        assert_eq!((end.col, end.row), (1, 1));
+        assert!(!end.col_abs);
+        assert!(!end.row_abs);
+        // 單格：`$` 旗標，無終端。
+        assert_eq!(site_text(formula, &sites[1]), "$C$3");
+        assert_eq!((sites[1].start.col, sites[1].start.row), (2, 2));
+        assert!(sites[1].start.col_abs);
+        assert!(sites[1].start.row_abs);
+        assert!(sites[1].end.is_none());
+    }
+
+    #[test]
+    fn reference_sites_report_quoted_sheet_prefix_span_and_name() {
+        let formula = "='My Sheet'!A1+'O''Brien'!$B$2";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 2);
+        assert_eq!(site_text(formula, &sites[0]), "'My Sheet'!A1");
+        let sheet = sites[0].sheet.as_ref().expect("quoted prefix");
+        assert_eq!(&formula[sheet.span.clone()], "'My Sheet'!");
+        assert_eq!(sheet.name, "My Sheet");
+        assert_eq!(
+            &formula[sites[0].start.span.clone()],
+            "A1",
+            "endpoint span excludes the prefix"
+        );
+        let sheet = sites[1].sheet.as_ref().expect("doubled apostrophe prefix");
+        assert_eq!(&formula[sheet.span.clone()], "'O''Brien'!");
+        assert_eq!(sheet.name, "O'Brien");
+        assert!(sites[1].start.col_abs);
+        assert!(sites[1].start.row_abs);
+    }
+
+    #[test]
+    fn reference_sites_skip_string_literals_and_identifier_boundaries() {
+        // 字串字面量內的 `A1` 不是參照。
+        assert!(reference_sites("=INDIRECT(\"A1\")").is_empty());
+        let formula = "=\"A1\"&A1";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 1, "only the bare A1 is a ref");
+        assert_eq!(site_text(formula, &sites[0]), "A1");
+        // 識別字一部分（`A1B`、`LOG10`）整體不成語法，不產生站點。
+        assert!(reference_sites("=A1B").is_empty());
+        assert!(reference_sites("=LOG10(A5)").is_empty());
+        // 錯誤原子不是參照。
+        assert!(reference_sites("=SUM(#REF!)").is_empty());
+    }
+
+    #[test]
+    fn reference_sites_keep_range_endpoints_in_written_order() {
+        let formula = "=SUM(B2:A1)";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].start.col, sites[0].start.row), (1, 1));
+        let end = sites[0].end.as_ref().expect("range end");
+        assert_eq!((end.col, end.row), (0, 0));
+    }
+
+    #[test]
+    fn reference_sites_find_function_arguments() {
+        let formula = "=VLOOKUP(A1,B2:C3,2,FALSE)";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 2);
+        assert_eq!(site_text(formula, &sites[0]), "A1");
+        assert_eq!(site_text(formula, &sites[1]), "B2:C3");
+        assert_eq!((sites[0].start.col, sites[0].start.row), (0, 0));
+        assert_eq!((sites[1].start.col, sites[1].start.row), (1, 1));
+        assert_eq!(
+            sites[1].end.as_ref().map(|end| (end.col, end.row)),
+            Some((2, 2))
+        );
+    }
+
+    #[test]
+    fn splice_refs_rewrites_only_site_spans() {
+        let formula = "=SUM( 'My Sheet'!A1 , B$2 )";
+        let sites = reference_sites(formula);
+        assert_eq!(sites.len(), 2);
+        let out = splice_refs(formula, &sites, |site| {
+            if site.start.col == 0 {
+                Some("#REF!".to_string())
+            } else {
+                None
+            }
+        });
+        // 站點外（引號、空白、`$`、括號）原樣；未改寫的站點原樣。
+        assert_eq!(out, "=SUM( #REF! , B$2 )");
+    }
+
+    #[test]
+    fn shift_refs_moves_relative_and_keeps_absolute_components() {
+        assert_eq!(shift_refs("=A1", 1, 1), "=B2");
+        assert_eq!(shift_refs("=$A$1", 1, 1), "=$A$1");
+        assert_eq!(shift_refs("=$A1", 1, 1), "=$A2");
+        assert_eq!(shift_refs("=A$1", 1, 1), "=B$1");
+        assert_eq!(shift_refs("=A1+B2", 0, 1), "=B1+C2");
+        assert_eq!(shift_refs("=SUM(A1:B2)", 1, 0), "=SUM(A2:B3)");
+        assert_eq!(shift_refs("=SUM($A1:B$2)", 1, 1), "=SUM($A2:C$2)");
+    }
+
+    #[test]
+    fn shift_refs_preserves_sheets_strings_and_surrounding_bytes() {
+        assert_eq!(shift_refs("=\"A1\"&A1", 1, 0), "=\"A1\"&A2");
+        // 多位元組字元之前的站點仍以 byte span 拼接。
+        assert_eq!(shift_refs("=\"中文\"&A1", 1, 0), "=\"中文\"&A2");
+        assert_eq!(shift_refs("=Sheet2!A1", 1, 1), "=Sheet2!B2");
+        assert_eq!(shift_refs("='My Sheet'!A1", 1, 0), "='My Sheet'!A2");
+        assert_eq!(
+            shift_refs("=SUM( 'My Sheet'!A1 , B2 )", 1, 0),
+            "=SUM( 'My Sheet'!A2 , B3 )"
+        );
+        // 函數名大小寫與範圍內的空白原樣保留。
+        assert_eq!(shift_refs("=sum(A1 : B2)", 1, 0), "=sum(A2 : B3)");
+        assert_eq!(shift_refs("=$A$1+B$2", 5, 5), "=$A$1+G$2");
+        // 零位移原樣。
+        assert_eq!(shift_refs("=A1+$B$2", 0, 0), "=A1+$B$2");
+        // 語法外公式原樣（不局部改寫）。
+        assert_eq!(shift_refs("=A1B+A1", 1, 0), "=A1B+A1");
+        assert_eq!(shift_refs("=SUMIF(A:A,A1,B:B)", 1, 0), "=SUMIF(A:A,A1,B:B)");
+    }
+
+    #[test]
+    fn shift_refs_emits_bare_ref_at_grid_edges() {
+        assert_eq!(shift_refs("=A1", 0, -1), "=#REF!");
+        assert_eq!(shift_refs("=S!A1", 0, -1), "=#REF!");
+        assert_eq!(shift_refs("=A1", -1, 0), "=#REF!");
+        assert_eq!(shift_refs("=SUM(A1:B2)", 0, -1), "=SUM(#REF!)");
+        // 欄／列上限。
+        assert_eq!(shift_refs("=IV1", 0, 1), "=#REF!");
+        assert_eq!(shift_refs("=A10000", 1, 0), "=#REF!");
+    }
+
+    /// 依 AST 順序收集參照座標：單格 `(col,row,col,row)`，範圍 `(sc,sr,ec,er)`。
+    fn reference_coords(expr: &Expr, out: &mut Vec<(usize, usize, usize, usize)>) {
+        match expr {
+            Expr::Cell(cell) => out.push((cell.col, cell.row, cell.col, cell.row)),
+            Expr::Range(range) => out.push((range.sc, range.sr, range.ec, range.er)),
+            Expr::Func(_, args) => {
+                for arg in args {
+                    reference_coords(arg, out);
+                }
+            }
+            Expr::Binary(_, left, right) => {
+                reference_coords(left, out);
+                reference_coords(right, out);
+            }
+            Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
+                reference_coords(inner, out);
+            }
+            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => {}
+        }
+    }
+
+    #[test]
+    fn grammar_acceptance_probes_are_unchanged() {
+        for accepted in [
+            "=VLOOKUP(A1,B2:C3,2,FALSE)",
+            "=IF(A1,1,2)",
+            "=INDIRECT(\"A1\")",
+            "=SUM(A1:B2)",
+        ] {
+            assert!(parse(accepted).is_ok(), "must accept {accepted}");
+        }
+        for rejected in [
+            "=SUMIF(A:A,A1,B:B)",
+            "=SUM(1:1)",
+            "=LOG10(A1)",
+            "=ATAN2(A1,B1)",
+            "={1,2;3,4}",
+            "=[Book1]Sheet1!A1",
+            "=A1:B2 C3",
+        ] {
+            assert!(parse(rejected).is_err(), "must reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn splice_rewrite_reparses_to_shifted_coordinates() {
+        let formula = "=SUM(A1:B2)+$C$3+VLOOKUP(D4,Sheet2!E5:F6,2,FALSE)";
+        let sites = reference_sites(formula);
+        // 每個站點的替換文字由人工算好（與 shift_refs 實作無關）。
+        let replacements = ["B2:C3", "$C$3", "E5", "Sheet2!F6:G7"];
+        assert_eq!(sites.len(), replacements.len());
+        let mut next = replacements.iter();
+        let rewritten = splice_refs(formula, &sites, |_| {
+            Some(next.next().expect("one replacement per site").to_string())
+        });
+        assert!(next.next().is_none(), "every site consumed");
+        assert_eq!(
+            rewritten,
+            "=SUM(B2:C3)+$C$3+VLOOKUP(E5,Sheet2!F6:G7,2,FALSE)"
+        );
+        // 同一個位移經 shift_refs 產生同一段文字。
+        assert_eq!(shift_refs(formula, 1, 1), rewritten);
+        // Oracle：改寫後重新解析，座標等於手算的位移結果。
+        let mut coords = Vec::new();
+        reference_coords(&parse(&rewritten).expect("改寫後仍可解析"), &mut coords);
+        assert_eq!(
+            coords,
+            vec![(1, 1, 2, 2), (2, 2, 2, 2), (4, 4, 4, 4), (5, 5, 6, 6)]
+        );
     }
 }
