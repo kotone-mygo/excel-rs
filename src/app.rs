@@ -11,11 +11,12 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
 use crate::config::Config;
+use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH,
-    Workbook, col_name,
+    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROWS,
+    MIN_COL_WIDTH, Workbook, col_name,
 };
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
@@ -665,7 +666,8 @@ impl AppState {
         self.mode = Mode::Normal;
     }
 
-    /// `p` 貼上：剪貼簿左上對齊游標，公式依 Excel 規則偏移；空剪貼簿則提示。
+    /// `p` 貼上：剪貼簿左上對齊游標；公式先以文法位移（`$` 不動、越界裸
+    /// `#REF!`），語法外者原文保留並計入 skipped 警示；空剪貼簿則提示。
     pub fn paste(&mut self) {
         let clip = match &self.clipboard {
             Some(c) if !c.is_empty() => c.clone(),
@@ -678,6 +680,28 @@ impl AppState {
         };
         let before = self.snapshot();
         let (dr, dc) = (self.cursor_row, self.cursor_col);
+        let drow = dr as isize - clip.src_row as isize;
+        let dcol = dc as isize - clip.src_col as isize;
+        // model 只落格：公式位移在 app 以同一套文法做，語法外者原樣並計數。
+        let mut clip = clip;
+        let mut skipped = 0usize;
+        for row in &mut clip.cells {
+            for cell in row {
+                let Some(cell_formula) = &mut cell.formula else {
+                    continue;
+                };
+                if !Formula::is_formula_str(cell_formula.as_str()) {
+                    continue;
+                }
+                // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
+                if formula::parse(cell_formula.as_str()).is_err() {
+                    skipped += 1;
+                    continue;
+                }
+                *cell_formula =
+                    Formula::new(formula::shift_refs(cell_formula.as_str(), drow, dcol));
+            }
+        }
         match self.workbook.sheets[self.sheet].paste_clipboard(dr, dc, &clip) {
             Ok(pasted) => {
                 if !pasted.is_empty() {
@@ -689,7 +713,7 @@ impl AppState {
                 self.recalc();
                 // 空貼上（全超界）仍視成功但不入棧（push_history 內 no-op 過濾）。
                 self.push_history(format!("貼上 {} 格", pasted.len()), before);
-                self.set_status(format!("已貼上 {} 格", pasted.len()));
+                self.set_skipped_status(&format!("已貼上 {} 格", pasted.len()), skipped);
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -4154,6 +4178,83 @@ mod tests {
         h.render();
         let text = h.buffer_text();
         assert!(text.contains("1"), "pasted value must render:\n{text}");
+    }
+
+    #[test]
+    fn paste_unparseable_formula_keeps_text_and_warns_skipped() {
+        // 語法外公式貼上後原文不變，並與結構調整共用 skipped 警示。
+        let mut h = Harness::new(120, 20);
+        put_cell(&mut h, 0, 0, "=SUMIF(A:A,A1,B:B)");
+        h.press(KeyCode::Char('y'));
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(2, 1)
+                .formula
+                .expect("pasted formula")
+                .as_str(),
+            "=SUMIF(A:A,A1,B:B)",
+            "語法外公式原文不得被手寫 lexer 改寫"
+        );
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("已貼上 1 格") && msg.contains("1 條公式無法解析"),
+            "狀態列須帶 skipped 尾註，實得 {msg}"
+        );
+        h.render();
+        let text = h.buffer_text();
+        assert!(
+            compact(&text).contains(&compact(&msg)),
+            "狀態列渲染須看見尾註:\n{text}"
+        );
+    }
+
+    #[test]
+    fn paste_reference_out_of_grid_becomes_bare_ref() {
+        // 從 B1 貼到 A1（delta 0,-1）：=A1 的左移越界成裸 #REF!。
+        let mut h = Harness::new(120, 20);
+        put_cell(&mut h, 0, 1, "=A1");
+        h.state.cursor_col = 1;
+        h.press(KeyCode::Char('y'));
+        h.state.cursor_col = 0;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(
+            h.state.workbook.sheets[0]
+                .get(0, 0)
+                .formula
+                .expect("pasted formula")
+                .as_str(),
+            "=#REF!",
+            "越界參照須成裸 #REF!，不得留下表前綴"
+        );
+        assert_eq!(h.state.cell_display(0, 0), "#REF!");
+        let msg = h.state.status_message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("已貼上 1 格") && !msg.contains("無法解析"),
+            "合法公式不該警告，實得 {msg}"
+        );
+    }
+
+    #[test]
+    fn paste_marks_pasted_addresses_dirty_for_dependents() {
+        // 既有公式指著貼上目標：貼上後仍須標 dirty 才會重算。
+        let mut h = Harness::new(120, 20);
+        put_cell(&mut h, 4, 0, "=C3+10");
+        h.state.recalc();
+        assert_eq!(h.state.cell_display(4, 0), "10");
+        put_cell(&mut h, 0, 0, "1");
+        h.press(KeyCode::Char('y'));
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 2;
+        h.press(KeyCode::Char('p'));
+        assert_eq!(h.state.cell_display(2, 2), "1");
+        assert_eq!(
+            h.state.cell_display(4, 0),
+            "11",
+            "被貼上位址的依賴公式須重算"
+        );
     }
 
     #[test]
