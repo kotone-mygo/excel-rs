@@ -4352,6 +4352,50 @@ mod tests {
     }
 
     #[test]
+    fn second_v_in_visual_exits_selection() {
+        // #55：Visual 下再按 v 退出選取：模式回 Normal、錨點清除。
+        let mut h = Harness::new(80, 20);
+        assert!(!h.press(KeyCode::Char('v')));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, Some((0, 0)));
+        assert!(!h.press(KeyCode::Char('v')), "second v must not leave app");
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+    }
+
+    #[test]
+    fn visual_q_exits_selection_without_leaving_app() {
+        // #55：Visual 下 q 只退出選取並回報不離開；後續 j 單步（無殘留前綴）。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, Some((0, 0)));
+        assert!(!h.press(KeyCode::Char('q')), "visual q must not leave app");
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert_eq!(h.state.cursor_a1(), "B1");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "B2");
+        assert_eq!(h.state.selected_bounds(), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn visual_ctrl_c_exits_selection_without_leaving_app() {
+        // #55：Visual 下 Ctrl-C 退出選取且不離開。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, Some((0, 0)));
+        let leave = h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!leave, "visual Ctrl-C must not leave app");
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert_eq!(h.state.cursor_a1(), "B1");
+    }
+
+    #[test]
     fn yank_paste_block_shifts_values_and_formula_refs() {
         // harness：框選→複製→貼上，值與公式參照偏移正確（#14 主驗收）。
         let mut h = Harness::new(80, 20);
@@ -7265,6 +7309,35 @@ mod tests {
             "visual residue must be single step:\n{}",
             vv.buffer_text()
         );
+    }
+
+    #[test]
+    fn visual_count_then_v_exits_selection_and_discards_count() {
+        // #55：Visual 下 `3v` 退出選取並丟棄待定數字，後續 j 只走一格。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.anchor, None);
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+    }
+
+    #[test]
+    fn visual_count_then_unmapped_key_discards_count_and_keeps_selection() {
+        // #55：Visual 下 `3z` 忽略 z、丟棄待定數字，錨點保留且後續 j 單步。
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('v'));
+        press_digits(&mut h, "3");
+        h.press(KeyCode::Char('z'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert_eq!(h.state.anchor, Some((0, 0)));
+        assert_eq!(h.state.cursor_a1(), "A1");
+        h.press(KeyCode::Char('j'));
+        assert_eq!(h.state.cursor_a1(), "A2");
+        assert_eq!(h.state.selected_bounds(), (0, 0, 1, 0));
     }
 
     #[test]
