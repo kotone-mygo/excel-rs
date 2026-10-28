@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::formula::{self, ReferenceSite, SheetPrefix, splice_refs};
-use crate::model::{Formula, MAX_COLS, MAX_ROWS, ModelError, Workbook, Worksheet, col_name};
+use crate::model::{Formula, MAX_COLS, MAX_ROWS, ModelError, Workbook, Worksheet};
 
 /// 結構調整的軸：列或欄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +168,7 @@ pub fn rename_sheet(
         });
     }
     let rewrite = !old.eq_ignore_ascii_case(&new_name);
-    let new_prefix = format_sheet_prefix(&new_name);
+    let new_prefix = formula::format_sheet_prefix(&new_name);
     let mut skipped = 0usize;
     for worksheet in &mut workbook.sheets {
         // 即使不改寫（大小寫僅差異）也要掃描：語法外公式一樣要計數。
@@ -181,19 +181,6 @@ pub fn rename_sheet(
         changed: old != new_name,
         skipped,
     })
-}
-
-/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
-fn format_sheet_prefix(name: &str) -> String {
-    let simple = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
-    if simple {
-        format!("{name}!")
-    } else {
-        format!("'{}'!", name.replace('\'', "''"))
-    }
 }
 
 /// 掃描一張表所有公式，`new_prefix` 有值時改寫舊表前綴；回傳無法解析而原樣
@@ -395,9 +382,9 @@ fn map_site(site: &ReferenceSite, change: &StructuralChange) -> SiteRewrite {
         return SiteRewrite::Keep;
     }
     SiteRewrite::Moved {
-        start: endpoint_text(&site.start, start.0, start.1),
+        start: formula::endpoint_text(&site.start, start.0, start.1),
         end: match (&site.end, end) {
-            (Some(end), Some((col, row))) => Some(endpoint_text(end, col, row)),
+            (Some(end), Some((col, row))) => Some(formula::endpoint_text(end, col, row)),
             _ => None,
         },
     }
@@ -457,20 +444,6 @@ fn axis_coord(endpoint: &crate::formula::RefEndpoint, axis: Axis) -> usize {
         Axis::Row => endpoint.row,
         Axis::Col => endpoint.col,
     }
-}
-
-/// 端點的新 A1 文字：保留原 `$` 旗標位置。
-fn endpoint_text(endpoint: &crate::formula::RefEndpoint, col: usize, row: usize) -> String {
-    let mut out = String::new();
-    if endpoint.col_abs {
-        out.push('$');
-    }
-    out.push_str(&col_name(col));
-    if endpoint.row_abs {
-        out.push('$');
-    }
-    out.push_str(&(row + 1).to_string());
-    out
 }
 
 /// 在站點原文內只替換兩端 A1 span，其餘 byte 原樣搬移。

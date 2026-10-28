@@ -186,6 +186,20 @@ fn shift_site_text(formula: &str, site: &ReferenceSite, drow: isize, dcol: isize
     out
 }
 
+/// 端點的 A1 文字：保留原 `$` 旗標位置，座標由呼叫端指定（0-based）。
+pub fn endpoint_text(endpoint: &RefEndpoint, col: usize, row: usize) -> String {
+    let mut out = String::new();
+    if endpoint.col_abs {
+        out.push('$');
+    }
+    out.push_str(&col_name(col));
+    if endpoint.row_abs {
+        out.push('$');
+    }
+    out.push_str(&(row + 1).to_string());
+    out
+}
+
 /// 相對分量位移後的 A1 文字；越界回 `None`。
 fn shifted_endpoint_text(endpoint: &RefEndpoint, drow: isize, dcol: isize) -> Option<String> {
     let col = if endpoint.col_abs {
@@ -201,16 +215,7 @@ fn shifted_endpoint_text(endpoint: &RefEndpoint, drow: isize, dcol: isize) -> Op
     if col < 0 || row < 0 || col >= MAX_COLS as isize || row >= MAX_ROWS as isize {
         return None;
     }
-    let mut out = String::new();
-    if endpoint.col_abs {
-        out.push('$');
-    }
-    out.push_str(&col_name(col as usize));
-    if endpoint.row_abs {
-        out.push('$');
-    }
-    out.push_str(&(row as usize + 1).to_string());
-    Some(out)
+    Some(endpoint_text(endpoint, col as usize, row as usize))
 }
 
 /// 公式 AST（擁有制，無生命期）。
@@ -247,6 +252,19 @@ fn normalize_sheet_name(raw: &str) -> String {
         t[1..t.len() - 1].replace("''", "'")
     } else {
         t.to_string()
+    }
+}
+
+/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
+pub fn format_sheet_prefix(name: &str) -> String {
+    let simple = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    if simple {
+        format!("{name}!")
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
     }
 }
 
