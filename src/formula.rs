@@ -1745,6 +1745,32 @@ mod tests {
     }
 
     #[test]
+    fn reference_sites_report_single_dollar_on_range_endpoints() {
+        // 範圍只在一端帶 `$`：旗標必須跟著該端，另一端與座標不受影響。
+        let formula = "=SUM($A1:B2,A$1:B2)";
+        let sites = sites(formula);
+        assert_eq!(sites.len(), 2);
+
+        assert_eq!(site_text(formula, &sites[0]), "$A1:B2");
+        assert_eq!((sites[0].start.col, sites[0].start.row), (0, 0));
+        assert!(sites[0].start.col_abs, "`$A1` 的欄是絕對");
+        assert!(!sites[0].start.row_abs);
+        let end = sites[0].end.as_ref().expect("range end");
+        assert_eq!((end.col, end.row), (1, 1));
+        assert!(!end.col_abs);
+        assert!(!end.row_abs);
+
+        assert_eq!(site_text(formula, &sites[1]), "A$1:B2");
+        assert_eq!((sites[1].start.col, sites[1].start.row), (0, 0));
+        assert!(!sites[1].start.col_abs);
+        assert!(sites[1].start.row_abs, "`A$1` 的列是絕對");
+        let end = sites[1].end.as_ref().expect("range end");
+        assert_eq!((end.col, end.row), (1, 1));
+        assert!(!end.col_abs);
+        assert!(!end.row_abs);
+    }
+
+    #[test]
     fn reference_sites_report_quoted_sheet_prefix_span_and_name() {
         let formula = "='My Sheet'!A1+'O''Brien'!$B$2";
         let sites = sites(formula);
