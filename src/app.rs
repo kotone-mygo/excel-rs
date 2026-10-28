@@ -690,16 +690,12 @@ impl AppState {
                 let Some(cell_formula) = &mut cell.formula else {
                     continue;
                 };
-                if !Formula::is_formula_str(cell_formula.as_str()) {
-                    continue;
-                }
                 // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
-                if formula::parse(cell_formula.as_str()).is_err() {
+                let Some(shifted) = formula::shift_refs(cell_formula.as_str(), drow, dcol) else {
                     skipped += 1;
                     continue;
-                }
-                *cell_formula =
-                    Formula::new(formula::shift_refs(cell_formula.as_str(), drow, dcol));
+                };
+                *cell_formula = Formula::new(shifted);
             }
         }
         match self.workbook.sheets[self.sheet].paste_clipboard(dr, dc, &clip) {

@@ -282,11 +282,10 @@ fn rewrite_formulas(
             continue;
         };
         let text = formula.as_str();
-        let sites = formula::reference_sites(text);
-        if sites.is_empty() && formula::parse(text).is_err() {
+        let Some(sites) = formula::reference_sites(text) else {
             skipped += 1;
             continue;
-        }
+        };
         let rewritten = rewrite(text, &sites);
         if rewritten != text {
             cell.formula = Some(Formula::new(rewritten));
