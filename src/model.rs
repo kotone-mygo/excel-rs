@@ -12,7 +12,7 @@ pub const MAX_ROWS: usize = 10_000;
 pub const MAX_COLS: usize = 256;
 /// 每簿至多 32 個工作表。
 pub const MAX_SHEETS: usize = 32;
-/// 預設欄寬（字元數，沿 `ui::CELL_W`）。
+/// 預設欄寬（字元數）。
 pub const DEFAULT_COL_WIDTH: u16 = 12;
 /// 欄寬下限。
 pub const MIN_COL_WIDTH: u16 = 4;

@@ -119,10 +119,8 @@ pub struct AppState {
     pub wrap_enabled: bool,
     /// 狀態列訊息（含 config 警告）。
     pub status_message: Option<String>,
-    /// 視窗原點（列）。
-    pub viewport_top: usize,
-    /// 視窗原點（欄）。
-    pub viewport_left: usize,
+    /// 跨幀保留的視窗（每幀由 [`crate::ui::viewport::derive`] 推導一次，ADR-0011）。
+    pub viewport: crate::ui::viewport::Viewport,
     /// 待重算 dirty 集。
     pub dirty: HashSet<Address>,
     /// Undo 棧（前後快照，至多 [`UNDO_DEPTH`] 步，環形丟棄最早）。
@@ -146,14 +144,6 @@ pub struct AppState {
     pub anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     pub clipboard: Option<Clipboard>,
-    /// 上次已知可見行數（draw 時自適應更新；半頁以此為步長）。
-    pub vis_lines: usize,
-    /// 上次已知可見欄數（寬度預算制下由左欄 + 實際欄寬重算，僅快取）。
-    pub vis_cols: usize,
-    /// 上次已知 grid 寬（寬度預算依據；`sync_to_area` 每幀更新）。
-    pub last_grid_width: u16,
-    /// 上次已知 grid 高。
-    pub last_grid_height: u16,
     /// Insert 編輯緩衝（字元列，`mode == Insert` 時有效）。
     pub edit_buffer: Vec<char>,
     /// Insert 文字游標（字元索引 `0..=len`）。
@@ -177,7 +167,7 @@ pub struct AppState {
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
     pub help_scroll: usize,
-    /// 一覽上次已知可見行數（半頁步長與夾取依據，`sync_to_area` 更新，#23）。
+    /// 一覽上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#23）。
     pub help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     pub help_return_mode: Mode,
@@ -202,8 +192,7 @@ impl AppState {
             vim_enabled: config.vim.enabled,
             wrap_enabled: false,
             status_message,
-            viewport_top: 0,
-            viewport_left: 0,
+            viewport: crate::ui::viewport::Viewport::default(),
             dirty: HashSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -213,10 +202,6 @@ impl AppState {
             pending_count: None,
             anchor: None,
             clipboard: None,
-            vis_lines: 20,
-            vis_cols: 8,
-            last_grid_width: 0,
-            last_grid_height: 0,
             edit_buffer: Vec::new(),
             edit_cursor: 0,
             edit_goal_col: None,
@@ -260,20 +245,10 @@ impl AppState {
         crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
     }
 
-    /// 由可用高度推可見行數（轉交 `ui`，單向 `app → ui`）。
-    pub fn visible_lines(&self, area_height: u16) -> usize {
-        crate::ui::visible_lines(area_height)
-    }
-
-    /// 由可用寬度推可見欄數（固定預設寬回退；實際以寬度預算為準）。
-    pub fn visible_cols(&self, area_width: u16) -> usize {
-        crate::ui::visible_cols(area_width)
-    }
-
     /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
-    fn edit_scope(&self, row: usize) -> Option<crate::ui::EditScope<'_>> {
+    fn edit_scope(&self, row: usize) -> Option<crate::ui::viewport::EditScope<'_>> {
         if self.mode == Mode::Insert && row == self.cursor_row {
-            Some(crate::ui::EditScope {
+            Some(crate::ui::viewport::EditScope {
                 col: self.cursor_col,
                 buffer: self.edit_buffer.as_slice(),
             })
@@ -282,85 +257,12 @@ impl AppState {
         }
     }
 
-    /// 視窗預算（高度感知，ADR-0005）：回傳 `(top, left, vis_cols)`，保證游標列整列可見。
-    ///
-    /// 列高由 [`crate::ui::row_display_height`] 單一實作（換行顯示列高／存量列高），
-    /// 欄仍為左錨定寬度預算；尚未渲染（無 grid 寬）時回退邏輯列與已知欄區間。
-    fn viewport_budget(&self) -> (usize, usize, usize) {
-        let vis = self.vis_lines.max(1);
-        let vis_cols = self.vis_cols.max(1);
-        let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
-        let Some(sheet) = self
-            .workbook
-            .sheets
-            .get(si)
-            .filter(|_| self.last_grid_width > 0)
-        else {
-            let (top, left) = self.viewport_origin(vis, vis_cols);
-            return (top, left, vis_cols);
-        };
-        let grid_w = self.last_grid_width;
-        let left =
-            crate::ui::viewport_left_for_sheet(grid_w, self.cursor_col, self.viewport_left, sheet);
-        let cols = crate::ui::visible_cols_for_sheet(grid_w, left, sheet).max(1);
-        // #49：編輯中列以緩衝計算顯示列高，與渲染層同一支實作。
-        let top =
-            crate::ui::viewport_origin_height_aware(self.cursor_row, self.viewport_top, vis, |r| {
-                crate::ui::row_display_height(
-                    sheet,
-                    r,
-                    left,
-                    cols,
-                    self.wrap_enabled,
-                    vis,
-                    self.edit_scope(r),
-                )
-            });
-        (top, left, cols)
-    }
-
-    /// 視窗原點（保證游標可見，轉交 `ui`，固定寬回退）。
-    pub fn viewport_origin(&self, vis_lines: usize, vis_cols: usize) -> (usize, usize) {
-        crate::ui::viewport_origin(
-            self.cursor_row,
-            self.cursor_col,
-            self.viewport_top,
-            self.viewport_left,
-            vis_lines,
-            vis_cols,
-        )
-    }
-
-    /// 以目前已知視窗保證游標可見（高度感知；欄由寬度預算重算）。
-    fn keep_visible(&mut self) {
-        let (top, left, cols) = self.viewport_budget();
-        self.viewport_top = top;
-        self.viewport_left = left;
-        self.vis_cols = cols;
-    }
-
-    /// 同步視窗到實際終端面積（每幀呼叫；縮放自適應，寬度預算制）。
-    fn sync_to_area(&mut self, area: ratatui::layout::Rect) {
-        let (grid_w, grid_h) = crate::ui::grid_dimensions(area);
-        self.last_grid_width = grid_w;
-        self.last_grid_height = grid_h;
-        self.vis_lines = crate::ui::visible_lines(grid_h).max(1);
-        let (new_top, new_left, new_cols) = self.viewport_budget();
-        self.viewport_top = new_top;
-        self.viewport_left = new_left;
-        self.vis_cols = new_cols.max(1);
-        // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
-        let help_vis = crate::ui::help_visible_lines(area.height);
-        self.help_vis_lines = help_vis.max(1);
-        self.clamp_help_scroll();
-    }
-
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。
     fn is_empty_cell(&self, row: usize, col: usize) -> bool {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
-    /// 移動游標（含夾取與視窗跟隨；步長以已知視窗跟隨）。
+    /// 移動游標（含夾取；視窗由下一幀推導跟隨）。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
         let rows = self.row_count() as isize;
         let cols = self.col_count() as isize;
@@ -369,35 +271,30 @@ impl AppState {
         self.cursor_row = r;
         self.cursor_col = c;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// `gg` 到頂（保持欄不變）。
     pub fn go_top(&mut self) {
         self.cursor_row = 0;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// `G` 到底（保持欄不變，夾取於 10,000 列邊界）。
     pub fn go_bottom(&mut self) {
         self.cursor_row = self.row_count() - 1;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// `0` 行首。
     pub fn row_start(&mut self) {
         self.cursor_col = 0;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// `$` 行末（末欄 256 欄邊界）。
     pub fn row_end(&mut self) {
         self.cursor_col = self.col_count() - 1;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// `w` 下個詞首：同列向右找下個非空連段起點；無則行末夾取。
@@ -415,7 +312,6 @@ impl AppState {
         }
         self.cursor_col = target;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// `b` 上個詞首：同列向左找上個非空連段起點；無則行首夾取。
@@ -450,7 +346,6 @@ impl AppState {
         }
         self.cursor_col = target;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// 詞跳重複共用迴圈（`N+w`/`N+b` 同形：夾取步數、撞邊即停）。
@@ -485,22 +380,20 @@ impl AppState {
         self.repeat_word_motion(n, false);
     }
 
-    /// `Ctrl-D` 下半頁（步長 `vis_lines/2`，至少 1 格，夾取不 panic）。
+    /// `Ctrl-D` 下半頁（步長為已存視窗 `lines/2` 個邏輯列，至少 1 格）。
     pub fn half_page_down(&mut self) {
-        let step = (self.vis_lines.max(1) / 2).max(1) as isize;
+        let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = ((self.cursor_row as isize + step).min(self.row_count() as isize - 1)) as usize;
         self.cursor_row = r;
         self.clear_pending();
-        self.keep_visible();
     }
 
-    /// `Ctrl-U` 上半頁。
+    /// `Ctrl-U` 上半頁（步長同 `Ctrl-D`）。
     pub fn half_page_up(&mut self) {
-        let step = (self.vis_lines.max(1) / 2).max(1) as isize;
+        let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = (self.cursor_row as isize - step).max(0) as usize;
         self.cursor_row = r;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// 清所有前綴等待（`g`/`r`/`c` + 數字前綴待定，#29）。
@@ -562,13 +455,12 @@ impl AppState {
 
     /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 絕對跳轉）。
     ///
-    /// 與 `go_top`/`go_bottom` 同形：只動格游標列、清待定、跟隨視窗；
+    /// 與 `go_top`/`go_bottom` 同形：只動格游標列、清待定（視窗由下一幀推導）；
     /// Visual 下錨點不動即擴展選取。
     fn go_to_row_1based(&mut self, n: usize) {
         let row = n.saturating_sub(1).min(self.row_count().saturating_sub(1));
         self.cursor_row = row;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// 當前選取（Visual 有錨點，否則單格）。
@@ -659,7 +551,6 @@ impl AppState {
         self.anchor = self.help_return_anchor;
         self.mode = self.help_return_mode;
         self.clear_pending();
-        self.keep_visible();
     }
 
     /// 一覽最大捲動偏移（總行 - 可見，飽和 0，#23）。
@@ -895,7 +786,6 @@ impl AppState {
                 }
                 self.push_history("插入一列", before);
                 self.set_status("已插入一列".to_string());
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -927,7 +817,6 @@ impl AppState {
                 }
                 self.push_history("刪除一列", before);
                 self.set_status("已刪除一列".to_string());
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -959,7 +848,6 @@ impl AppState {
                 }
                 self.push_history("插入一欄", before);
                 self.set_status("已插入一欄".to_string());
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -986,7 +874,6 @@ impl AppState {
                 }
                 self.push_history("刪除一欄", before);
                 self.set_status("已刪除一欄".to_string());
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -1090,7 +977,6 @@ impl AppState {
             };
             self.push_history(label.clone(), before);
             self.set_status(label);
-            self.keep_visible();
         }
         self.exit_visual();
     }
@@ -1147,29 +1033,22 @@ impl AppState {
         format!("列高 {stored}")
     }
 
-    /// 內容驅動的顯示列高（與渲染層同算法，單一實作來源）；非內容驅動回 `None`。
+    /// 內容驅動的單列顯示列高（狀態列查詢）；非內容驅動回 `None`。
     ///
-    /// 尚未渲染（無 grid 尺寸）時以已知欄區間估算，保證開啟即揭露雙值。
+    /// 以已存視窗的 `left/cols/lines` 與剛寫入的存量列高查詢，沿用上一幀預算
+    /// （按鍵後、畫幀前不重新推導）。
     fn display_height_for_row(&self, row: usize) -> Option<usize> {
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         let sheet = self.workbook.sheets.get(si)?;
-        let (_, left, cols) = self.viewport_budget();
-        // #49：編輯中列以緩衝判定硬換行與列高。
-        let edit = self.edit_scope(row);
-        let has_hard = crate::ui::row_has_hard_break(sheet, row, left, cols, edit);
-        if !self.wrap_enabled && !has_hard {
-            return None;
-        }
-        let display = crate::ui::row_display_height(
+        crate::ui::viewport::row_display_height(
             sheet,
             row,
-            left,
-            cols,
+            self.viewport.left,
+            self.viewport.cols.max(1),
             self.wrap_enabled,
-            self.vis_lines.max(1),
-            edit,
-        );
-        Some(display)
+            self.viewport.lines.max(1),
+            self.edit_scope(row),
+        )
     }
 
     /// 目前狀態快照（command pattern 前快照）。
@@ -1183,7 +1062,7 @@ impl AppState {
         }
     }
 
-    /// 由快照還原（undo/redo 共用；清空 dirty、退 Visual、跟隨視窗）。
+    /// 由快照還原（undo/redo 共用；清空 dirty、退 Visual；視窗由下一幀推導跟隨）。
     fn restore(&mut self, snap: &Snapshot) {
         self.workbook = snap.workbook.clone();
         self.sheet = snap.sheet;
@@ -1198,7 +1077,6 @@ impl AppState {
             self.clear_pending();
         }
         self.mode = Mode::Normal;
-        self.keep_visible();
     }
 
     /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
@@ -1315,7 +1193,6 @@ impl AppState {
         self.mode = Mode::Normal;
         let name = self.workbook.sheets[self.sheet].name.clone();
         self.set_status(format!("工作表 {name}"));
-        self.keep_visible();
     }
 
     /// `gt` 下一張工作表（含環繞）。
@@ -1356,7 +1233,6 @@ impl AppState {
                 self.mode = Mode::Normal;
                 self.push_history(format!("新增工作表 {name_str}"), before);
                 self.set_status(format!("工作表 {name_str}"));
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -1477,7 +1353,6 @@ impl AppState {
                     .unwrap_or_default();
                 self.push_history(format!("刪除工作表 {index}"), before);
                 self.set_status(format!("工作表 {name}"));
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -1500,7 +1375,6 @@ impl AppState {
                 self.push_history(format!("移動工作表 {from}->{to}"), before);
                 self.set_status(format!("工作表 {from}->{to}"));
                 self.clear_pending();
-                self.keep_visible();
             }
             Err(e) => {
                 self.report_error(e.to_string());
@@ -1553,8 +1427,6 @@ impl AppState {
             } else {
                 self.clear_pending();
             }
-            // 緩衝列高消失/還原後，視窗原點可能需回退（#49）。
-            self.keep_visible();
             return;
         }
         let before = self.snapshot();
@@ -1579,8 +1451,6 @@ impl AppState {
         } else {
             self.clear_pending();
         }
-        // 緩衝列高消失/還原後，視窗原點可能需回退（#49）。
-        self.keep_visible();
     }
 
     /// 取消編輯：丟棄緩衝、原文保留（模型未動）、回 Normal 停留。
@@ -1591,8 +1461,6 @@ impl AppState {
         self.edit_cursor = 0;
         self.edit_goal_col = None;
         self.clear_pending();
-        // 緩衝列高消失後，視窗原點可能需回退（#49）。
-        self.keep_visible();
     }
 
     /// 在文字游標處插入一個字元並推進游標（水平輸入清除垂直目標欄）。
@@ -1609,8 +1477,6 @@ impl AppState {
             return;
         }
         self.insert_edit_char('\n');
-        // 列高可能成長，立即重算視窗保證游標列可見。
-        self.keep_visible();
     }
 
     /// Insert 垂直移動：保留黏性目標顯示欄（#49）。
@@ -1656,16 +1522,12 @@ impl AppState {
                 if self.edit_cursor > 0 {
                     self.edit_cursor -= 1;
                     self.edit_buffer.remove(self.edit_cursor);
-                    // 可能刪掉 `\n` 使列高縮回。
-                    self.keep_visible();
                 }
             }
             Some(InsertAction::Delete) => {
                 self.edit_goal_col = None;
                 if self.edit_cursor < self.edit_buffer.len() {
                     self.edit_buffer.remove(self.edit_cursor);
-                    // 可能刪掉 `\n` 使列高縮回。
-                    self.keep_visible();
                 }
             }
             Some(InsertAction::Newline) => self.insert_edit_newline(),
@@ -1740,7 +1602,6 @@ impl AppState {
         self.cursor_col = nc;
         self.search_query = Some(q.clone());
         self.set_status(format!("搜尋「{q}」 {}/{}", pos + 1, hits.len()));
-        self.keep_visible();
         false
     }
 
@@ -1785,7 +1646,6 @@ impl AppState {
         self.cursor_row = nr;
         self.cursor_col = nc;
         self.set_status(format!("搜尋「{q}」 {}/{}", next + 1, len));
-        self.keep_visible();
     }
 
     /// 進入命令列（`:`）。
@@ -2531,10 +2391,26 @@ impl AppState {
         self.start_insert();
     }
 
-    /// 繪製到給定 `Frame`（先同步視窗自適應，再組 `RenderState` 轉交 `ui`）。
+    /// 繪製到給定 `Frame`：推導一次視窗，存回狀態，再把切片交給 `ui`。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
-        self.sync_to_area(frame.area());
+        let area = frame.area();
+        // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
+        self.help_vis_lines = crate::ui::help_visible_lines(area.height).max(1);
+        self.clamp_help_scroll();
+        let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
+        let edit = self.edit_scope(self.cursor_row);
+        let slice = crate::ui::viewport::derive(
+            &self.workbook.sheets[self.sheet],
+            self.cursor_row,
+            self.cursor_col,
+            self.viewport,
+            grid_width,
+            grid_height,
+            self.wrap_enabled,
+            edit,
+        );
+        self.viewport = slice.viewport;
         let edit_buffer = if self.mode == Mode::Insert {
             Some(self.edit_buffer.as_slice())
         } else {
@@ -2555,8 +2431,7 @@ impl AppState {
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix_text(),
-            viewport_top: self.viewport_top,
-            viewport_left: self.viewport_left,
+            slice: &slice,
             edit_buffer,
             edit_cursor: self.edit_cursor,
             cmd_buffer,
@@ -2564,7 +2439,6 @@ impl AppState {
             file_dirty: self.file_dirty,
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,
-            wrap_enabled: self.wrap_enabled,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -2956,32 +2830,6 @@ mod tests {
             .expect("in-bounds put");
     }
 
-    /// 斷言游標列整列可見（ADR-0005）：以同一支顯示列高與不變式重算。
-    fn assert_cursor_row_visible(h: &Harness) {
-        let (top, left, cols) = h.state.viewport_budget();
-        let vis = h.state.vis_lines.max(1);
-        let sheet = &h.state.workbook.sheets[h.state.sheet];
-        // #49：編輯中游標列以緩衝計算，與渲染層同源。
-        let heights: Vec<usize> = (top..=h.state.cursor_row)
-            .map(|r| {
-                crate::ui::row_display_height(
-                    sheet,
-                    r,
-                    left,
-                    cols,
-                    h.state.wrap_enabled,
-                    vis,
-                    h.state.edit_scope(r),
-                )
-            })
-            .collect();
-        assert!(
-            crate::ui::cursor_row_visible(top, h.state.cursor_row, &heights, vis),
-            "游標列必須在可視範圍內：top={top}, cursor_row={}, vis={vis}, heights={heights:?}",
-            h.state.cursor_row
-        );
-    }
-
     #[test]
     fn wrap_on_long_text_wraps_in_col_and_right_empty_blank() {
         // 開啟時超寬文字按欄寬折行，右方空欄保持空白（不再向右借欄）。
@@ -3330,10 +3178,9 @@ mod tests {
 
     #[test]
     fn wrap_row_height_status_dual_before_first_render() {
-        // 尚未渲染（last_grid_width==0）時開啟換行後調列高，仍須揭露雙值。
+        // 尚未渲染時開啟換行後調列高，仍須以預設視窗預算揭露雙值。
         let mut h = Harness::new(80, 20);
         put_text(&mut h, 0, 0, "hello world long text");
-        assert_eq!(h.state.last_grid_width, 0);
         h.press(KeyCode::Char('W'));
         assert!(h.state.wrap_enabled);
         h.press(KeyCode::Char('+'));
@@ -3367,20 +3214,18 @@ mod tests {
             on_tall.contains("hello world") && on_tall.contains("long text"),
             "cursor row must be fully visible (pinned, not clipped):\n{on_tall}"
         );
-        assert_eq!(h.state.viewport_top, 3);
-        assert_cursor_row_visible(&h);
+        assert_eq!(h.state.viewport.top, 3);
 
         // 下移一列：游標列讓位，高列整列退出畫面。
         h.press(KeyCode::Char('j'));
         assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 0));
         h.render();
         let below = h.buffer_text();
-        assert_eq!(h.state.viewport_top, 4);
+        assert_eq!(h.state.viewport.top, 4);
         assert!(
             !below.contains("hello world"),
             "tall row above must yield to the cursor row:\n{below}"
         );
-        assert_cursor_row_visible(&h);
 
         // 上移回來：高列回到置頂且看全。
         h.press(KeyCode::Char('k'));
@@ -3391,7 +3236,6 @@ mod tests {
             back.contains("hello world") && back.contains("long text"),
             "cursor on tall row must stay full:\n{back}"
         );
-        assert_cursor_row_visible(&h);
     }
 
     #[test]
@@ -3411,8 +3255,7 @@ mod tests {
             text.contains("MARKA2"),
             "cursor row A2 must be visible with wrap on:\n{text}"
         );
-        assert_eq!(h.state.viewport_top, 1);
-        assert_cursor_row_visible(&h);
+        assert_eq!(h.state.viewport.top, 1);
     }
 
     #[test]
@@ -3431,8 +3274,7 @@ mod tests {
             text.contains("MARKA2"),
             "cursor row A2 must be visible with manual row height:\n{text}"
         );
-        assert_eq!(h.state.viewport_top, 1);
-        assert_cursor_row_visible(&h);
+        assert_eq!(h.state.viewport.top, 1);
     }
 
     #[test]
@@ -3444,7 +3286,6 @@ mod tests {
         put_text(&mut h, 8, 0, "MARKA9");
         h.press(KeyCode::Char('W'));
         h.render();
-        assert_cursor_row_visible(&h);
 
         // 絕對跳躍（1-based）到第 9 列：游標列可見（高列遠在上方）。
         h.press(KeyCode::Char('9'));
@@ -3456,7 +3297,6 @@ mod tests {
             "absolute jump must keep cursor row visible:\n{}",
             h.buffer_text()
         );
-        assert_cursor_row_visible(&h);
 
         // `G` 到底（第 10,000 列）：游標列可見。
         h.press(KeyCode::Char('G'));
@@ -3467,23 +3307,19 @@ mod tests {
             "G must keep cursor row visible:\n{}",
             h.buffer_text()
         );
-        assert_cursor_row_visible(&h);
 
         // `gg` 回頂：游標列即高列，整列可見。
         h.press(KeyCode::Char('g'));
         h.press(KeyCode::Char('g'));
         h.render();
         assert_eq!(h.state.cursor_row, 0);
-        assert_cursor_row_visible(&h);
 
         // `Ctrl-D`/`Ctrl-U` 半頁：步長維持邏輯列，游標列仍可見。
         h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
         h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
         h.render();
-        assert_cursor_row_visible(&h);
         h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
         h.render();
-        assert_cursor_row_visible(&h);
 
         // 矮視窗縮放：可用行數縮小，游標列仍可見。
         h.press(KeyCode::Char('g'));
@@ -3497,12 +3333,10 @@ mod tests {
             "resize must keep cursor row visible:\n{}",
             h.buffer_text()
         );
-        assert_cursor_row_visible(&h);
 
         // `W` 開關（純檢視）：關閉與再開啟都不擠掉游標列。
         h.press(KeyCode::Char('W'));
         h.render();
-        assert_cursor_row_visible(&h);
         h.press(KeyCode::Char('W'));
         h.render();
         assert!(
@@ -3510,7 +3344,6 @@ mod tests {
             "wrap toggle must keep cursor row visible:\n{}",
             h.buffer_text()
         );
-        assert_cursor_row_visible(&h);
     }
 
     #[test]
@@ -3522,26 +3355,23 @@ mod tests {
         }
         h.render();
         assert_eq!(h.state.workbook.sheets[0].row_height(0), 8);
-        assert_eq!(h.state.viewport_top, 0);
-        assert_cursor_row_visible(&h);
+        assert_eq!(h.state.viewport.top, 0);
 
         // 下移一列：游標列（一般列）完整可見，高列讓位。
         put_text(&mut h, 1, 0, "MARKA2");
         h.press(KeyCode::Char('j'));
         h.render();
-        assert_eq!(h.state.viewport_top, 1);
+        assert_eq!(h.state.viewport.top, 1);
         assert!(
             h.buffer_text().contains("MARKA2"),
             "cursor row must be visible below oversized row:\n{}",
             h.buffer_text()
         );
-        assert_cursor_row_visible(&h);
 
         // 1 行視窗（終端高 4）退化：不 panic，游標列仍可見。
         h.resize(80, 4);
         h.render();
-        assert_eq!(h.state.vis_lines, 1);
-        assert_cursor_row_visible(&h);
+        assert_eq!(h.state.viewport.lines, 1);
     }
 
     #[test]
@@ -3695,7 +3525,7 @@ mod tests {
     fn ctrl_d_u_move_half_page_by_visible_lines() {
         let mut h = Harness::new(80, 20);
         h.render();
-        let vis = h.state.vis_lines;
+        let vis = h.state.viewport.lines;
         assert!(vis >= 2, "need at least 2 visible rows, got {vis}");
         let half = (vis / 2).max(1);
         h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
@@ -3714,12 +3544,12 @@ mod tests {
     fn viewport_follows_cursor_and_status_shows_address() {
         let mut h = Harness::new(80, 20);
         h.render();
-        assert_eq!((h.state.viewport_top, h.state.viewport_left), (0, 0));
+        assert_eq!((h.state.viewport.top, h.state.viewport.left), (0, 0));
         // 跳到底：視窗原點跟著走，狀態列位址一致。
         h.press(KeyCode::Char('G'));
         h.render();
-        assert!(h.state.viewport_top > 0, "viewport must follow to bottom");
-        assert_eq!(h.state.viewport_top + h.state.vis_lines, MAX_ROWS);
+        assert!(h.state.viewport.top > 0, "viewport must follow to bottom");
+        assert_eq!(h.state.viewport.top + h.state.viewport.lines, MAX_ROWS);
         let text = h.buffer_text();
         assert!(
             text.contains("C10000") || text.contains("10000"),
@@ -3729,7 +3559,7 @@ mod tests {
         h.press(KeyCode::Char('g'));
         h.press(KeyCode::Char('g'));
         h.render();
-        assert_eq!(h.state.viewport_top, 0);
+        assert_eq!(h.state.viewport.top, 0);
         let text2 = h.buffer_text();
         assert!(text2.contains("A1") || text2.contains("C1"));
     }
@@ -3738,10 +3568,10 @@ mod tests {
     fn resize_adapts_visible_range() {
         let mut h = Harness::new(80, 20);
         h.render();
-        let (small_rows, small_cols) = (h.state.vis_lines, h.state.vis_cols);
+        let (small_rows, small_cols) = (h.state.viewport.lines, h.state.viewport.cols);
         h.resize(120, 30);
         h.render();
-        let (big_rows, big_cols) = (h.state.vis_lines, h.state.vis_cols);
+        let (big_rows, big_cols) = (h.state.viewport.lines, h.state.viewport.cols);
         assert!(
             big_rows > small_rows,
             "taller terminal must show more rows: {small_rows} -> {big_rows}"
@@ -4070,7 +3900,7 @@ mod tests {
             h.press(KeyCode::Down);
         }
         h.render();
-        let vis = h.state.vis_lines;
+        let vis = h.state.viewport.lines;
         assert!(vis < 10, "test needs a capped height, vis={vis}");
         assert_eq!(h.state.display_height_for_row(0), Some(vis));
         let text = h.buffer_text();
@@ -5087,14 +4917,15 @@ mod tests {
         h.render();
         press_autofit(&mut h);
         assert_eq!(h.state.workbook.sheets[0].col_width(30), 200);
-        assert!(
-            h.state.cursor_col >= h.state.viewport_left
-                && h.state.cursor_col < h.state.viewport_left + h.state.vis_cols.max(1),
-            "cursor column must stay visible: left={} cols={}",
-            h.state.viewport_left,
-            h.state.vis_cols
-        );
+        // 視窗在下一幀推導：先 render 再斷言 autofit 後的游標欄可見。
         h.render();
+        assert!(
+            h.state.cursor_col >= h.state.viewport.left
+                && h.state.cursor_col < h.state.viewport.left + h.state.viewport.cols.max(1),
+            "cursor column must stay visible: left={} cols={}",
+            h.state.viewport.left,
+            h.state.viewport.cols
+        );
     }
 
     #[test]
@@ -6715,7 +6546,7 @@ mod tests {
         // 加寬→同畫面容納欄數變少（寬度預算制，Q1/Q3）。
         let mut h = Harness::new(80, 20);
         h.render();
-        let base = h.state.vis_cols;
+        let base = h.state.viewport.cols;
         assert!(base >= 3, "need baseline cols, got {base}");
         // 游標欄加寬 40 次（無上限，ADR-0003）：12 + 40 = 52。
         h.state.cursor_col = 0;
@@ -6724,14 +6555,14 @@ mod tests {
         }
         assert_eq!(h.state.workbook.sheets[0].col_width(0), 52);
         h.render();
-        let narrowed = h.state.vis_cols;
+        let narrowed = h.state.viewport.cols;
         assert!(
             narrowed < base,
             "widen to 52 must shrink visible cols: {base} -> {narrowed}"
         );
         // 游標仍可見（左錨定，Q6）。
-        assert_eq!(h.state.viewport_left, 0);
-        assert!(h.state.cursor_col < h.state.viewport_left + narrowed);
+        assert_eq!(h.state.viewport.left, 0);
+        assert!(h.state.cursor_col < h.state.viewport.left + narrowed);
     }
 
     #[test]
@@ -6739,22 +6570,22 @@ mod tests {
         // 收窄→右側畫面外新欄補進來（Q2/Q3），非僅最右欄左移。
         let mut h = Harness::new(80, 20);
         h.render();
-        let base = h.state.vis_cols;
-        let base_left = h.state.viewport_left;
+        let base = h.state.viewport.cols;
+        let base_left = h.state.viewport.left;
         h.state.cursor_col = 0;
         for _ in 0..20 {
             h.state.narrow_col();
         }
         assert_eq!(h.state.workbook.sheets[0].col_width(0), 4);
         h.render();
-        let grown = h.state.vis_cols;
+        let grown = h.state.viewport.cols;
         assert!(
             grown > base,
             "narrow to 4 must grow visible cols: {base} -> {grown}"
         );
         // 左錨定：left 不動，end_col 右移補欄。
-        assert_eq!(h.state.viewport_left, base_left);
-        assert!(h.state.viewport_left + grown > base_left + base);
+        assert_eq!(h.state.viewport.left, base_left);
+        assert!(h.state.viewport.left + grown > base_left + base);
     }
 
     #[test]
@@ -7308,7 +7139,7 @@ mod tests {
         // 3 Ctrl-D 半頁只走半頁一次（非 3 倍），後續 j 單步。
         let mut pg = Harness::new(80, 20);
         pg.render();
-        let half = (pg.state.vis_lines.max(1) / 2).max(1);
+        let half = (pg.state.viewport.lines.max(1) / 2).max(1);
         press_digits(&mut pg, "3");
         pg.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
         assert_eq!(pg.state.cursor_a1(), format!("A{}", half + 1));
@@ -8283,9 +8114,9 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 2;
             h.state.cursor_col = 2;
-            h.state.viewport_left = 2;
+            h.state.viewport.left = 2;
             h.render();
-            assert_eq!(h.state.viewport_left, 2);
+            assert_eq!(h.state.viewport.left, 2);
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             assert!(
@@ -8305,9 +8136,9 @@ mod tests {
             put_text(&mut h, 0, 3, "BLOCK");
             h.state.cursor_row = 2;
             h.state.cursor_col = 4;
-            h.state.viewport_left = 4;
+            h.state.viewport.left = 4;
             h.render();
-            assert_eq!(h.state.viewport_left, 4);
+            assert_eq!(h.state.viewport.left, 4);
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             assert!(
@@ -8327,7 +8158,7 @@ mod tests {
             put_text(&mut h, 0, 1, "VISIBLE");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             let line = row_line(&text, 0);
@@ -8349,9 +8180,9 @@ mod tests {
             put_text(&mut h, 0, 0, source);
             h.state.cursor_row = 0;
             h.state.cursor_col = 5; // F blocks.
-            h.state.viewport_left = 2;
+            h.state.viewport.left = 2;
             h.render();
-            assert_eq!(h.state.viewport_left, 2);
+            assert_eq!(h.state.viewport.left, 2);
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             for want in ["OPQRSTUVWXYZ", "abcdefghijkl", "mnopqrstuvwx"] {
@@ -8364,7 +8195,7 @@ mod tests {
 
             h.state.cursor_col = 6; // G blocks; F is now empty and gets filled.
             h.render();
-            assert_eq!(h.state.viewport_left, 2);
+            assert_eq!(h.state.viewport.left, 2);
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             for want in ["OPQRSTUVWXYZ", "abcdefghijkl", "mnopqrstuvwx", "yz"] {
@@ -8380,9 +8211,9 @@ mod tests {
             h.state.cursor_row = 0;
             h.state.cursor_col = 5;
             h.state.mode = Mode::Visual;
-            h.state.viewport_left = 2;
+            h.state.viewport.left = 2;
             h.render();
-            assert_eq!(h.state.viewport_left, 2);
+            assert_eq!(h.state.viewport.left, 2);
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             assert!(
@@ -8397,7 +8228,7 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.state.wrap_enabled = true;
             h.render();
             let wrapped = h.buffer_text();
@@ -8421,9 +8252,9 @@ mod tests {
             h.state.workbook.sheets[0].set_col_width(0, 5).unwrap();
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
-            assert_eq!(h.state.viewport_left, 1);
+            assert_eq!(h.state.viewport.left, 1);
             let text = h.buffer_text();
             let compact_line = compact(row_line(&text, 0));
             assert!(
@@ -8458,7 +8289,7 @@ mod tests {
             put_text(&mut short, 0, 0, "0123456789XYABC");
             short.state.cursor_row = 2;
             short.state.cursor_col = 1;
-            short.state.viewport_left = 1;
+            short.state.viewport.left = 1;
             short.render();
             assert!(
                 row_line(&short.buffer_text(), 0).contains("ABC"),
@@ -8469,7 +8300,7 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789XYABC");
             h.state.cursor_row = 2;
             h.state.cursor_col = 2;
-            h.state.viewport_left = 2;
+            h.state.viewport.left = 2;
             h.render();
             let text = h.buffer_text();
             assert!(
@@ -8484,7 +8315,7 @@ mod tests {
             put_text(&mut h, 0, 0, "short");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             assert!(
@@ -8500,7 +8331,7 @@ mod tests {
             put_text(&mut h, 1, 0, "ROWTWO987654ZYXWVUTSRQPONMLKJIHGFEDCBA");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             let first = row_line(&text, 0);
@@ -8522,7 +8353,7 @@ mod tests {
             h.state.workbook.sheets[0].set_col_width(2, 12).unwrap();
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             let line = row_line(&text, 0);
@@ -8551,7 +8382,7 @@ mod tests {
             );
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             let line = row_line(&text, 0);
@@ -8576,9 +8407,9 @@ mod tests {
             );
             h.state.cursor_row = 2;
             h.state.cursor_col = 2;
-            h.state.viewport_left = 2;
+            h.state.viewport.left = 2;
             h.render();
-            assert_eq!(h.state.viewport_left, 2);
+            assert_eq!(h.state.viewport.left, 2);
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             // A (12) + B (12) prefix offscreen; C starts at source index 24.
@@ -8606,7 +8437,7 @@ mod tests {
             h.state.workbook.sheets[0].set_col_width(0, 4).unwrap();
             h.state.cursor_row = 5;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             // left=1: B is the first visible column at x=7, width 12.
@@ -8646,10 +8477,10 @@ mod tests {
             put_text(&mut h, 0, 0, source);
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
-            assert_eq!(h.state.viewport_left, 1);
-            assert_eq!(h.state.vis_cols, 7, "test assumes B..H are visible");
+            assert_eq!(h.state.viewport.left, 1);
+            assert_eq!(h.state.viewport.cols, 7, "test assumes B..H are visible");
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             // left=1: offscreen A is the prefix; B..H consume blocks 1..7.
@@ -8668,29 +8499,29 @@ mod tests {
         }
 
         #[test]
-        fn spill_off_left_render_keeps_viewport_cursor_and_vis_cols() {
+        fn spill_off_left_render_keeps_viewport_cursor_and_cols() {
             let mut h = Harness::new(100, 20);
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             // 第一次 render 執行正常的 viewport sync；之後的 spill 路徑不得再改動狀態。
             h.render();
-            assert_eq!(h.state.viewport_left, 1);
+            assert_eq!(h.state.viewport.left, 1);
             let before = (
-                h.state.viewport_left,
-                h.state.viewport_top,
+                h.state.viewport.left,
+                h.state.viewport.top,
                 h.state.cursor_row,
                 h.state.cursor_col,
-                h.state.vis_cols,
+                h.state.viewport.cols,
             );
             h.render();
             let after = (
-                h.state.viewport_left,
-                h.state.viewport_top,
+                h.state.viewport.left,
+                h.state.viewport.top,
                 h.state.cursor_row,
                 h.state.cursor_col,
-                h.state.vis_cols,
+                h.state.viewport.cols,
             );
             assert_eq!(
                 before, after,
@@ -8709,22 +8540,22 @@ mod tests {
             );
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
 
             h.resize(60, 20);
             h.render();
-            assert_eq!(h.state.viewport_left, 1);
+            assert_eq!(h.state.viewport.left, 1);
             let small = h.buffer_text();
             assert!(
                 row_line(&small, 0).contains("CDEFGHIJKLMN"),
                 "resize must keep absolute slice:\n{small}"
             );
             assert!(
-                h.state.vis_cols < 7,
+                h.state.viewport.cols < 7,
                 "narrow resize must reduce visible columns, got {}",
-                h.state.vis_cols
+                h.state.viewport.cols
             );
 
             h.resize(100, 20);
@@ -8742,14 +8573,14 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
 
             h.state.add_sheet("Data");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let other = h.buffer_text();
             assert!(
@@ -8760,7 +8591,7 @@ mod tests {
             h.state.switch_to_sheet(0);
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let back = h.buffer_text();
             assert!(
@@ -8775,7 +8606,7 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 0;
             h.state.cursor_col = crate::model::MAX_COLS - 1;
-            h.state.viewport_left = crate::model::MAX_COLS - 1;
+            h.state.viewport.left = crate::model::MAX_COLS - 1;
             h.render();
             assert_eq!(h.state.cursor_col, crate::model::MAX_COLS - 1);
             let text = h.buffer_text();
@@ -8792,7 +8623,7 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 0;
             h.state.cursor_col = 2;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.press(KeyCode::Char('i'));
             type_str(&mut h, "EDITBUFFERLONGTEXT");
             assert_eq!(h.state.mode, Mode::Insert);
@@ -8825,7 +8656,7 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
             let text = h.buffer_text();
             let line_y = text
@@ -8851,9 +8682,9 @@ mod tests {
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             h.state.cursor_row = 2;
             h.state.cursor_col = 1;
-            h.state.viewport_left = 1;
+            h.state.viewport.left = 1;
             h.render();
-            assert_eq!(h.state.viewport_left, 1, "test must scroll source off left");
+            assert_eq!(h.state.viewport.left, 1, "test must scroll source off left");
             let text = h.buffer_text();
             let line = row_line(&text, 0);
             assert!(

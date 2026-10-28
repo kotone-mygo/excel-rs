@@ -1,0 +1,840 @@
+//! 視窗幾何：每幀一次的視窗推導、可見行／欄預算、顯示列高、高度感知原點與游標列可見性。
+//!
+//! 屬顯示層；[`derive`] 是唯一推導來源，回傳的 [`Slice`] 由 `app` 存回視窗並交給
+//! [`crate::ui::draw`] 繪製。依賴方向不變（只依 `model`）。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
+
+use super::{
+    GRID_OVERHEAD_W, cell_text, edit_hard_lines, edit_line_count, hard_line_slices,
+    split_at_display_width,
+};
+
+/// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
+pub const COLUMN_SPACING: u16 = 1;
+
+/// 編輯中格的緩衝覆蓋：欄位 + 目前編輯緩衝。
+#[derive(Debug, Clone, Copy)]
+pub struct EditScope<'a> {
+    /// 編輯格欄索引。
+    pub col: usize,
+    /// 編輯緩衝（字元列）。
+    pub buffer: &'a [char],
+}
+
+/// 跨幀保留的視窗與捲動錨點（[`derive`] 的輸入與輸出）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    /// 列原點。
+    pub top: usize,
+    /// 欄原點。
+    pub left: usize,
+    /// 可見行預算。
+    pub lines: usize,
+    /// 可見欄預算。
+    pub cols: usize,
+}
+
+impl Default for Viewport {
+    /// 首幀前的預設預算（原點 0/0，20 行 × 8 欄）。
+    fn default() -> Self {
+        Self {
+            top: 0,
+            left: 0,
+            lines: 20,
+            cols: 8,
+        }
+    }
+}
+
+/// 當幀一列：顯示列高，W 開啟或含格內換行時另帶各可見欄折行。
+#[derive(Debug)]
+pub struct RowLayout {
+    /// 顯示列高。
+    pub height: usize,
+    /// 各可見欄折行；`None` 表示本列不折行（走溢出顯示）。
+    pub wrapped: Option<Vec<Vec<String>>>,
+}
+
+/// 當幀切片：[`derive`] 的完整結果。
+#[derive(Debug)]
+pub struct Slice {
+    /// 當幀視窗。
+    pub viewport: Viewport,
+    /// 自 `viewport.top` 起、長度為 `min(lines, MAX_ROWS - top)` 的列。
+    pub rows: Vec<RowLayout>,
+}
+
+/// 單列量測結果；一幀內同一列只量一次（[`derive`] 記憶化）。
+struct MeasuredRow {
+    height: usize,
+    content_driven: bool,
+    wrapped: Option<Vec<Vec<String>>>,
+}
+
+/// 由可用高度推可見行數（扣邊框/表頭/狀態列）。
+fn visible_lines(area_height: u16) -> usize {
+    (area_height.saturating_sub(3) as usize).max(1)
+}
+
+/// 每欄實際佔寬：欄寬 + [`COLUMN_SPACING`]（`Table::column_spacing`）。
+fn col_draw_cost(width: u16) -> u16 {
+    width.saturating_add(COLUMN_SPACING)
+}
+
+/// 可見欄預算的右緣（夾至 [`MAX_COLS`]）。
+fn painted_end(left: usize, cols: usize) -> usize {
+    (left + cols).min(MAX_COLS)
+}
+
+/// 由 grid 寬 + 左欄 + 各欄實際欄寬推可視欄數（寬度預算制）。
+///
+/// 從 `left` 起累加 `col_width(c)+COLUMN_SPACING`，`5 + 2 + Σ(w+spacing) ≤ grid_width`
+/// 為止；至少 1 欄（再寬也保證游標欄本身可見），上界到 `MAX_COLS`。
+fn visible_cols_for_sheet(grid_width: u16, left: usize, sheet: &Worksheet) -> usize {
+    if left >= MAX_COLS {
+        return 1;
+    }
+    let mut used: u16 = GRID_OVERHEAD_W;
+    let mut count: usize = 0;
+    for c in left..MAX_COLS {
+        let cost = col_draw_cost(sheet.col_width(c));
+        if used.saturating_add(cost) <= grid_width {
+            used = used.saturating_add(cost);
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count.max(1)
+}
+
+/// 左錨定 + 游標整欄可見：由現 `left` 推新 `left`（寬度預算制）。
+///
+/// - `cursor_col < left` → 直接跳到 `cursor_col`。
+/// - `cursor_col` 在 `[left, left+count(left))` 外 → `left` 右移直到游標整欄可見。
+/// - 收窄/加寬未擠掉游標時 `left` 不動，右側由 `visible_cols_for_sheet` 動態補欄/擠欄。
+fn left_for_sheet(
+    grid_width: u16,
+    cursor_col: usize,
+    current_left: usize,
+    sheet: &Worksheet,
+) -> usize {
+    let mut left = current_left.min(cursor_col);
+    if cursor_col < left {
+        return cursor_col;
+    }
+    // 右緣超出：右移 left 直到游標落入預算窗內（`count>=1` 保證終止）。
+    for _ in 0..MAX_COLS {
+        let cnt = visible_cols_for_sheet(grid_width, left, sheet);
+        if cursor_col < left.saturating_add(cnt) {
+            break;
+        }
+        if left >= cursor_col {
+            break;
+        }
+        left = left.saturating_add(1);
+    }
+    left.min(cursor_col.min(MAX_COLS.saturating_sub(1)))
+}
+
+/// 該列可見欄是否含格內換行；編輯中格以緩衝取代模型內容（#49）。
+fn row_has_hard_break(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    cols: usize,
+    edit: Option<EditScope<'_>>,
+) -> bool {
+    let end = painted_end(left, cols);
+    (left..end).any(|c| {
+        if let Some(edit) = edit
+            && c == edit.col
+        {
+            return edit.buffer.contains(&'\n');
+        }
+        cell_text(&sheet.get(row, c)).contains('\n')
+    })
+}
+
+/// 量測一列的顯示列高與折行（#49 編輯緩衝覆蓋；ADR-0004/0009 規則）。
+///
+/// `edit` 只供編輯中的游標列傳入；`cols` 為實際繪製欄數（`left + cols` 已夾至
+/// [`MAX_COLS`]）。`wrapped` 於 `W` 開啟或含格內換行時為各可見欄折行。
+///
+/// - `W` 開啟：`min(各欄折行/硬行數最大值, lines)`（存量列高不參與，沿用 ADR-0004）。
+/// - `W` 關閉且含格內換行：`min(max(存量列高, 行數), lines)`；存量列高是地板，不壓縮。
+/// - `W` 關閉的編輯列：只看編輯緩衝硬行數（`max(存量列高, 硬行數)`），
+///   不因同列鄰格折行而再增高（ADR-0009）；鄰格在列高內截斷。
+/// - 其餘（非內容驅動）：存量列高（即使超過 `lines`，沿用 ADR-0005 的置頂裁剪降級）。
+fn measure_row(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    cols: usize,
+    wrap_enabled: bool,
+    lines: usize,
+    edit: Option<EditScope<'_>>,
+) -> MeasuredRow {
+    let stored = sheet.row_height(row) as usize;
+    let has_hard = row_has_hard_break(sheet, row, left, cols, edit);
+    let content_driven = wrap_enabled || has_hard;
+    if !content_driven {
+        return MeasuredRow {
+            height: stored,
+            content_driven: false,
+            wrapped: None,
+        };
+    }
+    let end = painted_end(left, cols);
+    let per_col: Vec<Vec<String>> = (left..end)
+        .map(|c| match edit {
+            Some(edit) if edit.col == c => edit_hard_lines(edit.buffer),
+            _ => wrap_cell_text(&cell_text(&sheet.get(row, c)), sheet.col_width(c) as usize),
+        })
+        .collect();
+    let height = if !wrap_enabled {
+        if let Some(edit) = edit {
+            // ADR-0009：W 關的編輯列只看緩衝硬行數，鄰格折行不參與。
+            wrap_display_height(stored.max(edit_line_count(edit.buffer)), lines)
+        } else {
+            let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
+            wrap_display_height(needed, lines)
+        }
+    } else {
+        let needed = per_col.iter().map(Vec::len).fold(1, usize::max);
+        wrap_display_height(needed, lines)
+    };
+    MeasuredRow {
+        height,
+        content_driven: true,
+        wrapped: Some(per_col),
+    }
+}
+
+/// 單列顯示列高查詢（狀態列用）：內容驅動時回 `Some(顯示列高)`，否則 `None`。
+///
+/// 與 [`derive`] 共用同一支 [`measure_row`]，不重複量測折行規則。
+pub fn row_display_height(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    cols: usize,
+    wrap_enabled: bool,
+    lines: usize,
+    edit: Option<EditScope<'_>>,
+) -> Option<usize> {
+    let measured = measure_row(sheet, row, left, cols, wrap_enabled, lines, edit);
+    measured.content_driven.then_some(measured.height)
+}
+
+/// 每幀唯一推導：由格游標、前一個視窗與 grid 尺寸衍生當幀視窗與列切片。
+///
+/// 純函數，不修改輸入。每列只量測一次（原點與切片共用同一份折行結果）。
+// 八個輸入即 ADR-0011 的推導介面；打包成結構只會讓呼叫端多一層轉接。
+#[allow(clippy::too_many_arguments)]
+pub fn derive(
+    sheet: &Worksheet,
+    cursor_row: usize,
+    cursor_col: usize,
+    prev: Viewport,
+    grid_width: u16,
+    grid_height: u16,
+    wrap_enabled: bool,
+    edit: Option<EditScope<'_>>,
+) -> Slice {
+    let lines = visible_lines(grid_height).max(1);
+    let left = left_for_sheet(grid_width, cursor_col, prev.left, sheet);
+    let cols = visible_cols_for_sheet(grid_width, left, sheet).max(1);
+    let painted_cols = painted_end(left, cols).saturating_sub(left);
+    // 記憶化：高度感知原點可能先量上方列，切片再取用同一份結果。
+    let measured = RefCell::new(HashMap::<usize, MeasuredRow>::new());
+    let edit_for_row = |row: usize| if row == cursor_row { edit } else { None };
+    let top = {
+        let height_at = |row: usize| -> usize {
+            let mut cache = measured.borrow_mut();
+            if let Some(entry) = cache.get(&row) {
+                return entry.height;
+            }
+            let row_edit = edit_for_row(row);
+            let entry = measure_row(
+                sheet,
+                row,
+                left,
+                painted_cols,
+                wrap_enabled,
+                lines,
+                row_edit,
+            );
+            let height = entry.height;
+            cache.insert(row, entry);
+            height
+        };
+        origin_height_aware(cursor_row, prev.top, lines, height_at)
+    };
+    let end_row = (top + lines).min(MAX_ROWS);
+    let rows: Vec<RowLayout> = (top..end_row)
+        .map(|row| {
+            let cached = measured.borrow_mut().remove(&row);
+            let measured_row = cached.unwrap_or_else(|| {
+                let row_edit = edit_for_row(row);
+                measure_row(
+                    sheet,
+                    row,
+                    left,
+                    painted_cols,
+                    wrap_enabled,
+                    lines,
+                    row_edit,
+                )
+            });
+            RowLayout {
+                height: measured_row.height,
+                wrapped: measured_row.wrapped,
+            }
+        })
+        .collect();
+    let viewport = Viewport {
+        top,
+        left,
+        lines,
+        cols,
+    };
+    debug_assert!(
+        left <= cursor_col && cursor_col < left + cols,
+        "格游標欄必須在可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
+    );
+    debug_assert!(
+        {
+            let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
+            cursor_row_visible(top, cursor_row, &heights, lines)
+        },
+        "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
+    );
+    Slice { viewport, rows }
+}
+
+/// 視窗原點（列）：高度感知，保證游標列整列可見（ADR-0005）。
+///
+/// - 游標列在原點之上：原點上移到游標列（置頂）。
+/// - 目前原點已讓游標列全可見：原點不動（不震盪）。
+/// - 否則最小捲動：取仍塞得下的最小原點，保留最多上方脈絡；
+///   全列高 1 時逐格等於舊 `cursor_row + 1 - vis_lines`。
+/// - 游標列自身超過可見行數（存量列高 > 可用行數）：置頂後裁剪（best effort）。
+///
+/// `height_at` 為顯示列高來源（見 [`measure_row`]），與 [`derive`] 同序。
+fn origin_height_aware(
+    cursor_row: usize,
+    prev_top: usize,
+    vis_lines: usize,
+    height_at: impl Fn(usize) -> usize,
+) -> usize {
+    let vis = vis_lines.max(1);
+    if cursor_row < prev_top {
+        return cursor_row;
+    }
+    // 矮視窗 + 高存量列：任何原點都塞不下游標列，只能置頂裁剪。
+    if height_at(cursor_row) > vis {
+        return cursor_row;
+    }
+    let fits = |top: usize| -> bool {
+        let mut acc = 0usize;
+        for r in top..=cursor_row {
+            acc += height_at(r);
+            if acc > vis {
+                return false;
+            }
+        }
+        true
+    };
+    if fits(prev_top) {
+        return prev_top;
+    }
+    // 由游標列往上擴，取仍塞得下的最小原點。
+    let mut top = cursor_row;
+    let mut acc = height_at(cursor_row);
+    while top > 0 {
+        let above = height_at(top - 1);
+        if acc + above > vis {
+            break;
+        }
+        acc += above;
+        top -= 1;
+    }
+    top
+}
+
+/// 游標列可見不變式：整列全可見；存量列高超過可用行數時退為置頂裁剪。
+///
+/// `heights_from_top` 為自 `top` 起算的顯示列高序列（與 [`derive`] 同序）；
+/// 游標列不在序列內、或序列不足以覆蓋游標列即不成立。
+fn cursor_row_visible(
+    top: usize,
+    cursor_row: usize,
+    heights_from_top: &[usize],
+    vis_lines: usize,
+) -> bool {
+    let vis = vis_lines.max(1);
+    let Some(off) = cursor_row.checked_sub(top) else {
+        return false;
+    };
+    let Some(&height) = heights_from_top.get(off) else {
+        return false;
+    };
+    let above: usize = heights_from_top[..off].iter().sum();
+    if height > vis {
+        return above == 0;
+    }
+    above + height <= vis
+}
+
+/// 折行純函數（#35，Seam：獨立於表格排版；量測一律顯示寬）。
+///
+/// - 先依 `\n` 切硬行（#49），每個硬行再依欄寬折行；尾端空行保留。
+/// - 輸入顯示文字與欄寬（顯示寬），輸出折後行列；右空不承接，阻擋格無義。
+/// - 寬字放不下則整字換行（不切半）；空字串回一行空；欄寬 0 退化為各硬行原文。
+/// - 超長不截斷（截斷由 [`wrap_display_height`] + 呼叫端切片負責，無省略號）。
+pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for hard in hard_line_slices(text) {
+        if hard.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        if col_width == 0 {
+            lines.push(hard.to_string());
+            continue;
+        }
+        let mut rest = hard.to_string();
+        while !rest.is_empty() {
+            let (head, tail) = split_at_display_width(&rest, col_width);
+            if head.is_empty() {
+                // 行首仍放不下寬字：整字成行保證進展（欄寬 MIN=4 實務不走到）。
+                let c = rest.chars().next().expect("non-empty rest has a char");
+                let len = c.len_utf8();
+                lines.push(rest[..len].to_string());
+                rest = rest[len..].to_string();
+            } else {
+                lines.push(head);
+                rest = tail;
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// 折行顯示高度（#35，ADR-0004）：`min(needed, vis_lines)`，至少一行。
+///
+/// - `needed` 為該列折行所需（各欄行數之最大，空列為 1）。
+/// - `vis_lines` 為可見行數（`visible_lines` 語義，至少 1）；超長硬截斷無省略號。
+pub fn wrap_display_height(needed: usize, vis_lines: usize) -> usize {
+    needed.max(1).min(vis_lines.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_short_exact_ascii_and_empty() {
+        // 短文全顯一行。
+        assert_eq!(wrap_cell_text("hi", 12), vec!["hi".to_string()]);
+        // 剛好整欄只佔一行（12 格）。
+        assert_eq!(
+            wrap_cell_text("123456789012", 12),
+            vec!["123456789012".to_string()]
+        );
+        // ASCII 長文連續硬折（欄寬 12）。
+        assert_eq!(
+            wrap_cell_text("hello world long text", 12),
+            vec!["hello world ".to_string(), "long text".to_string()]
+        );
+        // 空顯示維持一行空。
+        assert_eq!(wrap_cell_text("", 12), vec!["".to_string()]);
+    }
+
+    #[test]
+    fn wrap_cjk_no_split_and_height_capped_by_vis_lines() {
+        // 寬字不切半：欄寬 5，"中文ABC" 佔 2+2+1=5 剛好，下一字換行。
+        assert_eq!(
+            wrap_cell_text("中文ABC", 5),
+            vec!["中文A".to_string(), "BC".to_string()]
+        );
+        // 顯示高度 = min(needed, vis_lines)，至少一行；超長硬截斷無省略號。
+        assert_eq!(wrap_display_height(1, 14), 1);
+        assert_eq!(wrap_display_height(2, 14), 2);
+        assert_eq!(wrap_display_height(10, 3), 3);
+        assert_eq!(wrap_display_height(0, 5), 1);
+        // 截斷無省略號：取前 vis_lines 行即是顯示內容。
+        let lines = wrap_cell_text("hello world long text plus more plus more", 12);
+        let h = wrap_display_height(lines.len(), 2);
+        assert!(!lines[..h].join("\n").contains('…'));
+        assert_eq!(h, 2);
+    }
+
+    #[test]
+    fn origin_height_aware_matches_logical_rule_when_uniform() {
+        // 全列高 1：逐格等於舊邏輯（`cursor < top → top=cursor`；`cursor ≥ top+vis → cursor+1-vis`）。
+        for cursor in 0..14usize {
+            for top in 0..14usize {
+                for vis in 1..6usize {
+                    let mut want = top;
+                    if cursor < want {
+                        want = cursor;
+                    }
+                    if cursor >= want + vis {
+                        want = cursor + 1 - vis;
+                    }
+                    let got = origin_height_aware(cursor, top, vis, |_| 1);
+                    assert_eq!(got, want, "cursor={cursor} top={top} vis={vis}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_height_aware_keeps_cursor_row_fully_visible() {
+        // 高度序列（含與 vis 同高、以及超過 vis 的存量列高）。
+        let h = |r: usize| [2usize, 1, 3, 1, 5][r.min(4)];
+        for vis in 1..8usize {
+            for top in 0..5usize {
+                for cursor in 0..5usize {
+                    let t = origin_height_aware(cursor, top, vis, h);
+                    let heights: Vec<usize> = (t..=cursor).map(h).collect();
+                    assert!(
+                        cursor_row_visible(t, cursor, &heights, vis),
+                        "cursor={cursor} top={top} vis={vis} got={t}"
+                    );
+                    // 僅在實際捲動時要求最小捲動（原點原本已可見時刻意不動；上移分支為置頂語意）。
+                    if t != top && cursor >= top && t > 0 {
+                        let sum: usize = (t - 1..=cursor).map(h).sum();
+                        assert!(sum > vis, "not minimal: cursor={cursor} vis={vis} t={t}");
+                    }
+                    // 幂等：以結果為原點再算一次不動（不震盪）。
+                    assert_eq!(origin_height_aware(cursor, t, vis, h), t);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_row_visible_requires_full_row_and_top_for_oversized() {
+        assert!(cursor_row_visible(0, 1, &[2, 1], 3));
+        assert!(!cursor_row_visible(0, 1, &[2, 1], 2));
+        assert!(cursor_row_visible(1, 1, &[1], 2));
+        // 存量列高 > 可見行數：只能置頂裁剪。
+        assert!(cursor_row_visible(2, 2, &[8], 2));
+        assert!(!cursor_row_visible(1, 2, &[1, 8], 2));
+        // 游標列不在序列內（原點在游標列之下）即不成立。
+        assert!(!cursor_row_visible(3, 2, &[1], 5));
+    }
+
+    #[test]
+    fn wrap_all_types_share_same_hard_break_rule() {
+        // 全型別同一折行規則：以下皆為各型別顯示文字的字元硬折（欄寬內按顯示寬切分）。
+        assert_eq!(
+            wrap_cell_text("987654321098765", 12),
+            vec!["987654321098".to_string(), "765".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("2024-01-02", 5),
+            vec!["2024-".to_string(), "01-02".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("FALSE", 4),
+            vec!["FALS".to_string(), "E".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("ABCDE12345FGHIJ67890", 12),
+            vec!["ABCDE12345FG".to_string(), "HIJ67890".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("#DIV/0!", 4),
+            vec!["#DIV".to_string(), "/0!".to_string()]
+        );
+    }
+
+    #[test]
+    fn wrap_wide_char_boundary_never_splits() {
+        // 放不下的寬字整字換行，不切半。
+        assert_eq!(
+            wrap_cell_text("AB中", 3),
+            vec!["AB".to_string(), "中".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("A中文B", 4),
+            vec!["A中".to_string(), "文B".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("中文測試", 6),
+            vec!["中文測".to_string(), "試".to_string()]
+        );
+        // 欄比寬字窄：整字成行保證進展。
+        assert_eq!(wrap_cell_text("中", 1), vec!["中".to_string()]);
+        // 高度下限：可見行數退化為 0 仍至少一行。
+        assert_eq!(wrap_display_height(5, 0), 1);
+    }
+
+    #[test]
+    fn wrap_hard_line_breaks_before_width_wrap() {
+        // #49：先按 `\n` 硬切，再依欄寬折行；尾端空行保留。
+        assert_eq!(
+            wrap_cell_text("a\nb", 12),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("a\n", 12),
+            vec!["a".to_string(), "".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("\n", 12),
+            vec!["".to_string(), "".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("ab\ncdef", 3),
+            vec!["ab".to_string(), "cde".to_string(), "f".to_string()]
+        );
+        assert_eq!(
+            wrap_cell_text("中文\nAB", 4),
+            vec!["中文".to_string(), "AB".to_string()]
+        );
+    }
+
+    /// 測試輔助：直接取得量測列高（含非內容驅動的存量列高）。
+    fn measured_height(
+        sheet: &Worksheet,
+        row: usize,
+        left: usize,
+        cols: usize,
+        wrap: bool,
+        lines: usize,
+        edit: Option<EditScope<'_>>,
+    ) -> usize {
+        measure_row(sheet, row, left, cols, wrap, lines, edit).height
+    }
+
+    #[test]
+    fn row_height_grows_for_hard_break_and_edit_buffer() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("a\nb")).unwrap();
+        // W 關：內容行數成長，存量列高是地板。
+        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, None), Some(2));
+        ws.set_row_height(0, 4).unwrap();
+        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, None), Some(4));
+        // W 開：忽略存量，取內容高度。
+        assert_eq!(row_display_height(&ws, 0, 0, 8, true, 10, None), Some(2));
+        // 超過 vis_lines 封頂。
+        ws.set(1, 0, Cell::from_input("1\n2\n3\n4\n5")).unwrap();
+        assert_eq!(row_display_height(&ws, 1, 0, 8, false, 3, None), Some(3));
+        // 無硬換行：存量列高原樣返回（即使超過 vis；狀態列不揭露）。
+        ws.set(2, 0, Cell::from_input("plain")).unwrap();
+        ws.set_row_height(2, 8).unwrap();
+        assert_eq!(row_display_height(&ws, 2, 0, 8, false, 3, None), None);
+        assert_eq!(measured_height(&ws, 2, 0, 8, false, 3, None), 8);
+        // 編輯緩衝：W 關取 max(存量, 硬行數)，W 開取全列內容高度。
+        let buf: Vec<char> = "x\ny\nz".chars().collect();
+        let edit = EditScope {
+            col: 0,
+            buffer: &buf,
+        };
+        assert_eq!(
+            row_display_height(&ws, 3, 0, 8, false, 10, Some(edit)),
+            Some(3)
+        );
+        ws.set_row_height(3, 5).unwrap();
+        assert_eq!(
+            row_display_height(&ws, 3, 0, 8, false, 10, Some(edit)),
+            Some(5)
+        );
+        assert_eq!(
+            row_display_height(&ws, 3, 0, 8, true, 10, Some(edit)),
+            Some(3)
+        );
+        // 緩衝取代模型內容：模型無硬換行，緩衝有 → 仍成長。
+        assert!(row_has_hard_break(&ws, 3, 0, 8, Some(edit)));
+    }
+
+    #[test]
+    fn edit_row_height_ignores_neighbor_wrap_when_w_off() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("plain")).unwrap();
+        ws.set(0, 1, Cell::from_input("a\nb\nc\nd\ne\nf")).unwrap();
+        let buf: Vec<char> = "x\ny\nz".chars().collect();
+        let edit = EditScope {
+            col: 0,
+            buffer: &buf,
+        };
+        // 編輯列高只取緩衝硬行數；鄰格折行不把它推到 6。
+        assert_eq!(
+            row_display_height(&ws, 0, 0, 8, false, 10, Some(edit)),
+            Some(3)
+        );
+        // W 開啟時仍取全列內容高度。
+        assert_eq!(
+            row_display_height(&ws, 0, 0, 8, true, 10, Some(edit)),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn derive_keeps_cursor_visible_contained_idempotent_and_sliced() {
+        use crate::model::Cell;
+
+        // 取樣維度：grid 寬高、欄寬、存量列高（含超過行預算者）、W、格內換行、
+        // 編輯範圍與前一個視窗（滯後）。
+        let grid_sizes = [(0u16, 0u16), (20, 3), (40, 4), (80, 8), (80, 20), (120, 30)];
+        let widths = [4u16, 20];
+        let cursor_rows = [0usize, 2, 7, MAX_ROWS - 1];
+        let cursor_cols = [0usize, 1, 4];
+        let prev_views = [
+            Viewport::default(),
+            Viewport {
+                top: 0,
+                left: 0,
+                lines: 1,
+                cols: 1,
+            },
+            Viewport {
+                top: 7,
+                left: 4,
+                lines: 20,
+                cols: 8,
+            },
+            Viewport {
+                top: MAX_ROWS - 2,
+                left: 0,
+                lines: 20,
+                cols: 8,
+            },
+        ];
+        let contents = [
+            "plain",
+            "hello world long text with enough words to wrap",
+            "a\nb\nc",
+            "0123456789ABCDEF\nsecond line also wraps",
+            "中文測試長文本內容繼續延伸更多字元",
+        ];
+        let mut sheets: Vec<(&str, u16, Worksheet)> = Vec::new();
+        for content in contents {
+            for &width in &widths {
+                let mut ws = Worksheet::new("S");
+                for row in 0..10 {
+                    ws.set(row, 0, Cell::from_input(content)).unwrap();
+                    ws.set(row, 1, Cell::from_input("neighbour text long enough"))
+                        .unwrap();
+                    ws.set(row, 2, Cell::from_input("x")).unwrap();
+                    ws.set(row, 4, Cell::from_input("a\nb")).unwrap();
+                    // 存量列高 1..=8；部分列高超過矮視窗的行預算（ADR-0005 置頂）。
+                    ws.set_row_height(row, ((row + width as usize) % 8 + 1) as u16)
+                        .unwrap();
+                }
+                for col in 0..6 {
+                    ws.set_col_width(col, width).unwrap();
+                }
+                sheets.push((content, width, ws));
+            }
+        }
+        let edit_cases: [Option<Vec<char>>; 3] = [
+            None,
+            Some("abc".chars().collect()),
+            Some("a\nb\nc".chars().collect()),
+        ];
+        for (content, width, ws) in &sheets {
+            for &(grid_width, grid_height) in &grid_sizes {
+                let lines = visible_lines(grid_height).max(1);
+                for &wrap in &[false, true] {
+                    for &cursor_row in &cursor_rows {
+                        for &cursor_col in &cursor_cols {
+                            for (edit_idx, edit_case) in edit_cases.iter().enumerate() {
+                                let edit = edit_case.as_ref().map(|buffer| EditScope {
+                                    col: cursor_col,
+                                    buffer: buffer.as_slice(),
+                                });
+                                for &prev in &prev_views {
+                                    let ctx = || {
+                                        format!(
+                                            "content={content:?} width={width} grid={grid_width}x{grid_height} \
+                                             wrap={wrap} cursor=({cursor_row},{cursor_col}) edit={edit_idx} prev={prev:?}"
+                                        )
+                                    };
+                                    let slice = derive(
+                                        ws,
+                                        cursor_row,
+                                        cursor_col,
+                                        prev,
+                                        grid_width,
+                                        grid_height,
+                                        wrap,
+                                        edit,
+                                    );
+                                    // (a) 列原點在格游標列之上或同列。
+                                    assert!(slice.viewport.top <= cursor_row, "{}", ctx());
+                                    assert_eq!(slice.viewport.lines, lines, "{}", ctx());
+                                    // (c) 格游標欄落在 [left, left + cols)。
+                                    assert!(slice.viewport.left <= cursor_col, "{}", ctx());
+                                    assert!(
+                                        cursor_col < slice.viewport.left + slice.viewport.cols,
+                                        "{}",
+                                        ctx()
+                                    );
+                                    // (e) 切片長度 = min(lines, MAX_ROWS - top)。
+                                    assert_eq!(
+                                        slice.rows.len(),
+                                        lines.min(MAX_ROWS - slice.viewport.top),
+                                        "{}",
+                                        ctx()
+                                    );
+                                    // (b) 游標列整列可見；存量列高超過行預算時置頂（ADR-0005）。
+                                    let offset = cursor_row - slice.viewport.top;
+                                    assert!(offset < slice.rows.len(), "{}", ctx());
+                                    let height = slice.rows[offset].height;
+                                    if height > lines {
+                                        assert_eq!(slice.viewport.top, cursor_row, "{}", ctx());
+                                    } else {
+                                        let above: usize =
+                                            slice.rows[..offset].iter().map(|r| r.height).sum();
+                                        assert!(above + height <= lines, "{}", ctx());
+                                    }
+                                    // (f) 前一個原點在游標列之上卻被推到更上緣時，必是它
+                                    // 原本就塞不下（最小捲動）；用回傳切片的高度檢查。
+                                    if prev.top <= cursor_row && slice.viewport.top < prev.top {
+                                        let start = prev.top - slice.viewport.top;
+                                        let end = cursor_row - slice.viewport.top;
+                                        assert!(end < slice.rows.len(), "{}", ctx());
+                                        let sum: usize =
+                                            slice.rows[start..=end].iter().map(|r| r.height).sum();
+                                        assert!(
+                                            sum > lines,
+                                            "previous origin still fits: sum={sum} {}",
+                                            ctx()
+                                        );
+                                    }
+                                    // (d) 以結果自身為前一個視窗再推導不震盪。
+                                    let again = derive(
+                                        ws,
+                                        cursor_row,
+                                        cursor_col,
+                                        slice.viewport,
+                                        grid_width,
+                                        grid_height,
+                                        wrap,
+                                        edit,
+                                    );
+                                    assert_eq!(again.viewport, slice.viewport, "{}", ctx());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
