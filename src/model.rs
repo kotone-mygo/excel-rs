@@ -644,8 +644,9 @@ impl Worksheet {
         }
     }
 
-    /// 貼上剪貼簿（左上對齊 `dst`；公式依 Excel 規則偏移；超界格跳過）。
+    /// 貼上剪貼簿（左上對齊 `dst`；公式原文由 `app` 先用 `formula` 位移；超界格跳過）。
     ///
+    /// 只落格與公式格簿記（快取值清空、標 dirty），不讀寫公式文字。
     /// 回傳實際落格 `(row, col)` 供 `app` 標 dirty。
     pub fn paste_clipboard(
         &mut self,
@@ -662,8 +663,6 @@ impl Worksheet {
         if clip.is_empty() {
             return Ok(Vec::new());
         }
-        let drow = dst_row as isize - clip.src_row as isize;
-        let dcol = dst_col as isize - clip.src_col as isize;
         let mut pasted: Vec<(usize, usize)> = Vec::new();
         for r in 0..clip.rows {
             for c in 0..clip.cols {
@@ -675,8 +674,6 @@ impl Worksheet {
                 let mut cell = clip.cells[r][c].clone();
                 if let Some(f) = &cell.formula {
                     if Formula::is_formula_str(f.as_str()) {
-                        let shifted = shift_formula(f.as_str(), drow, dcol);
-                        cell.formula = Some(Formula::new(shifted));
                         cell.value = Value::Empty;
                         cell.dirty = true;
                     }
@@ -908,15 +905,6 @@ impl Clipboard {
     }
 }
 
-/// 欄字母（大小寫無關）→ 索引，失敗回 `None`。
-fn col_letters_to_index(letters: &str) -> Option<usize> {
-    if letters.is_empty() || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    let upper = letters.to_ascii_uppercase();
-    col_index(&upper)
-}
-
 /// 表名是否合法（Excel 規則：非空、禁 `[]:*?/\`）。
 #[allow(dead_code)]
 pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
@@ -930,202 +918,6 @@ pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
         return Err(ModelError::BadSheetName(name.to_string()));
     }
     Ok(())
-}
-
-/// 對公式中每個 A1 參照呼叫 `f` 並重組字串。
-///
-/// - 跳過 `"..."` 字串字面量（含 `""` 跳脫）。
-/// - `f` 收 `(sheet_prefix（含 `!`，無則 `None`), col_abs, col, row_abs, row)`，
-///   回 `Some((new_col, new_row))` 為新位址，`None` 為 `#REF!`。
-/// - 前後邊界不合（長名一部分）則不視為參照，原樣保留。
-fn map_formula_refs(
-    formula: &str,
-    f: &mut dyn FnMut(Option<String>, bool, usize, bool, usize) -> Option<(usize, usize)>,
-) -> String {
-    let chars: Vec<char> = formula.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '"' {
-            out.push(c);
-            i += 1;
-            while i < chars.len() {
-                let cc = chars[i];
-                out.push(cc);
-                i += 1;
-                if cc == '"' {
-                    if i < chars.len() && chars[i] == '"' {
-                        out.push('"');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        match try_map_one_ref(&chars, i, f) {
-            Some((consumed, replacement)) => {
-                out.push_str(&replacement);
-                i += consumed;
-            }
-            None => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-/// 在 `start` 處試解析單一參照並經 `f` 映射；成功回 `(消耗字元數, 替換字串)`。
-fn try_map_one_ref(
-    chars: &[char],
-    start: usize,
-    f: &mut dyn FnMut(Option<String>, bool, usize, bool, usize) -> Option<(usize, usize)>,
-) -> Option<(usize, String)> {
-    // 前邊界：長 token 內部不視為參照。
-    if start > 0 {
-        let p = chars[start - 1];
-        if p.is_ascii_alphanumeric() || p == '_' || p == '.' || p == '$' {
-            return None;
-        }
-    }
-    let mut pos = start;
-    let mut sheet: Option<String> = None;
-    // 表前綴。
-    if pos < chars.len() && chars[pos] == '\'' {
-        //  quoted：`'...'`（`''` 跳脫）後須接 `!`。
-        let mut j = pos + 1;
-        let mut closed: Option<usize> = None;
-        while j < chars.len() {
-            if chars[j] == '\'' {
-                if j + 1 < chars.len() && chars[j + 1] == '\'' {
-                    j += 2;
-                    continue;
-                } else {
-                    closed = Some(j);
-                    break;
-                }
-            }
-            j += 1;
-        }
-        let end_quote = closed?;
-        if end_quote + 1 >= chars.len() || chars[end_quote + 1] != '!' {
-            return None;
-        }
-        let s: String = chars[pos..=end_quote + 1].iter().collect();
-        sheet = Some(s);
-        pos = end_quote + 2;
-    } else {
-        // 非引號：向前看 `alnum/_/.` + `!`。
-        let mut k = pos;
-        while k < chars.len()
-            && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.')
-        {
-            k += 1;
-        }
-        if k > pos && k < chars.len() && chars[k] == '!' {
-            let s: String = chars[pos..=k].iter().collect();
-            sheet = Some(s);
-            pos = k + 1;
-        }
-    }
-    // `$` + 欄字母 + `$` + 列數字。
-    let mut col_abs = false;
-    if pos < chars.len() && chars[pos] == '$' {
-        col_abs = true;
-        pos += 1;
-    }
-    let col_start = pos;
-    while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
-        pos += 1;
-    }
-    if col_start == pos {
-        return None;
-    }
-    let col_letters: String = chars[col_start..pos].iter().collect();
-    let mut row_abs = false;
-    if pos < chars.len() && chars[pos] == '$' {
-        row_abs = true;
-        pos += 1;
-    }
-    let row_start = pos;
-    while pos < chars.len() && chars[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    if row_start == pos {
-        return None;
-    }
-    // 後邊界：後接 `alnum/_/./$` 視為長名，不 shift。
-    if pos < chars.len() {
-        let n = chars[pos];
-        if n.is_ascii_alphanumeric() || n == '_' || n == '.' || n == '$' {
-            return None;
-        }
-    }
-    let col = col_letters_to_index(&col_letters)?;
-    let row_num: usize = chars[row_start..pos]
-        .iter()
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    if row_num == 0 {
-        return None;
-    }
-    let row = row_num - 1;
-    match f(sheet.clone(), col_abs, col, row_abs, row) {
-        Some((nc, nr)) => {
-            let mut s = String::new();
-            if let Some(p) = sheet {
-                s.push_str(&p);
-            }
-            if col_abs {
-                s.push('$');
-            }
-            s.push_str(&col_name(nc));
-            if row_abs {
-                s.push('$');
-            }
-            s.push_str(&(nr + 1).to_string());
-            Some((pos - start, s))
-        }
-        None => {
-            let mut s = String::new();
-            if let Some(p) = sheet {
-                s.push_str(&p);
-            }
-            s.push_str("#REF!");
-            Some((pos - start, s))
-        }
-    }
-}
-
-/// 複製貼上參照偏移（Excel 規則：相對分量跟 `delta` 走，絕對 `$` 不動）。
-///
-/// 超界（`<0` 或 `>=MAX`）轉 `#REF!`（保留表前綴）；字串字面量內不動。
-pub fn shift_formula(formula: &str, drow: isize, dcol: isize) -> String {
-    if drow == 0 && dcol == 0 {
-        return formula.to_string();
-    }
-    map_formula_refs(formula, &mut |_sheet, col_abs, col, row_abs, row| {
-        let nc = if col_abs {
-            Some(col as isize)
-        } else {
-            Some(col as isize + dcol)
-        };
-        let nr = if row_abs {
-            Some(row as isize)
-        } else {
-            Some(row as isize + drow)
-        };
-        let (nc, nr) = (nc?, nr?);
-        if nc < 0 || nr < 0 || nc >= MAX_COLS as isize || nr >= MAX_ROWS as isize {
-            return None;
-        }
-        Some((nc as usize, nr as usize))
-    })
 }
 
 /// 領域錯誤（邊界 `thiserror` 風格，此處手寫以避開外部依賴）。
@@ -1346,33 +1138,6 @@ mod tests {
     }
 
     #[test]
-    fn shift_formula_respects_absolute_markers() {
-        // 相對全移，絕對全留，混合各留其一（獨立字面量）。
-        assert_eq!(shift_formula("=A1", 1, 1), "=B2");
-        assert_eq!(shift_formula("=$A$1", 1, 1), "=$A$1");
-        assert_eq!(shift_formula("=$A1", 1, 1), "=$A2");
-        assert_eq!(shift_formula("=A$1", 1, 1), "=B$1");
-        assert_eq!(shift_formula("=A1+B2", 0, 1), "=B1+C2");
-        assert_eq!(shift_formula("=SUM(A1:B2)", 1, 0), "=SUM(A2:B3)");
-    }
-
-    #[test]
-    fn shift_formula_skips_strings_and_handles_sheets_and_ref_error() {
-        // 字串字面量內不動；跨表相對仍移；超界轉 #REF!。
-        assert_eq!(shift_formula("=\"A1\"&A1", 1, 0), "=\"A1\"&A2");
-        assert_eq!(shift_formula("=Sheet2!A1", 1, 1), "=Sheet2!B2");
-        assert_eq!(shift_formula("='My Sheet'!A1", 1, 0), "='My Sheet'!A2");
-        assert_eq!(shift_formula("=$A$1+B$2", 5, 5), "=$A$1+G$2");
-        // A1 左移超界 → #REF!（保留表前綴版本亦測）。
-        assert_eq!(shift_formula("=A1", 0, -1), "=#REF!");
-        assert_eq!(shift_formula("=S!A1", 0, -1), "=S!#REF!");
-        // 零位移原樣。
-        assert_eq!(shift_formula("=A1+$B$2", 0, 0), "=A1+$B$2");
-        // 長名一部分不視為參照。
-        assert_eq!(shift_formula("=A1B+A1", 1, 0), "=A1B+A2");
-    }
-
-    #[test]
     fn insert_delete_row_moves_cells_and_heights() {
         // primitive 只搬格與列高；公式原文不改寫（`structural` 擁有改寫）。
         let mut ws = Worksheet::new("Sheet1");
@@ -1431,18 +1196,19 @@ mod tests {
     }
 
     #[test]
-    fn copy_paste_shifts_formulas_per_block_delta() {
+    fn paste_clipboard_places_cells_without_rewriting_formulas() {
+        // 只落格：公式原文原樣、快取清空並標 dirty（位移由 `app` 以文法負責）。
         let mut ws = Worksheet::new("Sheet1");
         ws.set(0, 0, Cell::from_input("1")).unwrap();
         ws.set(0, 1, Cell::from_input("=A1")).unwrap();
         let clip = ws.copy_range(0, 0, 0, 1);
-        assert_eq!((clip.rows, clip.cols), (1, 2));
         let pasted = ws.paste_clipboard(2, 2, &clip).unwrap();
-        assert_eq!(pasted.len(), 2);
+        assert_eq!(pasted, vec![(2, 2), (2, 3)]);
         assert_eq!(ws.get(2, 2).value, Value::Number(1.0));
-        // B1(=A1) 右下 2 格 → D3(=C3)。
-        assert_eq!(ws.get(2, 3).formula, Some(Formula::new("=C3".to_string())));
-        assert!(ws.get(2, 3).dirty);
+        let formula_cell = ws.get(2, 3);
+        assert_eq!(formula_cell.formula, Some(Formula::new("=A1".to_string())));
+        assert_eq!(formula_cell.value, Value::Empty);
+        assert!(formula_cell.dirty);
     }
 
     #[test]
