@@ -1026,9 +1026,8 @@ impl AppState {
         self.status_message = Some(msg);
     }
 
-    /// 結構調整成功狀態：`skipped > 0` 時在狀態列加尾註並寫 log。
-    ///
-    /// #60（貼上）與 #61（工作表改名）重用同一條警示路徑。
+    /// 成功狀態共用路徑：結構調整、貼上與工作表改名都走這裡；`skipped > 0`
+    /// 時在狀態列加尾註並寫 log。
     fn set_skipped_status(&mut self, base: &str, skipped: usize) {
         if skipped == 0 {
             self.set_status(base.to_string());
