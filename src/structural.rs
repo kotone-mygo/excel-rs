@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::formula::{self, ReferenceSite, SheetPrefix, splice_refs};
-use crate::model::{Formula, MAX_COLS, MAX_ROWS, ModelError, Workbook, Worksheet, col_name};
+use crate::model::{Formula, MAX_COLS, MAX_ROWS, ModelError, Workbook, Worksheet};
 
 /// 結構調整的軸：列或欄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,15 +65,9 @@ impl StructuralShift {
     ///
     /// 刪除命中自身時留在原列（呼叫端的格游標語意）；欄軸不影響列。
     pub fn map_row(&self, row: usize) -> Option<usize> {
-        match (self.axis, self.kind) {
-            (Axis::Row, StructuralKind::Insert) => {
-                let next = row + usize::from(self.at <= row);
-                (next < MAX_ROWS).then_some(next)
-            }
-            (Axis::Row, StructuralKind::Delete) => {
-                Some(row.saturating_sub(usize::from(row > self.at)))
-            }
-            (Axis::Col, _) => Some(row),
+        match self.axis {
+            Axis::Row => shift_coord(row, self.at, self.kind, false, MAX_ROWS),
+            Axis::Col => Some(row),
         }
     }
 
@@ -81,15 +75,9 @@ impl StructuralShift {
     ///
     /// 刪除命中自身時留在原欄；列軸不影響欄。
     pub fn map_col(&self, col: usize) -> Option<usize> {
-        match (self.axis, self.kind) {
-            (Axis::Col, StructuralKind::Insert) => {
-                let next = col + usize::from(self.at <= col);
-                (next < MAX_COLS).then_some(next)
-            }
-            (Axis::Col, StructuralKind::Delete) => {
-                Some(col.saturating_sub(usize::from(col > self.at)))
-            }
-            (Axis::Row, _) => Some(col),
+        match self.axis {
+            Axis::Col => shift_coord(col, self.at, self.kind, false, MAX_COLS),
+            Axis::Row => Some(col),
         }
     }
 }
@@ -146,7 +134,8 @@ pub struct RenameOutcome {
 /// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴、標 dirty、重算。
 ///
 /// 大小寫僅差異的改名不改寫任何前綴（與 `formula` 解析表名一樣用 ASCII 大小寫
-/// 比較，求值大小寫無關），但仍標記全簿公式並重算。解析失敗的公式原文保留並
+/// 比較，求值大小寫無關），但仍標記全簿公式並重算；完全相同的新名在驗證後
+/// 直接回報未改變，不改寫、不標 dirty、不重算。解析失敗的公式原文保留並
 /// 計入 [`RenameOutcome::skipped`]。
 pub fn rename_sheet(
     workbook: &mut Workbook,
@@ -160,13 +149,18 @@ pub fn rename_sheet(
         .ok_or(ModelError::OutOfBounds { row: index, col: 0 })?;
     let new_name = new_name.into();
     workbook.rename_sheet(index, new_name.clone())?;
+    if old == new_name {
+        return Ok(RenameOutcome {
+            changed: false,
+            skipped: 0,
+        });
+    }
     let rewrite = !old.eq_ignore_ascii_case(&new_name);
-    let new_prefix = format_sheet_prefix(&new_name);
+    let new_prefix = formula::format_sheet_prefix(&new_name);
     let mut skipped = 0usize;
     for worksheet in &mut workbook.sheets {
-        if rewrite {
-            skipped += rename_prefixes(worksheet, &old, &new_prefix);
-        }
+        // 即使不改寫（大小寫僅差異）也要掃描：語法外公式一樣要計數。
+        skipped += rename_prefixes(worksheet, &old, rewrite.then_some(new_prefix.as_str()));
         worksheet.mark_all_formulas_dirty();
     }
     let mut dirty = HashSet::new();
@@ -177,22 +171,13 @@ pub fn rename_sheet(
     })
 }
 
-/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
-fn format_sheet_prefix(name: &str) -> String {
-    let simple = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
-    if simple {
-        format!("{name}!")
-    } else {
-        format!("'{}'!", name.replace('\'', "''"))
-    }
-}
-
-/// 改寫一張表所有公式的舊表前綴；回傳無法解析而原樣保留的公式數。
-fn rename_prefixes(worksheet: &mut Worksheet, old: &str, new_prefix: &str) -> usize {
+/// 掃描一張表所有公式，`new_prefix` 有值時改寫舊表前綴；回傳無法解析而原樣
+/// 保留的公式數。
+fn rename_prefixes(worksheet: &mut Worksheet, old: &str, new_prefix: Option<&str>) -> usize {
     rewrite_formulas(worksheet, |text, sites| {
+        let Some(new_prefix) = new_prefix else {
+            return text.to_string();
+        };
         splice_refs(text, sites, |site| {
             rewrite_site_prefixes(text, site, old, new_prefix)
         })
@@ -272,11 +257,10 @@ fn rewrite_formulas(
             continue;
         };
         let text = formula.as_str();
-        let sites = formula::reference_sites(text);
-        if sites.is_empty() && formula::parse(text).is_err() {
+        let Some(sites) = formula::reference_sites(text) else {
             skipped += 1;
             continue;
-        }
+        };
         let rewritten = rewrite(text, &sites);
         if rewritten != text {
             cell.formula = Some(Formula::new(rewritten));
@@ -335,32 +319,48 @@ fn rewrite_site(
 }
 
 /// 依 ADR-0012 的範圍規則映射一個站點。
+///
+/// 範圍先正規化為 `lo..=hi` 再套規則：起點規則套 `lo`、終點規則套 `hi`；
+/// 書寫順序（可能是 `B2:A1` 這種遞減範圍）與原文的 `$`、冒號一律保留。
 fn map_site(site: &ReferenceSite, change: &StructuralChange) -> SiteRewrite {
-    // 範圍視為單位：整段都在被刪的列／欄上 → 單一裸 `#REF!`。
-    let start_hit =
-        change.kind == StructuralKind::Delete && axis_coord(&site.start, change.axis) == change.at;
-    let end_hit = match &site.end {
+    let start_coord = axis_coord(&site.start, change.axis);
+    let (lo, hi) = match &site.end {
         Some(end) => {
-            change.kind == StructuralKind::Delete && axis_coord(end, change.axis) == change.at
+            let end_coord = axis_coord(end, change.axis);
+            (start_coord.min(end_coord), start_coord.max(end_coord))
         }
         // 單格視為兩端重合的範圍。
-        None => start_hit,
+        None => (start_coord, start_coord),
     };
-    if start_hit && end_hit {
+    // 範圍視為單位：整段都在被刪的列／欄上 → 單一裸 `#REF!`。
+    if change.kind == StructuralKind::Delete && lo == hi && lo == change.at {
         return SiteRewrite::RefError;
     }
 
-    let Some((start_col, start_row)) = map_endpoint(&site.start, change, false) else {
+    let max = axis_max(change.axis);
+    let Some(lo_next) = shift_coord(lo, change.at, change.kind, false, max) else {
         return SiteRewrite::RefError;
     };
-    let end = match &site.end {
-        Some(end) => match map_endpoint(end, change, true) {
-            Some((col, row)) => Some((col, row)),
+    let hi_next = if site.end.is_some() {
+        match shift_coord(hi, change.at, change.kind, true, max) {
+            Some(next) => next,
             None => return SiteRewrite::RefError,
-        },
+        }
+    } else {
+        lo_next
+    };
+    // 把映射後的 lo／hi 寫回原本持有該座標的端點，維持書寫順序。
+    let remap = |original: usize| if original == lo { lo_next } else { hi_next };
+    let start = axis_position(&site.start, change.axis, remap(start_coord));
+    let end = match &site.end {
+        Some(end) => Some(axis_position(
+            end,
+            change.axis,
+            remap(axis_coord(end, change.axis)),
+        )),
         None => None,
     };
-    let start_moved = moved(&site.start, (start_col, start_row));
+    let start_moved = moved(&site.start, start);
     let end_moved = match (&site.end, end) {
         (Some(end), Some((col, row))) => moved(end, (col, row)),
         _ => false,
@@ -370,12 +370,55 @@ fn map_site(site: &ReferenceSite, change: &StructuralChange) -> SiteRewrite {
         return SiteRewrite::Keep;
     }
     SiteRewrite::Moved {
-        start: endpoint_text(&site.start, start_col, start_row),
+        start: formula::endpoint_text(&site.start, start.0, start.1),
         end: match (&site.end, end) {
-            (Some(end), Some((col, row))) => Some(endpoint_text(end, col, row)),
+            (Some(end), Some((col, row))) => Some(formula::endpoint_text(end, col, row)),
             _ => None,
         },
     }
+}
+
+/// 該軸的座標上限（不含）。
+fn axis_max(axis: Axis) -> usize {
+    match axis {
+        Axis::Row => MAX_ROWS,
+        Axis::Col => MAX_COLS,
+    }
+}
+
+/// 把端點放到指定軸座標上（另一軸不動）。
+fn axis_position(
+    endpoint: &crate::formula::RefEndpoint,
+    axis: Axis,
+    coord: usize,
+) -> (usize, usize) {
+    match axis {
+        Axis::Row => (endpoint.col, coord),
+        Axis::Col => (coord, endpoint.row),
+    }
+}
+
+/// 單軸座標的位移（ADR-0012）：插入 `at <= coord` 右移；刪除時起點用
+/// `at < coord`、範圍終點用 `at <= coord`。越界（含插入推到上限）回 `None`。
+fn shift_coord(
+    coord: usize,
+    at: usize,
+    kind: StructuralKind,
+    is_range_end: bool,
+    max: usize,
+) -> Option<usize> {
+    let next = match kind {
+        StructuralKind::Insert => coord + usize::from(at <= coord),
+        StructuralKind::Delete => {
+            let shifts = if is_range_end {
+                at <= coord
+            } else {
+                at < coord
+            };
+            coord - usize::from(shifts)
+        }
+    };
+    (next < max).then_some(next)
 }
 
 /// 端點映射後是否真的換了座標。
@@ -389,53 +432,6 @@ fn axis_coord(endpoint: &crate::formula::RefEndpoint, axis: Axis) -> usize {
         Axis::Row => endpoint.row,
         Axis::Col => endpoint.col,
     }
-}
-
-/// 映射單一端點的座標；插入越界回 `None`（整段轉裸 `#REF!`）。
-///
-/// 刪除時範圍的起點用 `at < s`、終點用 `at <= e`（ADR-0012 的收縮規則）；
-/// 單格沒有終點，走起點規則（命中 `at` 已在 [`map_site`] 轉 `#REF!`）。
-fn map_endpoint(
-    endpoint: &crate::formula::RefEndpoint,
-    change: &StructuralChange,
-    is_range_end: bool,
-) -> Option<(usize, usize)> {
-    let (coord, max) = match change.axis {
-        Axis::Row => (endpoint.row, MAX_ROWS),
-        Axis::Col => (endpoint.col, MAX_COLS),
-    };
-    let next = match change.kind {
-        StructuralKind::Insert => coord + usize::from(change.at <= coord),
-        StructuralKind::Delete => {
-            let shifts = if is_range_end {
-                change.at <= coord
-            } else {
-                change.at < coord
-            };
-            coord - usize::from(shifts)
-        }
-    };
-    if next >= max {
-        return None;
-    }
-    Some(match change.axis {
-        Axis::Row => (endpoint.col, next),
-        Axis::Col => (next, endpoint.row),
-    })
-}
-
-/// 端點的新 A1 文字：保留原 `$` 旗標位置。
-fn endpoint_text(endpoint: &crate::formula::RefEndpoint, col: usize, row: usize) -> String {
-    let mut out = String::new();
-    if endpoint.col_abs {
-        out.push('$');
-    }
-    out.push_str(&col_name(col));
-    if endpoint.row_abs {
-        out.push('$');
-    }
-    out.push_str(&(row + 1).to_string());
-    out
 }
 
 /// 在站點原文內只替換兩端 A1 span，其餘 byte 原樣搬移。
@@ -749,6 +745,104 @@ mod tests {
                 ("=F1", "=#REF!"),
             ],
         );
+    }
+
+    /// 單一公式（放在不受 `at` 影響的座標）套用一次調整後的原文。
+    fn range_text(axis: Axis, kind: StructuralKind, at: usize, input: &str) -> String {
+        let mut wb = Workbook::new();
+        match axis {
+            Axis::Row => set(&mut wb, 0, 20, 0, input),
+            Axis::Col => set(&mut wb, 0, 0, 20, input),
+        }
+        apply(&mut wb, change(0, axis, at, kind)).expect("structural change");
+        only_formula(&wb)
+    }
+
+    #[test]
+    fn descending_ranges_normalize_to_lo_hi_before_mapping() {
+        // 書寫順序與座標高低相反：起點規則套在 lo、終點規則套在 hi，再寫回
+        // 原本持有 lo／hi 的端點；`$` 與冒號以外的原文不動。
+        let cases = [
+            (
+                Axis::Row,
+                StructuralKind::Insert,
+                0,
+                "=SUM(A5:A1)",
+                "=SUM(A6:A2)",
+            ),
+            (
+                Axis::Row,
+                StructuralKind::Insert,
+                2,
+                "=SUM(A5:A1)",
+                "=SUM(A6:A1)",
+            ),
+            // at 0 曾對範圍終點做 0 - 1，debug 下溢位 panic。
+            (
+                Axis::Row,
+                StructuralKind::Delete,
+                0,
+                "=SUM(A5:A1)",
+                "=SUM(A4:A1)",
+            ),
+            (
+                Axis::Row,
+                StructuralKind::Delete,
+                1,
+                "=SUM(A6:A2)",
+                "=SUM(A5:A2)",
+            ),
+            // 刪除寫在前的端點（A5）也要收縮。
+            (
+                Axis::Row,
+                StructuralKind::Delete,
+                4,
+                "=SUM(A5:A1)",
+                "=SUM(A4:A1)",
+            ),
+            (
+                Axis::Col,
+                StructuralKind::Insert,
+                0,
+                "=SUM(E1:A1)",
+                "=SUM(F1:B1)",
+            ),
+            (
+                Axis::Col,
+                StructuralKind::Insert,
+                2,
+                "=SUM(E1:A1)",
+                "=SUM(F1:A1)",
+            ),
+            (
+                Axis::Col,
+                StructuralKind::Delete,
+                0,
+                "=SUM(E1:A1)",
+                "=SUM(D1:A1)",
+            ),
+            (
+                Axis::Col,
+                StructuralKind::Delete,
+                1,
+                "=SUM(E1:B1)",
+                "=SUM(D1:B1)",
+            ),
+            (
+                Axis::Col,
+                StructuralKind::Delete,
+                4,
+                "=SUM(E1:A1)",
+                "=SUM(D1:A1)",
+            ),
+        ];
+        for (axis, kind, at, input, expected) in cases {
+            assert_eq!(
+                range_text(axis, kind, at, input),
+                expected,
+                "{axis:?} {kind:?} at {at}: {input}"
+            );
+        }
     }
 
     #[test]
@@ -1223,9 +1317,34 @@ mod tests {
     }
 
     #[test]
-    fn identical_name_reports_unchanged_and_still_recalcs() {
+    fn case_only_rename_still_counts_unparseable_formulas() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        set(&mut wb, 0, 0, 0, "=SUMIF(A:A,A1,B:B)");
+
+        let outcome = rename_sheet(&mut wb, 1, "DATA").expect("rename");
+
+        assert_eq!(
+            outcome,
+            RenameOutcome {
+                changed: true,
+                skipped: 1
+            },
+            "大小寫僅差異不改寫，但仍要掃描並計數語法外公式"
+        );
+        assert_eq!(wb.sheets[1].name, "DATA");
+        assert_eq!(
+            formula_at(&wb, 0, 0, 0).as_deref(),
+            Some("=SUMIF(A:A,A1,B:B)"),
+            "語法外公式原文保留"
+        );
+    }
+
+    #[test]
+    fn identical_name_rename_is_a_true_no_op() {
         let mut wb = Workbook::new();
         set(&mut wb, 0, 0, 0, "=1+1");
+        let before = wb.clone();
 
         let outcome = rename_sheet(&mut wb, 0, "Sheet1").expect("rename");
 
@@ -1236,8 +1355,9 @@ mod tests {
                 skipped: 0
             }
         );
-        assert_eq!(wb.sheets[0].name, "Sheet1");
-        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(2.0));
+        assert_eq!(wb, before, "同名改名不得改寫、標 dirty 或重算");
+        assert!(wb.sheets[0].get(0, 0).dirty, "快取不得被重算");
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Empty);
     }
 
     #[test]

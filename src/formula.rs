@@ -148,15 +148,16 @@ pub fn splice_refs(
 /// 貼上位移：相對分量跟 `drow`／`dcol` 走，`$` 分量不動。
 ///
 /// 站點內只置換兩端文字，表前綴、冒號與空白原樣保留；任一端越界時整段
-/// 參照換成裸 `#REF!`（不保留表前綴，與結構調整一致）。
-pub fn shift_refs(formula: &str, drow: isize, dcol: isize) -> String {
+/// 參照換成裸 `#REF!`（不保留表前綴，與結構調整一致）。回 `None` 表示文法
+/// 無法解析，呼叫端保留原文並計數。
+pub fn shift_refs(formula: &str, drow: isize, dcol: isize) -> Option<String> {
+    let sites = reference_sites(formula)?;
     if drow == 0 && dcol == 0 {
-        return formula.to_string();
+        return Some(formula.to_string());
     }
-    let sites = reference_sites(formula);
-    splice_refs(formula, &sites, |site| {
+    Some(splice_refs(formula, &sites, |site| {
         Some(shift_site_text(formula, site, drow, dcol))
-    })
+    }))
 }
 
 /// 站點內替換兩端 A1 文字；其餘 byte 原樣保留。
@@ -185,6 +186,20 @@ fn shift_site_text(formula: &str, site: &ReferenceSite, drow: isize, dcol: isize
     out
 }
 
+/// 端點的 A1 文字：保留原 `$` 旗標位置，座標由呼叫端指定（0-based）。
+pub fn endpoint_text(endpoint: &RefEndpoint, col: usize, row: usize) -> String {
+    let mut out = String::new();
+    if endpoint.col_abs {
+        out.push('$');
+    }
+    out.push_str(&col_name(col));
+    if endpoint.row_abs {
+        out.push('$');
+    }
+    out.push_str(&(row + 1).to_string());
+    out
+}
+
 /// 相對分量位移後的 A1 文字；越界回 `None`。
 fn shifted_endpoint_text(endpoint: &RefEndpoint, drow: isize, dcol: isize) -> Option<String> {
     let col = if endpoint.col_abs {
@@ -200,16 +215,7 @@ fn shifted_endpoint_text(endpoint: &RefEndpoint, drow: isize, dcol: isize) -> Op
     if col < 0 || row < 0 || col >= MAX_COLS as isize || row >= MAX_ROWS as isize {
         return None;
     }
-    let mut out = String::new();
-    if endpoint.col_abs {
-        out.push('$');
-    }
-    out.push_str(&col_name(col as usize));
-    if endpoint.row_abs {
-        out.push('$');
-    }
-    out.push_str(&(row as usize + 1).to_string());
-    Some(out)
+    Some(endpoint_text(endpoint, col as usize, row as usize))
 }
 
 /// 公式 AST（擁有制，無生命期）。
@@ -249,6 +255,19 @@ fn normalize_sheet_name(raw: &str) -> String {
     }
 }
 
+/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
+pub fn format_sheet_prefix(name: &str) -> String {
+    let simple = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    if simple {
+        format!("{name}!")
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
+    }
+}
+
 /// 活頁簿表名 → 索引（大小寫無關）。
 fn resolve_sheet(workbook: &Workbook, name: &str) -> Option<usize> {
     workbook
@@ -282,21 +301,20 @@ fn parse_with_sink(
         .map_err(|_| FormulaError::Parse("公式語法錯誤".to_string()))
 }
 
-/// 回報公式中的每個參照站點；解析失敗（語法外公式）回空。
+/// 回報公式中的每個參照站點；文法無法解析時回 `None`（`Some(vec![])` 才是
+/// 「可解析但沒有參照」）。
 ///
 /// 站點 span 皆為 `formula` 的 byte 位移（含開頭 `=`），供 [`splice_refs`] 拼接。
-pub fn reference_sites(formula: &str) -> Vec<ReferenceSite> {
+pub fn reference_sites(formula: &str) -> Option<Vec<ReferenceSite>> {
     let sink = RefCell::new(Vec::new());
-    if parse_with_sink(formula, Some(&sink)).is_err() {
-        return Vec::new();
-    }
+    parse_with_sink(formula, Some(&sink)).ok()?;
     let mut sites = sink.into_inner();
     for site in &mut sites {
         offset_into_formula(site);
     }
     sites.sort_by_key(|site| site.span.start);
     sites.dedup();
-    sites
+    Some(sites)
 }
 
 /// 站點 span 由 body 位移換算為整條公式位移（`=` 佔 1 byte）。
@@ -1694,10 +1712,19 @@ mod tests {
         &formula[site.span.clone()]
     }
 
+    /// 可解析公式的站點；新介面的 `None` 由專門的測試釘住。
+    fn sites(formula: &str) -> Vec<ReferenceSite> {
+        reference_sites(formula).expect("formula parses")
+    }
+
+    fn shifted(formula: &str, drow: isize, dcol: isize) -> String {
+        shift_refs(formula, drow, dcol).expect("formula parses")
+    }
+
     #[test]
     fn reference_sites_report_single_cell_and_range_spans() {
         let formula = "=SUM(A1:B2,$C$3)";
-        let sites = reference_sites(formula);
+        let sites = sites(formula);
         assert_eq!(sites.len(), 2, "one range and one cell");
         // 範圍：整段含冒號，兩端各自的座標與 `$` 旗標。
         assert_eq!(site_text(formula, &sites[0]), "A1:B2");
@@ -1718,9 +1745,35 @@ mod tests {
     }
 
     #[test]
+    fn reference_sites_report_single_dollar_on_range_endpoints() {
+        // 範圍只在一端帶 `$`：旗標必須跟著該端，另一端與座標不受影響。
+        let formula = "=SUM($A1:B2,A$1:B2)";
+        let sites = sites(formula);
+        assert_eq!(sites.len(), 2);
+
+        assert_eq!(site_text(formula, &sites[0]), "$A1:B2");
+        assert_eq!((sites[0].start.col, sites[0].start.row), (0, 0));
+        assert!(sites[0].start.col_abs, "`$A1` 的欄是絕對");
+        assert!(!sites[0].start.row_abs);
+        let end = sites[0].end.as_ref().expect("range end");
+        assert_eq!((end.col, end.row), (1, 1));
+        assert!(!end.col_abs);
+        assert!(!end.row_abs);
+
+        assert_eq!(site_text(formula, &sites[1]), "A$1:B2");
+        assert_eq!((sites[1].start.col, sites[1].start.row), (0, 0));
+        assert!(!sites[1].start.col_abs);
+        assert!(sites[1].start.row_abs, "`A$1` 的列是絕對");
+        let end = sites[1].end.as_ref().expect("range end");
+        assert_eq!((end.col, end.row), (1, 1));
+        assert!(!end.col_abs);
+        assert!(!end.row_abs);
+    }
+
+    #[test]
     fn reference_sites_report_quoted_sheet_prefix_span_and_name() {
         let formula = "='My Sheet'!A1+'O''Brien'!$B$2";
-        let sites = reference_sites(formula);
+        let sites = sites(formula);
         assert_eq!(sites.len(), 2);
         assert_eq!(site_text(formula, &sites[0]), "'My Sheet'!A1");
         let sheet = sites[0].sheet.as_ref().expect("quoted prefix");
@@ -1741,12 +1794,12 @@ mod tests {
     #[test]
     fn reference_sites_report_both_range_endpoint_prefixes() {
         let formula = "=SUM(Data!A1:Data!B2)";
-        let sites = reference_sites(formula);
-        assert_eq!(sites.len(), 1);
-        let first = sites[0].sheet.as_ref().expect("first prefix");
+        let found = sites(formula);
+        assert_eq!(found.len(), 1);
+        let first = found[0].sheet.as_ref().expect("first prefix");
         assert_eq!(&formula[first.span.clone()], "Data!");
         assert_eq!(first.name, "Data");
-        let second = sites[0].sheet_end.as_ref().expect("second prefix");
+        let second = found[0].sheet_end.as_ref().expect("second prefix");
         assert_eq!(&formula[second.span.clone()], "Data!");
         assert_eq!(second.name, "Data");
         assert_ne!(first.span, second.span);
@@ -1754,38 +1807,38 @@ mod tests {
         // 只有第二端帶前綴時，`sheet` 是該前綴（沿用既有語意），`sheet_end`
         // 指向同一個 span。
         let formula = "=SUM(A1:Data!B2)";
-        let sites = reference_sites(formula);
-        let end = sites[0].sheet_end.as_ref().expect("end prefix");
+        let found = sites(formula);
+        let end = found[0].sheet_end.as_ref().expect("end prefix");
         assert_eq!(&formula[end.span.clone()], "Data!");
         assert_eq!(
-            sites[0].sheet.as_ref().map(|prefix| prefix.span.clone()),
+            found[0].sheet.as_ref().map(|prefix| prefix.span.clone()),
             Some(end.span.clone())
         );
 
         // 單格沒有第二端前綴。
-        let sites = reference_sites("=A1");
-        assert!(sites[0].sheet_end.is_none());
+        let single = sites("=A1");
+        assert!(single[0].sheet_end.is_none());
     }
 
     #[test]
     fn reference_sites_skip_string_literals_and_identifier_boundaries() {
         // 字串字面量內的 `A1` 不是參照。
-        assert!(reference_sites("=INDIRECT(\"A1\")").is_empty());
+        assert!(sites("=INDIRECT(\"A1\")").is_empty());
         let formula = "=\"A1\"&A1";
-        let sites = reference_sites(formula);
-        assert_eq!(sites.len(), 1, "only the bare A1 is a ref");
-        assert_eq!(site_text(formula, &sites[0]), "A1");
-        // 識別字一部分（`A1B`、`LOG10`）整體不成語法，不產生站點。
-        assert!(reference_sites("=A1B").is_empty());
-        assert!(reference_sites("=LOG10(A5)").is_empty());
-        // 錯誤原子不是參照。
-        assert!(reference_sites("=SUM(#REF!)").is_empty());
+        let found = sites(formula);
+        assert_eq!(found.len(), 1, "only the bare A1 is a ref");
+        assert_eq!(site_text(formula, &found[0]), "A1");
+        // 識別字一部分（`A1B`、`LOG10`）整體不成語法，由 `None` 回報。
+        assert!(reference_sites("=A1B").is_none());
+        assert!(reference_sites("=LOG10(A5)").is_none());
+        // 錯誤原子不是參照，但整條公式可解析。
+        assert!(sites("=SUM(#REF!)").is_empty());
     }
 
     #[test]
     fn reference_sites_keep_range_endpoints_in_written_order() {
         let formula = "=SUM(B2:A1)";
-        let sites = reference_sites(formula);
+        let sites = sites(formula);
         assert_eq!(sites.len(), 1);
         assert_eq!((sites[0].start.col, sites[0].start.row), (1, 1));
         let end = sites[0].end.as_ref().expect("range end");
@@ -1795,7 +1848,7 @@ mod tests {
     #[test]
     fn reference_sites_find_function_arguments() {
         let formula = "=VLOOKUP(A1,B2:C3,2,FALSE)";
-        let sites = reference_sites(formula);
+        let sites = sites(formula);
         assert_eq!(sites.len(), 2);
         assert_eq!(site_text(formula, &sites[0]), "A1");
         assert_eq!(site_text(formula, &sites[1]), "B2:C3");
@@ -1810,7 +1863,7 @@ mod tests {
     #[test]
     fn splice_refs_rewrites_only_site_spans() {
         let formula = "=SUM( 'My Sheet'!A1 , B$2 )";
-        let sites = reference_sites(formula);
+        let sites = sites(formula);
         assert_eq!(sites.len(), 2);
         let out = splice_refs(formula, &sites, |site| {
             if site.start.col == 0 {
@@ -1825,45 +1878,64 @@ mod tests {
 
     #[test]
     fn shift_refs_moves_relative_and_keeps_absolute_components() {
-        assert_eq!(shift_refs("=A1", 1, 1), "=B2");
-        assert_eq!(shift_refs("=$A$1", 1, 1), "=$A$1");
-        assert_eq!(shift_refs("=$A1", 1, 1), "=$A2");
-        assert_eq!(shift_refs("=A$1", 1, 1), "=B$1");
-        assert_eq!(shift_refs("=A1+B2", 0, 1), "=B1+C2");
-        assert_eq!(shift_refs("=SUM(A1:B2)", 1, 0), "=SUM(A2:B3)");
-        assert_eq!(shift_refs("=SUM($A1:B$2)", 1, 1), "=SUM($A2:C$2)");
+        assert_eq!(shifted("=A1", 1, 1), "=B2");
+        assert_eq!(shifted("=$A$1", 1, 1), "=$A$1");
+        assert_eq!(shifted("=$A1", 1, 1), "=$A2");
+        assert_eq!(shifted("=A$1", 1, 1), "=B$1");
+        assert_eq!(shifted("=A1+B2", 0, 1), "=B1+C2");
+        assert_eq!(shifted("=SUM(A1:B2)", 1, 0), "=SUM(A2:B3)");
+        assert_eq!(shifted("=SUM($A1:B$2)", 1, 1), "=SUM($A2:C$2)");
     }
 
     #[test]
     fn shift_refs_preserves_sheets_strings_and_surrounding_bytes() {
-        assert_eq!(shift_refs("=\"A1\"&A1", 1, 0), "=\"A1\"&A2");
+        assert_eq!(shifted("=\"A1\"&A1", 1, 0), "=\"A1\"&A2");
         // 多位元組字元之前的站點仍以 byte span 拼接。
-        assert_eq!(shift_refs("=\"中文\"&A1", 1, 0), "=\"中文\"&A2");
-        assert_eq!(shift_refs("=Sheet2!A1", 1, 1), "=Sheet2!B2");
-        assert_eq!(shift_refs("='My Sheet'!A1", 1, 0), "='My Sheet'!A2");
+        assert_eq!(shifted("=\"中文\"&A1", 1, 0), "=\"中文\"&A2");
+        assert_eq!(shifted("=Sheet2!A1", 1, 1), "=Sheet2!B2");
+        assert_eq!(shifted("='My Sheet'!A1", 1, 0), "='My Sheet'!A2");
         assert_eq!(
-            shift_refs("=SUM( 'My Sheet'!A1 , B2 )", 1, 0),
+            shifted("=SUM( 'My Sheet'!A1 , B2 )", 1, 0),
             "=SUM( 'My Sheet'!A2 , B3 )"
         );
         // 函數名大小寫與範圍內的空白原樣保留。
-        assert_eq!(shift_refs("=sum(A1 : B2)", 1, 0), "=sum(A2 : B3)");
-        assert_eq!(shift_refs("=$A$1+B$2", 5, 5), "=$A$1+G$2");
+        assert_eq!(shifted("=sum(A1 : B2)", 1, 0), "=sum(A2 : B3)");
+        assert_eq!(shifted("=$A$1+B$2", 5, 5), "=$A$1+G$2");
         // 零位移原樣。
-        assert_eq!(shift_refs("=A1+$B$2", 0, 0), "=A1+$B$2");
-        // 語法外公式原樣（不局部改寫）。
-        assert_eq!(shift_refs("=A1B+A1", 1, 0), "=A1B+A1");
-        assert_eq!(shift_refs("=SUMIF(A:A,A1,B:B)", 1, 0), "=SUMIF(A:A,A1,B:B)");
+        assert_eq!(shifted("=A1+$B$2", 0, 0), "=A1+$B$2");
+    }
+
+    #[test]
+    fn reference_sites_report_none_only_when_the_grammar_cannot_parse() {
+        assert_eq!(
+            reference_sites("=1+1"),
+            Some(Vec::new()),
+            "可解析但沒有參照 → 空站點，不是 None"
+        );
+        assert_eq!(reference_sites("=SUMIF(A:A,A1,B:B)"), None);
+        assert_eq!(reference_sites("=A1B"), None);
+    }
+
+    #[test]
+    fn shift_refs_reports_none_when_the_grammar_cannot_parse() {
+        assert_eq!(shift_refs("=A1B+A1", 1, 0), None);
+        assert_eq!(shift_refs("=SUMIF(A:A,A1,B:B)", 1, 0), None);
+        assert_eq!(
+            shift_refs("=SUMIF(A:A,A1,B:B)", 0, 0),
+            None,
+            "零位移也要先判定可解析，語法外公式由呼叫端計數"
+        );
     }
 
     #[test]
     fn shift_refs_emits_bare_ref_at_grid_edges() {
-        assert_eq!(shift_refs("=A1", 0, -1), "=#REF!");
-        assert_eq!(shift_refs("=S!A1", 0, -1), "=#REF!");
-        assert_eq!(shift_refs("=A1", -1, 0), "=#REF!");
-        assert_eq!(shift_refs("=SUM(A1:B2)", 0, -1), "=SUM(#REF!)");
+        assert_eq!(shifted("=A1", 0, -1), "=#REF!");
+        assert_eq!(shifted("=S!A1", 0, -1), "=#REF!");
+        assert_eq!(shifted("=A1", -1, 0), "=#REF!");
+        assert_eq!(shifted("=SUM(A1:B2)", 0, -1), "=SUM(#REF!)");
         // 欄／列上限。
-        assert_eq!(shift_refs("=IV1", 0, 1), "=#REF!");
-        assert_eq!(shift_refs("=A10000", 1, 0), "=#REF!");
+        assert_eq!(shifted("=IV1", 0, 1), "=#REF!");
+        assert_eq!(shifted("=A10000", 1, 0), "=#REF!");
     }
 
     /// 依 AST 順序收集參照座標：單格 `(col,row,col,row)`，範圍 `(sc,sr,ec,er)`。
@@ -1913,7 +1985,7 @@ mod tests {
     #[test]
     fn splice_rewrite_reparses_to_shifted_coordinates() {
         let formula = "=SUM(A1:B2)+$C$3+VLOOKUP(D4,Sheet2!E5:F6,2,FALSE)";
-        let sites = reference_sites(formula);
+        let sites = sites(formula);
         // 每個站點的替換文字由人工算好（與 shift_refs 實作無關）。
         let replacements = ["B2:C3", "$C$3", "E5", "Sheet2!F6:G7"];
         assert_eq!(sites.len(), replacements.len());
@@ -1927,7 +1999,10 @@ mod tests {
             "=SUM(B2:C3)+$C$3+VLOOKUP(E5,Sheet2!F6:G7,2,FALSE)"
         );
         // 同一個位移經 shift_refs 產生同一段文字。
-        assert_eq!(shift_refs(formula, 1, 1), rewritten);
+        assert_eq!(
+            shift_refs(formula, 1, 1).as_deref(),
+            Some(rewritten.as_str())
+        );
         // Oracle：改寫後重新解析，座標等於手算的位移結果。
         let mut coords = Vec::new();
         reference_coords(&parse(&rewritten).expect("改寫後仍可解析"), &mut coords);
