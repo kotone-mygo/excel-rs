@@ -672,11 +672,9 @@ impl Worksheet {
                     continue;
                 }
                 let mut cell = clip.cells[r][c].clone();
-                if let Some(f) = &cell.formula {
-                    if Formula::is_formula_str(f.as_str()) {
-                        cell.value = Value::Empty;
-                        cell.dirty = true;
-                    }
+                if cell.formula.is_some() {
+                    cell.value = Value::Empty;
+                    cell.dirty = true;
                 }
                 let _ = self.set(tr, tc, cell);
                 pasted.push((tr, tc));
@@ -1209,6 +1207,28 @@ mod tests {
         assert_eq!(formula_cell.formula, Some(Formula::new("=A1".to_string())));
         assert_eq!(formula_cell.value, Value::Empty);
         assert!(formula_cell.dirty);
+    }
+
+    #[test]
+    fn paste_clipboard_treats_any_stored_formula_as_formula() {
+        // `Some` 就是公式格：model 不檢查原文開頭，也不讀公式文字。
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(
+            0,
+            0,
+            Cell {
+                formula: Some(Formula::new("A1")),
+                value: Value::Number(1.0),
+                dirty: false,
+            },
+        )
+        .unwrap();
+        let clip = ws.copy_range(0, 0, 0, 0);
+        ws.paste_clipboard(2, 2, &clip).unwrap();
+        let pasted = ws.get(2, 2);
+        assert_eq!(pasted.formula, Some(Formula::new("A1")));
+        assert_eq!(pasted.value, Value::Empty);
+        assert!(pasted.dirty);
     }
 
     #[test]
