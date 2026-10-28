@@ -167,7 +167,7 @@ pub struct AppState {
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
     pub help_scroll: usize,
-    /// 一覽上次已知可見行數（半頁步長與夾取依據，`sync_to_area` 更新，#23）。
+    /// 一覽上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#23）。
     pub help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     pub help_return_mode: Mode,

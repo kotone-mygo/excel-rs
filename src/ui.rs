@@ -20,14 +20,11 @@ use crate::vim::Mode;
 
 use self::viewport::{COLUMN_SPACING, Slice};
 
-/// 儲存格寬（字元列數，預設值；可視欄數以各欄實際欄寬預算為準）。
-pub const CELL_W: u16 = 12;
-
 /// 行首欄寬（列號欄，`Table` 第一欄 `Length(5)`）。
 pub const ROW_HEADER_W: u16 = 5;
 /// 表格外框佔寬（左右 `Borders::ALL` 各 1）。
 pub const TABLE_BORDER_W: u16 = 2;
-/// 固定開銷（行首欄 + 外框，與舊 `visible_cols` 的 `-7` 同源）。
+/// 固定開銷（行首欄 + 外框）。
 pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
 
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
@@ -409,6 +406,8 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         // #49：編輯中列以緩衝取代模型內容參與換行/列高判定，已於推導時結算。
         let row_wrapped = layout.wrapped.is_some();
         let h = layout.height;
+        let editing_row =
+            state.mode == Mode::Insert && r == state.cursor_row && state.edit_buffer.is_some();
         // 本列作用中格：游標或選取；編輯中必為游標格，故不需另列條件。
         let active_at = |c: usize| (r == state.cursor_row && c == state.cursor_col) || in_sel(r, c);
         // #47：來源欄在視窗左側外時，從左緣往左找最近候選（顯示非空或作用中），
@@ -441,25 +440,31 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 prefix.clear();
             }
         }
-        // 以下 `texts` / `widths_row` / `actives` / `styles` 皆為「離屏前綴 + 可見欄」
-        // 的合併序列，索引一律用同一個全域欄序（0 起算），不再換算可見區域索引。
+        // `widths_row` / `styles` 為「離屏前綴 + 可見欄」的合併序列，每列都建；
+        // `texts` / `actives` / `spilled` 只在非折行列需要，折行列直接用切片文字。
         let prefix_len = prefix.len();
-        let capacity = prefix_len + end_col.saturating_sub(left);
-        let mut texts: Vec<String> = Vec::with_capacity(capacity);
+        let capacity = prefix_len + end_col - left;
+        let mut texts: Vec<String> = Vec::new();
         let mut widths_row: Vec<u16> = Vec::with_capacity(capacity);
-        let mut actives: Vec<bool> = Vec::with_capacity(capacity);
+        let mut actives: Vec<bool> = Vec::new();
         let mut styles: Vec<Style> = Vec::with_capacity(capacity);
+        if !row_wrapped {
+            texts.reserve(capacity);
+            actives.reserve(capacity);
+        }
         for (text, width, active) in prefix {
-            texts.push(text);
             widths_row.push(width);
-            actives.push(active);
             // 離屏來源樣式不回溯；前綴格只用預設樣式。
             styles.push(Style::default());
+            if !row_wrapped {
+                texts.push(text);
+                actives.push(active);
+            }
         }
         for c in left..end_col {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             let selected = in_sel(r, c);
-            let is_editing = state.mode == Mode::Insert && is_cursor && state.edit_buffer.is_some();
+            let is_editing = editing_row && is_cursor;
             let mut style = Style::default();
             if is_cursor {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
@@ -467,23 +472,30 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 style = style.bg(Color::Yellow).fg(Color::Black);
             }
             styles.push(style);
-            // 編輯中游標格以截斷頭參與溢出長度計算（格內捲動：不外溢），繪製時再換為捲動游標行。
-            let t = if is_editing {
-                let full: String = state
-                    .edit_buffer
-                    .map(|b| b.iter().collect())
-                    .unwrap_or_default();
-                let w = sheet.col_width(c) as usize;
-                let (head, _) = split_at_display_width(&full, w);
-                head
-            } else {
-                cell_text(&sheet.get(r, c))
-            };
-            texts.push(t);
             widths_row.push(sheet.col_width(c));
-            actives.push(active_at(c));
+            if !row_wrapped {
+                // 編輯中游標格以截斷頭參與溢出長度計算（格內捲動：不外溢），
+                // 繪製時再換為捲動游標行。
+                let t = if is_editing {
+                    let full: String = state
+                        .edit_buffer
+                        .map(|b| b.iter().collect())
+                        .unwrap_or_default();
+                    let w = sheet.col_width(c) as usize;
+                    let (head, _) = split_at_display_width(&full, w);
+                    head
+                } else {
+                    cell_text(&sheet.get(r, c))
+                };
+                texts.push(t);
+                actives.push(active_at(c));
+            }
         }
-        let spilled = spill_row_display(&texts, &widths_row, &actives);
+        let spilled = if row_wrapped {
+            Vec::new()
+        } else {
+            spill_row_display(&texts, &widths_row, &actives)
+        };
         // 折行文字與顯示列高已於推導時算好（ADR-0011）：本列只取切片。
         let wrapped = layout.wrapped.as_ref();
         if wrapped.is_some() {
@@ -493,11 +505,11 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             );
         }
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
-        for (gi, c) in (prefix_len..texts.len()).zip(left..end_col) {
+        for (gi, c) in (prefix_len..capacity).zip(left..end_col) {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
             // Insert 編輯格：多行時走垂直窗 + 逐硬行捲動；單行沿用既有捲動游標行。
             if is_cursor
-                && state.mode == Mode::Insert
+                && editing_row
                 && let Some(edit) = state.edit_buffer
             {
                 let w = widths_row[gi] as usize;
@@ -512,7 +524,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             }
             if let Some(per_col) = wrapped {
                 // 折行分支：只顯自身折行，右空保持空白；游標/選取底色保留，借欄樣式短路。
-                let lines = &per_col[gi];
+                let lines = &per_col[gi - prefix_len];
                 let take = h.min(lines.len());
                 let content = if take == 0 {
                     String::new()

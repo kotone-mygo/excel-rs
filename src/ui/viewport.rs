@@ -85,6 +85,11 @@ fn col_draw_cost(width: u16) -> u16 {
     width.saturating_add(COLUMN_SPACING)
 }
 
+/// 可見欄預算的右緣（夾至 [`MAX_COLS`]）。
+fn painted_end(left: usize, cols: usize) -> usize {
+    (left + cols).min(MAX_COLS)
+}
+
 /// 由 grid 寬 + 左欄 + 各欄實際欄寬推可視欄數（寬度預算制）。
 ///
 /// 從 `left` 起累加 `col_width(c)+COLUMN_SPACING`，`5 + 2 + Σ(w+spacing) ≤ grid_width`
@@ -118,7 +123,7 @@ fn left_for_sheet(
     current_left: usize,
     sheet: &Worksheet,
 ) -> usize {
-    let mut left = current_left.min(cursor_col.max(0));
+    let mut left = current_left.min(cursor_col);
     if cursor_col < left {
         return cursor_col;
     }
@@ -133,7 +138,7 @@ fn left_for_sheet(
         }
         left = left.saturating_add(1);
     }
-    left.min(cursor_col.max(0).min(MAX_COLS.saturating_sub(1)))
+    left.min(cursor_col.min(MAX_COLS.saturating_sub(1)))
 }
 
 /// 該列可見欄是否含格內換行；編輯中格以緩衝取代模型內容（#49）。
@@ -144,7 +149,7 @@ fn row_has_hard_break(
     cols: usize,
     edit: Option<EditScope<'_>>,
 ) -> bool {
-    let end = (left + cols).min(MAX_COLS);
+    let end = painted_end(left, cols);
     (left..end).any(|c| {
         if let Some(edit) = edit
             && c == edit.col
@@ -184,7 +189,7 @@ fn measure_row(
             wrapped: None,
         };
     }
-    let end = (left + cols).min(MAX_COLS);
+    let end = painted_end(left, cols);
     let per_col: Vec<Vec<String>> = (left..end)
         .map(|c| match edit {
             Some(edit) if edit.col == c => edit_hard_lines(edit.buffer),
@@ -244,17 +249,26 @@ pub fn derive(
     let lines = visible_lines(grid_height).max(1);
     let left = left_for_sheet(grid_width, cursor_col, prev.left, sheet);
     let cols = visible_cols_for_sheet(grid_width, left, sheet).max(1);
-    let painted = (left + cols).min(MAX_COLS).saturating_sub(left);
+    let painted_cols = painted_end(left, cols).saturating_sub(left);
     // 記憶化：高度感知原點可能先量上方列，切片再取用同一份結果。
     let measured = RefCell::new(HashMap::<usize, MeasuredRow>::new());
+    let edit_for_row = |row: usize| if row == cursor_row { edit } else { None };
     let top = {
         let height_at = |row: usize| -> usize {
             let mut cache = measured.borrow_mut();
             if let Some(entry) = cache.get(&row) {
                 return entry.height;
             }
-            let row_edit = if row == cursor_row { edit } else { None };
-            let entry = measure_row(sheet, row, left, painted, wrap_enabled, lines, row_edit);
+            let row_edit = edit_for_row(row);
+            let entry = measure_row(
+                sheet,
+                row,
+                left,
+                painted_cols,
+                wrap_enabled,
+                lines,
+                row_edit,
+            );
             let height = entry.height;
             cache.insert(row, entry);
             height
@@ -266,8 +280,16 @@ pub fn derive(
         .map(|row| {
             let cached = measured.borrow_mut().remove(&row);
             let measured_row = cached.unwrap_or_else(|| {
-                let row_edit = if row == cursor_row { edit } else { None };
-                measure_row(sheet, row, left, painted, wrap_enabled, lines, row_edit)
+                let row_edit = edit_for_row(row);
+                measure_row(
+                    sheet,
+                    row,
+                    left,
+                    painted_cols,
+                    wrap_enabled,
+                    lines,
+                    row_edit,
+                )
             });
             RowLayout {
                 height: measured_row.height,
@@ -290,7 +312,7 @@ pub fn derive(
             let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
             cursor_row_visible(top, cursor_row, &heights, lines)
         },
-        "游標列必須在可視範圍內：top={top}, cursor_row={cursor_row}, lines={lines}"
+        "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
     );
     Slice { viewport, rows }
 }
@@ -670,7 +692,7 @@ mod tests {
         // 編輯範圍與前一個視窗（滯後）。
         let grid_sizes = [(0u16, 0u16), (20, 3), (40, 4), (80, 8), (80, 20), (120, 30)];
         let widths = [4u16, 20];
-        let cursor_rows = [0usize, 2, 7];
+        let cursor_rows = [0usize, 2, 7, MAX_ROWS - 1];
         let cursor_cols = [0usize, 1, 4];
         let prev_views = [
             Viewport::default(),
@@ -683,6 +705,12 @@ mod tests {
             Viewport {
                 top: 7,
                 left: 4,
+                lines: 20,
+                cols: 8,
+            },
+            Viewport {
+                top: MAX_ROWS - 2,
+                left: 0,
                 lines: 20,
                 cols: 8,
             },
@@ -774,6 +802,20 @@ mod tests {
                                         let above: usize =
                                             slice.rows[..offset].iter().map(|r| r.height).sum();
                                         assert!(above + height <= lines, "{}", ctx());
+                                    }
+                                    // (f) 前一個原點在游標列之上卻被推到更上緣時，必是它
+                                    // 原本就塞不下（最小捲動）；用回傳切片的高度檢查。
+                                    if prev.top <= cursor_row && slice.viewport.top < prev.top {
+                                        let start = prev.top - slice.viewport.top;
+                                        let end = cursor_row - slice.viewport.top;
+                                        assert!(end < slice.rows.len(), "{}", ctx());
+                                        let sum: usize =
+                                            slice.rows[start..=end].iter().map(|r| r.height).sum();
+                                        assert!(
+                                            sum > lines,
+                                            "previous origin still fits: sum={sum} {}",
+                                            ctx()
+                                        );
                                     }
                                     // (d) 以結果自身為前一個視窗再推導不震盪。
                                     let again = derive(
