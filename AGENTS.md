@@ -18,6 +18,15 @@ Touching pending-count lifecycle: `AppState::pending_count` in `src/app.rs`
 (`discard_count`, `take_repeat`, `go_absolute`). Design rationale:
 `.scratch/28-numeric-prefix/exploration.md`.
 
+## Spec work and delegation
+
+Before spec or multi-agent work, read `docs/agents/spec-workflow.md`.
+
+## Checks
+
+Run `./scripts/check.sh` for fmt, scoped clippy and tests. It falls back to the
+repo `target/` when the inherited `CARGO_TARGET_DIR` is read-only.
+
 ## Commit Conventions
 
 All commit messages must follow the Conventional Commits spec.
