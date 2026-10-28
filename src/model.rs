@@ -688,7 +688,7 @@ impl Worksheet {
         Ok(pasted)
     }
 
-    /// 全表公式標 dirty（`structural` 與 `remove_sheet`／`rename_sheet` 共用）。
+    /// 全表公式標 dirty（`structural` 的結構調整／改名與 `remove_sheet` 共用）。
     pub(crate) fn mark_all_formulas_dirty(&mut self) {
         for cell in self.cells.values_mut() {
             if cell.is_formula() {
@@ -744,8 +744,9 @@ impl Workbook {
         Ok(self.sheets.len() - 1)
     }
 
-    /// 工作表改名（Excel 規則；跨表公式前綴跟著改，全表公式標 dirty）。
-    #[allow(dead_code)]
+    /// 工作表改名（Excel 規則：名稱合法、大小寫無關唯一；只驗證與設名）。
+    ///
+    /// 公式前綴改寫、全簿標 dirty 與重算屬 `structural` 的職責。
     pub fn rename_sheet(
         &mut self,
         index: usize,
@@ -765,39 +766,7 @@ impl Workbook {
         {
             return Err(ModelError::BadSheetName(new_name));
         }
-        let old = self.sheets[index].name.clone();
-        if old == new_name {
-            return Ok(());
-        }
-        // 大小寫僅差異：只換名，不改公式（求值大小寫無關），仍標 dirty。
-        if old.to_lowercase() == lower {
-            self.sheets[index].name = new_name;
-            for ws in &mut self.sheets {
-                ws.mark_all_formulas_dirty();
-            }
-            return Ok(());
-        }
-        for ws in &mut self.sheets {
-            // 同模組可直存稀疏格。
-            let keys: Vec<(usize, usize)> = ws.cells.keys().cloned().collect();
-            for k in keys {
-                if let Some(cell) = ws.cells.get(&k)
-                    && let Some(f) = &cell.formula
-                    && Formula::is_formula_str(f.as_str())
-                {
-                    let next = rename_sheet_in_formula(f.as_str(), &old, &new_name);
-                    if next != *f.as_str()
-                        && let Some(c) = ws.cells.get_mut(&k)
-                    {
-                        c.formula = Some(Formula::new(next));
-                    }
-                }
-            }
-        }
         self.sheets[index].name = new_name;
-        for ws in &mut self.sheets {
-            ws.mark_all_formulas_dirty();
-        }
         Ok(())
     }
 
@@ -961,176 +930,6 @@ pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
         return Err(ModelError::BadSheetName(name.to_string()));
     }
     Ok(())
-}
-
-/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
-#[allow(dead_code)]
-fn format_sheet_prefix(name: &str) -> String {
-    let simple = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
-    if simple {
-        format!("{name}!")
-    } else {
-        format!("'{}'!", name.replace('\'', "''"))
-    }
-}
-
-/// 表前綴（含 `!`）是否指向 `own` 表（無前綴視為同表，由呼叫端先分流）。
-fn sheet_prefix_matches(prefix_with_bang: &str, own: &str) -> bool {
-    let inner = prefix_with_bang
-        .strip_suffix('!')
-        .unwrap_or(prefix_with_bang);
-    let unquoted = if inner.len() >= 2 && inner.starts_with('\'') && inner.ends_with('\'') {
-        // `'O''Brien'` → `O'Brien`（`''` 為跳脫）。
-        inner[1..inner.len() - 1].replace("''", "'")
-    } else {
-        inner.to_string()
-    };
-    unquoted.to_lowercase() == own.to_lowercase()
-}
-
-/// 公式中指向 `old` 表的顯式前綴改寫為 `new` 表（大小寫無關，含引號形式）。
-///
-/// - 跳過 `"..."` 字串字面量（含 `""` 跳脫）。
-/// - 無前綴參照不動（與公式同表，改名後仍同表）。
-/// - 顯式前綴大小寫無關命中 `old` 才改寫為 [`format_sheet_prefix`] 形式；
-///   欄列原文（含 `$` 與大小寫）原樣保留。
-/// - 前後邊界不合（長名一部分）則不視為參照，原樣保留。
-#[allow(dead_code)]
-pub fn rename_sheet_in_formula(formula: &str, old: &str, new: &str) -> String {
-    let new_prefix = format_sheet_prefix(new);
-    let chars: Vec<char> = formula.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '"' {
-            out.push(c);
-            i += 1;
-            while i < chars.len() {
-                let cc = chars[i];
-                out.push(cc);
-                i += 1;
-                if cc == '"' {
-                    if i < chars.len() && chars[i] == '"' {
-                        out.push('"');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        match try_rewrite_one_sheet_prefix(&chars, i, old, &new_prefix) {
-            Some((consumed, replacement)) => {
-                out.push_str(&replacement);
-                i += consumed;
-            }
-            None => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-/// 在 `start` 處試解析單一參照並改寫表前綴；成功回 `(消耗字元數, 替換字串)`。
-///
-/// - 非參照（前後邊界不合、欄列缺失）回 `None`。
-/// - 參照必回 `Some`：命中 `old` 則換 `new_prefix`，否則原樣保留。
-#[allow(dead_code)]
-fn try_rewrite_one_sheet_prefix(
-    chars: &[char],
-    start: usize,
-    old: &str,
-    new_prefix: &str,
-) -> Option<(usize, String)> {
-    if start > 0 {
-        let p = chars[start - 1];
-        if p.is_ascii_alphanumeric() || p == '_' || p == '.' || p == '$' {
-            return None;
-        }
-    }
-    let mut pos = start;
-    let mut sheet: Option<String> = None;
-    if pos < chars.len() && chars[pos] == '\'' {
-        let mut j = pos + 1;
-        let mut closed: Option<usize> = None;
-        while j < chars.len() {
-            if chars[j] == '\'' {
-                if j + 1 < chars.len() && chars[j + 1] == '\'' {
-                    j += 2;
-                    continue;
-                } else {
-                    closed = Some(j);
-                    break;
-                }
-            }
-            j += 1;
-        }
-        let end_quote = closed?;
-        if end_quote + 1 >= chars.len() || chars[end_quote + 1] != '!' {
-            return None;
-        }
-        let s: String = chars[pos..=end_quote + 1].iter().collect();
-        sheet = Some(s);
-        pos = end_quote + 2;
-    } else {
-        let mut k = pos;
-        while k < chars.len()
-            && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '.')
-        {
-            k += 1;
-        }
-        if k > pos && k < chars.len() && chars[k] == '!' {
-            let s: String = chars[pos..=k].iter().collect();
-            sheet = Some(s);
-            pos = k + 1;
-        }
-    }
-    let a1_start = pos;
-    if pos < chars.len() && chars[pos] == '$' {
-        pos += 1;
-    }
-    let col_start = pos;
-    while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
-        pos += 1;
-    }
-    if col_start == pos {
-        return None;
-    }
-    if pos < chars.len() && chars[pos] == '$' {
-        pos += 1;
-    }
-    let row_start = pos;
-    while pos < chars.len() && chars[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    if row_start == pos {
-        return None;
-    }
-    if pos < chars.len() {
-        let n = chars[pos];
-        if n.is_ascii_alphanumeric() || n == '_' || n == '.' || n == '$' {
-            return None;
-        }
-    }
-    let col_letters: String = chars[col_start..pos.min(chars.len())].iter().collect();
-    // 欄字母有效性不足則非參照（與 `try_map_one_ref` 一致放行檢查）。
-    let _ = col_letters;
-    let end = pos;
-    let original: String = chars[start..end].iter().collect();
-    match sheet {
-        Some(p) if sheet_prefix_matches(&p, old) => {
-            let a1_part: String = chars[a1_start..end].iter().collect();
-            Some((end - start, format!("{new_prefix}{a1_part}")))
-        }
-        _ => Some((end - start, original)),
-    }
 }
 
 /// 對公式中每個 A1 參照呼叫 `f` 並重組字串。
@@ -1706,48 +1505,25 @@ mod tests {
     }
 
     #[test]
-    fn rename_sheet_rewrites_cross_refs() {
+    fn rename_sheet_validates_without_touching_formulas() {
         let mut wb = Workbook::new();
         wb.add_sheet("Data").unwrap();
-        // Sheet1!A1=10，Data!A1==Sheet1!A1。
-        wb.sheets[0].set(0, 0, Cell::from_input("10")).unwrap();
         wb.sheets[1]
             .set(0, 0, Cell::from_input("=Sheet1!A1"))
             .unwrap();
+        // 只驗證與設名：公式文字與 dirty 狀態都不是 model 的事。
         wb.rename_sheet(0, "Main").unwrap();
         assert_eq!(wb.sheets[0].name, "Main");
         assert_eq!(
             wb.sheets[1].get(0, 0).formula,
-            Some(Formula::new("=Main!A1".to_string()))
-        );
-        // 大小寫無關命中 + 字串字面量內不動。
-        assert_eq!(
-            rename_sheet_in_formula("='sheet1'!A1+\"Sheet1!A1\"", "Sheet1", "Main"),
-            "=Main!A1+\"Sheet1!A1\""
+            Some(Formula::new("=Sheet1!A1".to_string())),
+            "model 不改寫公式文字"
         );
         assert_eq!(
-            rename_sheet_in_formula("=sheet1!A1+B2", "Sheet1", "Main"),
-            "=Main!A1+B2"
+            wb.rename_sheet(1, "main"),
+            Err(ModelError::BadSheetName("main".into()))
         );
-        // 含空格新名自動加引號。
-        assert_eq!(
-            rename_sheet_in_formula("=Old!A1", "Old", "My Sheet"),
-            "='My Sheet'!A1"
-        );
-        // 無前綴同表參照不動。
-        assert_eq!(
-            rename_sheet_in_formula("=A1+B2", "Sheet1", "Main"),
-            "=A1+B2"
-        );
-        // 範圍首前綴改寫後尾端繼承（求值仍歸新表，見 formula 跨表範圍測）。
-        assert_eq!(
-            rename_sheet_in_formula("=SUM(Data!A1:B2)", "Data", "Nums"),
-            "=SUM(Nums!A1:B2)"
-        );
-        assert_eq!(
-            rename_sheet_in_formula("=SUM(Data!A1:Data!B2)", "Data", "Nums"),
-            "=SUM(Nums!A1:Nums!B2)"
-        );
+        assert_eq!(wb.sheets[1].name, "Data");
     }
 
     #[test]

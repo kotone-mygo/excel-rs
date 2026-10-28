@@ -1,8 +1,9 @@
-//! 結構調整：列／欄插入刪除是一次活頁簿操作（ADR-0012）。
+//! 結構調整：列／欄插入刪除與工作表改名都是一次活頁簿操作（ADR-0012）。
 //!
 //! 一次 [`apply`] 同時：經 `model` 的 primitive 搬格與欄寬／列高、把全簿參照
 //! 經 `formula` 的站點改寫、標記全簿公式 dirty、呼叫 `formula::recalc`，並
-//! 回傳 [`StructuralShift`] 供呼叫端映射格游標與錨點。
+//! 回傳 [`StructuralShift`] 供呼叫端映射格游標與錨點。[`rename_sheet`] 走同一
+//! 條路：`model` 只驗證與設名，這裡改寫全簿前綴、標 dirty、重算。
 //!
 //! 架構約束：`structural` 可依賴 `model` 與 `formula`，不可依賴兄弟
 //! `app`／`ui`／`vim`／`io`／`config`。
@@ -10,7 +11,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::formula::{self, ReferenceSite, splice_refs};
+use crate::formula::{self, ReferenceSite, SheetPrefix, splice_refs};
 use crate::model::{Formula, MAX_COLS, MAX_ROWS, ModelError, Workbook, Worksheet, col_name};
 
 /// 結構調整的軸：列或欄。
@@ -133,12 +134,131 @@ pub fn apply(
     })
 }
 
+/// 工作表改名的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenameOutcome {
+    /// 表名是否改變（大小寫僅差異也算改變）。
+    pub changed: bool,
+    /// 文法無法解析、原樣保留的公式數。
+    pub skipped: usize,
+}
+
+/// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴、標 dirty、重算。
+///
+/// 大小寫僅差異的改名不改寫任何前綴（與 `formula` 解析表名一樣用 ASCII 大小寫
+/// 比較，求值大小寫無關），但仍標記全簿公式並重算。解析失敗的公式原文保留並
+/// 計入 [`RenameOutcome::skipped`]。
+pub fn rename_sheet(
+    workbook: &mut Workbook,
+    index: usize,
+    new_name: impl Into<String>,
+) -> Result<RenameOutcome, ModelError> {
+    let old = workbook
+        .sheets
+        .get(index)
+        .map(|sheet| sheet.name.clone())
+        .ok_or(ModelError::OutOfBounds { row: index, col: 0 })?;
+    let new_name = new_name.into();
+    workbook.rename_sheet(index, new_name.clone())?;
+    let rewrite = !old.eq_ignore_ascii_case(&new_name);
+    let new_prefix = format_sheet_prefix(&new_name);
+    let mut skipped = 0usize;
+    for worksheet in &mut workbook.sheets {
+        if rewrite {
+            skipped += rename_prefixes(worksheet, &old, &new_prefix);
+        }
+        worksheet.mark_all_formulas_dirty();
+    }
+    let mut dirty = HashSet::new();
+    formula::recalc(workbook, &mut dirty);
+    Ok(RenameOutcome {
+        changed: old != new_name,
+        skipped,
+    })
+}
+
+/// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
+fn format_sheet_prefix(name: &str) -> String {
+    let simple = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    if simple {
+        format!("{name}!")
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
+    }
+}
+
+/// 改寫一張表所有公式的舊表前綴；回傳無法解析而原樣保留的公式數。
+fn rename_prefixes(worksheet: &mut Worksheet, old: &str, new_prefix: &str) -> usize {
+    rewrite_formulas(worksheet, |text, sites| {
+        splice_refs(text, sites, |site| {
+            rewrite_site_prefixes(text, site, old, new_prefix)
+        })
+    })
+}
+
+/// 改寫站點中的表前綴；沒有命中舊表名回 `None`（原文原樣拼接）。
+///
+/// 範圍可能兩端各帶一次前綴，兩段都要換；只換第一段會留下語法拒絕的跨表
+/// 範圍。重複的 span（只有第二端帶前綴時 `sheet` 與 `sheet_end` 相同）只換
+/// 一次。
+fn rewrite_site_prefixes(
+    formula: &str,
+    site: &ReferenceSite,
+    old: &str,
+    new_prefix: &str,
+) -> Option<String> {
+    let mut prefixes: Vec<&SheetPrefix> = Vec::new();
+    if let Some(prefix) = &site.sheet {
+        prefixes.push(prefix);
+    }
+    if let Some(prefix) = &site.sheet_end {
+        prefixes.push(prefix);
+    }
+    prefixes.sort_by_key(|prefix| prefix.span.start);
+    prefixes.dedup_by_key(|prefix| prefix.span.start);
+    if !prefixes
+        .iter()
+        .any(|prefix| prefix.name.eq_ignore_ascii_case(old))
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(site.span.len());
+    let mut cursor = site.span.start;
+    for prefix in prefixes {
+        if !prefix.name.eq_ignore_ascii_case(old) {
+            continue;
+        }
+        out.push_str(&formula[cursor..prefix.span.start]);
+        out.push_str(new_prefix);
+        cursor = prefix.span.end;
+    }
+    out.push_str(&formula[cursor..site.span.end]);
+    Some(out)
+}
+
 /// 改寫一張工作表的所有公式；回傳無法解析而原樣保留的公式數。
 fn rewrite_sheet(
     worksheet: &mut Worksheet,
     formula_sheet: usize,
     names: &[String],
     change: &StructuralChange,
+) -> usize {
+    rewrite_formulas(worksheet, |text, sites| {
+        splice_refs(text, sites, |site| {
+            rewrite_site(text, site, formula_sheet, names, change)
+        })
+    })
+}
+
+/// 走訪一張表的所有公式並以 `rewrite` 重組文字；回傳無法解析的公式數。
+///
+/// 語法外公式原文與快取值都留給 recalc，只計數；改寫結果與原文相同時不寫回。
+fn rewrite_formulas(
+    worksheet: &mut Worksheet,
+    mut rewrite: impl FnMut(&str, &[ReferenceSite]) -> String,
 ) -> usize {
     let keys: Vec<(usize, usize)> = worksheet
         .iter_cells()
@@ -154,13 +274,10 @@ fn rewrite_sheet(
         let text = formula.as_str();
         let sites = formula::reference_sites(text);
         if sites.is_empty() && formula::parse(text).is_err() {
-            // 語法外公式：原文與快取值都留給 recalc，僅計數。
             skipped += 1;
             continue;
         }
-        let rewritten = splice_refs(text, &sites, |site| {
-            rewrite_site(text, site, formula_sheet, names, change)
-        });
+        let rewritten = rewrite(text, &sites);
         if rewritten != text {
             cell.formula = Some(Formula::new(rewritten));
             worksheet.set(row, col, cell).expect("既有格的座標必在界內");
@@ -966,6 +1083,218 @@ mod tests {
         };
         assert_eq!(overflow_col.map_col(MAX_COLS - 1), None);
         assert_eq!(overflow_col.map_col(MAX_COLS - 2), Some(MAX_COLS - 2));
+    }
+
+    #[test]
+    fn rename_rewrites_explicit_prefixes_across_sheets() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        wb.add_sheet("Other").unwrap();
+        set(&mut wb, 1, 0, 0, "11");
+        set(&mut wb, 0, 0, 0, "=Data!A1");
+        set(&mut wb, 0, 0, 1, "='data'!B2");
+        set(&mut wb, 0, 0, 2, "=SUM(Data!A1:B2)");
+        set(&mut wb, 0, 0, 3, "=Data!A1+A1+Other!A1");
+        set(&mut wb, 0, 0, 4, "=\"Data!A1\"&Data!A1");
+        set(&mut wb, 0, 0, 5, "=SUM(A1:Data!B2)");
+        set(&mut wb, 1, 0, 1, "=Data!A1");
+        set(&mut wb, 2, 0, 0, "=Data!A1");
+
+        let outcome = rename_sheet(&mut wb, 1, "My Sheet").expect("rename");
+
+        assert_eq!(
+            outcome,
+            RenameOutcome {
+                changed: true,
+                skipped: 0
+            }
+        );
+        assert_eq!(wb.sheets[1].name, "My Sheet");
+        assert_eq!(formula_at(&wb, 0, 0, 0).as_deref(), Some("='My Sheet'!A1"));
+        assert_eq!(
+            formula_at(&wb, 0, 0, 1).as_deref(),
+            Some("='My Sheet'!B2"),
+            "大小寫無關、引號形式照樣命中"
+        );
+        assert_eq!(
+            formula_at(&wb, 0, 0, 2).as_deref(),
+            Some("=SUM('My Sheet'!A1:B2)")
+        );
+        assert_eq!(
+            formula_at(&wb, 0, 0, 3).as_deref(),
+            Some("='My Sheet'!A1+A1+Other!A1"),
+            "無前綴與無關前綴不動"
+        );
+        assert_eq!(
+            formula_at(&wb, 0, 0, 4).as_deref(),
+            Some("=\"Data!A1\"&'My Sheet'!A1"),
+            "字串字面量不動"
+        );
+        assert_eq!(
+            formula_at(&wb, 0, 0, 5).as_deref(),
+            Some("=SUM(A1:'My Sheet'!B2)"),
+            "只有第二端帶前綴時只換一次（span 去重）"
+        );
+        assert_eq!(
+            formula_at(&wb, 1, 0, 1).as_deref(),
+            Some("='My Sheet'!A1"),
+            "自己的顯式前綴也改寫"
+        );
+        assert_eq!(
+            formula_at(&wb, 2, 0, 0).as_deref(),
+            Some("='My Sheet'!A1"),
+            "其他表的跨表前綴也改寫"
+        );
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Number(11.0),
+            "接縫須重算快取值"
+        );
+        assert_eq!(
+            wb.sheets[0].get(0, 2).value,
+            Value::Number(22.0),
+            "範圍首前綴改寫後仍歸新表（A1:B2 含 Data!B1 的 11）"
+        );
+    }
+
+    #[test]
+    fn rename_rewrites_prefix_on_both_range_endpoints() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        set(&mut wb, 0, 0, 0, "=SUM(Data!A1:Data!B2)");
+        set(&mut wb, 1, 0, 0, "1");
+        set(&mut wb, 1, 1, 1, "2");
+
+        let outcome = rename_sheet(&mut wb, 1, "Nums").expect("rename");
+
+        assert_eq!(outcome.skipped, 0);
+        assert_eq!(
+            formula_at(&wb, 0, 0, 0).as_deref(),
+            Some("=SUM(Nums!A1:Nums!B2)"),
+            "範圍兩端的前綴都要改寫，否則語法拒絕跨表範圍"
+        );
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(3.0));
+    }
+
+    #[test]
+    fn rename_rewrites_quoted_old_name_and_doubles_new_apostrophes() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("My Data").unwrap();
+        set(&mut wb, 0, 0, 0, "=SUM('My Data'!A1:'My Data'!B2)");
+
+        let outcome = rename_sheet(&mut wb, 1, "O'Brien").expect("rename");
+
+        assert!(outcome.changed);
+        assert_eq!(wb.sheets[1].name, "O'Brien");
+        assert_eq!(
+            formula_at(&wb, 0, 0, 0).as_deref(),
+            Some("=SUM('O''Brien'!A1:'O''Brien'!B2)"),
+            "舊名含引號也要命中，新名含單引號要跳脫成 ''"
+        );
+    }
+
+    #[test]
+    fn case_only_rename_changes_name_rewrites_nothing_and_recalcs() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        set(&mut wb, 1, 0, 0, "5");
+        set(&mut wb, 0, 0, 0, "=Data!A1");
+
+        let outcome = rename_sheet(&mut wb, 1, "DATA").expect("rename");
+
+        assert_eq!(
+            outcome,
+            RenameOutcome {
+                changed: true,
+                skipped: 0
+            }
+        );
+        assert_eq!(wb.sheets[1].name, "DATA");
+        assert_eq!(
+            formula_at(&wb, 0, 0, 0).as_deref(),
+            Some("=Data!A1"),
+            "大小寫僅差異不改寫前綴"
+        );
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Number(5.0),
+            "大小寫改名仍要重算"
+        );
+    }
+
+    #[test]
+    fn identical_name_reports_unchanged_and_still_recalcs() {
+        let mut wb = Workbook::new();
+        set(&mut wb, 0, 0, 0, "=1+1");
+
+        let outcome = rename_sheet(&mut wb, 0, "Sheet1").expect("rename");
+
+        assert_eq!(
+            outcome,
+            RenameOutcome {
+                changed: false,
+                skipped: 0
+            }
+        );
+        assert_eq!(wb.sheets[0].name, "Sheet1");
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(2.0));
+    }
+
+    #[test]
+    fn rename_rejects_duplicate_invalid_and_out_of_range_names() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+
+        assert_eq!(
+            rename_sheet(&mut wb, 1, "sheet1"),
+            Err(ModelError::BadSheetName("sheet1".to_string()))
+        );
+        assert_eq!(
+            rename_sheet(&mut wb, 1, ""),
+            Err(ModelError::BadSheetName(String::new()))
+        );
+        assert_eq!(
+            rename_sheet(&mut wb, 1, "x/y"),
+            Err(ModelError::BadSheetName("x/y".to_string()))
+        );
+        assert_eq!(
+            rename_sheet(&mut wb, 1, "Sheet1"),
+            Err(ModelError::BadSheetName("Sheet1".to_string()))
+        );
+        assert_eq!(
+            rename_sheet(&mut wb, 9, "New"),
+            Err(ModelError::OutOfBounds { row: 9, col: 0 })
+        );
+        assert_eq!(wb.sheets[1].name, "Data");
+    }
+
+    #[test]
+    fn unparseable_formula_keeps_text_and_counts_once() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        wb.add_sheet("Other").unwrap();
+        set(&mut wb, 0, 0, 0, "=SUMIF(A:A,A1,B:B)");
+        set(&mut wb, 0, 0, 1, "=Data!A1");
+        set(&mut wb, 0, 0, 2, "=Other!A1");
+
+        let outcome = rename_sheet(&mut wb, 1, "Nums").expect("rename");
+
+        assert_eq!(outcome.skipped, 1, "語法外公式只計一次");
+        assert_eq!(
+            formula_at(&wb, 0, 0, 0).as_deref(),
+            Some("=SUMIF(A:A,A1,B:B)"),
+            "語法外公式原文保留"
+        );
+        assert_eq!(
+            formula_at(&wb, 0, 0, 1).as_deref(),
+            Some("=Nums!A1"),
+            "可解析的鄰居照常改寫"
+        );
+        assert_eq!(
+            formula_at(&wb, 0, 0, 2).as_deref(),
+            Some("=Other!A1"),
+            "無關前綴不動"
+        );
     }
 
     #[test]
