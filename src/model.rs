@@ -192,11 +192,6 @@ pub struct Cell {
 }
 
 impl Cell {
-    /// 空儲存格。
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
     /// 是否為公式格。
     pub fn is_formula(&self) -> bool {
         self.formula
@@ -777,6 +772,7 @@ impl Workbook {
     }
 
     /// 表名 → 索引（大小寫無關；失配回 `None`）。
+    #[allow(dead_code)]
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
         let lower = name.to_lowercase();
         self.sheets
@@ -787,6 +783,7 @@ impl Workbook {
     /// 新增工作表（名須合法且大小寫無關唯一；超 [`MAX_SHEETS`] 拒絕）。
     ///
     /// 回傳新表索引（尾端追加）。
+    #[allow(dead_code)]
     pub fn add_sheet(&mut self, name: impl Into<String>) -> Result<usize, ModelError> {
         if self.sheets.len() >= MAX_SHEETS {
             return Err(ModelError::TooManySheets);
@@ -801,6 +798,7 @@ impl Workbook {
     }
 
     /// 工作表改名（Excel 規則；跨表公式前綴跟著改，全表公式標 dirty）。
+    #[allow(dead_code)]
     pub fn rename_sheet(
         &mut self,
         index: usize,
@@ -857,6 +855,7 @@ impl Workbook {
     }
 
     /// 刪除工作表（末表不可刪；殘留公式待求值轉 `#REF!`，此處僅標 dirty）。
+    #[allow(dead_code)]
     pub fn remove_sheet(&mut self, index: usize) -> Result<(), ModelError> {
         if index >= self.sheets.len() {
             return Err(ModelError::OutOfBounds { row: index, col: 0 });
@@ -872,6 +871,7 @@ impl Workbook {
     }
 
     /// 工作表重排（`from` 移到 `to`；公式以表名參照故不改串，僅調序）。
+    #[allow(dead_code)]
     pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<(), ModelError> {
         let len = self.sheets.len();
         if from >= len {
@@ -890,6 +890,7 @@ impl Workbook {
 }
 
 /// 範圍：由對角兩格決定的矩形格集合。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     /// 起點位址。
@@ -898,6 +899,7 @@ pub struct Range {
     pub end: Address,
 }
 
+#[allow(dead_code)]
 impl Range {
     /// 建立範圍（保留原始對角順序；用 [`Range::normalized`] 取正規化範圍）。
     pub fn new(a: Address, b: Address) -> Self {
@@ -931,6 +933,7 @@ pub struct Selection {
     pub anchor: Option<(usize, usize)>,
 }
 
+#[allow(dead_code)]
 impl Selection {
     /// 單格選取。
     pub fn cell(sheet: usize, row: usize, col: usize) -> Self {
@@ -999,6 +1002,7 @@ fn col_letters_to_index(letters: &str) -> Option<usize> {
 }
 
 /// 表名是否合法（Excel 規則：非空、禁 `[]:*?/\`）。
+#[allow(dead_code)]
 pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
     if name.is_empty() {
         return Err(ModelError::BadSheetName(name.to_string()));
@@ -1013,6 +1017,7 @@ pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
 }
 
 /// 表名格式化為公式前綴（含 `!`；含空格/特殊字時加單引號，`'` 跳脫為 `''`）。
+#[allow(dead_code)]
 fn format_sheet_prefix(name: &str) -> String {
     let simple = !name.is_empty()
         && name
@@ -1046,6 +1051,7 @@ fn sheet_prefix_matches(prefix_with_bang: &str, own: &str) -> bool {
 /// - 顯式前綴大小寫無關命中 `old` 才改寫為 [`format_sheet_prefix`] 形式；
 ///   欄列原文（含 `$` 與大小寫）原樣保留。
 /// - 前後邊界不合（長名一部分）則不視為參照，原樣保留。
+#[allow(dead_code)]
 pub fn rename_sheet_in_formula(formula: &str, old: &str, new: &str) -> String {
     let new_prefix = format_sheet_prefix(new);
     let chars: Vec<char> = formula.chars().collect();
@@ -1089,6 +1095,7 @@ pub fn rename_sheet_in_formula(formula: &str, old: &str, new: &str) -> String {
 ///
 /// - 非參照（前後邊界不合、欄列缺失）回 `None`。
 /// - 參照必回 `Some`：命中 `old` 則換 `new_prefix`，否則原樣保留。
+#[allow(dead_code)]
 fn try_rewrite_one_sheet_prefix(
     chars: &[char],
     start: usize,
@@ -1465,10 +1472,13 @@ pub enum ModelError {
     /// 超出 grid 上限。
     OutOfBounds { row: usize, col: usize },
     /// 超出工作表上限。
+    #[allow(dead_code)]
     TooManySheets,
     /// 非法表名。
+    #[allow(dead_code)]
     BadSheetName(String),
     /// 不可刪除最後一個工作表。
+    #[allow(dead_code)]
     LastSheet,
 }
 

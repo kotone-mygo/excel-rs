@@ -20,12 +20,16 @@ use crate::model::{Cell, CellError, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Val
 use thiserror::Error;
 
 /// autosave 間隔（沿 spec：60 秒）。
+// Autosave/recovery is scaffolded and test-covered, but no input path wires
+// it yet; keep the API and document the gap instead of deleting it.
+#[allow(dead_code)]
 pub const AUTOSAVE_INTERVAL_SECS: u64 = 60;
 
 /// IO 領域錯誤。
 #[derive(Debug, Error)]
 pub enum IoError {
     /// 讀取失敗。
+    #[allow(dead_code)]
     #[error("讀取失敗：{0}")]
     Read(String),
     /// 寫入失敗。
@@ -34,6 +38,7 @@ pub enum IoError {
 }
 
 /// calamine `Data` → 模型 [`Value`]（樣式丟棄，只留值語義）。
+#[allow(dead_code)]
 fn data_to_value(data: &Data) -> Value {
     match data {
         Data::Empty => Value::Empty,
@@ -121,6 +126,7 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 /// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式。
 /// - 公式格 `dirty=true`（待 `app` 重算），值先留快取；非公式格 `dirty=false`。
 /// - 超界格（>10k×256）跳過；超 32 表拒絕報錯（不靜默降級）。
+#[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
@@ -331,6 +337,7 @@ pub fn autosave_path_for(original: &Path) -> PathBuf {
 }
 
 /// 上次 autosave 是否已逾 60 秒（`now - last >= 60s` 即該存）。
+#[allow(dead_code)]
 pub fn autosave_due(last: SystemTime, now: SystemTime) -> bool {
     now.duration_since(last)
         .map(|d| d.as_secs() >= AUTOSAVE_INTERVAL_SECS)
@@ -338,6 +345,7 @@ pub fn autosave_due(last: SystemTime, now: SystemTime) -> bool {
 }
 
 /// autosave 寫出（回傳實際路徑）。
+#[allow(dead_code)]
 pub fn save_autosave(workbook: &Workbook, original: &Path) -> Result<PathBuf, IoError> {
     let dst = autosave_path_for(original);
     save_workbook(workbook, &dst)?;
@@ -365,6 +373,7 @@ pub fn save_workbook_and_clear_autosave(workbook: &Workbook, path: &Path) -> Res
 ///
 /// 用 `>=` 而非 `>`：粗粒度 FS（秒級）下同秒寫入仍需提示，寧可多問一次
 /// 也不靜默丟失；正常存檔會刪 autosave，故無誤報。
+#[allow(dead_code)]
 pub fn check_recovery(original: &Path) -> Option<PathBuf> {
     let auto_p = autosave_path_for(original);
     let auto_meta = std::fs::metadata(&auto_p).ok()?;
@@ -386,6 +395,7 @@ pub fn check_recovery(original: &Path) -> Option<PathBuf> {
 }
 
 /// 復原三選。
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryChoice {
     /// 載入 autosave 為當前簿（不動檔案，待下次正常存檔清）。
@@ -397,6 +407,7 @@ pub enum RecoveryChoice {
 }
 
 /// 執行三選，回載入後活頁簿（檔案副作用見各變體註）。
+#[allow(dead_code)]
 pub fn apply_recovery(
     original: &Path,
     autosave: &Path,

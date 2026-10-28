@@ -24,8 +24,9 @@ Before spec or multi-agent work, read `docs/agents/spec-workflow.md`.
 
 ## Checks
 
-Run `./scripts/check.sh` for fmt, scoped clippy and tests. It falls back to the
-repo `target/` when the inherited `CARGO_TARGET_DIR` is read-only.
+Run `./scripts/check.sh` for fmt, scoped clippy (including dead code) and
+tests. It falls back to the repo `target/` when the inherited
+`CARGO_TARGET_DIR` is read-only.
 
 ## Commit Conventions
 
