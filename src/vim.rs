@@ -1284,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_clipboard_struct_keys_need_vim_on_and_no_ctrl_alt() {
+    fn normal_visual_translation_needs_vim_on_and_no_ctrl_alt() {
         use NormalAction as A;
         let m = KeyModifiers::empty();
         for (ch, normal, visual) in [
