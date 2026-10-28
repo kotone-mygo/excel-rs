@@ -146,7 +146,8 @@ pub struct RenameOutcome {
 /// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴、標 dirty、重算。
 ///
 /// 大小寫僅差異的改名不改寫任何前綴（與 `formula` 解析表名一樣用 ASCII 大小寫
-/// 比較，求值大小寫無關），但仍標記全簿公式並重算。解析失敗的公式原文保留並
+/// 比較，求值大小寫無關），但仍標記全簿公式並重算；完全相同的新名在驗證後
+/// 直接回報未改變，不改寫、不標 dirty、不重算。解析失敗的公式原文保留並
 /// 計入 [`RenameOutcome::skipped`]。
 pub fn rename_sheet(
     workbook: &mut Workbook,
@@ -160,6 +161,12 @@ pub fn rename_sheet(
         .ok_or(ModelError::OutOfBounds { row: index, col: 0 })?;
     let new_name = new_name.into();
     workbook.rename_sheet(index, new_name.clone())?;
+    if old == new_name {
+        return Ok(RenameOutcome {
+            changed: false,
+            skipped: 0,
+        });
+    }
     let rewrite = !old.eq_ignore_ascii_case(&new_name);
     let new_prefix = format_sheet_prefix(&new_name);
     let mut skipped = 0usize;
@@ -1374,9 +1381,10 @@ mod tests {
     }
 
     #[test]
-    fn identical_name_reports_unchanged_and_still_recalcs() {
+    fn identical_name_rename_is_a_true_no_op() {
         let mut wb = Workbook::new();
         set(&mut wb, 0, 0, 0, "=1+1");
+        let before = wb.clone();
 
         let outcome = rename_sheet(&mut wb, 0, "Sheet1").expect("rename");
 
@@ -1387,8 +1395,9 @@ mod tests {
                 skipped: 0
             }
         );
-        assert_eq!(wb.sheets[0].name, "Sheet1");
-        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(2.0));
+        assert_eq!(wb, before, "同名改名不得改寫、標 dirty 或重算");
+        assert!(wb.sheets[0].get(0, 0).dirty, "快取不得被重算");
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Empty);
     }
 
     #[test]
