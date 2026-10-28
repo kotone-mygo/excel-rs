@@ -65,15 +65,9 @@ impl StructuralShift {
     ///
     /// 刪除命中自身時留在原列（呼叫端的格游標語意）；欄軸不影響列。
     pub fn map_row(&self, row: usize) -> Option<usize> {
-        match (self.axis, self.kind) {
-            (Axis::Row, StructuralKind::Insert) => {
-                let next = row + usize::from(self.at <= row);
-                (next < MAX_ROWS).then_some(next)
-            }
-            (Axis::Row, StructuralKind::Delete) => {
-                Some(row.saturating_sub(usize::from(row > self.at)))
-            }
-            (Axis::Col, _) => Some(row),
+        match self.axis {
+            Axis::Row => shift_coord(row, self.at, self.kind, false, MAX_ROWS),
+            Axis::Col => Some(row),
         }
     }
 
@@ -81,15 +75,9 @@ impl StructuralShift {
     ///
     /// 刪除命中自身時留在原欄；列軸不影響欄。
     pub fn map_col(&self, col: usize) -> Option<usize> {
-        match (self.axis, self.kind) {
-            (Axis::Col, StructuralKind::Insert) => {
-                let next = col + usize::from(self.at <= col);
-                (next < MAX_COLS).then_some(next)
-            }
-            (Axis::Col, StructuralKind::Delete) => {
-                Some(col.saturating_sub(usize::from(col > self.at)))
-            }
-            (Axis::Row, _) => Some(col),
+        match self.axis {
+            Axis::Col => shift_coord(col, self.at, self.kind, false, MAX_COLS),
+            Axis::Row => Some(col),
         }
     }
 }
