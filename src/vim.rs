@@ -67,6 +67,8 @@ pub enum NormalAction {
     EnterInsertTail,
     /// `v` 進入 Visual（#14，錨點為當前格）。
     EnterVisual,
+    /// Visual 下 `v`/`V`/`q` 退出選取（#56；`EnterVisual` 仍為進入）。
+    ExitVisual,
     /// `y` 複製（#14；Visual 為範圍，Normal 為單格）。
     Yank,
     /// `d` 剪下（#14；來源清空，Normal 為單格）。
@@ -281,10 +283,12 @@ pub fn translate_g_prefix(code: KeyCode, mods: KeyModifiers) -> Option<GPrefixAc
 ///   / `r` / `c` / `>` / `<` / `+` / `-` / `/` / `n` / `N`：需 `vim_enabled`
 ///   且無 `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
-/// - 非 Normal/Visual 模式：一律 `None`（Visual 由 `app` 借用 Normal 映射，見註）。
+/// - Visual 裸 `q` 退出選取：`vim_enabled` 無關（逃生口，映射於閘門前）。
+/// - 非 Normal/Visual 模式：一律 `None`。
 ///
-/// 註：Visual 展開沿用同一映射（`app` 以 `Mode::Normal` 重呼叫本函數，
-/// `v` 視為退出、`i`/`a` 在 Visual 忽略），故本函數接受 Normal 與 Visual。
+/// 註：本函數擁有 Normal/Visual 的模式差異（#56）：Visual 下 `v`/`V` 與裸
+/// `q` 譯為 [`NormalAction::ExitVisual`]，`i`/`a` 不譯；Normal 下 `v`/`V`
+/// 仍為 [`NormalAction::EnterVisual`]。
 pub fn translate_normal(
     mode: Mode,
     vim_enabled: bool,
@@ -325,6 +329,10 @@ pub fn translate_normal(
         if ctrl && !alt && matches!(code, KeyCode::Char('r') | KeyCode::Char('R')) {
             return Some(NormalAction::Redo);
         }
+        // Visual 裸 `q` 退出選取（逃生口與 `:`/`u` 同類，先於 vim 閘門；#56）。
+        if mode == Mode::Visual && !ctrl && !alt && matches!(code, KeyCode::Char('q')) {
+            return Some(NormalAction::ExitVisual);
+        }
     }
     if !vim_enabled {
         return None;
@@ -355,9 +363,13 @@ pub fn translate_normal(
         KeyCode::Char('w') => Some(NormalAction::WordNext),
         KeyCode::Char('W') => Some(NormalAction::ToggleWrap),
         KeyCode::Char('b') => Some(NormalAction::WordPrev),
-        KeyCode::Char('i') => Some(NormalAction::EnterInsertHead),
-        KeyCode::Char('a') => Some(NormalAction::EnterInsertTail),
-        KeyCode::Char('v') | KeyCode::Char('V') => Some(NormalAction::EnterVisual),
+        KeyCode::Char('i') if mode == Mode::Normal => Some(NormalAction::EnterInsertHead),
+        KeyCode::Char('a') if mode == Mode::Normal => Some(NormalAction::EnterInsertTail),
+        KeyCode::Char('v') | KeyCode::Char('V') => Some(if mode == Mode::Visual {
+            NormalAction::ExitVisual
+        } else {
+            NormalAction::EnterVisual
+        }),
         KeyCode::Char('y') | KeyCode::Char('Y') => Some(NormalAction::Yank),
         KeyCode::Char('d') | KeyCode::Char('D') => Some(NormalAction::Cut),
         KeyCode::Char('p') | KeyCode::Char('P') => Some(NormalAction::Paste),
@@ -1275,42 +1287,115 @@ mod tests {
     fn visual_clipboard_struct_keys_need_vim_on_and_no_ctrl_alt() {
         use NormalAction as A;
         let m = KeyModifiers::empty();
-        for (ch, expect) in [
-            ('v', A::EnterVisual),
-            ('y', A::Yank),
-            ('d', A::Cut),
-            ('p', A::Paste),
-            ('r', A::FirstR),
-            ('c', A::FirstC),
-            ('>', A::WidenCol),
-            ('<', A::NarrowCol),
-            ('+', A::TallerRow),
-            ('-', A::ShorterRow),
-            ('W', A::ToggleWrap),
+        for (ch, normal, visual) in [
+            ('v', A::EnterVisual, A::ExitVisual),
+            ('V', A::EnterVisual, A::ExitVisual),
+            ('y', A::Yank, A::Yank),
+            ('d', A::Cut, A::Cut),
+            ('p', A::Paste, A::Paste),
+            ('r', A::FirstR, A::FirstR),
+            ('c', A::FirstC, A::FirstC),
+            ('>', A::WidenCol, A::WidenCol),
+            ('<', A::NarrowCol, A::NarrowCol),
+            ('+', A::TallerRow, A::TallerRow),
+            ('-', A::ShorterRow, A::ShorterRow),
+            ('W', A::ToggleWrap, A::ToggleWrap),
         ] {
             assert_eq!(
                 translate_normal(Mode::Normal, true, KeyCode::Char(ch), m),
-                Some(expect),
+                Some(normal),
                 "key {ch} must map"
             );
-            // Visual 借用同一映射（展開用）。
+            // Visual 共用同一映射，`v`/`V` 例外譯為退出（#56）。
             assert_eq!(
                 translate_normal(Mode::Visual, true, KeyCode::Char(ch), m),
-                Some(expect),
+                Some(visual),
                 "visual key {ch} must map"
             );
-            // vim 關閉一律 None（方向鍵除外，另測）。
+            // vim 關閉一律 None（方向鍵與 Visual 裸 `q` 除外，另測）。
             assert_eq!(
                 translate_normal(Mode::Normal, false, KeyCode::Char(ch), m),
                 None,
                 "vim off key {ch} must be None"
             );
         }
-        // 大小寫：v/y/p 皆認；帶 Ctrl/Alt 不觸發。
+        // 模式差異（#56）：Normal `v`/`V` 進入，Visual `v`/`V` 退出；
+        // Visual 下 vim 關閉時 `v`/`V` 不映射（`q` 逃生口不受影響）。
         assert_eq!(
-            translate_normal(Mode::Normal, true, KeyCode::Char('V'), m),
-            Some(A::EnterVisual)
+            translate_normal(Mode::Visual, true, KeyCode::Char('V'), m),
+            Some(A::ExitVisual)
         );
+        assert_eq!(
+            translate_normal(Mode::Visual, false, KeyCode::Char('v'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, false, KeyCode::Char('V'), m),
+            None
+        );
+        // Visual 裸 `q` 退出選取，vim 開關無關（逃生口，先於 vim 閘門）。
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('q'), m),
+            Some(A::ExitVisual)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, false, KeyCode::Char('q'), m),
+            Some(A::ExitVisual)
+        );
+        // 大小寫與修飾鍵：只認 Visual 無 Ctrl/Alt 的小寫 `q`；Normal 一律 None。
+        for mode in [Mode::Normal, Mode::Visual] {
+            assert_eq!(
+                translate_normal(mode, true, KeyCode::Char('Q'), m),
+                None,
+                "{mode:?} Q must be None"
+            );
+            assert_eq!(
+                translate_normal(mode, true, KeyCode::Char('q'), KeyModifiers::CONTROL),
+                None,
+                "{mode:?} Ctrl-q must be None"
+            );
+            assert_eq!(
+                translate_normal(mode, true, KeyCode::Char('q'), KeyModifiers::ALT),
+                None,
+                "{mode:?} Alt-q must be None"
+            );
+            assert_eq!(
+                translate_normal(
+                    mode,
+                    true,
+                    KeyCode::Char('q'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                None,
+                "{mode:?} Ctrl-Alt-q must be None"
+            );
+        }
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('q'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('q'), m),
+            None
+        );
+        // `i`/`a` 只在 Normal 映射；Visual 下忽略（#56）。
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('i'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('a'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('i'), m),
+            Some(A::EnterInsertHead)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('a'), m),
+            Some(A::EnterInsertTail)
+        );
+        // 帶 Ctrl/Alt 的 `v` 不觸發；Insert 模式一律 None。
         assert_eq!(
             translate_normal(
                 Mode::Normal,
@@ -1612,6 +1697,7 @@ mod tests {
                 NormalAction::EnterInsertHead => has("i"),
                 NormalAction::EnterInsertTail => has("a"),
                 NormalAction::EnterVisual => has("v"),
+                NormalAction::ExitVisual => has("q"),
                 NormalAction::Yank => has("y"),
                 NormalAction::Cut => has("d"),
                 NormalAction::Paste => has("p"),
@@ -1644,6 +1730,7 @@ mod tests {
             NormalAction::EnterInsertHead,
             NormalAction::EnterInsertTail,
             NormalAction::EnterVisual,
+            NormalAction::ExitVisual,
             NormalAction::Yank,
             NormalAction::Cut,
             NormalAction::Paste,

@@ -910,9 +910,6 @@ impl AppState {
         } else {
             self.clear_pending();
         }
-        if self.mode == Mode::Visual {
-            self.mode = Mode::Normal;
-        }
     }
 
     /// 收窄游標欄。
@@ -930,9 +927,6 @@ impl AppState {
             self.exit_visual();
         } else {
             self.clear_pending();
-        }
-        if self.mode == Mode::Visual {
-            self.mode = Mode::Normal;
         }
     }
 
@@ -1004,9 +998,6 @@ impl AppState {
         } else {
             self.clear_pending();
         }
-        if self.mode == Mode::Visual {
-            self.mode = Mode::Normal;
-        }
     }
 
     /// 降低游標列。
@@ -1024,9 +1015,6 @@ impl AppState {
             self.exit_visual();
         } else {
             self.clear_pending();
-        }
-        if self.mode == Mode::Visual {
-            self.mode = Mode::Normal;
         }
     }
 
@@ -1806,6 +1794,124 @@ impl AppState {
         false
     }
 
+    /// 分派翻譯後的 Normal/Visual 動作（#56：兩模式共用一張表）。
+    ///
+    /// 不讀 `self.mode`；數字前綴類別在此明示：`Move`/`WordNext`/`WordPrev`
+    /// 用 [`take_repeat`]，`GoBottom` 由 [`go_absolute`] 自行消費，
+    /// `FirstG`/`FirstR`/`FirstC` 保留待定，其餘動作與未映射鍵 [`discard_count`]。
+    fn dispatch_normal_action(&mut self, action: Option<NormalAction>) {
+        match action {
+            Some(NormalAction::Move(dr, dc)) => {
+                let n = self.take_repeat();
+                self.move_cursor_repeat(dr, dc, n);
+            }
+            Some(NormalAction::FirstG) => self.pending_g = true,
+            Some(NormalAction::GoBottom) => self.go_absolute(true),
+            Some(NormalAction::RowStart) => {
+                self.discard_count();
+                self.row_start();
+            }
+            Some(NormalAction::RowEnd) => {
+                self.discard_count();
+                self.row_end();
+            }
+            Some(NormalAction::WordNext) => {
+                let n = self.take_repeat();
+                self.word_forward_repeat(n);
+            }
+            Some(NormalAction::WordPrev) => {
+                let n = self.take_repeat();
+                self.word_backward_repeat(n);
+            }
+            Some(NormalAction::HalfUp) => {
+                self.discard_count();
+                self.half_page_up();
+            }
+            Some(NormalAction::HalfDown) => {
+                self.discard_count();
+                self.half_page_down();
+            }
+            Some(NormalAction::EnterInsertHead) => {
+                self.discard_count();
+                self.enter_insert(false);
+            }
+            Some(NormalAction::EnterInsertTail) => {
+                self.discard_count();
+                self.enter_insert(true);
+            }
+            Some(NormalAction::EnterVisual) => {
+                self.discard_count();
+                self.enter_visual();
+            }
+            Some(NormalAction::ExitVisual) => {
+                self.discard_count();
+                self.exit_visual();
+            }
+            Some(NormalAction::Yank) => {
+                self.discard_count();
+                self.yank();
+            }
+            Some(NormalAction::Cut) => {
+                self.discard_count();
+                self.cut();
+            }
+            Some(NormalAction::Paste) => {
+                self.discard_count();
+                self.paste();
+            }
+            Some(NormalAction::FirstR) => self.pending_r = true,
+            Some(NormalAction::FirstC) => self.pending_c = true,
+            Some(NormalAction::WidenCol) => {
+                self.discard_count();
+                self.widen_col();
+            }
+            Some(NormalAction::NarrowCol) => {
+                self.discard_count();
+                self.narrow_col();
+            }
+            Some(NormalAction::TallerRow) => {
+                self.discard_count();
+                self.taller_row();
+            }
+            Some(NormalAction::ShorterRow) => {
+                self.discard_count();
+                self.shorter_row();
+            }
+            Some(NormalAction::ToggleWrap) => {
+                self.discard_count();
+                self.toggle_wrap();
+            }
+            Some(NormalAction::EnterCommand) => {
+                self.discard_count();
+                self.enter_command();
+            }
+            Some(NormalAction::EnterSearch) => {
+                self.discard_count();
+                self.enter_search();
+            }
+            Some(NormalAction::SearchNext) => {
+                self.discard_count();
+                self.search_step(1);
+            }
+            Some(NormalAction::SearchPrev) => {
+                self.discard_count();
+                self.search_step(-1);
+            }
+            // 開關已於 `handle_key` 的 Ctrl-Alt-O 預攔，此 arm 僅為窮舉。
+            Some(NormalAction::ToggleVim) => self.discard_count(),
+            Some(NormalAction::Undo) => {
+                self.discard_count();
+                self.undo();
+            }
+            Some(NormalAction::Redo) => {
+                self.discard_count();
+                self.redo();
+            }
+            // #32：未映射鍵捨棄待定數字，不污染後續。
+            None => self.discard_count(),
+        }
+    }
+
     /// 處理單鍵；回傳 `true` 表示離開主迴圈（`:q`/`:wq`/`Ctrl-C`，裸 `q` 無動作）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
@@ -2007,307 +2113,9 @@ impl AppState {
         } else if self.pending_g || self.pending_r || self.pending_c {
             self.clear_pending();
         }
-        // Visual 借用 Normal 映射（`translate_normal` 已接受 Visual）。
-        // `v` 在 Visual 為退出，`i`/`a` 在 Visual 忽略，`q` 在 Visual 為退出非離開。
-        if self.mode == Mode::Visual {
-            // `q` 在 Visual 僅退出，不離開。
-            if no_ctrl_alt && matches!(code, KeyCode::Char('q')) {
-                self.exit_visual();
-                return false;
-            }
-            match translate_normal(self.mode, self.vim_enabled, code, mods) {
-                Some(NormalAction::Move(dr, dc)) => {
-                    let n = self.take_repeat();
-                    self.move_cursor_repeat(dr, dc, n);
-                    return false;
-                }
-                Some(NormalAction::FirstG) => {
-                    self.pending_g = true;
-                    return false;
-                }
-                Some(NormalAction::FirstR) => {
-                    self.pending_r = true;
-                    return false;
-                }
-                Some(NormalAction::FirstC) => {
-                    self.pending_c = true;
-                    return false;
-                }
-                Some(NormalAction::GoBottom) => {
-                    self.go_absolute(true);
-                    return false;
-                }
-                Some(NormalAction::RowStart) => {
-                    self.discard_count();
-                    self.row_start();
-                    return false;
-                }
-                Some(NormalAction::RowEnd) => {
-                    self.discard_count();
-                    self.row_end();
-                    return false;
-                }
-                Some(NormalAction::WordNext) => {
-                    let n = self.take_repeat();
-                    self.word_forward_repeat(n);
-                    return false;
-                }
-                Some(NormalAction::WordPrev) => {
-                    let n = self.take_repeat();
-                    self.word_backward_repeat(n);
-                    return false;
-                }
-                Some(NormalAction::HalfUp) => {
-                    self.discard_count();
-                    self.half_page_up();
-                    return false;
-                }
-                Some(NormalAction::HalfDown) => {
-                    self.discard_count();
-                    self.half_page_down();
-                    return false;
-                }
-                Some(NormalAction::EnterVisual) => {
-                    self.discard_count();
-                    self.exit_visual();
-                    return false;
-                }
-                Some(NormalAction::Yank) => {
-                    self.discard_count();
-                    self.yank();
-                    return false;
-                }
-                Some(NormalAction::Cut) => {
-                    self.discard_count();
-                    self.cut();
-                    return false;
-                }
-                Some(NormalAction::Paste) => {
-                    self.discard_count();
-                    self.paste();
-                    return false;
-                }
-                Some(NormalAction::WidenCol) => {
-                    self.discard_count();
-                    self.widen_col();
-                    return false;
-                }
-                Some(NormalAction::NarrowCol) => {
-                    self.discard_count();
-                    self.narrow_col();
-                    return false;
-                }
-                Some(NormalAction::TallerRow) => {
-                    self.discard_count();
-                    self.taller_row();
-                    return false;
-                }
-                Some(NormalAction::ShorterRow) => {
-                    self.discard_count();
-                    self.shorter_row();
-                    return false;
-                }
-                Some(NormalAction::ToggleWrap) => {
-                    self.discard_count();
-                    self.toggle_wrap();
-                    return false;
-                }
-                Some(NormalAction::EnterCommand) => {
-                    self.discard_count();
-                    self.enter_command();
-                    return false;
-                }
-                Some(NormalAction::EnterSearch) => {
-                    self.discard_count();
-                    self.enter_search();
-                    return false;
-                }
-                Some(NormalAction::SearchNext) => {
-                    self.discard_count();
-                    self.search_step(1);
-                    return false;
-                }
-                Some(NormalAction::SearchPrev) => {
-                    self.discard_count();
-                    self.search_step(-1);
-                    return false;
-                }
-                Some(NormalAction::Undo) => {
-                    self.discard_count();
-                    self.undo();
-                    return false;
-                }
-                Some(NormalAction::Redo) => {
-                    self.discard_count();
-                    self.redo();
-                    return false;
-                }
-                // 開關已於主幹預攔，此處僅為窮舉。
-                Some(NormalAction::ToggleVim) => {
-                    self.discard_count();
-                    return false;
-                }
-                Some(NormalAction::EnterInsertHead) | Some(NormalAction::EnterInsertTail) => {
-                    // Visual 不直接進 Insert，但捨棄待定數字 (#32)。
-                    self.discard_count();
-                    return false;
-                }
-                None => {
-                    // #32：未映射鍵捨棄待定數字，不污染後續。
-                    self.discard_count();
-                }
-            }
-            // 方向鍵在 vim 關閉時仍可展開（`translate_normal` 已處理）；
-            // 其餘未映射鍵忽略。
-            return false;
-        }
-        match translate_normal(self.mode, self.vim_enabled, code, mods) {
-            Some(NormalAction::Move(dr, dc)) => {
-                let n = self.take_repeat();
-                self.move_cursor_repeat(dr, dc, n);
-                return false;
-            }
-            Some(NormalAction::FirstG) => {
-                self.pending_g = true;
-                return false;
-            }
-            Some(NormalAction::FirstR) => {
-                self.pending_r = true;
-                return false;
-            }
-            Some(NormalAction::FirstC) => {
-                self.pending_c = true;
-                return false;
-            }
-            Some(NormalAction::GoBottom) => {
-                self.go_absolute(true);
-                return false;
-            }
-            Some(NormalAction::RowStart) => {
-                self.discard_count();
-                self.row_start();
-                return false;
-            }
-            Some(NormalAction::RowEnd) => {
-                self.discard_count();
-                self.row_end();
-                return false;
-            }
-            Some(NormalAction::WordNext) => {
-                let n = self.take_repeat();
-                self.word_forward_repeat(n);
-                return false;
-            }
-            Some(NormalAction::WordPrev) => {
-                let n = self.take_repeat();
-                self.word_backward_repeat(n);
-                return false;
-            }
-            Some(NormalAction::HalfUp) => {
-                self.discard_count();
-                self.half_page_up();
-                return false;
-            }
-            Some(NormalAction::HalfDown) => {
-                self.discard_count();
-                self.half_page_down();
-                return false;
-            }
-            Some(NormalAction::EnterInsertHead) => {
-                self.discard_count();
-                self.enter_insert(false);
-                return false;
-            }
-            Some(NormalAction::EnterInsertTail) => {
-                self.discard_count();
-                self.enter_insert(true);
-                return false;
-            }
-            Some(NormalAction::EnterVisual) => {
-                self.discard_count();
-                self.enter_visual();
-                return false;
-            }
-            Some(NormalAction::Yank) => {
-                self.discard_count();
-                self.yank();
-                return false;
-            }
-            Some(NormalAction::Cut) => {
-                self.discard_count();
-                self.cut();
-                return false;
-            }
-            Some(NormalAction::Paste) => {
-                self.discard_count();
-                self.paste();
-                return false;
-            }
-            Some(NormalAction::WidenCol) => {
-                self.discard_count();
-                self.widen_col();
-                return false;
-            }
-            Some(NormalAction::NarrowCol) => {
-                self.discard_count();
-                self.narrow_col();
-                return false;
-            }
-            Some(NormalAction::TallerRow) => {
-                self.discard_count();
-                self.taller_row();
-                return false;
-            }
-            Some(NormalAction::ShorterRow) => {
-                self.discard_count();
-                self.shorter_row();
-                return false;
-            }
-            Some(NormalAction::ToggleWrap) => {
-                self.discard_count();
-                self.toggle_wrap();
-                return false;
-            }
-            Some(NormalAction::EnterCommand) => {
-                self.discard_count();
-                self.enter_command();
-                return false;
-            }
-            Some(NormalAction::EnterSearch) => {
-                self.discard_count();
-                self.enter_search();
-                return false;
-            }
-            Some(NormalAction::SearchNext) => {
-                self.discard_count();
-                self.search_step(1);
-                return false;
-            }
-            Some(NormalAction::SearchPrev) => {
-                self.discard_count();
-                self.search_step(-1);
-                return false;
-            }
-            Some(NormalAction::Undo) => {
-                self.discard_count();
-                self.undo();
-                return false;
-            }
-            Some(NormalAction::Redo) => {
-                self.discard_count();
-                self.redo();
-                return false;
-            }
-            // 開關已於主幹預攔，此處僅為窮舉。
-            Some(NormalAction::ToggleVim) => {
-                self.discard_count();
-                return false;
-            }
-            None => {
-                // #32：未映射鍵（裸 `q` 等）捨棄待定數字，不污染後續。
-                self.discard_count();
-            }
-        }
+        // Normal/Visual 一次翻譯、一張分派表（模式差異由 `translate_normal`
+        // 擁有；分派不讀模式，#56）。
+        self.dispatch_normal_action(translate_normal(self.mode, self.vim_enabled, code, mods));
         // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
         if !self.vim_enabled
             && self.mode == Mode::Normal
