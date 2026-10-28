@@ -21,4 +21,8 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 ## Glossary
 
 - Name domain concepts with `GLOSSARY.md` terms (`儲存格`, `格游標`,
-  `文字游標`, `列`/`欄`). A term the glossary marks `_Avoid_` is a breach.
+  `文字游標`, `列`/`欄`). A term the glossary marks `_Avoid_` is a breach when
+  it names the concept (a type, field, function, command or UI label).
+  Technical prose that describes a measurement or mechanism — for example
+  「顯示寬度」 for terminal columns — is not a naming breach; the avoid list
+  targets the domain term (`欄寬`).

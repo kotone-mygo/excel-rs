@@ -759,6 +759,7 @@ fn eval_expr(expr: &Expr, ctx: &Ctx) -> Result<Value, CellError> {
 
 /// 對外單式求值（含 `=` 頭；錯誤轉值，不抛 `FormulaError`）。
 /// 供單測 oracle；整簿重算走 [`recalc`]。
+#[cfg(test)]
 pub fn evaluate(formula: &str, workbook: &Workbook, default_sheet: usize) -> Value {
     match parse(formula) {
         Ok(ast) => {

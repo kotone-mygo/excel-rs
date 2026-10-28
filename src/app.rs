@@ -7,12 +7,15 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+#[cfg(test)]
 use ratatui::{Terminal, backend::TestBackend};
 
 use crate::config::Config;
+#[cfg(test)]
+use crate::model::Selection;
 use crate::model::{
     Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH,
-    Selection, Workbook, col_name,
+    Workbook, col_name,
 };
 use crate::vim::{
     CmdlineAction, GPrefixAction, InsertAction, Mode, NormalAction, translate_commandline,
@@ -220,7 +223,8 @@ impl AppState {
         }
     }
 
-    /// 無警告的便捷建立。
+    /// 無警告的便捷建立（測試 harness 用）。
+    #[cfg(test)]
     pub fn with_defaults() -> Self {
         Self::new(&Config::default(), None)
     }
@@ -235,12 +239,14 @@ impl AppState {
         MAX_COLS
     }
 
-    /// 游標 `A1` 字串。
+    /// 游標 `A1` 字串（測試斷言用）。
+    #[cfg(test)]
     pub fn cursor_a1(&self) -> String {
         Address::new(self.sheet, self.cursor_row, self.cursor_col).to_a1()
     }
 
-    /// 格顯示文字（渲染層 `ui::cell_text` 擁有；此處轉交）。
+    /// 格顯示文字（渲染層 `ui::cell_text` 擁有；測試斷言用）。
+    #[cfg(test)]
     pub fn cell_display(&self, row: usize, col: usize) -> String {
         crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
     }
@@ -463,7 +469,8 @@ impl AppState {
         self.clear_pending();
     }
 
-    /// 當前選取（Visual 有錨點，否則單格）。
+    /// 當前選取（Visual 有錨點，否則單格；測試斷言用）。
+    #[cfg(test)]
     pub fn selection(&self) -> Selection {
         Selection {
             sheet: self.sheet,
@@ -1218,6 +1225,8 @@ impl AppState {
     }
 
     /// 新增工作表並切過去（名須合法唯一；超限/違規則狀態列報錯）。
+    /// 尚未接上命令列，現由測試覆蓋。
+    #[allow(dead_code)]
     pub fn add_sheet(&mut self, name: impl Into<String>) {
         let name_str = name.into();
         let before = self.snapshot();
@@ -1242,6 +1251,8 @@ impl AppState {
     }
 
     /// 工作表改名（跨表公式跟著改並重算；違規則報錯）。
+    /// 尚未接上命令列，現由測試覆蓋。
+    #[allow(dead_code)]
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) {
         let new_str = new_name.into();
         let before = self.snapshot();
@@ -1268,12 +1279,7 @@ impl AppState {
         }
     }
 
-    /// 作用中工作表改名（`rename_sheet` 的便捷封裝）。
-    pub fn rename_active_sheet(&mut self, new_name: impl Into<String>) {
-        let idx = self.sheet;
-        self.rename_sheet(idx, new_name);
-    }
-
+    #[allow(dead_code)]
     fn remap_dirty_for_remove_sheet(&mut self, idx: usize) {
         let mut next: HashSet<Address> = HashSet::new();
         for a in self.dirty.drain() {
@@ -1289,6 +1295,7 @@ impl AppState {
         self.dirty = next;
     }
 
+    #[allow(dead_code)]
     fn remap_dirty_for_move_sheet(&mut self, from: usize, to: usize) {
         if from == to {
             return;
@@ -1309,6 +1316,7 @@ impl AppState {
         self.dirty = next;
     }
 
+    #[allow(dead_code)]
     fn remap_active_for_move_sheet(&mut self, from: usize, to: usize) {
         if from == to {
             return;
@@ -1323,6 +1331,8 @@ impl AppState {
     }
 
     /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
+    /// 尚未接上命令列，現由測試覆蓋。
+    #[allow(dead_code)]
     pub fn delete_sheet(&mut self, index: usize) {
         let before = self.snapshot();
         match self.workbook.remove_sheet(index) {
@@ -1362,6 +1372,8 @@ impl AppState {
     }
 
     /// 工作表重排（`from` 移到 `to`；作用中與 dirty 跟著 remap）。
+    /// 尚未接上命令列，現由測試覆蓋。
+    #[allow(dead_code)]
     pub fn move_sheet(&mut self, from: usize, to: usize) {
         let before = self.snapshot();
         match self.workbook.move_sheet(from, to) {
@@ -1653,7 +1665,8 @@ impl AppState {
         self.enter_cmd_input(Mode::CommandLine);
     }
 
-    /// 命令列 / 搜尋輸入緩衝文字。
+    /// 命令列 / 搜尋輸入緩衝文字（測試斷言用）。
+    #[cfg(test)]
     pub fn cmd_text(&self) -> String {
         self.cmd_buffer.iter().collect()
     }
@@ -2445,6 +2458,7 @@ impl AppState {
 }
 
 /// Headless 測試 harness：腳本化按鍵 → `AppState` → `TestBackend` 斷言。
+#[cfg(test)]
 pub struct Harness {
     /// 被測狀態。
     pub state: AppState,
@@ -2452,6 +2466,7 @@ pub struct Harness {
     pub terminal: Terminal<TestBackend>,
 }
 
+#[cfg(test)]
 impl Harness {
     /// 建立 harness（預設 80×20）。
     pub fn new(width: u16, height: u16) -> Self {
@@ -2471,13 +2486,6 @@ impl Harness {
     /// 按一鍵（無修飾）。
     pub fn press(&mut self, code: KeyCode) -> bool {
         self.press_with_mods(code, KeyModifiers::empty())
-    }
-
-    /// 依序按多鍵。
-    pub fn keys(&mut self, seq: &[(KeyCode, KeyModifiers)]) {
-        for (code, mods) in seq {
-            self.state.handle_key(*code, *mods);
-        }
     }
 
     /// 貼上文字（單一事件；與 `press` 同接縫，直接走 `handle_paste`）。

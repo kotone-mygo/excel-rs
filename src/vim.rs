@@ -379,7 +379,8 @@ pub fn translate_normal(
 /// - `vim_enabled == true`：`hjkl` + 方向鍵皆可移動。
 /// - `vim_enabled == false`：僅方向鍵可移動（無 modal）。
 ///
-/// 註：#12 起以 [`translate_normal`] 為真相源；本函數保留作相容墊片。
+/// 註：#12 起以 [`translate_normal`] 為真相源；本函數保留作測試相容墊片。
+#[cfg(test)]
 pub fn translate_move(
     mode: Mode,
     vim_enabled: bool,

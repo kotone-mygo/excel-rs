@@ -1,0 +1,27 @@
+#!/bin/sh
+# Commit-message guardrail: Conventional Commits and wrapped bodies.
+# Install with: git config core.hooksPath .githooks
+set -e
+msg_file=${1:?commit message file}
+first=$(head -n 1 "$msg_file")
+
+# Merge and revert commits keep git's default subject and are exempt.
+case "$first" in
+    "Merge "*|'Revert "') exit 0 ;;
+esac
+
+allowed='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+if ! printf '%s\n' "$first" | grep -Eq "^($allowed)(\([a-z0-9._-]+\))?!?: ([a-z]|[^ -~])"; then
+    echo "commit-msg: subject must match '<type>(scope)!: <description>'; got: $first" >&2
+    exit 1
+fi
+
+awk 'NR == 1 && length($0) > 72 {
+    printf "commit-msg: subject is %d chars (max 72): %s\n", length($0), $0 > "/dev/stderr"
+    bad = 1
+}
+NR > 1 && length($0) > 80 {
+    printf "commit-msg: body line %d is %d chars (max 80): %s\n", NR, length($0), $0 > "/dev/stderr"
+    bad = 1
+}
+END { exit bad }' "$msg_file"
