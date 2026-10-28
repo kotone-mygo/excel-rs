@@ -164,9 +164,8 @@ pub fn rename_sheet(
     let new_prefix = format_sheet_prefix(&new_name);
     let mut skipped = 0usize;
     for worksheet in &mut workbook.sheets {
-        if rewrite {
-            skipped += rename_prefixes(worksheet, &old, &new_prefix);
-        }
+        // 即使不改寫（大小寫僅差異）也要掃描：語法外公式一樣要計數。
+        skipped += rename_prefixes(worksheet, &old, rewrite.then_some(new_prefix.as_str()));
         worksheet.mark_all_formulas_dirty();
     }
     let mut dirty = HashSet::new();
@@ -190,9 +189,13 @@ fn format_sheet_prefix(name: &str) -> String {
     }
 }
 
-/// 改寫一張表所有公式的舊表前綴；回傳無法解析而原樣保留的公式數。
-fn rename_prefixes(worksheet: &mut Worksheet, old: &str, new_prefix: &str) -> usize {
+/// 掃描一張表所有公式，`new_prefix` 有值時改寫舊表前綴；回傳無法解析而原樣
+/// 保留的公式數。
+fn rename_prefixes(worksheet: &mut Worksheet, old: &str, new_prefix: Option<&str>) -> usize {
     rewrite_formulas(worksheet, |text, sites| {
+        let Some(new_prefix) = new_prefix else {
+            return text.to_string();
+        };
         splice_refs(text, sites, |site| {
             rewrite_site_prefixes(text, site, old, new_prefix)
         })
@@ -1343,6 +1346,30 @@ mod tests {
             wb.sheets[0].get(0, 0).value,
             Value::Number(5.0),
             "大小寫改名仍要重算"
+        );
+    }
+
+    #[test]
+    fn case_only_rename_still_counts_unparseable_formulas() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        set(&mut wb, 0, 0, 0, "=SUMIF(A:A,A1,B:B)");
+
+        let outcome = rename_sheet(&mut wb, 1, "DATA").expect("rename");
+
+        assert_eq!(
+            outcome,
+            RenameOutcome {
+                changed: true,
+                skipped: 1
+            },
+            "大小寫僅差異不改寫，但仍要掃描並計數語法外公式"
+        );
+        assert_eq!(wb.sheets[1].name, "DATA");
+        assert_eq!(
+            formula_at(&wb, 0, 0, 0).as_deref(),
+            Some("=SUMIF(A:A,A1,B:B)"),
+            "語法外公式原文保留"
         );
     }
 
