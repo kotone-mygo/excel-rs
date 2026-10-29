@@ -3,8 +3,8 @@
 //! 每幀全量重繪視窗可見區（只渲染視窗切片，大表可看不卡由 `app`
 //! 的 viewport 切片保證）。
 //!
-//! 依賴方向：`ui` 只依 `model` / `vim`（型別層），不依 `app`；
-//! 由 `app` 組出 [`RenderState`] 後呼叫 [`draw`]（單向 `app → ui`）。
+//! 依賴方向：`ui` 只依 `model` / `vim` / `text`（型別與共用 primitive），
+//! 不依 `app`；由 `app` 組出 [`RenderState`] 後呼叫 [`draw`]（單向 `app → ui`）。
 
 pub mod viewport;
 
@@ -16,6 +16,7 @@ use ratatui::{
 };
 
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
+use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
 
 use self::viewport::{COLUMN_SPACING, Slice};
@@ -749,37 +750,6 @@ pub fn help_total_lines() -> usize {
 /// 按鍵綁定一覽可見行數（框內高，扣上下邊框；至少 1，#23 自適應）。
 pub fn help_visible_lines(area_height: u16) -> usize {
     (area_height.saturating_sub(2) as usize).max(1)
-}
-
-/// 顯示寬度（ASCII 1 格，CJK 2 格；與 help 共用框架能力）。
-pub fn display_width(s: &str) -> usize {
-    ratatui::text::Span::raw(s).width()
-}
-
-/// 單字元顯示寬（供溢出切片，避免切半寬字）。
-fn char_display_width(c: char) -> usize {
-    ratatui::text::Span::raw(c.to_string()).width()
-}
-
-/// 按顯示寬切分：`head` 放得下 `max_width`，`tail` 為剩餘；寬字放不下則整字歸 `tail`。
-pub(crate) fn split_at_display_width(s: &str, max_width: usize) -> (String, String) {
-    let mut head = String::new();
-    let mut used = 0usize;
-    let mut tail_start: Option<usize> = None;
-    for (idx, c) in s.char_indices() {
-        let cw = char_display_width(c);
-        if used + cw <= max_width {
-            head.push(c);
-            used += cw;
-        } else {
-            tail_start = Some(idx);
-            break;
-        }
-    }
-    match tail_start {
-        Some(i) => (head, s[i..].to_string()),
-        None => (head, String::new()),
-    }
 }
 
 /// 溢出顯示列計算（Seam B 純函數，ADR-0003）。
