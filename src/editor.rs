@@ -259,10 +259,24 @@ impl Editor {
                 Ok(()) => ApplyOutcome::Edited,
                 Err(reason) => ApplyOutcome::Rejected(reason),
             },
-            InsertAction::ConfirmStay => ApplyOutcome::Confirm(ConfirmMove::Stay),
-            InsertAction::ConfirmDown => ApplyOutcome::Confirm(ConfirmMove::Down),
-            InsertAction::ConfirmRight => ApplyOutcome::Confirm(ConfirmMove::Right),
-            InsertAction::Cancel => ApplyOutcome::Cancel,
+            // 工作階段回傳後即結束（app 立刻丟棄編輯器），此清除對使用者不可觀察；
+            // 仍清除是讓 ADR-0014 的確認／取消規則對未來保留編輯器的呼叫者成立。
+            InsertAction::ConfirmStay => {
+                self.goal_col = None;
+                ApplyOutcome::Confirm(ConfirmMove::Stay)
+            }
+            InsertAction::ConfirmDown => {
+                self.goal_col = None;
+                ApplyOutcome::Confirm(ConfirmMove::Down)
+            }
+            InsertAction::ConfirmRight => {
+                self.goal_col = None;
+                ApplyOutcome::Confirm(ConfirmMove::Right)
+            }
+            InsertAction::Cancel => {
+                self.goal_col = None;
+                ApplyOutcome::Cancel
+            }
         }
     }
 }
@@ -670,20 +684,15 @@ mod tests {
     // ---- Editor 狀態擁有者（#70）：先釘住表徵，再改 app。 ----
 
     #[test]
-    fn begin_sets_text_cursor_and_no_goal_column() {
+    fn begin_sets_text_cursor_at_head_or_tail() {
         let head = Editor::begin("abc", false);
         assert_eq!(head.text(), "abc");
         assert_eq!(head.buffer(), &['a', 'b', 'c']);
         assert_eq!(head.cursor(), 0);
-        assert_eq!(
-            head.goal_col, None,
-            "begin must start without a goal column"
-        );
 
         let tail = Editor::begin("abc", true);
         assert_eq!(tail.text(), "abc");
         assert_eq!(tail.cursor(), 3);
-        assert_eq!(tail.goal_col, None);
 
         let empty = Editor::begin("", false);
         assert_eq!(empty.text(), "");
@@ -714,7 +723,6 @@ mod tests {
         assert_eq!(formula.insert('\n'), Err(RejectReason::FormulaLineBreak));
         assert_eq!(formula.text(), "=1");
         assert_eq!(formula.cursor(), 2);
-        assert_eq!(formula.goal_col, None);
     }
 
     #[test]
@@ -754,17 +762,27 @@ mod tests {
 
     #[test]
     fn formula_line_break_is_rejected_through_apply_without_mutation() {
-        let mut editor = Editor::begin("=1+1", true);
-        // 第一次垂直移動記下目標顯示欄；拒絕不得動它。
-        assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
-        assert_eq!(editor.goal_col, Some(4));
+        // 目標欄 5：長公式行下移到短行時夾到行尾；拒絕不得清掉它，
+        // 下一次下移仍落在目標欄 5。
+        let mut editor = Editor::begin("=12+34\nab\nabcdefgh", false);
+        for _ in 0..5 {
+            editor.apply(InsertAction::MoveRight);
+        }
+        assert_eq!(editor.cursor(), 5);
+        assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 9, "the short line clamps the goal column");
         assert_eq!(
             editor.apply(InsertAction::Newline),
             ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
         );
-        assert_eq!(editor.text(), "=1+1");
-        assert_eq!(editor.cursor(), 4);
-        assert_eq!(editor.goal_col, Some(4), "rejection leaves the goal column");
+        assert_eq!(editor.text(), "=12+34\nab\nabcdefgh");
+        assert_eq!(editor.cursor(), 9);
+        assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.cursor(),
+            15,
+            "rejection leaves the goal column (5) intact"
+        );
         // 空白開頭的公式同樣依 trim 判定；Type 路徑也映射成 Rejected。
         let mut spaced = Editor::begin("  =1", true);
         assert_eq!(
@@ -791,10 +809,12 @@ mod tests {
             editor.apply(InsertAction::MoveRight);
         }
         assert_eq!(editor.cursor(), 4);
+        // 第一次垂直移動記下當前顯示欄 4，短行夾到行尾。
         assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
         assert_eq!(editor.cursor(), 9, "short line clamps to its end");
         assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
         assert_eq!(editor.cursor(), 14, "goal column 4 lands on abcd's end");
+        // 連續上移保留目標欄：短行仍夾住，回到長行復原到欄 4。
         assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
         assert_eq!(editor.cursor(), 9);
         assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
@@ -807,36 +827,54 @@ mod tests {
 
     /// 目標欄 5、游標被短行夾到欄 2：任何水平編輯／移動都必須清掉舊目標欄，
     /// 下一次垂直移動改用當前顯示欄。
-    fn editor_with_stale_goal() -> Editor {
-        let mut editor = Editor::begin("abcdef\nxy", false);
+    fn editor_clamped_onto_a_short_line() -> Editor {
+        let mut editor = Editor::begin("abcdef\nxy\nabcdef", false);
         for _ in 0..5 {
             editor.apply(InsertAction::MoveRight);
         }
         assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
-        assert_eq!(editor.cursor(), 9);
-        assert_eq!(editor.goal_col, Some(5));
+        assert_eq!(editor.cursor(), 9, "goal column 5 clamps to the short line");
         editor
     }
 
     #[test]
     fn motion_and_edit_actions_clear_the_goal_column() {
+        // 舊目標欄 5 若未清除，`Up` 會落在欄 5；清除後改用當前顯示欄。
         let cases: [(InsertAction, usize); 7] = [
             (InsertAction::Type('Z'), 3),
             (InsertAction::Backspace, 1),
             (InsertAction::Delete, 2),
             (InsertAction::MoveLeft, 1),
-            (InsertAction::MoveRight, 2),
+            (InsertAction::MoveRight, 7),
             (InsertAction::Home, 0),
             (InsertAction::End, 2),
         ];
         for (action, want_up) in cases {
-            let mut editor = editor_with_stale_goal();
+            let mut editor = editor_clamped_onto_a_short_line();
             assert_eq!(editor.apply(action), ApplyOutcome::Edited);
             assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
             assert_eq!(
                 editor.cursor(),
                 want_up,
-                "{action:?} must clear the goal column before the next vertical move"
+                "{action:?} must clear the goal column before the next upward move"
+            );
+        }
+        // 同一個舊目標欄 5：清除後 `Down` 落在新欄位，而非舊目標的欄 5。
+        let down_cases: [(InsertAction, usize); 5] = [
+            (InsertAction::Type('Z'), 14),
+            (InsertAction::Backspace, 10),
+            (InsertAction::MoveLeft, 11),
+            (InsertAction::Home, 10),
+            (InsertAction::End, 12),
+        ];
+        for (action, want_down) in down_cases {
+            let mut editor = editor_clamped_onto_a_short_line();
+            assert_eq!(editor.apply(action), ApplyOutcome::Edited);
+            assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+            assert_eq!(
+                editor.cursor(),
+                want_down,
+                "{action:?} must clear the goal column before the next downward move"
             );
         }
     }

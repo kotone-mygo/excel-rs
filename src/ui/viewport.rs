@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn row_height_grows_for_hard_break_and_edit_buffer() {
+    fn row_height_grows_for_hard_break_and_edit_row() {
         use crate::model::Cell;
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("a\nb")).unwrap();
