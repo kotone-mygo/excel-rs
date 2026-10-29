@@ -66,7 +66,10 @@ pub struct RenderState<'a> {
     pub help_scroll: usize,
 }
 
-/// Insert 文字游標渲染：游標處反白（原型已驗證做法）。
+/// 命令列／搜尋列的游標文字：游標處反白（原型已驗證做法）。
+///
+/// Insert 編輯格的游標改由編輯器的 paint 結果繪製（`paint_text`），本函式
+/// 只剩命令列／搜尋狀態列使用。
 pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> {
     use ratatui::style::{Color, Style};
     use ratatui::text::{Line, Span};
