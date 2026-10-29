@@ -1395,6 +1395,25 @@ pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcSta
     }
 }
 
+/// 測試用全公式種子：每張表每個公式格的位址（整簿陳舊語義）。
+///
+/// 生產路徑只由提交接縫的差分提供種子；測試要重現「全量」重算時共用這支，
+/// 避免各測試模組重抄一遍走訪。
+#[cfg(test)]
+pub(crate) fn all_formula_seed(workbook: &Workbook) -> HashSet<Address> {
+    workbook
+        .sheets
+        .iter()
+        .enumerate()
+        .flat_map(|(sheet, worksheet)| {
+            worksheet
+                .iter_cells()
+                .filter(|(_, cell)| cell.is_formula())
+                .map(move |((row, col), _)| Address::new(sheet, row, col))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1429,14 +1448,7 @@ mod tests {
 
     fn recalc_all(wb: &mut Workbook) -> RecalcStats {
         // 全公式種子（全量語義，供單測）：模擬提交接縫的整簿陳舊種子。
-        let mut seed: HashSet<Address> = HashSet::new();
-        for (si, ws) in wb.sheets.iter().enumerate() {
-            for ((row, col), cell) in ws.iter_cells() {
-                if cell.is_formula() {
-                    seed.insert(Address::new(si, row, col));
-                }
-            }
-        }
+        let mut seed = all_formula_seed(wb);
         recalc(wb, &mut seed)
     }
 

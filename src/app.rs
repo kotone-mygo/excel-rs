@@ -2305,14 +2305,7 @@ mod tests {
     /// 測試 setup：略過提交接縫直接驅動公式引擎（公開 `recalc` 已由接縫取代）。
     /// 引擎只吃呼叫端給的種子，因此這裡顯式餵每個公式格（全量語義）。
     fn engine_recalc(state: &mut AppState) -> usize {
-        let mut seed: HashSet<Address> = HashSet::new();
-        for (sheet, worksheet) in state.workbook.sheets.iter().enumerate() {
-            for ((row, col), cell) in worksheet.iter_cells() {
-                if cell.is_formula() {
-                    seed.insert(Address::new(sheet, row, col));
-                }
-            }
-        }
+        let mut seed = crate::formula::all_formula_seed(&state.workbook);
         crate::formula::recalc(&mut state.workbook, &mut seed).evaluated
     }
 

@@ -474,8 +474,7 @@ fn push_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Address, Cell, CellError, Value};
-    use std::collections::HashSet;
+    use crate::model::{Cell, CellError, Value};
 
     fn change(sheet: usize, axis: Axis, at: usize, kind: StructuralKind) -> StructuralChange {
         StructuralChange {
@@ -495,14 +494,7 @@ mod tests {
     /// 測試端補算：結構調整與改名不再標陳舊或重算；這裡以全公式種子模擬
     /// 提交接縫的整簿補算（ADR-0013）。
     fn recalc(wb: &mut Workbook) {
-        let mut seed: HashSet<Address> = HashSet::new();
-        for (sheet, worksheet) in wb.sheets.iter().enumerate() {
-            for ((row, col), cell) in worksheet.iter_cells() {
-                if cell.is_formula() {
-                    seed.insert(Address::new(sheet, row, col));
-                }
-            }
-        }
+        let mut seed = crate::formula::all_formula_seed(wb);
         formula::recalc(wb, &mut seed);
     }
 
