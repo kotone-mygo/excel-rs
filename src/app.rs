@@ -956,6 +956,15 @@ impl AppState {
         format!("列高 {stored}")
     }
 
+    /// 編輯器對游標列的量測輸入（欄＋完整硬行，ADR-0014）。
+    ///
+    /// 只對游標列有意義：`viewport::derive` 也只把這份結果套在該列上。
+    fn edit_row(&self) -> Option<crate::editor::EditRow> {
+        self.editor
+            .as_ref()
+            .map(|editor| editor.edit_row(self.cursor_col))
+    }
+
     /// 內容驅動的單列顯示列高（狀態列查詢）；非內容驅動回 `None`。
     ///
     /// 以已存視窗的 `left/cols/lines` 與剛寫入的存量列高查詢，沿用上一幀預算
@@ -965,9 +974,7 @@ impl AppState {
         let sheet = self.workbook.sheets.get(si)?;
         // 只有編輯列以編輯器的量測輸入取代模型內容（ADR-0014）。
         let edit_row = if row == self.cursor_row {
-            self.editor
-                .as_ref()
-                .map(|editor| editor.edit_row(self.cursor_col))
+            self.edit_row()
         } else {
             None
         };
@@ -2104,10 +2111,7 @@ impl AppState {
         self.help_vis_lines = crate::ui::help_visible_lines(area.height).max(1);
         self.clamp_help_scroll();
         let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
-        let edit_row = self
-            .editor
-            .as_ref()
-            .map(|editor| editor.edit_row(self.cursor_col));
+        let edit_row = self.edit_row();
         let slice = crate::ui::viewport::derive(
             &self.workbook.sheets[self.sheet],
             self.cursor_row,
