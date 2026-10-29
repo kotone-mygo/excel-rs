@@ -743,8 +743,10 @@ impl AppState {
         match structural::apply(&mut self.workbook, change) {
             Ok(shift) => {
                 self.file_dirty = true;
-                // 接縫已在全簿標 dirty 並重算，app 的位址集不再需要。
+                // 結構調整只標陳舊；重算由提交接縫接手（ADR-0013），
+                // 過渡期由 app 補上。
                 self.dirty.clear();
+                self.recalc();
                 self.apply_shift(&shift);
                 self.push_history(label, before);
                 self.set_skipped_status(status, shift.skipped);
@@ -1182,8 +1184,10 @@ impl AppState {
                 if outcome.changed {
                     self.file_dirty = true;
                 }
-                // 接縫已在全簿標 dirty 並重算，app 的位址集不再需要。
+                // 結構調整只標陳舊；重算由提交接縫接手（ADR-0013），
+                // 過渡期由 app 補上。
                 self.dirty.clear();
+                self.recalc();
                 // 大小寫僅差異等 no-op 不入棧（push_history 內比對過濾）。
                 self.push_history(format!("改名工作表 {new_str}"), before);
                 self.set_skipped_status(&format!("工作表 {new_str}"), outcome.skipped);
