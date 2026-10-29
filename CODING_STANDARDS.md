@@ -7,8 +7,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 
 - Every mutation that enters the undo stack goes through the commit entry
   point: pre-snapshot, closure, stale diff, one recalc, post-snapshot,
-  history. A command changes state only inside the closure; state changed
-  outside it is invisible to the seam and is a defect, not a shortcut.
+  history. Every command that enters the undo stack owns its
+  workbook/sheet/cursor change inside the closure; a no-op path that leaves
+  file content unchanged may finish its own mode/buffer/cursor outside the
+  seam because it records no history.
 - Never write an unsaved flag. Unsaved state is derived by comparing current
   file content with the last-saved baseline; `is_dirty()` is the only query.
   The status line reads it every frame.
