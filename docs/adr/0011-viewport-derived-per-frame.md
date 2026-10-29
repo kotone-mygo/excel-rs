@@ -12,7 +12,7 @@ Status: accepted（`EditScope` 由編輯器的 `EditRow` 取代，ADR-0014）
 
 ## Decisions
 
-- **模組**：`src/ui/viewport.rs` 屬顯示層，擁有視窗原點（列與欄）、可見欄預算、可見行預算、顯示列高規則與當幀的列切片。`ui` 仍只依 `model`／`vim` 與編輯器（ADR-0014），`app` 呼叫 `ui::viewport`，依賴方向不變。可見欄預算與表格排版共用同一欄距常數：預算以欄寬＋欄距計，表格以同一欄距排版。
+- **模組**：`src/ui/viewport.rs` 屬顯示層，擁有視窗原點（列與欄）、可見欄預算、可見行預算、顯示列高規則與當幀的列切片。`ui` 仍只依 `model`／`vim`／共用 `text` 與編輯器（ADR-0014），`app` 呼叫 `ui::viewport`，依賴方向不變。可見欄預算與表格排版共用同一欄距常數：預算以欄寬＋欄距計，表格以同一欄距排版。
 - **型別**：`Viewport { top, left, lines, cols }` 是跨幀保留的視窗與捲動錨點；`Slice { viewport, rows }` 是當幀結果；`RowLayout { height, wrapped }` 帶顯示列高，折行列另帶各可見欄已折行的文字；`EditRow` 是編輯中格的量測輸入（ADR-0014 取代原 `EditScope`）。
 - **時機**：`draw_to` 每幀推導一次，輸入為格游標、前一個 `Viewport`（最小位移的滯後）、grid 寬高、`W` 與 `Option<&EditRow>`；結果的 `viewport` 存回 `AppState`，`Slice` 交給 `draw`。
 - **繪製**：`draw` 只畫切片：不重算可見欄數、不夾取原點、不重量列高或折行；列起點即切片原點，欄終點為 `left + cols`。
