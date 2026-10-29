@@ -1008,14 +1008,9 @@ impl AppState {
         }
         let stale = commit::stale_diff(&before.workbook, &self.workbook);
         if stale.is_empty() {
-            // 活頁簿完全相同＝不是一次變更。結構命令在空白表仍會依位移搬
-            // 游標；還原它，游標移動本身不得推歷史。
-            if self.workbook == before.workbook {
-                self.restore_sheet_and_cursor(&before);
-                return Commit::default();
-            }
-            // 只差欄寬／列高＝檢視狀態：可復原，但不重算、不影響未存檔。
-            if commit::view_state_only_changed(&before.workbook, &self.workbook) {
+            // 空差分且有原始差異＝只差欄寬／列高：檔案內容不含檢視狀態，
+            // 所以不重算也不影響未存檔；版面仍可復原。
+            if self.workbook != before.workbook {
                 self.refresh_unsaved();
                 let pushed = self.push_history(label, before);
                 return Commit {
@@ -1024,7 +1019,10 @@ impl AppState {
                     pushed,
                 };
             }
-            // 只剩格旗標差異（重輸相同公式且值相同）：落到下方讓引擎收斂。
+            // 活頁簿完全相同＝不是一次變更。結構命令在空白表仍會依位移搬
+            // 游標；還原它，游標移動本身不得推歷史。
+            self.restore_sheet_and_cursor(&before);
+            return Commit::default();
         }
         let mut seed: HashSet<Address> = stale.seed(&self.workbook).into_iter().collect();
         let stats = crate::formula::recalc(&mut self.workbook, &mut seed);
@@ -2333,9 +2331,16 @@ mod tests {
     }
 
     /// 測試 setup：略過提交接縫直接驅動公式引擎（公開 `recalc` 已由接縫取代）。
-    /// 種子只來自格旗標（`Cell::from_input` 的公式格），已無位址集可餵。
+    /// 引擎只吃呼叫端給的種子，因此這裡顯式餵每個公式格（全量語義）。
     fn engine_recalc(state: &mut AppState) -> usize {
-        let mut seed = HashSet::new();
+        let mut seed: HashSet<Address> = HashSet::new();
+        for (sheet, worksheet) in state.workbook.sheets.iter().enumerate() {
+            for ((row, col), cell) in worksheet.iter_cells() {
+                if cell.is_formula() {
+                    seed.insert(Address::new(sheet, row, col));
+                }
+            }
+        }
         crate::formula::recalc(&mut state.workbook, &mut seed).evaluated
     }
 
@@ -2622,7 +2627,6 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(s.to_string()),
-                    dirty: false,
                 },
             )
             .expect("in-bounds put");
@@ -4227,6 +4231,9 @@ mod tests {
         assert_eq!(f1.formula.unwrap().as_str(), "=C3");
         let f2 = h.state.workbook.sheets[0].get(3, 3);
         assert_eq!(f2.formula.unwrap().as_str(), "=C4");
+        // 貼上的公式由提交接縫的差分種子重算（不再有格旗標）。
+        assert_eq!(h.state.cell_display(2, 3), "1");
+        assert_eq!(h.state.cell_display(3, 3), "2");
         // 貼後仍 Normal 無錨點，剪貼簿保留可連貼。
         assert_eq!(h.state.anchor, None);
         assert!(h.state.clipboard.is_some());
@@ -4469,7 +4476,6 @@ mod tests {
                 Cell {
                     formula: Some("=1".into()),
                     value: Value::Number(123456.0),
-                    dirty: false,
                 },
             )
             .unwrap();
@@ -4483,7 +4489,6 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Error(CellError::Div0),
-                    dirty: false,
                 },
             )
             .unwrap();
@@ -7198,7 +7203,6 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(s.to_string()),
-                    dirty: false,
                 },
             )
             .expect("in-bounds put");
@@ -8318,7 +8322,7 @@ mod tests {
         anchor: Option<(usize, usize)>,
         undo_len: usize,
         redo_len: usize,
-        dirty: bool,
+        unsaved: bool,
         mode: Mode,
         pending_count: Option<usize>,
         edit_text: String,
@@ -8335,7 +8339,7 @@ mod tests {
             anchor: h.state.anchor,
             undo_len: h.state.undo_stack.len(),
             redo_len: h.state.redo_stack.len(),
-            dirty: h.state.is_dirty(),
+            unsaved: h.state.is_dirty(),
             mode: h.state.mode,
             pending_count: h.state.pending_count,
             edit_text: h.state.edit_text(),

@@ -18,8 +18,8 @@ pub struct Commit {
 
 /// 檔案內容投影：工作表名、工作表順序、每格的公式原文與值。
 ///
-/// 欄寬、列高、格旗標、模式、游標與檢視狀態都不在投影裡；兩份投影相等
-/// 就代表「檔案內容相同」（ADR-0013）。
+/// 欄寬、列高、模式、游標與檢視狀態都不在投影裡；兩份投影相等就代表
+/// 「檔案內容相同」（ADR-0013）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileContent {
     /// 依檔案中的表序排列。
@@ -79,8 +79,8 @@ pub fn file_content(workbook: &Workbook) -> FileContent {
 /// 由前後快照差分出的陳舊集合（ADR-0013）。
 ///
 /// 陳舊只由差分得出：格層級比較公式原文與值，新增或移除的格也算陳舊；
-/// 工作表數量、順序或名稱改變時整本活頁簿陳舊。欄寬、列高與格旗標不是
-/// 檔案內容，也不造成陳舊。
+/// 工作表數量、順序或名稱改變時整本活頁簿陳舊。欄寬與列高不是檔案內容，
+/// 也不造成陳舊。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaleDiff {
     /// 整本活頁簿陳舊（工作表增刪、改名或重排）。
@@ -119,7 +119,7 @@ impl StaleDiff {
 ///
 /// 工作表數量或順序（以索引上的表名序列判定）改變時，公式解析與索引都會
 /// 移動，直接回報整簿陳舊；否則逐格比較公式原文與快取值，新增或移除的格
-/// 同樣陳舊。欄寬、列高與格旗標不參與比較。
+/// 同樣陳舊。欄寬與列高不參與比較。
 pub fn stale_diff(before: &Workbook, after: &Workbook) -> StaleDiff {
     let sheet_structure_changed = before.sheets.len() != after.sheets.len()
         || before
@@ -149,25 +149,6 @@ pub fn stale_diff(before: &Workbook, after: &Workbook) -> StaleDiff {
     }
 }
 
-/// 前後活頁簿是否只差檢視狀態（欄寬或列高）。
-///
-/// 工作表數量、順序、名稱與每格內容（公式原文、值、格旗標）都相同時，
-/// 剩下的差異只可能是欄寬或列高：可復原，但不重算也不影響檔案內容。
-/// 格旗標差異不算檢視狀態，呼叫端仍讓引擎收斂它。
-pub fn view_state_only_changed(before: &Workbook, after: &Workbook) -> bool {
-    before.sheets.len() == after.sheets.len()
-        && before
-            .sheets
-            .iter()
-            .zip(&after.sheets)
-            .all(|(before, after)| {
-                before.name == after.name
-                    && cell_positions(before, after)
-                        .into_iter()
-                        .all(|(row, col)| before.get(row, col) == after.get(row, col))
-            })
-}
-
 /// 兩張工作表所有格的聯集（排序且不重複），讓新增與移除的格都可比對。
 fn cell_positions(before: &Worksheet, after: &Worksheet) -> Vec<(usize, usize)> {
     let mut positions: Vec<(usize, usize)> = before
@@ -186,28 +167,17 @@ mod tests {
     use crate::model::{Cell, Formula};
 
     #[test]
-    fn file_content_ignores_view_state_and_cell_flags() {
+    fn file_content_ignores_view_state() {
         let mut wb = Workbook::new();
         wb.sheets[0]
             .set(0, 0, Cell::from_input("=1+1"))
             .expect("in-bounds");
         let baseline = file_content(&wb);
 
-        // 只改欄寬、列高與格旗標：檔案內容不變。
+        // 只改欄寬與列高：檔案內容不變。
         let mut view_only = wb.clone();
         view_only.sheets[0].set_col_width(0, 30).expect("in-bounds");
         view_only.sheets[0].set_row_height(3, 7).expect("in-bounds");
-        view_only.sheets[0]
-            .set(
-                0,
-                0,
-                Cell {
-                    formula: Some(Formula::new("=1+1")),
-                    value: Value::Empty,
-                    dirty: false,
-                },
-            )
-            .expect("in-bounds");
         assert_eq!(file_content(&view_only), baseline);
     }
 
@@ -233,7 +203,6 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
-                    dirty: false,
                 },
             )
             .expect("in-bounds");
@@ -309,7 +278,6 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
-                    dirty: false,
                 },
             )
             .expect("in-bounds");
@@ -338,42 +306,6 @@ mod tests {
             .expect("in-bounds");
         let diff = stale_diff(&before, &removed);
         assert_eq!(diff.cells, [Address::new(0, 1, 1)], "移除格必須陳舊");
-    }
-
-    #[test]
-    fn diff_ignores_cell_flags() {
-        let mut before = Workbook::new();
-        before.sheets[0]
-            .set(
-                0,
-                0,
-                Cell {
-                    formula: Some(Formula::new("=1+1")),
-                    value: Value::Number(2.0),
-                    dirty: false,
-                },
-            )
-            .expect("in-bounds");
-        let mut flagged = before.clone();
-        flagged.sheets[0]
-            .set(
-                0,
-                0,
-                Cell {
-                    formula: Some(Formula::new("=1+1")),
-                    value: Value::Number(2.0),
-                    dirty: true,
-                },
-            )
-            .expect("in-bounds");
-        assert!(
-            stale_diff(&before, &flagged).is_empty(),
-            "格旗標不是檔案內容，不得造成陳舊"
-        );
-        assert!(
-            !view_state_only_changed(&before, &flagged),
-            "格旗標差異不是檢視狀態"
-        );
     }
 
     #[test]
@@ -419,13 +351,16 @@ mod tests {
             .set(0, 0, Cell::from_input("1"))
             .expect("in-bounds");
 
-        // 欄寬單獨變更：空差分。
+        let content = file_content(&before);
+
+        // 欄寬單獨變更：檔案內容與差分都不變，但活頁簿本身有差（檢視狀態）。
         let mut width = before.clone();
         width.sheets[0].set_col_width(0, 30).expect("in-bounds");
         let diff = stale_diff(&before, &width);
         assert!(diff.is_empty(), "欄寬不得造成陳舊");
         assert!(diff.seed(&width).is_empty(), "欄寬不得產生重算種子");
-        assert!(view_state_only_changed(&before, &width));
+        assert_ne!(width, before, "欄寬是活頁簿上的檢視狀態差異");
+        assert_eq!(file_content(&width), content, "欄寬不是檔案內容");
 
         // 列高單獨變更：同樣空差分。
         let mut height = before.clone();
@@ -433,9 +368,10 @@ mod tests {
         let diff = stale_diff(&before, &height);
         assert!(diff.is_empty(), "列高不得造成陳舊");
         assert!(diff.seed(&height).is_empty(), "列高不得產生重算種子");
-        assert!(view_state_only_changed(&before, &height));
+        assert_ne!(height, before, "列高是活頁簿上的檢視狀態差異");
+        assert_eq!(file_content(&height), content, "列高不是檔案內容");
 
-        // 兩者同時變更仍只差檢視狀態。
+        // 兩者同時變更仍只有空差分。
         let mut view = before.clone();
         view.sheets[0].set_col_width(0, 30).expect("in-bounds");
         view.sheets[0].set_row_height(3, 7).expect("in-bounds");
@@ -444,7 +380,8 @@ mod tests {
         assert!(!diff.whole_workbook);
         assert!(diff.cells.is_empty());
         assert!(diff.seed(&view).is_empty(), "檢視狀態不得產生重算種子");
-        assert!(view_state_only_changed(&before, &view));
+        assert_ne!(view, before, "檢視狀態仍是活頁簿差異");
+        assert_eq!(file_content(&view), content);
     }
 
     #[test]
