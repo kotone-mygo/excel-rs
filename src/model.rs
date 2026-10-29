@@ -404,24 +404,35 @@ impl Worksheet {
         Ok(())
     }
 
-    /// 調欄寬（`delta` 可負，下限夾取，無上限，超界欄回 `Err`，回傳新寬）。
-    pub fn adjust_col_width(&mut self, col: usize, delta: isize) -> Result<u16, ModelError> {
+    /// 查詢調欄寬後的值（`delta` 可負）：只套用夾取規則、不寫入；超界欄回
+    /// `Err`。供命令在建標籤時預覽結果，實際寫入仍走 [`Self::adjust_col_width`]。
+    pub fn adjusted_col_width(&self, col: usize, delta: isize) -> Result<u16, ModelError> {
         if col >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row: 0, col });
         }
         let cur = self.col_width(col) as isize;
-        let next = (cur + delta).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16;
+        Ok((cur + delta).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16)
+    }
+
+    /// 查詢調列高後的值：只套用夾取規則、不寫入；超界列回 `Err`。
+    pub fn adjusted_row_height(&self, row: usize, delta: isize) -> Result<u16, ModelError> {
+        if row >= MAX_ROWS {
+            return Err(ModelError::OutOfBounds { row, col: 0 });
+        }
+        let cur = self.row_height(row) as isize;
+        Ok((cur + delta).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16)
+    }
+
+    /// 調欄寬（`delta` 可負，下限夾取，無上限，超界欄回 `Err`，回傳新寬）。
+    pub fn adjust_col_width(&mut self, col: usize, delta: isize) -> Result<u16, ModelError> {
+        let next = self.adjusted_col_width(col, delta)?;
         let _ = self.set_col_width(col, next);
         Ok(next)
     }
 
     /// 調列高（回傳新高）。
     pub fn adjust_row_height(&mut self, row: usize, delta: isize) -> Result<u16, ModelError> {
-        if row >= MAX_ROWS {
-            return Err(ModelError::OutOfBounds { row, col: 0 });
-        }
-        let cur = self.row_height(row) as isize;
-        let next = (cur + delta).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16;
+        let next = self.adjusted_row_height(row, delta)?;
         let _ = self.set_row_height(row, next);
         Ok(next)
     }
@@ -1147,6 +1158,34 @@ mod tests {
         assert!(ws.set_row_height(MAX_ROWS, 2).is_err());
         assert!(ws.insert_row(MAX_ROWS).is_err());
         assert!(ws.delete_col(MAX_COLS).is_err());
+    }
+
+    #[test]
+    fn adjusted_sizes_query_clamps_without_mutating() {
+        let mut ws = Worksheet::new("S");
+        // 查詢不寫入：回傳下一次調整後的值，存量維持。
+        assert_eq!(ws.adjusted_col_width(0, 1).unwrap(), DEFAULT_COL_WIDTH + 1);
+        assert_eq!(ws.col_width(0), DEFAULT_COL_WIDTH);
+        assert_eq!(ws.adjusted_col_width(0, -100).unwrap(), MIN_COL_WIDTH);
+        assert_eq!(ws.col_width(0), DEFAULT_COL_WIDTH);
+        assert!(ws.adjusted_col_width(MAX_COLS, 1).is_err());
+
+        assert_eq!(
+            ws.adjusted_row_height(0, 1).unwrap(),
+            DEFAULT_ROW_HEIGHT + 1
+        );
+        assert_eq!(ws.row_height(0), DEFAULT_ROW_HEIGHT);
+        assert_eq!(ws.adjusted_row_height(0, 100).unwrap(), MAX_ROW_HEIGHT);
+        assert_eq!(ws.adjusted_row_height(0, -100).unwrap(), MIN_ROW_HEIGHT);
+        assert!(ws.adjusted_row_height(MAX_ROWS, 1).is_err());
+
+        // 與 adjust 的實際結果一致（既有存量加 delta）。
+        ws.set_col_width(2, 8).unwrap();
+        assert_eq!(ws.adjusted_col_width(2, 1).unwrap(), 9);
+        assert_eq!(ws.col_width(2), 8);
+        ws.set_row_height(3, 4).unwrap();
+        assert_eq!(ws.adjusted_row_height(3, -1).unwrap(), 3);
+        assert_eq!(ws.row_height(3), 4);
     }
 
     #[test]

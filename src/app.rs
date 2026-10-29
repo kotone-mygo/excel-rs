@@ -16,8 +16,8 @@ use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROW_HEIGHT,
-    MAX_ROWS, MIN_COL_WIDTH, MIN_ROW_HEIGHT, Workbook, col_name,
+    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROWS,
+    MIN_COL_WIDTH, Workbook, col_name,
 };
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
@@ -45,7 +45,7 @@ pub struct Snapshot {
 }
 
 /// Undo 條目：command pattern 前後快照 + 標籤（#19）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct UndoEntry {
     /// 操作標籤（狀態列可見，如 `編輯 A1`）。
     pub label: String,
@@ -747,6 +747,16 @@ impl AppState {
         }
     }
 
+    /// Visual／前綴收尾共用路徑：Visual 退出，否則清待定；一律回 Normal。
+    fn leave_visual_and_clear_pending(&mut self) {
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+    }
+
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
     fn apply_structural(&mut self, change: StructuralChange, label: &str, status: &str) -> Commit {
         self.commit(label, move |state| {
@@ -759,12 +769,7 @@ impl AppState {
                 Err(e) => Err(e.to_string()),
             };
             // 結構操作後復位 Visual（無殘留），留 Normal（成敗皆同）。
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
-            state.mode = Mode::Normal;
+            state.leave_visual_and_clear_pending();
             outcome
         })
     }
@@ -828,16 +833,18 @@ impl AppState {
     /// 加寬游標欄。
     pub fn widen_col(&mut self) -> Commit {
         let c = self.cursor_col;
-        let current = self.workbook.sheets[self.sheet].col_width(c) as isize;
-        let width = (current + 1).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16;
+        let width = self.workbook.sheets[self.sheet]
+            .adjusted_col_width(c, 1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].col_width(c));
         self.adjust_col_width(c, 1, width)
     }
 
     /// 收窄游標欄。
     pub fn narrow_col(&mut self) -> Commit {
         let c = self.cursor_col;
-        let current = self.workbook.sheets[self.sheet].col_width(c) as isize;
-        let width = (current - 1).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16;
+        let width = self.workbook.sheets[self.sheet]
+            .adjusted_col_width(c, -1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].col_width(c));
         self.adjust_col_width(c, -1, width)
     }
 
@@ -852,11 +859,7 @@ impl AppState {
                 }
                 Err(e) => Err(e.to_string()),
             };
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
+            state.leave_visual_and_clear_pending();
             outcome
         })
     }
@@ -927,16 +930,18 @@ impl AppState {
     /// 加高游標列。
     pub fn taller_row(&mut self) -> Commit {
         let r = self.cursor_row;
-        let current = self.workbook.sheets[self.sheet].row_height(r) as isize;
-        let height = (current + 1).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16;
+        let height = self.workbook.sheets[self.sheet]
+            .adjusted_row_height(r, 1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].row_height(r));
         self.adjust_row_height(r, 1, height)
     }
 
     /// 降低游標列。
     pub fn shorter_row(&mut self) -> Commit {
         let r = self.cursor_row;
-        let current = self.workbook.sheets[self.sheet].row_height(r) as isize;
-        let height = (current - 1).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16;
+        let height = self.workbook.sheets[self.sheet]
+            .adjusted_row_height(r, -1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].row_height(r));
         self.adjust_row_height(r, -1, height)
     }
 
@@ -952,11 +957,7 @@ impl AppState {
                 }
                 Err(e) => Err(e.to_string()),
             };
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
+            state.leave_visual_and_clear_pending();
             outcome
         })
     }
@@ -992,17 +993,17 @@ impl AppState {
     /// 提交接縫：所有會進復原棧的命令唯一入口。
     ///
     /// 前快照 → 命令閉包 → 由前後快照差分陳舊集 → 重算一次 → 後快照 →
-    /// 有變更才推歷史 → 更新未存檔快取。空差分（欄寬／列高或真 no-op）不
-    /// 重算；重算後活頁簿回到命令前（例如重輸相同公式）仍算 no-op：還原
-    /// 游標、不入棧，但保留重算統計。閉包回傳 `Err` 時還原前快照並在狀態列
-    /// 報錯，回傳空 [`Commit`]：命令失敗不得留下部分改動（ADR-0013）。
+    /// 差分與游標有變才推歷史 → 更新未存檔快取。空差分（欄寬／列高或真
+    /// no-op）不重算；重算後仍以完整快照（活頁簿、工作表、游標）決定是否
+    /// 入棧。閉包回傳 `Err` 時還原前快照並在狀態列報錯，回傳空 [`Commit`]：
+    /// 命令失敗不得留下部分改動（ADR-0013）。
     fn commit<F>(&mut self, label: impl Into<String>, command: F) -> Commit
     where
         F: FnOnce(&mut AppState) -> Result<(), String>,
     {
         let before = self.snapshot();
         if let Err(error) = command(self) {
-            self.restore_workbook(&before);
+            self.restore_workbook_and_cursor(&before);
             self.report_error(error);
             return Commit::default();
         }
@@ -1026,17 +1027,6 @@ impl AppState {
         }
         let mut seed: HashSet<Address> = stale.seed(&self.workbook).into_iter().collect();
         let stats = crate::formula::recalc(&mut self.workbook, &mut seed);
-        // 重算後若活頁簿回到原樣，仍然不是一次變更，游標也要回到命令前；
-        // 重算統計保留（#64 的 no-op 回退，例如重輸相同公式）。
-        if self.workbook == before.workbook {
-            self.restore_sheet_and_cursor(&before);
-            self.refresh_unsaved();
-            return Commit {
-                evaluated: stats.evaluated,
-                circ: stats.circ,
-                pushed: false,
-            };
-        }
         self.refresh_unsaved();
         let pushed = self.push_history(label, before);
         Commit {
@@ -1058,7 +1048,7 @@ impl AppState {
 
     /// 由快照還原（undo/redo 共用；退 Visual；視窗由下一幀推導跟隨）。
     fn restore(&mut self, snap: &Snapshot) {
-        self.restore_workbook(snap);
+        self.restore_workbook_and_cursor(snap);
         if self.mode == Mode::Visual {
             self.exit_visual();
         } else {
@@ -1074,8 +1064,9 @@ impl AppState {
         self.cursor_col = snap.cursor_col;
     }
 
-    /// 只還原活頁簿／工作表／游標（命令失敗用；模式與前綴由命令自行收尾）。
-    fn restore_workbook(&mut self, snap: &Snapshot) {
+    /// 還原活頁簿／工作表／游標（undo／redo 與命令失敗共用；模式與前綴由
+    /// 呼叫端收尾）。
+    fn restore_workbook_and_cursor(&mut self, snap: &Snapshot) {
         self.workbook = snap.workbook.clone();
         self.sheet = snap.sheet;
         self.cursor_row = snap.cursor_row;
@@ -1087,10 +1078,11 @@ impl AppState {
 
     /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
     ///
-    /// 只有活頁簿真的變了才入棧；游標移動本身不是一次變更。回傳是否真的入棧。
+    /// 只有整個快照（活頁簿、工作表、游標）都相同才不入棧：差分與游標皆
+    /// 沒變才不是一次變更（ADR-0013）。回傳是否真的入棧。
     fn push_history(&mut self, label: impl Into<String>, before: Snapshot) -> bool {
         let after = self.snapshot();
-        if before.workbook == after.workbook {
+        if before == after {
             return false;
         }
         let entry = UndoEntry {
@@ -1241,12 +1233,7 @@ impl AppState {
                 }
             };
             state.sheet = idx;
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
-            state.mode = Mode::Normal;
+            state.leave_visual_and_clear_pending();
             state.set_status(status);
             Ok(())
         })
@@ -1290,12 +1277,7 @@ impl AppState {
                 state.sheet -= 1;
             }
             state.ensure_sheet_valid();
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
-            state.mode = Mode::Normal;
+            state.leave_visual_and_clear_pending();
             let name = state
                 .workbook
                 .sheets
@@ -1357,16 +1339,19 @@ impl AppState {
 
     /// 確認編輯：提交接縫內落格（陳舊由接縫差分得出），回 Normal 並依參數移格。
     ///
-    /// 內容真變才經提交入 undo 棧（空格確認等 no-op 不擋 `:q`；輸入中途不入
-    /// 棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
+    /// 內容真變才經提交入 undo 棧（空格確認與同公式原文確認等 no-op 不擋
+    /// `:q`；輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) -> Commit {
         self.paste_unconfirmed = false;
         let text: String = self.edit_buffer.iter().collect();
         let cell = ModelCell::from_input(&text);
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
         let changed = old != cell;
+        // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
+        // 內容，因此不重算、不入棧、不標未存檔（ADR-0013）。
+        let same_formula = old.formula.is_some() && old.formula == cell.formula;
         // no-op 不入棧（仍需清緩衝回 Normal，游標可按鍵移動）。
-        if !changed {
+        if !changed || same_formula {
             self.mode = Mode::Normal;
             self.edit_buffer.clear();
             self.edit_cursor = 0;
@@ -1383,13 +1368,10 @@ impl AppState {
         let sheet = self.sheet;
         let row = self.cursor_row;
         let col = self.cursor_col;
-        // 落格成功才把確認的移動補回來（見下方 no-op 回退）。
-        let mut applied = false;
         let committed = self.commit(format!("編輯 {a1}"), |state| {
             state.workbook.sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
-            applied = true;
             state.mode = Mode::Normal;
             state.edit_buffer.clear();
             state.edit_cursor = 0;
@@ -1401,15 +1383,6 @@ impl AppState {
             }
             Ok(())
         });
-        // 活頁簿重算後回到原樣時提交會還原游標（no-op）；但確認編輯的
-        // Enter/Tab 移動是使用者要求的，仍要照方向走一次。
-        if applied && !committed.pushed {
-            if drow != 0 || dcol != 0 {
-                self.move_cursor(drow, dcol);
-            } else {
-                self.clear_pending();
-            }
-        }
         // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫完成）。
         let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
@@ -2230,7 +2203,7 @@ impl AppState {
             edit_cursor: self.edit_cursor,
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
-            file_dirty: self.is_dirty(),
+            unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,
         };
@@ -2333,14 +2306,7 @@ mod tests {
     /// 測試 setup：略過提交接縫直接驅動公式引擎（公開 `recalc` 已由接縫取代）。
     /// 引擎只吃呼叫端給的種子，因此這裡顯式餵每個公式格（全量語義）。
     fn engine_recalc(state: &mut AppState) -> usize {
-        let mut seed: HashSet<Address> = HashSet::new();
-        for (sheet, worksheet) in state.workbook.sheets.iter().enumerate() {
-            for ((row, col), cell) in worksheet.iter_cells() {
-                if cell.is_formula() {
-                    seed.insert(Address::new(sheet, row, col));
-                }
-            }
-        }
+        let mut seed = crate::formula::all_formula_seed(&state.workbook);
         crate::formula::recalc(&mut state.workbook, &mut seed).evaluated
     }
 
@@ -5561,9 +5527,9 @@ mod tests {
             assert_eq!(h.state.edit_text(), "=1+1");
             let committed = h.state.confirm_edit(drow, dcol);
             assert!(!committed.pushed, "unchanged formula is a no-op");
-            assert!(
-                committed.evaluated >= 1,
-                "same-formula rewrite still gets its one recalc"
+            assert_eq!(
+                committed.evaluated, 0,
+                "unchanged formula exits before the seam"
             );
             assert_eq!(committed.circ, 0);
             assert_eq!(
@@ -9147,6 +9113,57 @@ mod tests {
     }
 
     #[test]
+    fn empty_cut_and_paste_leave_dirty_state_unchanged() {
+        // 已髒時的空剪下與空貼上：狀態訊息照舊，但不進棧、不改未存檔。
+        let mut h = Harness::new(80, 20);
+        edit_commit(&mut h, 0, 0, "x");
+        assert!(h.state.is_dirty());
+        let undo_before = h.state.undo_stack.len();
+
+        // 空剪貼簿貼上：提示不變，不進棧、不動未存檔。
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 3;
+        assert!(h.state.clipboard.is_none());
+        let empty_paste = h.state.paste();
+        assert_eq!(empty_paste, Commit::default());
+        assert_eq!(h.state.status_message.as_deref(), Some("剪貼簿為空"));
+        assert_eq!(
+            h.state.undo_stack.len(),
+            undo_before,
+            "empty clipboard paste must not push"
+        );
+        assert!(
+            h.state.is_dirty(),
+            "empty clipboard paste must keep unsaved state"
+        );
+
+        // 空剪下（空白格）：狀態訊息照舊，不進棧、不動未存檔。
+        let cut = h.state.cut();
+        assert_eq!(cut, Commit::default());
+        assert_eq!(h.state.status_message.as_deref(), Some("已剪下 1x1"));
+        assert_eq!(
+            h.state.undo_stack.len(),
+            undo_before,
+            "empty cut must not push"
+        );
+        assert!(h.state.is_dirty(), "empty cut must keep unsaved state");
+
+        // 貼上空白剪貼簿：同樣 no-op，不進棧、不動未存檔。
+        let blank_paste = h.state.paste();
+        assert_eq!(blank_paste, Commit::default());
+        assert_eq!(h.state.status_message.as_deref(), Some("已貼上 1 格"));
+        assert_eq!(
+            h.state.undo_stack.len(),
+            undo_before,
+            "blank clipboard paste must not push"
+        );
+        assert!(
+            h.state.is_dirty(),
+            "blank clipboard paste must keep unsaved state"
+        );
+    }
+
+    #[test]
     fn layout_commits_are_undoable_but_never_unsaved() {
         let mut h = Harness::new(80, 20);
         let saved = save_baseline(&mut h);
@@ -9247,6 +9264,67 @@ mod tests {
                 .is_some_and(|s| s.contains("超出範圍"))
         );
         let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn failed_closure_restores_workbook_after_mutation() {
+        // 閉包先改簿再報錯：接縫必須事後回滾，不是只擋預檢失敗。
+        let mut h = Harness::new(80, 20);
+        let before = h.state.workbook.clone();
+        let dirty_before = h.state.is_dirty();
+
+        let failed = h.state.commit("測試失敗", |state| {
+            state.workbook.sheets[0]
+                .set(0, 0, ModelCell::from_input("mutated"))
+                .expect("in-bounds mutation");
+            state.cursor_row = 3;
+            Err("boom".to_string())
+        });
+
+        assert_eq!(failed, Commit::default());
+        assert_eq!(
+            h.state.workbook, before,
+            "workbook must roll back after a post-mutation failure"
+        );
+        assert!(
+            h.state.undo_stack.is_empty(),
+            "failed command must not push history"
+        );
+        assert_eq!(h.state.is_dirty(), dirty_before);
+        assert_eq!(
+            (h.state.cursor_row, h.state.cursor_col),
+            (0, 0),
+            "failed command must restore the cursor"
+        );
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("boom")),
+            "error must reach the status line, got: {:?}",
+            h.state.status_message
+        );
+    }
+
+    #[test]
+    fn push_history_compares_the_whole_snapshot() {
+        // ADR-0013：差分與游標都沒變才不入棧；游標是快照的一部分。
+        let mut h = Harness::new(80, 20);
+        let before = h.state.snapshot();
+        assert!(
+            !h.state.push_history("no-op", before.clone()),
+            "identical snapshot must not push"
+        );
+        assert!(h.state.undo_stack.is_empty());
+
+        let before = h.state.snapshot();
+        h.state.cursor_col = 2;
+        assert!(
+            h.state.push_history("游標", before),
+            "a cursor-only change is part of the commit diff"
+        );
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.undo_stack[0].after.cursor_col, 2);
     }
 
     #[test]

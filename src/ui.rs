@@ -58,7 +58,7 @@ pub struct RenderState<'a> {
     /// 命令列 / 搜尋文字游標（字元索引）。
     pub cmd_cursor: usize,
     /// 未存檔變更（狀態列尾 ` [+]` 標記）。
-    pub file_dirty: bool,
+    pub unsaved: bool,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
@@ -617,7 +617,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         sheet_total.max(1),
         pending,
         state.status.unwrap_or_default(),
-        if state.file_dirty { " [+]" } else { "" },
+        if state.unsaved { " [+]" } else { "" },
     );
     // 命令列 / 搜尋輸入列：前綴 `:`/`/` + 緩衝 + 文字游標（Insert 同式反白）。
     if state.mode.is_cmd_input()

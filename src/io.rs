@@ -458,12 +458,7 @@ mod tests {
         wb.sheets[0].set(1, 1, Cell::from_input("=A2*2")).unwrap();
         // 先重算，公式快取值確定。
         {
-            let mut seed = std::collections::HashSet::new();
-            for ((r, c), cell) in wb.sheets[0].iter_cells() {
-                if cell.is_formula() {
-                    seed.insert(crate::model::Address::new(0, r, c));
-                }
-            }
+            let mut seed = crate::formula::all_formula_seed(&wb);
             crate::formula::recalc(&mut wb, &mut seed);
         }
         assert_eq!(
@@ -483,14 +478,7 @@ mod tests {
         // 值一致（重算後比對，排除快取 0 假象）。
         let mut back = back;
         {
-            let mut seed = std::collections::HashSet::new();
-            for (si, ws) in back.sheets.iter().enumerate() {
-                for ((r, c), cell) in ws.iter_cells() {
-                    if cell.is_formula() {
-                        seed.insert(crate::model::Address::new(si, r, c));
-                    }
-                }
-            }
+            let mut seed = crate::formula::all_formula_seed(&back);
             crate::formula::recalc(&mut back, &mut seed);
         }
         for (r, c) in [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)] {
@@ -694,14 +682,7 @@ mod tests {
             .set(1, 0, Cell::from_input("=Data!A1*2"))
             .unwrap();
         {
-            let mut seed = std::collections::HashSet::new();
-            for (si, ws) in wb.sheets.iter().enumerate() {
-                for ((r, c), cell) in ws.iter_cells() {
-                    if cell.is_formula() {
-                        seed.insert(crate::model::Address::new(si, r, c));
-                    }
-                }
-            }
+            let mut seed = crate::formula::all_formula_seed(&wb);
             crate::formula::recalc(&mut wb, &mut seed);
         }
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Error(CellError::Div0));
@@ -712,14 +693,7 @@ mod tests {
         assert_eq!(back.sheet_count(), 2);
         assert_eq!(back.sheets[1].name, "Data");
         {
-            let mut seed = std::collections::HashSet::new();
-            for (si, ws) in back.sheets.iter().enumerate() {
-                for ((r, c), cell) in ws.iter_cells() {
-                    if cell.is_formula() {
-                        seed.insert(crate::model::Address::new(si, r, c));
-                    }
-                }
-            }
+            let mut seed = crate::formula::all_formula_seed(&back);
             crate::formula::recalc(&mut back, &mut seed);
         }
         assert_eq!(
