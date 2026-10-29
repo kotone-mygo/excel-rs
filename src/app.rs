@@ -747,6 +747,16 @@ impl AppState {
         }
     }
 
+    /// Visual／前綴收尾共用路徑：Visual 退出，否則清待定；一律回 Normal。
+    fn leave_visual_and_clear_pending(&mut self) {
+        if self.mode == Mode::Visual {
+            self.exit_visual();
+        } else {
+            self.clear_pending();
+        }
+        self.mode = Mode::Normal;
+    }
+
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
     fn apply_structural(&mut self, change: StructuralChange, label: &str, status: &str) -> Commit {
         self.commit(label, move |state| {
@@ -759,12 +769,7 @@ impl AppState {
                 Err(e) => Err(e.to_string()),
             };
             // 結構操作後復位 Visual（無殘留），留 Normal（成敗皆同）。
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
-            state.mode = Mode::Normal;
+            state.leave_visual_and_clear_pending();
             outcome
         })
     }
@@ -852,11 +857,7 @@ impl AppState {
                 }
                 Err(e) => Err(e.to_string()),
             };
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
+            state.leave_visual_and_clear_pending();
             outcome
         })
     }
@@ -952,11 +953,7 @@ impl AppState {
                 }
                 Err(e) => Err(e.to_string()),
             };
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
+            state.leave_visual_and_clear_pending();
             outcome
         })
     }
@@ -1231,12 +1228,7 @@ impl AppState {
                 }
             };
             state.sheet = idx;
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
-            state.mode = Mode::Normal;
+            state.leave_visual_and_clear_pending();
             state.set_status(status);
             Ok(())
         })
@@ -1280,12 +1272,7 @@ impl AppState {
                 state.sheet -= 1;
             }
             state.ensure_sheet_valid();
-            if state.mode == Mode::Visual {
-                state.exit_visual();
-            } else {
-                state.clear_pending();
-            }
-            state.mode = Mode::Normal;
+            state.leave_visual_and_clear_pending();
             let name = state
                 .workbook
                 .sheets
