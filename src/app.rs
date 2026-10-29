@@ -1026,6 +1026,20 @@ impl AppState {
             return Commit::default();
         }
         let stats = crate::formula::recalc(&mut self.workbook, &mut self.dirty);
+        // 有些命令只暫時改到格旗標（結構調整的全簿標陳舊）：重算後若活頁簿
+        // 回到原樣，仍然不是一次變更，游標也要回到命令前。
+        if self.workbook == before.workbook {
+            self.sheet = before.sheet;
+            self.cursor_row = before.cursor_row;
+            self.cursor_col = before.cursor_col;
+            self.dirty.clear();
+            self.refresh_unsaved();
+            return Commit {
+                evaluated: stats.evaluated,
+                circ: stats.circ,
+                pushed: false,
+            };
+        }
         self.refresh_unsaved();
         let pushed = self.push_history(label, before);
         Commit {
@@ -1070,10 +1084,10 @@ impl AppState {
 
     /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
     ///
-    /// 回傳是否真的入棧；無變化的 no-op 不入棧（避免空步數）。
+    /// 只有活頁簿真的變了才入棧；游標移動本身不是一次變更。回傳是否真的入棧。
     fn push_history(&mut self, label: impl Into<String>, before: Snapshot) -> bool {
         let after = self.snapshot();
-        if before == after {
+        if before.workbook == after.workbook {
             return false;
         }
         let entry = UndoEntry {
@@ -9090,6 +9104,27 @@ mod tests {
             (4, 2),
             "blank insert must restore the pre-commit cursor"
         );
+
+        // 公式表上、插入點在所有內容之後：重算後活頁簿回到原樣，仍算 no-op。
+        let mut formula = Harness::new(80, 20);
+        edit_commit(&mut formula, 0, 0, "1");
+        edit_commit(&mut formula, 1, 0, "=A1+1");
+        formula.state.cursor_row = 5;
+        formula.state.cursor_col = 3;
+        let undo_before = formula.state.undo_stack.len();
+        let insert = formula.state.insert_row_at(5);
+        assert!(!insert.pushed);
+        assert_eq!(
+            formula.state.undo_stack.len(),
+            undo_before,
+            "flag-only structural no-op must not push"
+        );
+        assert_eq!(
+            (formula.state.cursor_row, formula.state.cursor_col),
+            (5, 3),
+            "flag-only structural no-op restores the cursor"
+        );
+        assert_eq!(formula.state.status_message.as_deref(), Some("已插入一列"));
 
         // 已髒時 no-op 不得改變未存檔狀態。
         let mut dirty = Harness::new(80, 20);
