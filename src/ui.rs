@@ -455,14 +455,9 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(status), status_area);
 }
 
-/// 顯示寬度（渲染框架既有能力；寬字元兩格，ASCII 一格，#26）。
-fn help_display_width(s: &str) -> usize {
-    ratatui::text::Span::raw(s).width()
-}
-
-/// 左對齊右補空格至目標顯示寬（#26 直欄對齊）。
+/// 左對齊右補空格至目標顯示寬（#26 直欄對齊；寬度經共用 `text` 量測）。
 fn help_pad_to(s: &str, width: usize) -> String {
-    let w = help_display_width(s);
+    let w = display_width(s);
     if w >= width {
         s.to_string()
     } else {
@@ -484,7 +479,7 @@ fn help_max_widths(header: HelpCells<'_>, entries: &[crate::vim::KeybindingEntry
     let mut widths = [0usize; 4];
     for row in std::iter::once(header).chain(entries.iter().map(help_cells_of)) {
         for (cell, w) in row.iter().zip(widths.iter_mut()) {
-            *w = (*w).max(help_display_width(cell));
+            *w = (*w).max(display_width(cell));
         }
     }
     widths
