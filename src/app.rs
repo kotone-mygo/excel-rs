@@ -45,7 +45,7 @@ pub struct Snapshot {
 }
 
 /// Undo 條目：command pattern 前後快照 + 標籤（#19）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct UndoEntry {
     /// 操作標籤（狀態列可見，如 `編輯 A1`）。
     pub label: String,
@@ -992,10 +992,10 @@ impl AppState {
     /// 提交接縫：所有會進復原棧的命令唯一入口。
     ///
     /// 前快照 → 命令閉包 → 由前後快照差分陳舊集 → 重算一次 → 後快照 →
-    /// 有變更才推歷史 → 更新未存檔快取。空差分（欄寬／列高或真 no-op）不
-    /// 重算；重算後活頁簿回到命令前（例如重輸相同公式）仍算 no-op：還原
-    /// 游標、不入棧，但保留重算統計。閉包回傳 `Err` 時還原前快照並在狀態列
-    /// 報錯，回傳空 [`Commit`]：命令失敗不得留下部分改動（ADR-0013）。
+    /// 差分與游標有變才推歷史 → 更新未存檔快取。空差分（欄寬／列高或真
+    /// no-op）不重算；重算後仍以完整快照（活頁簿、工作表、游標）決定是否
+    /// 入棧。閉包回傳 `Err` 時還原前快照並在狀態列報錯，回傳空 [`Commit`]：
+    /// 命令失敗不得留下部分改動（ADR-0013）。
     fn commit<F>(&mut self, label: impl Into<String>, command: F) -> Commit
     where
         F: FnOnce(&mut AppState) -> Result<(), String>,
@@ -1026,17 +1026,6 @@ impl AppState {
         }
         let mut seed: HashSet<Address> = stale.seed(&self.workbook).into_iter().collect();
         let stats = crate::formula::recalc(&mut self.workbook, &mut seed);
-        // 重算後若活頁簿回到原樣，仍然不是一次變更，游標也要回到命令前；
-        // 重算統計保留（#64 的 no-op 回退，例如重輸相同公式）。
-        if self.workbook == before.workbook {
-            self.restore_sheet_and_cursor(&before);
-            self.refresh_unsaved();
-            return Commit {
-                evaluated: stats.evaluated,
-                circ: stats.circ,
-                pushed: false,
-            };
-        }
         self.refresh_unsaved();
         let pushed = self.push_history(label, before);
         Commit {
@@ -1087,10 +1076,11 @@ impl AppState {
 
     /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
     ///
-    /// 只有活頁簿真的變了才入棧；游標移動本身不是一次變更。回傳是否真的入棧。
+    /// 只有整個快照（活頁簿、工作表、游標）都相同才不入棧：差分與游標皆
+    /// 沒變才不是一次變更（ADR-0013）。回傳是否真的入棧。
     fn push_history(&mut self, label: impl Into<String>, before: Snapshot) -> bool {
         let after = self.snapshot();
-        if before.workbook == after.workbook {
+        if before == after {
             return false;
         }
         let entry = UndoEntry {
@@ -9238,6 +9228,27 @@ mod tests {
                 .is_some_and(|s| s.contains("超出範圍"))
         );
         let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn push_history_compares_the_whole_snapshot() {
+        // ADR-0013：差分與游標都沒變才不入棧；游標是快照的一部分。
+        let mut h = Harness::new(80, 20);
+        let before = h.state.snapshot();
+        assert!(
+            !h.state.push_history("no-op", before.clone()),
+            "identical snapshot must not push"
+        );
+        assert!(h.state.undo_stack.is_empty());
+
+        let before = h.state.snapshot();
+        h.state.cursor_col = 2;
+        assert!(
+            h.state.push_history("游標", before),
+            "a cursor-only change is part of the commit diff"
+        );
+        assert_eq!(h.state.undo_stack.len(), 1);
+        assert_eq!(h.state.undo_stack[0].after.cursor_col, 2);
     }
 
     #[test]
