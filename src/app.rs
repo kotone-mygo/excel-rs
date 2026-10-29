@@ -1003,7 +1003,7 @@ impl AppState {
     {
         let before = self.snapshot();
         if let Err(error) = command(self) {
-            self.restore_workbook(&before);
+            self.restore_workbook_and_cursor(&before);
             self.report_error(error);
             return Commit::default();
         }
@@ -1048,7 +1048,7 @@ impl AppState {
 
     /// 由快照還原（undo/redo 共用；退 Visual；視窗由下一幀推導跟隨）。
     fn restore(&mut self, snap: &Snapshot) {
-        self.restore_workbook(snap);
+        self.restore_workbook_and_cursor(snap);
         if self.mode == Mode::Visual {
             self.exit_visual();
         } else {
@@ -1064,8 +1064,9 @@ impl AppState {
         self.cursor_col = snap.cursor_col;
     }
 
-    /// 只還原活頁簿／工作表／游標（命令失敗用；模式與前綴由命令自行收尾）。
-    fn restore_workbook(&mut self, snap: &Snapshot) {
+    /// 還原活頁簿／工作表／游標（undo／redo 與命令失敗共用；模式與前綴由
+    /// 呼叫端收尾）。
+    fn restore_workbook_and_cursor(&mut self, snap: &Snapshot) {
         self.workbook = snap.workbook.clone();
         self.sheet = snap.sheet;
         self.cursor_row = snap.cursor_row;
