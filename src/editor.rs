@@ -49,6 +49,17 @@ impl RejectReason {
     }
 }
 
+/// 編輯中格供 viewport 量測的輸入：欄索引 + 完整硬行。
+///
+/// owned、每次查詢現算、不快取；不含捲動窗與游標（ADR-0014）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditRow {
+    /// 編輯格欄索引。
+    pub col: usize,
+    /// 完整硬行（含尾端空行）。
+    pub lines: Vec<String>,
+}
+
 /// Insert 模式編輯器：緩衝字元、文字游標、黏性目標欄與格內幾何的唯一擁有者。
 ///
 /// 唯一建構子是 [`Editor::begin`]；確認由 app 讀取 [`Editor::text`] 後經提交
@@ -86,6 +97,14 @@ impl Editor {
     /// 文字游標（字元索引）。
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// 編輯格量測輸入：欄索引 + 完整硬行（不含捲動與游標）。
+    pub fn edit_row(&self, col: usize) -> EditRow {
+        EditRow {
+            col,
+            lines: hard_lines(&self.buffer),
+        }
     }
 
     /// 唯一插入 primitive：打字、貼上與 `Ctrl+J` 都走這裡。
@@ -183,13 +202,8 @@ pub(crate) fn hard_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
-/// 編輯緩衝的硬行數（至少 1；尾端 `\n` 也形成一個空硬行）。
-pub(crate) fn hard_line_count(chars: &[char]) -> usize {
-    hard_line_ranges(chars).len()
-}
-
 /// 依 `\n` 切出硬行（保留尾端空行），供多行編輯與列高量測。
-pub(crate) fn hard_lines(chars: &[char]) -> Vec<String> {
+fn hard_lines(chars: &[char]) -> Vec<String> {
     hard_line_ranges(chars)
         .into_iter()
         .map(|(start, end)| chars[start..end].iter().collect())
@@ -368,7 +382,7 @@ mod tests {
     #[test]
     fn edit_line_navigation_and_vertical_window() {
         let buf: Vec<char> = "abcdef\nxy\nabcd".chars().collect();
-        assert_eq!(hard_line_count(&buf), 3);
+        assert_eq!(hard_line_ranges(&buf).len(), 3);
         assert_eq!(
             hard_lines(&buf),
             vec!["abcdef".to_string(), "xy".to_string(), "abcd".to_string()]
@@ -431,6 +445,27 @@ mod tests {
         let (s4, e4) = scroll_window(&long, 8, 5);
         let slice4: String = long[s4..e4].iter().collect();
         assert!(display_width(&slice4) <= 5);
+    }
+
+    #[test]
+    fn edit_row_carries_col_and_every_hard_line_without_cursor_or_window() {
+        let editor = Editor::begin("a\nbc\n", true);
+        let row = editor.edit_row(3);
+        assert_eq!(row.col, 3);
+        assert_eq!(
+            row.lines,
+            vec!["a".to_string(), "bc".to_string(), String::new()]
+        );
+        // 尾端硬換行形成空硬行；完整硬行不截斷、不捲動。
+        assert_eq!(row.lines.len(), 3);
+        let wide = Editor::begin("0123456789ABCDEF", false);
+        assert_eq!(wide.edit_row(0).lines, vec!["0123456789ABCDEF".to_string()]);
+        // 同一份緩衝、不同游標：量測輸入相同（不含游標資訊）。
+        let mut at_head = Editor::begin("a\nbc", false);
+        let at_tail = Editor::begin("a\nbc", true);
+        assert_eq!(at_head.edit_row(2), at_tail.edit_row(2));
+        at_head.apply(InsertAction::MoveRight);
+        assert_eq!(at_head.edit_row(2), at_tail.edit_row(2));
     }
 
     // ---- Editor 狀態擁有者（#70）：先釘住表徵，再改 app。 ----
