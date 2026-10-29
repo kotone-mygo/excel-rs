@@ -4231,6 +4231,9 @@ mod tests {
         assert_eq!(f1.formula.unwrap().as_str(), "=C3");
         let f2 = h.state.workbook.sheets[0].get(3, 3);
         assert_eq!(f2.formula.unwrap().as_str(), "=C4");
+        // 貼上的公式由提交接縫的差分種子重算（不再有格旗標）。
+        assert_eq!(h.state.cell_display(2, 3), "1");
+        assert_eq!(h.state.cell_display(3, 3), "2");
         // 貼後仍 Normal 無錨點，剪貼簿保留可連貼。
         assert_eq!(h.state.anchor, None);
         assert!(h.state.clipboard.is_some());
