@@ -4,8 +4,8 @@
 //! `ui`，也不知道格位址、活頁簿、模式、狀態訊息、提交、陳舊或未存檔變更。
 //! 文字游標不是格游標：它只在緩衝內移動，永不移動選取或格游標。
 //!
-//! #70 的渲染層仍暫時以 `buffer()`／`cursor()` 讀取，繪製切換留給 #71；
-//! 本模組因此只提供緩衝、游標與幾何，不含任何 ratatui 型別。
+//! 渲染層只讀取本模組的中性資料：[`Editor::paint`]（截斷頭、可見硬行與游標
+//! 格）與 [`Editor::edit_row`]（欄＋硬行量測）；本模組不含任何 ratatui 型別。
 
 use crate::vim::InsertAction;
 
@@ -49,6 +49,44 @@ impl RejectReason {
     }
 }
 
+/// 編輯中格供 viewport 量測的輸入：欄索引 + 完整硬行。
+///
+/// owned、每次查詢現算、不快取；不含捲動窗與游標（ADR-0014）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditRow {
+    /// 編輯格欄索引。
+    pub col: usize,
+    /// 完整硬行（含尾端空行）。
+    pub lines: Vec<String>,
+}
+
+/// 渲染層畫編輯格所需的中性資料：溢出用截斷頭 + 可見硬行（ADR-0014）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paint {
+    /// 溢出顯示計算用的截斷頭（整個緩衝依欄寬截斷）。
+    pub head: String,
+    /// 可見硬行（游標附近的垂直窗，依序）。
+    pub lines: Vec<PaintLine>,
+}
+
+/// 一條可見硬行：文字 +（僅游標行）游標格。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaintLine {
+    /// 可見行文字（不含 `⏎` 佔位）。
+    pub text: String,
+    /// 游標格；非游標行為 `None`。
+    pub cursor: Option<CursorCell>,
+}
+
+/// 游標格語意：字元索引或硬換行（反白與字形由渲染層決定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorCell {
+    /// 游標在 [`PaintLine::text`] 的指定字元索引；`Char(len)` 表示在最後一字之後。
+    Char(usize),
+    /// 游標停在硬換行上（渲染層畫反白 `⏎`，已保留 1 格寬度）。
+    Break,
+}
+
 /// Insert 模式編輯器：緩衝字元、文字游標、黏性目標欄與格內幾何的唯一擁有者。
 ///
 /// 唯一建構子是 [`Editor::begin`]；確認由 app 讀取 [`Editor::text`] 後經提交
@@ -78,14 +116,74 @@ impl Editor {
         self.buffer.iter().collect()
     }
 
-    /// 緩衝字元（過渡期渲染層唯讀存取；#71 切換繪製後收斂）。
+    /// 緩衝字元（測試專用；生產路徑只讀 [`Editor::text`] 與 [`Editor::paint`]）。
+    #[cfg(test)]
     pub fn buffer(&self) -> &[char] {
         &self.buffer
     }
 
-    /// 文字游標（字元索引）。
+    /// 文字游標（字元索引；測試專用）。
+    #[cfg(test)]
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// 編輯格量測輸入：欄索引 + 完整硬行（不含捲動與游標）。
+    pub fn edit_row(&self, col: usize) -> EditRow {
+        EditRow {
+            col,
+            lines: hard_lines(&self.buffer),
+        }
+    }
+
+    /// 編輯格的 paint：截斷頭、可見硬行與游標格（中性資料，ADR-0014）。
+    ///
+    /// `width` 為格的可見顯示寬、`height` 為本次要畫的編輯列高。只有游標行
+    /// 水平捲動；其他硬行自欄首截斷。`⏎` 佔位保留 1 格寬度，但不出現在
+    /// [`PaintLine::text`] 中：游標格以 [`CursorCell::Break`] 表示，字形由
+    /// 渲染層繪製。
+    pub fn paint(&self, width: usize, height: usize) -> Paint {
+        let head = crate::text::split_at_display_width(&self.text(), width).0;
+        let ranges = hard_line_ranges(&self.buffer);
+        let cursor = self.cursor.min(self.buffer.len());
+        let cursor_line = cursor_line(&self.buffer, cursor);
+        let (vstart, vend) = vertical_window(ranges.len(), cursor_line, height);
+        let mut lines = Vec::with_capacity(vend.saturating_sub(vstart));
+        for (idx, &(start, end)) in ranges.iter().enumerate().take(vend).skip(vstart) {
+            if idx != cursor_line {
+                let text: String = self.buffer[start..end].iter().collect();
+                lines.push(PaintLine {
+                    text: crate::text::split_at_display_width(&text, width).0,
+                    cursor: None,
+                });
+                continue;
+            }
+            let mut display: Vec<char> = self.buffer[start..end].to_vec();
+            let local = cursor.saturating_sub(start).min(end - start);
+            // 游標停在硬換行上：佔位 1 格，讓捲動窗把 `⏎` 算進行寬。
+            let on_break = cursor == end && end < self.buffer.len();
+            if on_break {
+                display.push('⏎');
+            }
+            let (wstart, wend) = scroll_window(&display, local, width);
+            let mut text = String::new();
+            for (offset, &ch) in display[wstart..wend].iter().enumerate() {
+                // `⏎` 是游標格的呈現，不是行文字；只保留它佔用的寬度。
+                if on_break && wstart + offset == local {
+                    continue;
+                }
+                text.push(ch);
+            }
+            lines.push(PaintLine {
+                text,
+                cursor: Some(if on_break {
+                    CursorCell::Break
+                } else {
+                    CursorCell::Char(local - wstart)
+                }),
+            });
+        }
+        Paint { head, lines }
     }
 
     /// 唯一插入 primitive：打字、貼上與 `Ctrl+J` 都走這裡。
@@ -170,7 +268,7 @@ impl Editor {
 }
 
 /// 所有硬行的 `(start, end)`；`end` 不含 `\n`。尾端 `\n` 也形成一個空硬行。
-pub(crate) fn hard_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+fn hard_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, &c) in chars.iter().enumerate() {
@@ -183,13 +281,8 @@ pub(crate) fn hard_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
-/// 編輯緩衝的硬行數（至少 1；尾端 `\n` 也形成一個空硬行）。
-pub(crate) fn hard_line_count(chars: &[char]) -> usize {
-    hard_line_ranges(chars).len()
-}
-
 /// 依 `\n` 切出硬行（保留尾端空行），供多行編輯與列高量測。
-pub(crate) fn hard_lines(chars: &[char]) -> Vec<String> {
+fn hard_lines(chars: &[char]) -> Vec<String> {
     hard_line_ranges(chars)
         .into_iter()
         .map(|(start, end)| chars[start..end].iter().collect())
@@ -197,7 +290,7 @@ pub(crate) fn hard_lines(chars: &[char]) -> Vec<String> {
 }
 
 /// 游標所在硬行索引（游標停在 `\n` 上時仍屬該行）。
-pub(crate) fn cursor_line(chars: &[char], cursor: usize) -> usize {
+fn cursor_line(chars: &[char], cursor: usize) -> usize {
     chars[..cursor.min(chars.len())]
         .iter()
         .filter(|&&c| c == '\n')
@@ -205,7 +298,7 @@ pub(crate) fn cursor_line(chars: &[char], cursor: usize) -> usize {
 }
 
 /// 游標所在硬行的起點（字元索引）。
-pub(crate) fn line_start(chars: &[char], cursor: usize) -> usize {
+fn line_start(chars: &[char], cursor: usize) -> usize {
     let c = cursor.min(chars.len());
     chars[..c]
         .iter()
@@ -214,7 +307,7 @@ pub(crate) fn line_start(chars: &[char], cursor: usize) -> usize {
 }
 
 /// 游標所在硬行的終點（不含 `\n`）。
-pub(crate) fn line_end(chars: &[char], cursor: usize) -> usize {
+fn line_end(chars: &[char], cursor: usize) -> usize {
     let start = line_start(chars, cursor);
     chars[start..]
         .iter()
@@ -223,7 +316,7 @@ pub(crate) fn line_end(chars: &[char], cursor: usize) -> usize {
 }
 
 /// 游標在硬行內的顯示欄（CJK 以顯示寬計；停在 `\n` 時等於行寬）。
-pub(crate) fn cursor_col(chars: &[char], cursor: usize) -> usize {
+fn cursor_col(chars: &[char], cursor: usize) -> usize {
     let c = cursor.min(chars.len());
     let start = line_start(chars, c);
     chars[start..c]
@@ -246,7 +339,7 @@ fn cursor_at_col(chars: &[char], line_start: usize, line_end: usize, goal: usize
 }
 
 /// 垂直移動 `dir` 個硬行（-1 上、+1 下），保留目標顯示欄；到邊界回原游標。
-pub(crate) fn move_vertical(chars: &[char], cursor: usize, dir: isize, goal: usize) -> usize {
+fn move_vertical(chars: &[char], cursor: usize, dir: isize, goal: usize) -> usize {
     let c = cursor.min(chars.len());
     let ranges = hard_line_ranges(chars);
     let line = cursor_line(chars, c);
@@ -259,7 +352,7 @@ pub(crate) fn move_vertical(chars: &[char], cursor: usize, dir: isize, goal: usi
 }
 
 /// 格內垂直捲動窗：矮於硬行數時，保證游標行可見（靠近底部時游標置底）。
-pub(crate) fn vertical_window(n: usize, cursor_line: usize, height: usize) -> (usize, usize) {
+fn vertical_window(n: usize, cursor_line: usize, height: usize) -> (usize, usize) {
     let h = height.max(1);
     if n <= h {
         return (0, n);
@@ -277,7 +370,7 @@ pub(crate) fn vertical_window(n: usize, cursor_line: usize, height: usize) -> (u
 /// - 量測一律顯示寬（CJK 2、ASCII 1），寬字不切半，與溢出同語義。
 /// - 最小位移（左偏）：由 `0` 起找第一個含游標且 `end` 撐到最右的可視窗。
 /// - 文末游標預留 1 格空白反白寬；`width == 0` 退化為游標孤位。
-pub(crate) fn scroll_window(chars: &[char], cursor: usize, width: usize) -> (usize, usize) {
+fn scroll_window(chars: &[char], cursor: usize, width: usize) -> (usize, usize) {
     let n = chars.len();
     let cursor = cursor.min(n);
     if width == 0 {
@@ -333,42 +426,12 @@ pub(crate) fn scroll_window(chars: &[char], cursor: usize, width: usize) -> (usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{display_width, split_at_display_width};
-
-    /// 測試輔助：以幾何函式重現渲染層 `edit_lines_scrolled` 的行文字
-    /// （游標在文末時渲染層多畫一格反白空白）。
-    fn rendered_lines(chars: &[char], cursor: usize, width: usize, height: usize) -> Vec<String> {
-        let ranges = hard_line_ranges(chars);
-        let cursor = cursor.min(chars.len());
-        let cursor_line = cursor_line(chars, cursor);
-        let (vstart, vend) = vertical_window(ranges.len(), cursor_line, height);
-        let mut out = Vec::new();
-        for (idx, &(start, end)) in ranges.iter().enumerate().take(vend).skip(vstart) {
-            if idx == cursor_line {
-                let mut display: Vec<char> = chars[start..end].to_vec();
-                let local = cursor.saturating_sub(start).min(end - start);
-                if cursor == end && end < chars.len() {
-                    display.push('⏎');
-                }
-                let (s, e) = scroll_window(&display, local, width);
-                let mut text: String = display[s..e].iter().collect();
-                if local >= display.len() {
-                    text.push(' ');
-                }
-                out.push(text);
-            } else {
-                let text: String = chars[start..end].iter().collect();
-                let (head, _) = split_at_display_width(&text, width);
-                out.push(head);
-            }
-        }
-        out
-    }
+    use crate::text::display_width;
 
     #[test]
     fn edit_line_navigation_and_vertical_window() {
         let buf: Vec<char> = "abcdef\nxy\nabcd".chars().collect();
-        assert_eq!(hard_line_count(&buf), 3);
+        assert_eq!(hard_line_ranges(&buf).len(), 3);
         assert_eq!(
             hard_lines(&buf),
             vec!["abcdef".to_string(), "xy".to_string(), "abcd".to_string()]
@@ -392,17 +455,6 @@ mod tests {
         assert_eq!(cursor_col(&cjk, 1), 2);
         assert_eq!(move_vertical(&cjk, 1, 1, 2), 6);
         assert_eq!(move_vertical(&cjk, 1, 1, 1), 5);
-        // 多行渲染：游標在第 1 行時，垂直窗顯示前 2 行。
-        assert_eq!(rendered_lines(&buf, 7, 10, 2), vec!["abcdef", "xy"]);
-        // 游標停在 `\n` 上：行尾顯示 `⏎`。
-        let newline: Vec<char> = "a\nb".chars().collect();
-        assert_eq!(rendered_lines(&newline, 1, 10, 2), vec!["a⏎", "b"]);
-        // 尾端 `\n`：游標在最後空行，顯示反白空白。
-        let trailing: Vec<char> = "a\n".chars().collect();
-        assert_eq!(rendered_lines(&trailing, 2, 10, 2), vec!["a", " "]);
-        // 5 行、高 2、游標在第 4 行：顯示第 3、4 行（游標置底）。
-        let many: Vec<char> = "a\nb\nc\nd\ne".chars().collect();
-        assert_eq!(rendered_lines(&many, 6, 10, 2), vec!["c", "d"]);
     }
 
     #[test]
@@ -431,6 +483,188 @@ mod tests {
         let (s4, e4) = scroll_window(&long, 8, 5);
         let slice4: String = long[s4..e4].iter().collect();
         assert!(display_width(&slice4) <= 5);
+    }
+
+    #[test]
+    fn edit_row_carries_col_and_every_hard_line_without_cursor_or_window() {
+        let editor = Editor::begin("a\nbc\n", true);
+        let row = editor.edit_row(3);
+        assert_eq!(row.col, 3);
+        assert_eq!(
+            row.lines,
+            vec!["a".to_string(), "bc".to_string(), String::new()]
+        );
+        // 尾端硬換行形成空硬行；完整硬行不截斷、不捲動。
+        assert_eq!(row.lines.len(), 3);
+        let wide = Editor::begin("0123456789ABCDEF", false);
+        assert_eq!(wide.edit_row(0).lines, vec!["0123456789ABCDEF".to_string()]);
+        // 同一份緩衝、不同游標：量測輸入相同（不含游標資訊）。
+        let mut at_head = Editor::begin("a\nbc", false);
+        let at_tail = Editor::begin("a\nbc", true);
+        assert_eq!(at_head.edit_row(2), at_tail.edit_row(2));
+        at_head.apply(InsertAction::MoveRight);
+        assert_eq!(at_head.edit_row(2), at_tail.edit_row(2));
+    }
+
+    // ---- paint（#71）：渲染層只讀中性資料，不碰 ratatui 型別。 ----
+
+    #[test]
+    fn paint_single_line_truncates_head_and_keeps_cursor_in_window() {
+        // 短緩衝：一行、整行可見、游標是字元索引。
+        let short = Editor::begin("hi", false).paint(12, 1);
+        assert_eq!(short.head, "hi");
+        assert_eq!(
+            short.lines,
+            vec![PaintLine {
+                text: "hi".to_string(),
+                cursor: Some(CursorCell::Char(0)),
+            }]
+        );
+
+        // 超寬緩衝、游標在中段：只有游標行捲動，截斷頭依欄寬切。
+        let mut mid = Editor::begin("hello", false);
+        for _ in 0..2 {
+            mid.apply(InsertAction::MoveRight);
+        }
+        let paint = mid.paint(4, 1);
+        assert_eq!(paint.head, "hell");
+        assert_eq!(paint.lines.len(), 1);
+        assert_eq!(paint.lines[0].text, "hell");
+        assert_eq!(paint.lines[0].cursor, Some(CursorCell::Char(2)));
+        assert!(display_width(&paint.lines[0].text) <= 4);
+
+        // 長行中段：最小左偏，游標字仍在窗內。
+        let mut tail = Editor::begin("abcdefghij", false);
+        for _ in 0..7 {
+            tail.apply(InsertAction::MoveRight);
+        }
+        let paint = tail.paint(4, 1);
+        assert_eq!(paint.lines[0].text, "efgh");
+        assert_eq!(paint.lines[0].cursor, Some(CursorCell::Char(3)));
+        assert!(display_width(&paint.lines[0].text) <= 4);
+    }
+
+    #[test]
+    fn paint_cursor_on_hard_break_reserves_one_cell() {
+        let mut editor = Editor::begin("a\nb", false);
+        assert_eq!(editor.apply(InsertAction::MoveRight), ApplyOutcome::Edited);
+        for width in [1usize, 2, 10] {
+            let paint = editor.paint(width, 2);
+            assert_eq!(paint.lines.len(), 2);
+            assert_eq!(paint.lines[0].cursor, Some(CursorCell::Break));
+            assert!(!paint.lines[0].text.contains('⏎'));
+            assert!(
+                display_width(&paint.lines[0].text) + 1 <= width,
+                "the break glyph must fit inside width {width}"
+            );
+            assert_eq!(paint.lines[1].text, "b");
+            assert_eq!(paint.lines[1].cursor, None);
+        }
+        assert_eq!(editor.paint(1, 2).lines[0].text, "");
+        assert_eq!(editor.paint(2, 2).lines[0].text, "a");
+        assert_eq!(editor.paint(10, 2).lines[0].text, "a");
+
+        // CJK 寬字 + 硬換行：寬 3 時「中」與 `⏎` 剛好佔滿。
+        let mut cjk = Editor::begin("中\n", false);
+        cjk.apply(InsertAction::MoveRight);
+        let paint = cjk.paint(3, 1);
+        assert_eq!(paint.lines[0].text, "中");
+        assert_eq!(paint.lines[0].cursor, Some(CursorCell::Break));
+        assert!(display_width(&paint.lines[0].text) + 1 <= 3);
+    }
+
+    #[test]
+    fn paint_cursor_at_end_of_buffer_is_past_the_last_char() {
+        let editor = Editor::begin("abc", true);
+        for width in [3usize, 5, 10] {
+            let paint = editor.paint(width, 1);
+            assert_eq!(paint.lines.len(), 1);
+            let line = &paint.lines[0];
+            assert_eq!(
+                line.cursor,
+                Some(CursorCell::Char(line.text.chars().count()))
+            );
+            assert!(display_width(&line.text) + 1 <= width);
+        }
+        // 寬度不足：窗向左捲動，尾端仍預留 1 格反白空白。
+        assert_eq!(editor.paint(3, 1).lines[0].text, "bc");
+
+        // 空緩衝：一個空硬行，游標格在行尾（渲染層畫反白空白）。
+        let empty = Editor::begin("", false).paint(5, 1);
+        assert_eq!(empty.head, "");
+        assert_eq!(empty.lines.len(), 1);
+        assert_eq!(empty.lines[0].text, "");
+        assert_eq!(empty.lines[0].cursor, Some(CursorCell::Char(0)));
+    }
+
+    #[test]
+    fn paint_cjk_window_never_splits_wide_chars() {
+        // 游標在中段：窗以顯示寬捲動，游標格是字元索引而非顯示欄。
+        let mut mid = Editor::begin("中文字AB", false);
+        for _ in 0..2 {
+            mid.apply(InsertAction::MoveRight);
+        }
+        let paint = mid.paint(5, 1);
+        assert_eq!(paint.lines[0].text, "文字A");
+        assert_eq!(paint.lines[0].cursor, Some(CursorCell::Char(1)));
+        assert_eq!(display_width(&paint.lines[0].text), 5);
+
+        // 文末：窗只含塞得下的完整寬字，並保留 1 格反白寬。
+        let end = Editor::begin("中文字", true).paint(5, 1);
+        assert_eq!(end.lines[0].text, "文字");
+        assert_eq!(end.lines[0].cursor, Some(CursorCell::Char(2)));
+        assert!(display_width(&end.lines[0].text) + 1 <= 5);
+    }
+
+    #[test]
+    fn paint_vertical_window_keeps_the_cursor_line_visible() {
+        // 5 個硬行、高 2、游標在第 4 行（d）：顯示 c、d（游標置底），首行離屏。
+        let mut editor = Editor::begin("a\nb\ncccdef\nd\ne", false);
+        for _ in 0..11 {
+            editor.apply(InsertAction::MoveRight);
+        }
+        let paint = editor.paint(3, 2);
+        assert_eq!(
+            paint.lines,
+            vec![
+                PaintLine {
+                    text: "ccc".to_string(),
+                    cursor: None,
+                },
+                PaintLine {
+                    text: "d".to_string(),
+                    cursor: Some(CursorCell::Char(0)),
+                },
+            ]
+        );
+        assert!(!paint.lines.iter().any(|line| line.text == "a"));
+    }
+
+    #[test]
+    fn paint_trailing_hard_break_is_an_empty_line_the_cursor_can_stand_on() {
+        let paint = Editor::begin("a\n", true).paint(10, 2);
+        assert_eq!(paint.lines.len(), 2);
+        assert_eq!(paint.lines[0].text, "a");
+        assert_eq!(paint.lines[0].cursor, None);
+        assert_eq!(paint.lines[1].text, "");
+        assert_eq!(paint.lines[1].cursor, Some(CursorCell::Char(0)));
+        assert_eq!(paint.head, "a\n");
+    }
+
+    #[test]
+    fn paint_degenerate_width_does_not_panic() {
+        let paint = Editor::begin("abc", false).paint(0, 0);
+        assert_eq!(paint.head, "");
+        assert_eq!(paint.lines.len(), 1);
+        assert!(
+            paint.lines[0].text.is_empty(),
+            "zero width shows no line text"
+        );
+
+        let empty = Editor::begin("", false).paint(0, 0);
+        assert_eq!(empty.lines.len(), 1);
+        assert!(empty.lines[0].text.is_empty());
+        assert_eq!(empty.lines[0].cursor, Some(CursorCell::Char(0)));
     }
 
     // ---- Editor 狀態擁有者（#70）：先釘住表徵，再改 app。 ----

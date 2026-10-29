@@ -1,12 +1,13 @@
 //! 視窗幾何：每幀一次的視窗推導、可見行／欄預算、顯示列高、高度感知原點與游標列可見性。
 //!
 //! 屬顯示層；[`derive`] 是唯一推導來源，回傳的 [`Slice`] 由 `app` 存回視窗並交給
-//! [`crate::ui::draw`] 繪製。依賴方向不變（只依 `model`、`editor` 與共用 `text`）。
+//! [`crate::ui::draw`] 繪製。依賴方向：`model` + 共用 `text` + `editor`（只取
+//! [`EditRow`] 作量測輸入），不依 `app`。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::editor::{hard_line_count, hard_lines};
+use crate::editor::EditRow;
 use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
 use crate::text::split_at_display_width;
 
@@ -14,15 +15,6 @@ use super::{GRID_OVERHEAD_W, cell_text, hard_line_slices};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
-
-/// 編輯中格的緩衝覆蓋：欄位 + 目前編輯緩衝。
-#[derive(Debug, Clone, Copy)]
-pub struct EditScope<'a> {
-    /// 編輯格欄索引。
-    pub col: usize,
-    /// 編輯緩衝（字元列）。
-    pub buffer: &'a [char],
-}
 
 /// 跨幀保留的視窗與捲動錨點（[`derive`] 的輸入與輸出）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,14 +138,14 @@ fn row_has_hard_break(
     row: usize,
     left: usize,
     cols: usize,
-    edit: Option<EditScope<'_>>,
+    edit: Option<&EditRow>,
 ) -> bool {
     let end = painted_end(left, cols);
     (left..end).any(|c| {
         if let Some(edit) = edit
             && c == edit.col
         {
-            return edit.buffer.contains(&'\n');
+            return edit.lines.len() > 1;
         }
         cell_text(&sheet.get(row, c)).contains('\n')
     })
@@ -176,7 +168,7 @@ fn measure_row(
     cols: usize,
     wrap_enabled: bool,
     lines: usize,
-    edit: Option<EditScope<'_>>,
+    edit: Option<&EditRow>,
 ) -> MeasuredRow {
     let stored = sheet.row_height(row) as usize;
     let has_hard = row_has_hard_break(sheet, row, left, cols, edit);
@@ -191,14 +183,14 @@ fn measure_row(
     let end = painted_end(left, cols);
     let per_col: Vec<Vec<String>> = (left..end)
         .map(|c| match edit {
-            Some(edit) if edit.col == c => hard_lines(edit.buffer),
+            Some(edit) if edit.col == c => edit.lines.clone(),
             _ => wrap_cell_text(&cell_text(&sheet.get(row, c)), sheet.col_width(c) as usize),
         })
         .collect();
     let height = if !wrap_enabled {
         if let Some(edit) = edit {
             // ADR-0009：W 關的編輯列只看緩衝硬行數，鄰格折行不參與。
-            wrap_display_height(stored.max(hard_line_count(edit.buffer)), lines)
+            wrap_display_height(stored.max(edit.lines.len()), lines)
         } else {
             let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
             wrap_display_height(needed, lines)
@@ -224,7 +216,7 @@ pub fn row_display_height(
     cols: usize,
     wrap_enabled: bool,
     lines: usize,
-    edit: Option<EditScope<'_>>,
+    edit: Option<&EditRow>,
 ) -> Option<usize> {
     let measured = measure_row(sheet, row, left, cols, wrap_enabled, lines, edit);
     measured.content_driven.then_some(measured.height)
@@ -243,7 +235,7 @@ pub fn derive(
     grid_width: u16,
     grid_height: u16,
     wrap_enabled: bool,
-    edit: Option<EditScope<'_>>,
+    edit: Option<&EditRow>,
 ) -> Slice {
     let lines = visible_lines(grid_height).max(1);
     let left = left_for_sheet(grid_width, cursor_col, prev.left, sheet);
@@ -613,7 +605,7 @@ mod tests {
         cols: usize,
         wrap: bool,
         lines: usize,
-        edit: Option<EditScope<'_>>,
+        edit: Option<&EditRow>,
     ) -> usize {
         measure_row(sheet, row, left, cols, wrap, lines, edit).height
     }
@@ -638,26 +630,25 @@ mod tests {
         assert_eq!(row_display_height(&ws, 2, 0, 8, false, 3, None), None);
         assert_eq!(measured_height(&ws, 2, 0, 8, false, 3, None), 8);
         // 編輯緩衝：W 關取 max(存量, 硬行數)，W 開取全列內容高度。
-        let buf: Vec<char> = "x\ny\nz".chars().collect();
-        let edit = EditScope {
+        let edit = EditRow {
             col: 0,
-            buffer: &buf,
+            lines: vec!["x".to_string(), "y".to_string(), "z".to_string()],
         };
         assert_eq!(
-            row_display_height(&ws, 3, 0, 8, false, 10, Some(edit)),
+            row_display_height(&ws, 3, 0, 8, false, 10, Some(&edit)),
             Some(3)
         );
         ws.set_row_height(3, 5).unwrap();
         assert_eq!(
-            row_display_height(&ws, 3, 0, 8, false, 10, Some(edit)),
+            row_display_height(&ws, 3, 0, 8, false, 10, Some(&edit)),
             Some(5)
         );
         assert_eq!(
-            row_display_height(&ws, 3, 0, 8, true, 10, Some(edit)),
+            row_display_height(&ws, 3, 0, 8, true, 10, Some(&edit)),
             Some(3)
         );
         // 緩衝取代模型內容：模型無硬換行，緩衝有 → 仍成長。
-        assert!(row_has_hard_break(&ws, 3, 0, 8, Some(edit)));
+        assert!(row_has_hard_break(&ws, 3, 0, 8, Some(&edit)));
     }
 
     #[test]
@@ -666,19 +657,18 @@ mod tests {
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("plain")).unwrap();
         ws.set(0, 1, Cell::from_input("a\nb\nc\nd\ne\nf")).unwrap();
-        let buf: Vec<char> = "x\ny\nz".chars().collect();
-        let edit = EditScope {
+        let edit = EditRow {
             col: 0,
-            buffer: &buf,
+            lines: vec!["x".to_string(), "y".to_string(), "z".to_string()],
         };
         // 編輯列高只取緩衝硬行數；鄰格折行不把它推到 6。
         assert_eq!(
-            row_display_height(&ws, 0, 0, 8, false, 10, Some(edit)),
+            row_display_height(&ws, 0, 0, 8, false, 10, Some(&edit)),
             Some(3)
         );
         // W 開啟時仍取全列內容高度。
         assert_eq!(
-            row_display_height(&ws, 0, 0, 8, true, 10, Some(edit)),
+            row_display_height(&ws, 0, 0, 8, true, 10, Some(&edit)),
             Some(6)
         );
     }
@@ -741,10 +731,10 @@ mod tests {
                 sheets.push((content, width, ws));
             }
         }
-        let edit_cases: [Option<Vec<char>>; 3] = [
+        let edit_cases: [Option<Vec<String>>; 3] = [
             None,
-            Some("abc".chars().collect()),
-            Some("a\nb\nc".chars().collect()),
+            Some(vec!["abc".to_string()]),
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
         ];
         for (content, width, ws) in &sheets {
             for &(grid_width, grid_height) in &grid_sizes {
@@ -753,9 +743,9 @@ mod tests {
                     for &cursor_row in &cursor_rows {
                         for &cursor_col in &cursor_cols {
                             for (edit_idx, edit_case) in edit_cases.iter().enumerate() {
-                                let edit = edit_case.as_ref().map(|buffer| EditScope {
+                                let edit = edit_case.as_ref().map(|lines| EditRow {
                                     col: cursor_col,
-                                    buffer: buffer.as_slice(),
+                                    lines: lines.clone(),
                                 });
                                 for &prev in &prev_views {
                                     let ctx = || {
@@ -772,7 +762,7 @@ mod tests {
                                         grid_width,
                                         grid_height,
                                         wrap,
-                                        edit,
+                                        edit.as_ref(),
                                     );
                                     // (a) 列原點在格游標列之上或同列。
                                     assert!(slice.viewport.top <= cursor_row, "{}", ctx());
@@ -825,7 +815,7 @@ mod tests {
                                         grid_width,
                                         grid_height,
                                         wrap,
-                                        edit,
+                                        edit.as_ref(),
                                     );
                                     assert_eq!(again.viewport, slice.viewport, "{}", ctx());
                                 }

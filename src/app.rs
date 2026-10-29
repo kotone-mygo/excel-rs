@@ -266,20 +266,6 @@ impl AppState {
         crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
     }
 
-    /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
-    fn edit_scope(&self, row: usize) -> Option<crate::ui::viewport::EditScope<'_>> {
-        if self.mode == Mode::Insert && row == self.cursor_row {
-            self.editor
-                .as_ref()
-                .map(|editor| crate::ui::viewport::EditScope {
-                    col: self.cursor_col,
-                    buffer: editor.buffer(),
-                })
-        } else {
-            None
-        }
-    }
-
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。
     fn is_empty_cell(&self, row: usize, col: usize) -> bool {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
@@ -977,6 +963,14 @@ impl AppState {
     fn display_height_for_row(&self, row: usize) -> Option<usize> {
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         let sheet = self.workbook.sheets.get(si)?;
+        // 只有編輯列以編輯器的量測輸入取代模型內容（ADR-0014）。
+        let edit_row = if row == self.cursor_row {
+            self.editor
+                .as_ref()
+                .map(|editor| editor.edit_row(self.cursor_col))
+        } else {
+            None
+        };
         crate::ui::viewport::row_display_height(
             sheet,
             row,
@@ -984,7 +978,7 @@ impl AppState {
             self.viewport.cols.max(1),
             self.wrap_enabled,
             self.viewport.lines.max(1),
-            self.edit_scope(row),
+            edit_row.as_ref(),
         )
     }
 
@@ -2079,10 +2073,10 @@ impl AppState {
                 .editable_text();
             self.editor.as_ref().map(Editor::text).unwrap_or_default() != target
         };
-        if !self
+        if self
             .editor
             .as_ref()
-            .is_none_or(|editor| editor.buffer().is_empty())
+            .is_some_and(|editor| !editor.text().is_empty())
             || pending_user_edit
         {
             self.confirm_edit(drow, dcol);
@@ -2110,7 +2104,10 @@ impl AppState {
         self.help_vis_lines = crate::ui::help_visible_lines(area.height).max(1);
         self.clamp_help_scroll();
         let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
-        let edit = self.edit_scope(self.cursor_row);
+        let edit_row = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.edit_row(self.cursor_col));
         let slice = crate::ui::viewport::derive(
             &self.workbook.sheets[self.sheet],
             self.cursor_row,
@@ -2119,10 +2116,9 @@ impl AppState {
             grid_width,
             grid_height,
             self.wrap_enabled,
-            edit,
+            edit_row.as_ref(),
         );
         self.viewport = slice.viewport;
-        let edit_buffer = self.editor.as_ref().map(|editor| editor.buffer());
         let cmd_buffer = if self.mode.is_cmd_input() {
             Some(self.cmd_buffer.as_slice())
         } else {
@@ -2139,8 +2135,7 @@ impl AppState {
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix_text(),
             slice: &slice,
-            edit_buffer,
-            edit_cursor: self.editor.as_ref().map_or(0, Editor::cursor),
+            editor: self.editor.as_ref(),
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             unsaved: self.is_dirty(),
