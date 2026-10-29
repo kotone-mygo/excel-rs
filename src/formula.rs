@@ -1146,7 +1146,7 @@ fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mu
 
 /// 整簿重算（dirty 閉包增量：只算初 dirty + 其傳遞依賴者）。
 ///
-/// - 初 dirty = `dirty` 集 ∪ 各格 `dirty` 旗（結構操作後者為主）。
+/// - 初 dirty = `dirty` 集 ∪ 各格 `dirty` 旗（載入、輸入與刪表等來源；#66 移除旗標）。
 /// - 依賴圖節點為單格、範圍展邊、跨表邊帶表 id；petgraph `toposort` 定序，
 ///   `tarjan_scc` 找圈（自引用 + 互指整圈 `#CIRC!`）。
 /// - 求值後清 `dirty` 集與命中格旗，回傳實算數（增量可觀測）。

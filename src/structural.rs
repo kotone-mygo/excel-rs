@@ -1,9 +1,9 @@
 //! 結構調整：列／欄插入刪除與工作表改名都是一次活頁簿操作（ADR-0012）。
 //!
 //! 一次 [`apply`] 同時：經 `model` 的 primitive 搬格與欄寬／列高、把全簿參照
-//! 經 `formula` 的站點改寫、標記全簿公式陳舊，並回傳 [`StructuralShift`] 供
-//! 呼叫端映射格游標與錨點。[`rename_sheet`] 走同一條路：`model` 只驗證與設名，
-//! 這裡改寫全簿前綴、標陳舊。重算屬提交接縫（ADR-0013），本模組不呼叫。
+//! 經 `formula` 的站點改寫，並回傳 [`StructuralShift`] 供呼叫端映射格游標與
+//! 錨點。[`rename_sheet`] 走同一條路：`model` 只驗證與設名，這裡改寫全簿前綴。
+//! 陳舊推導與重算都屬提交接縫（ADR-0013），本模組不標記、不呼叫重算。
 //!
 //! 架構約束：`structural` 可依賴 `model` 與 `formula`，不可依賴兄弟
 //! `app`／`ui`／`vim`／`io`／`config`。
@@ -81,11 +81,11 @@ impl StructuralShift {
     }
 }
 
-/// 套用一次結構調整：搬格與尺寸、改寫全簿參照、標陳舊。
+/// 套用一次結構調整：搬格與尺寸、改寫全簿參照。
 ///
 /// 插入的最後一列／欄佔用預檢由 `model` primitive 先跑；被拒絕時
-/// [`ModelError::OutOfBounds`] 且活頁簿未留下任何改寫。重算由提交接縫在
-/// 命令完成後執行（ADR-0013）。
+/// [`ModelError::OutOfBounds`] 且活頁簿未留下任何改寫。陳舊推導與重算由
+/// 提交接縫在命令完成後執行（ADR-0013）。
 pub fn apply(
     workbook: &mut Workbook,
     change: StructuralChange,
@@ -109,7 +109,6 @@ pub fn apply(
     let mut skipped = 0usize;
     for (sheet_index, worksheet) in workbook.sheets.iter_mut().enumerate() {
         skipped += rewrite_sheet(worksheet, sheet_index, &names, &change);
-        worksheet.mark_all_formulas_dirty();
     }
     Ok(StructuralShift {
         sheet: change.sheet,
@@ -129,12 +128,12 @@ pub struct RenameOutcome {
     pub skipped: usize,
 }
 
-/// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴、標陳舊。
+/// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴。
 ///
 /// 大小寫僅差異的改名不改寫任何前綴（與 `formula` 解析表名一樣用 ASCII 大小寫
-/// 比較，求值大小寫無關），但仍標記全簿公式陳舊；完全相同的新名在驗證後
-/// 直接回報未改變，不改寫、不標陳舊。解析失敗的公式原文保留並
-/// 計入 [`RenameOutcome::skipped`]。重算由提交接縫負責。
+/// 比較，求值大小寫無關）；完全相同的新名在驗證後直接回報未改變，不改寫。
+/// 解析失敗的公式原文保留並計入 [`RenameOutcome::skipped`]。整簿陳舊的
+/// 推導與重算由提交接縫負責（ADR-0013）。
 pub fn rename_sheet(
     workbook: &mut Workbook,
     index: usize,
@@ -159,7 +158,6 @@ pub fn rename_sheet(
     for worksheet in &mut workbook.sheets {
         // 即使不改寫（大小寫僅差異）也要掃描：語法外公式一樣要計數。
         skipped += rename_prefixes(worksheet, &old, rewrite.then_some(new_prefix.as_str()));
-        worksheet.mark_all_formulas_dirty();
     }
     Ok(RenameOutcome {
         changed: old != new_name,
@@ -476,7 +474,7 @@ fn push_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cell, CellError, Value};
+    use crate::model::{Address, Cell, CellError, Value};
     use std::collections::HashSet;
 
     fn change(sheet: usize, axis: Axis, at: usize, kind: StructuralKind) -> StructuralChange {
@@ -494,10 +492,18 @@ mod tests {
             .expect("in-bounds set");
     }
 
-    /// 測試端補算：結構調整只標陳舊，重算屬提交接縫（ADR-0013）。
+    /// 測試端補算：結構調整與改名不再標陳舊或重算；這裡以全公式種子模擬
+    /// 提交接縫的整簿補算（ADR-0013）。
     fn recalc(wb: &mut Workbook) {
-        let mut dirty = HashSet::new();
-        formula::recalc(wb, &mut dirty);
+        let mut seed: HashSet<Address> = HashSet::new();
+        for (sheet, worksheet) in wb.sheets.iter().enumerate() {
+            for ((row, col), cell) in worksheet.iter_cells() {
+                if cell.is_formula() {
+                    seed.insert(Address::new(sheet, row, col));
+                }
+            }
+        }
+        formula::recalc(wb, &mut seed);
     }
 
     fn formula_at(wb: &Workbook, sheet: usize, row: usize, col: usize) -> Option<String> {
@@ -1005,28 +1011,38 @@ mod tests {
         assert_eq!(
             wb.sheets[0].get(0, 0).value,
             Value::Error(CellError::Value),
-            "語法外公式仍被標 dirty 並參與重算"
+            "語法外公式以種子參與接縫補算"
         );
     }
 
     #[test]
-    fn structural_change_marks_stale_and_leaves_recalculation_to_the_seam() {
-        // ADR-0013：結構調整只改寫與標陳舊；快取值由提交接縫補算。
+    fn structural_change_rewrites_formula_and_leaves_recalculation_to_the_seam() {
+        // ADR-0013：結構調整只改寫；陳舊推導與重算都屬提交接縫。
         let mut wb = Workbook::new();
         set(&mut wb, 0, 1, 0, "41");
-        set(&mut wb, 0, 0, 0, "=A2+1");
+        // 哨兵快取：公式格已算過（dirty=false），結構調整不得自行重算或再標陳舊。
+        wb.sheets[0]
+            .set(
+                0,
+                0,
+                Cell {
+                    formula: Some(Formula::new("=A2+1")),
+                    value: Value::Number(999.0),
+                    dirty: false,
+                },
+            )
+            .expect("in-bounds");
         apply(&mut wb, change(0, Axis::Row, 0, StructuralKind::Insert)).expect("insert");
         let cell = wb.sheets[0].get(1, 0);
         assert_eq!(cell.formula.unwrap().as_str(), "=A3+1");
-        assert_eq!(cell.value, Value::Empty, "結構調整不得自行重算");
-        assert!(cell.dirty, "結構調整仍須標陳舊");
+        assert_eq!(cell.value, Value::Number(999.0), "結構調整不得自行重算");
+        assert!(!cell.dirty, "結構調整不得標陳舊");
         recalc(&mut wb);
         assert_eq!(
             wb.sheets[0].get(1, 0).value,
             Value::Number(42.0),
-            "補算後快取值正確"
+            "接縫補算後快取值正確"
         );
-        assert!(!wb.sheets[0].get(1, 0).dirty);
     }
 
     #[test]
@@ -1044,10 +1060,8 @@ mod tests {
             Some("=SUM(Data!A1:A1)")
         );
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Empty);
-        assert!(wb.sheets[0].get(0, 0).dirty, "結構調整標陳舊");
         recalc(&mut wb);
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(20.0));
-        assert!(!wb.sheets[0].get(0, 0).dirty, "補算後清除格旗");
     }
 
     #[test]
@@ -1319,7 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn case_only_rename_changes_name_rewrites_nothing_and_marks_stale() {
+    fn case_only_rename_changes_name_and_rewrites_nothing() {
         let mut wb = Workbook::new();
         wb.add_sheet("Data").unwrap();
         set(&mut wb, 1, 0, 0, "5");
@@ -1340,7 +1354,6 @@ mod tests {
             Some("=Data!A1"),
             "大小寫僅差異不改寫前綴"
         );
-        assert!(wb.sheets[0].get(0, 0).dirty, "大小寫改名仍須標陳舊");
         recalc(&mut wb);
         assert_eq!(
             wb.sheets[0].get(0, 0).value,
@@ -1388,8 +1401,7 @@ mod tests {
                 skipped: 0
             }
         );
-        assert_eq!(wb, before, "同名改名不得改寫、標 dirty 或重算");
-        assert!(wb.sheets[0].get(0, 0).dirty, "快取不得被重算");
+        assert_eq!(wb, before, "同名改名不得改寫或重算");
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Empty);
     }
 
