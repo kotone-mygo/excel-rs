@@ -1,17 +1,15 @@
 //! 視窗幾何：每幀一次的視窗推導、可見行／欄預算、顯示列高、高度感知原點與游標列可見性。
 //!
 //! 屬顯示層；[`derive`] 是唯一推導來源，回傳的 [`Slice`] 由 `app` 存回視窗並交給
-//! [`crate::ui::draw`] 繪製。依賴方向不變（只依 `model`）。
+//! [`crate::ui::draw`] 繪製。依賴方向不變（只依 `model` 與共用 `text`）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
+use crate::text::split_at_display_width;
 
-use super::{
-    GRID_OVERHEAD_W, cell_text, edit_hard_lines, edit_line_count, hard_line_slices,
-    split_at_display_width,
-};
+use super::{GRID_OVERHEAD_W, cell_text, edit_hard_lines, edit_line_count, hard_line_slices};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;

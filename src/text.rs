@@ -1,4 +1,11 @@
-//! 共用文字正規化（磁碟邊界與終端機貼上共用）。
+//! 共用文字 primitive：換行正規化與顯示寬量測。
+//!
+//! 顯示寬只有這一份定義：editor、viewport、溢出顯示與自動適寬都經由
+//! `display_width`（字串）、`char_display_width`（單字元）與
+//! `split_at_display_width`（依寬切字）量同一種寬度。
+//!
+//! 實作刻意沿用渲染框架的寬度（`ratatui::text::Span::raw(..).width()`），
+//! 不引入 `unicode-width`：量測與畫面同源，且不新增依賴。
 
 /// 將 CRLF 與孤立 CR 正規化為 LF；保留其他字元。
 pub fn normalize_line_endings(s: &str) -> String {
@@ -6,6 +13,37 @@ pub fn normalize_line_endings(s: &str) -> String {
         return s.to_string();
     }
     s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// 字串顯示寬度（ASCII 1 格，CJK 2 格；與畫面所用框架量測一致）。
+pub(crate) fn display_width(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+/// 單字元顯示寬度（供溢出切片，避免切半寬字）。
+pub(crate) fn char_display_width(c: char) -> usize {
+    ratatui::text::Span::raw(c.to_string()).width()
+}
+
+/// 依顯示寬切分：`head` 放得下 `max_width`，`tail` 為剩餘；寬字放不下則整字歸 `tail`。
+pub(crate) fn split_at_display_width(s: &str, max_width: usize) -> (String, String) {
+    let mut head = String::new();
+    let mut used = 0usize;
+    let mut tail_start: Option<usize> = None;
+    for (idx, c) in s.char_indices() {
+        let cw = char_display_width(c);
+        if used + cw <= max_width {
+            head.push(c);
+            used += cw;
+        } else {
+            tail_start = Some(idx);
+            break;
+        }
+    }
+    match tail_start {
+        Some(i) => (head, s[i..].to_string()),
+        None => (head, String::new()),
+    }
 }
 
 #[cfg(test)]
@@ -17,5 +55,45 @@ mod tests {
         assert_eq!(normalize_line_endings("a\r\nb\rc\n"), "a\nb\nc\n");
         assert_eq!(normalize_line_endings("plain"), "plain");
         assert_eq!(normalize_line_endings(""), "");
+    }
+
+    #[test]
+    fn display_width_counts_ascii_and_cjk() {
+        assert_eq!(display_width(""), 0);
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("中文"), 4);
+        assert_eq!(display_width("a中"), 3);
+    }
+
+    #[test]
+    fn char_display_width_counts_one_for_ascii_and_two_for_cjk() {
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width('中'), 2);
+    }
+
+    #[test]
+    fn split_at_display_width_keeps_wide_chars_whole() {
+        // 由既有溢出案例搬來的切點：ASCII 剛好 12 格。
+        let (head, tail) = split_at_display_width("hello world long text", 12);
+        assert_eq!(head, "hello world ");
+        assert_eq!(tail, "long text");
+        let (head, tail) = split_at_display_width("abcdefghijklmno", 12);
+        assert_eq!(head, "abcdefghijkl");
+        assert_eq!(tail, "mno");
+        // CJK 不切半：5 格放得下 中(2)+文(2)+A(1)，下一個字整字歸尾。
+        let (head, tail) = split_at_display_width("中文ABC", 5);
+        assert_eq!(head, "中文A");
+        assert_eq!(tail, "BC");
+        // 寬字放不下則 head 為空、整字留在 tail（呼叫端據此整字換行）。
+        let (head, tail) = split_at_display_width("中", 1);
+        assert_eq!(head, "");
+        assert_eq!(tail, "中");
+        // 剛好放滿與空字串都沒有剩餘。
+        let (head, tail) = split_at_display_width("abc", 3);
+        assert_eq!(head, "abc");
+        assert_eq!(tail, "");
+        let (head, tail) = split_at_display_width("", 5);
+        assert_eq!(head, "");
+        assert_eq!(tail, "");
     }
 }
