@@ -9113,6 +9113,57 @@ mod tests {
     }
 
     #[test]
+    fn empty_cut_and_paste_leave_dirty_state_unchanged() {
+        // 已髒時的空剪下與空貼上：狀態訊息照舊，但不進棧、不改未存檔。
+        let mut h = Harness::new(80, 20);
+        edit_commit(&mut h, 0, 0, "x");
+        assert!(h.state.is_dirty());
+        let undo_before = h.state.undo_stack.len();
+
+        // 空剪貼簿貼上：提示不變，不進棧、不動未存檔。
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 3;
+        assert!(h.state.clipboard.is_none());
+        let empty_paste = h.state.paste();
+        assert_eq!(empty_paste, Commit::default());
+        assert_eq!(h.state.status_message.as_deref(), Some("剪貼簿為空"));
+        assert_eq!(
+            h.state.undo_stack.len(),
+            undo_before,
+            "empty clipboard paste must not push"
+        );
+        assert!(
+            h.state.is_dirty(),
+            "empty clipboard paste must keep unsaved state"
+        );
+
+        // 空剪下（空白格）：狀態訊息照舊，不進棧、不動未存檔。
+        let cut = h.state.cut();
+        assert_eq!(cut, Commit::default());
+        assert_eq!(h.state.status_message.as_deref(), Some("已剪下 1x1"));
+        assert_eq!(
+            h.state.undo_stack.len(),
+            undo_before,
+            "empty cut must not push"
+        );
+        assert!(h.state.is_dirty(), "empty cut must keep unsaved state");
+
+        // 貼上空白剪貼簿：同樣 no-op，不進棧、不動未存檔。
+        let blank_paste = h.state.paste();
+        assert_eq!(blank_paste, Commit::default());
+        assert_eq!(h.state.status_message.as_deref(), Some("已貼上 1 格"));
+        assert_eq!(
+            h.state.undo_stack.len(),
+            undo_before,
+            "blank clipboard paste must not push"
+        );
+        assert!(
+            h.state.is_dirty(),
+            "blank clipboard paste must keep unsaved state"
+        );
+    }
+
+    #[test]
     fn layout_commits_are_undoable_but_never_unsaved() {
         let mut h = Harness::new(80, 20);
         let saved = save_baseline(&mut h);
@@ -9213,6 +9264,46 @@ mod tests {
                 .is_some_and(|s| s.contains("超出範圍"))
         );
         let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn failed_closure_restores_workbook_after_mutation() {
+        // 閉包先改簿再報錯：接縫必須事後回滾，不是只擋預檢失敗。
+        let mut h = Harness::new(80, 20);
+        let before = h.state.workbook.clone();
+        let dirty_before = h.state.is_dirty();
+
+        let failed = h.state.commit("測試失敗", |state| {
+            state.workbook.sheets[0]
+                .set(0, 0, ModelCell::from_input("mutated"))
+                .expect("in-bounds mutation");
+            state.cursor_row = 3;
+            Err("boom".to_string())
+        });
+
+        assert_eq!(failed, Commit::default());
+        assert_eq!(
+            h.state.workbook, before,
+            "workbook must roll back after a post-mutation failure"
+        );
+        assert!(
+            h.state.undo_stack.is_empty(),
+            "failed command must not push history"
+        );
+        assert_eq!(h.state.is_dirty(), dirty_before);
+        assert_eq!(
+            (h.state.cursor_row, h.state.cursor_col),
+            (0, 0),
+            "failed command must restore the cursor"
+        );
+        assert!(
+            h.state
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("boom")),
+            "error must reach the status line, got: {:?}",
+            h.state.status_message
+        );
     }
 
     #[test]
