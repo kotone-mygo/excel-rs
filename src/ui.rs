@@ -715,4 +715,10 @@ mod tests {
         assert_eq!(autofit_width("abc"), 3);
         assert_eq!(autofit_width(""), 0);
     }
+
+    #[test]
+    fn hard_break_glyph_is_one_cell_wide() {
+        // 編輯器為硬換行保留 1 格寬度；渲染層畫反白 `⏎` 時不得多佔一格。
+        assert_eq!(crate::text::display_width("⏎"), 1);
+    }
 }
