@@ -3,6 +3,23 @@
 Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 `approx_constant`) are gated by CI and the pre-commit hook, not restated here.
 
+## Commit seam (`src/app.rs`)
+
+- Every mutation that enters the undo stack goes through the commit entry
+  point: pre-snapshot, closure, stale diff, one recalc, post-snapshot,
+  history. A command changes state only inside the closure; state changed
+  outside it is invisible to the seam and is a defect, not a shortcut.
+- Never write an unsaved flag. Unsaved state is derived by comparing current
+  file content with the last-saved baseline; `is_dirty()` is the only query.
+  The status line reads it every frame.
+- Never call recalc from a command. The commit seam is the only caller; the
+  stale set comes from its before/after diff, never from an address set the
+  command reports.
+- A failing command must leave the workbook unchanged.
+- File content is sheet names, sheet order and every cell's formula text and
+  value. Column width, row height, wrap and viewport are view state and never
+  reach the file (ADR-0013).
+
 ## Numeric prefix lifecycle (`src/app.rs`)
 
 - Default-discard: keys that don't consume the pending count route through
@@ -15,8 +32,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 ## Structural changes (`src/structural.rs`)
 
 - Operations that move rows or columns, or rename a sheet, go through
-  `src/structural.rs`. It owns the reference rewrite, the workbook-wide stale
-  marking and the recalc; `model` keeps cells, sizes and the moving primitives.
+  `src/structural.rs`. It owns the reference rewrite and the geometry shift;
+  it does not mark stale or recalc, because the commit seam owns both
+  (ADR-0013). `model` keeps cells, sizes and the moving primitives.
 - `model` never reads or rewrites formula text. Reference syntax lives in
   `formula`; the paste path shifts clipboard formulas before `paste_clipboard`.
 - A new structural operation is one entry in `StructuralChange`, not a new
