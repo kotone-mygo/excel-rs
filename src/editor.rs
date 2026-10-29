@@ -7,6 +7,168 @@
 //! #70 的渲染層仍暫時以 `buffer()`／`cursor()` 讀取，繪製切換留給 #71；
 //! 本模組因此只提供緩衝、游標與幾何，不含任何 ratatui 型別。
 
+use crate::vim::InsertAction;
+
+/// Insert 鍵套用結果：app 依此留在 Insert、報錯、確認落格或取消。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// 已編輯，留在 Insert。
+    Edited,
+    /// 插入被拒絕（附型別化原因）。
+    Rejected(RejectReason),
+    /// 確認編輯；附確認後的格游標方向。
+    Confirm(ConfirmMove),
+    /// 取消編輯。
+    Cancel,
+}
+
+/// 確認編輯後的格游標移動方向（由 app 翻成位移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmMove {
+    /// 停留。
+    Stay,
+    /// 下移一列。
+    Down,
+    /// 右移一欄。
+    Right,
+}
+
+/// 插入被拒絕的原因（app 翻成既有狀態訊息）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    /// 公式不支援格內換行。
+    FormulaLineBreak,
+}
+
+impl RejectReason {
+    /// 狀態列訊息；文字與今日完全相同。
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::FormulaLineBreak => "公式不支援格內換行",
+        }
+    }
+}
+
+/// Insert 模式編輯器：緩衝字元、文字游標、黏性目標欄與格內幾何的唯一擁有者。
+///
+/// 唯一建構子是 [`Editor::begin`]；確認由 app 讀取 [`Editor::text`] 後經提交
+/// 接縫落格再丟棄，取消直接丟棄——刻意沒有消耗式的收尾方法（ADR-0014）。
+pub struct Editor {
+    /// 編輯緩衝（字元列）。
+    pub(crate) buffer: Vec<char>,
+    /// 文字游標（字元索引 `0..=len`）。
+    pub(crate) cursor: usize,
+    /// 垂直移動的黏性目標顯示欄（水平移動／輸入後清除）。
+    pub(crate) goal_col: Option<usize>,
+}
+
+impl Editor {
+    /// 由格文字與插入點建立編輯器；`at_end` 決定文字游標在文尾或文首。
+    pub fn begin(text: &str, at_end: bool) -> Editor {
+        let buffer: Vec<char> = text.chars().collect();
+        Editor {
+            cursor: if at_end { buffer.len() } else { 0 },
+            buffer,
+            goal_col: None,
+        }
+    }
+
+    /// 緩衝文字。
+    pub fn text(&self) -> String {
+        self.buffer.iter().collect()
+    }
+
+    /// 緩衝字元（過渡期渲染層唯讀存取；#71 切換繪製後收斂）。
+    pub fn buffer(&self) -> &[char] {
+        &self.buffer
+    }
+
+    /// 文字游標（字元索引）。
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// 唯一插入 primitive：打字、貼上與 `Ctrl+J` 都走這裡。
+    ///
+    /// 只有插入 `\n` 時檢查公式（`trim_start` 後以 `=` 起頭即拒絕），
+    /// 與今日的判定與訊息完全相同；拒絕不插入任何字元。
+    pub fn insert(&mut self, ch: char) -> Result<(), RejectReason> {
+        if ch == '\n' && self.text().trim_start().starts_with('=') {
+            return Err(RejectReason::FormulaLineBreak);
+        }
+        self.buffer.insert(self.cursor, ch);
+        self.cursor += 1;
+        self.goal_col = None;
+        Ok(())
+    }
+
+    /// Insert 鍵唯一入口：回傳已編輯／拒絕／確認（方向）／取消。
+    pub fn apply(&mut self, action: InsertAction) -> ApplyOutcome {
+        match action {
+            InsertAction::Type(ch) => match self.insert(ch) {
+                Ok(()) => ApplyOutcome::Edited,
+                Err(reason) => ApplyOutcome::Rejected(reason),
+            },
+            InsertAction::MoveLeft => {
+                self.goal_col = None;
+                self.cursor = self.cursor.saturating_sub(1);
+                ApplyOutcome::Edited
+            }
+            InsertAction::MoveRight => {
+                self.goal_col = None;
+                self.cursor = (self.cursor + 1).min(self.buffer.len());
+                ApplyOutcome::Edited
+            }
+            InsertAction::MoveUp | InsertAction::MoveDown => {
+                let dir = if matches!(action, InsertAction::MoveUp) {
+                    -1
+                } else {
+                    1
+                };
+                let goal = self
+                    .goal_col
+                    .unwrap_or_else(|| cursor_col(&self.buffer, self.cursor));
+                self.goal_col = Some(goal);
+                self.cursor = move_vertical(&self.buffer, self.cursor, dir, goal);
+                ApplyOutcome::Edited
+            }
+            InsertAction::Home => {
+                self.goal_col = None;
+                self.cursor = line_start(&self.buffer, self.cursor);
+                ApplyOutcome::Edited
+            }
+            InsertAction::End => {
+                self.goal_col = None;
+                self.cursor = line_end(&self.buffer, self.cursor);
+                ApplyOutcome::Edited
+            }
+            InsertAction::Backspace => {
+                self.goal_col = None;
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.buffer.remove(self.cursor);
+                }
+                ApplyOutcome::Edited
+            }
+            InsertAction::Delete => {
+                self.goal_col = None;
+                if self.cursor < self.buffer.len() {
+                    self.buffer.remove(self.cursor);
+                }
+                ApplyOutcome::Edited
+            }
+            InsertAction::Newline => match self.insert('\n') {
+                Ok(()) => ApplyOutcome::Edited,
+                Err(reason) => ApplyOutcome::Rejected(reason),
+            },
+            InsertAction::ConfirmStay => ApplyOutcome::Confirm(ConfirmMove::Stay),
+            InsertAction::ConfirmDown => ApplyOutcome::Confirm(ConfirmMove::Down),
+            InsertAction::ConfirmRight => ApplyOutcome::Confirm(ConfirmMove::Right),
+            InsertAction::Cancel => ApplyOutcome::Cancel,
+        }
+    }
+}
+
 /// 所有硬行的 `(start, end)`；`end` 不含 `\n`。尾端 `\n` 也形成一個空硬行。
 pub(crate) fn hard_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -269,5 +431,267 @@ mod tests {
         let (s4, e4) = scroll_window(&long, 8, 5);
         let slice4: String = long[s4..e4].iter().collect();
         assert!(display_width(&slice4) <= 5);
+    }
+
+    // ---- Editor 狀態擁有者（#70）：先釘住表徵，再改 app。 ----
+
+    #[test]
+    fn begin_sets_text_cursor_and_no_goal_column() {
+        let head = Editor::begin("abc", false);
+        assert_eq!(head.text(), "abc");
+        assert_eq!(head.buffer(), &['a', 'b', 'c']);
+        assert_eq!(head.cursor(), 0);
+        assert_eq!(
+            head.goal_col, None,
+            "begin must start without a goal column"
+        );
+
+        let tail = Editor::begin("abc", true);
+        assert_eq!(tail.text(), "abc");
+        assert_eq!(tail.cursor(), 3);
+        assert_eq!(tail.goal_col, None);
+
+        let empty = Editor::begin("", false);
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.buffer(), &[]);
+        assert_eq!(empty.cursor(), 0);
+    }
+
+    #[test]
+    fn insert_is_the_only_mutation_path() {
+        // 貼上式逐字插入（paste 只透過 insert）堆出與 begin 相同的緩衝。
+        let mut pasted = Editor::begin("", false);
+        for ch in "Hi 公文😀".chars() {
+            pasted.insert(ch).expect("plain char must be accepted");
+        }
+        assert_eq!(pasted.text(), "Hi 公文😀");
+        assert_eq!(pasted.buffer(), "Hi 公文😀".chars().collect::<Vec<_>>());
+        assert_eq!(pasted.cursor(), 6);
+
+        // 打字與貼上共用同一 primitive：自文字游標處插入、推進游標。
+        let mut editor = Editor::begin("Hi", false);
+        editor.apply(InsertAction::MoveRight);
+        assert_eq!(editor.insert('X'), Ok(()));
+        assert_eq!(editor.text(), "HXi");
+        assert_eq!(editor.cursor(), 2);
+
+        // 公式拒絕不插入任何字元，游標與緩衝原狀保留。
+        let mut formula = Editor::begin("=1", true);
+        assert_eq!(formula.insert('\n'), Err(RejectReason::FormulaLineBreak));
+        assert_eq!(formula.text(), "=1");
+        assert_eq!(formula.cursor(), 2);
+        assert_eq!(formula.goal_col, None);
+    }
+
+    #[test]
+    fn apply_moves_cursor_and_deletes_like_the_key_table() {
+        let mut editor = Editor::begin("ab\ncd", true);
+        // 左移後退格刪字元。
+        assert_eq!(editor.apply(InsertAction::MoveLeft), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 4);
+        assert_eq!(editor.apply(InsertAction::Backspace), ApplyOutcome::Edited);
+        assert_eq!(editor.text(), "ab\nd");
+        assert_eq!(editor.cursor(), 3);
+        // 文末 Delete 為 no-op。
+        assert_eq!(editor.apply(InsertAction::MoveRight), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 4);
+        assert_eq!(editor.apply(InsertAction::Delete), ApplyOutcome::Edited);
+        assert_eq!(editor.text(), "ab\nd");
+        assert_eq!(editor.cursor(), 4);
+        // 游標移到硬換行上 Delete，兩行合併。
+        assert_eq!(editor.apply(InsertAction::Home), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 3);
+        assert_eq!(editor.apply(InsertAction::MoveLeft), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 2);
+        assert_eq!(editor.apply(InsertAction::Delete), ApplyOutcome::Edited);
+        assert_eq!(editor.text(), "abd");
+        assert_eq!(editor.cursor(), 2);
+        // 右界夾取；左界 Backspace 為 no-op。
+        assert_eq!(editor.apply(InsertAction::End), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 3);
+        assert_eq!(editor.apply(InsertAction::MoveRight), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 3);
+        assert_eq!(editor.apply(InsertAction::Home), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 0);
+        assert_eq!(editor.apply(InsertAction::Backspace), ApplyOutcome::Edited);
+        assert_eq!(editor.text(), "abd");
+        assert_eq!(editor.cursor(), 0);
+    }
+
+    #[test]
+    fn formula_line_break_is_rejected_through_apply_without_mutation() {
+        let mut editor = Editor::begin("=1+1", true);
+        // 第一次垂直移動記下目標顯示欄；拒絕不得動它。
+        assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
+        assert_eq!(editor.goal_col, Some(4));
+        assert_eq!(
+            editor.apply(InsertAction::Newline),
+            ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
+        );
+        assert_eq!(editor.text(), "=1+1");
+        assert_eq!(editor.cursor(), 4);
+        assert_eq!(editor.goal_col, Some(4), "rejection leaves the goal column");
+        // 空白開頭的公式同樣依 trim 判定；Type 路徑也映射成 Rejected。
+        let mut spaced = Editor::begin("  =1", true);
+        assert_eq!(
+            spaced.apply(InsertAction::Type('\n')),
+            ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
+        );
+        assert_eq!(spaced.text(), "  =1");
+        assert_eq!(spaced.cursor(), 4);
+        assert_eq!(
+            RejectReason::FormulaLineBreak.message(),
+            "公式不支援格內換行"
+        );
+        // 一般多行文字可插入換行。
+        let mut plain = Editor::begin("a", true);
+        assert_eq!(plain.apply(InsertAction::Newline), ApplyOutcome::Edited);
+        assert_eq!(plain.text(), "a\n");
+        assert_eq!(plain.cursor(), 2);
+    }
+
+    #[test]
+    fn goal_column_is_kept_across_vertical_moves_and_clamped_on_short_lines() {
+        let mut editor = Editor::begin("abcdef\nxy\nabcd", false);
+        for _ in 0..4 {
+            editor.apply(InsertAction::MoveRight);
+        }
+        assert_eq!(editor.cursor(), 4);
+        assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 9, "short line clamps to its end");
+        assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 14, "goal column 4 lands on abcd's end");
+        assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 9);
+        assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.cursor(),
+            4,
+            "goal column 4 restored on the long line"
+        );
+    }
+
+    /// 目標欄 5、游標被短行夾到欄 2：任何水平編輯／移動都必須清掉舊目標欄，
+    /// 下一次垂直移動改用當前顯示欄。
+    fn editor_with_stale_goal() -> Editor {
+        let mut editor = Editor::begin("abcdef\nxy", false);
+        for _ in 0..5 {
+            editor.apply(InsertAction::MoveRight);
+        }
+        assert_eq!(editor.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(editor.cursor(), 9);
+        assert_eq!(editor.goal_col, Some(5));
+        editor
+    }
+
+    #[test]
+    fn motion_and_edit_actions_clear_the_goal_column() {
+        let cases: [(InsertAction, usize); 7] = [
+            (InsertAction::Type('Z'), 3),
+            (InsertAction::Backspace, 1),
+            (InsertAction::Delete, 2),
+            (InsertAction::MoveLeft, 1),
+            (InsertAction::MoveRight, 2),
+            (InsertAction::Home, 0),
+            (InsertAction::End, 2),
+        ];
+        for (action, want_up) in cases {
+            let mut editor = editor_with_stale_goal();
+            assert_eq!(editor.apply(action), ApplyOutcome::Edited);
+            assert_eq!(editor.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
+            assert_eq!(
+                editor.cursor(),
+                want_up,
+                "{action:?} must clear the goal column before the next vertical move"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_and_cancel_are_reported_without_ending_the_editor() {
+        let mut editor = Editor::begin("=1", true);
+        assert_eq!(
+            editor.apply(InsertAction::ConfirmStay),
+            ApplyOutcome::Confirm(ConfirmMove::Stay)
+        );
+        assert_eq!(
+            editor.apply(InsertAction::ConfirmDown),
+            ApplyOutcome::Confirm(ConfirmMove::Down)
+        );
+        assert_eq!(
+            editor.apply(InsertAction::ConfirmRight),
+            ApplyOutcome::Confirm(ConfirmMove::Right)
+        );
+        assert_eq!(editor.text(), "=1", "confirm must not mutate the buffer");
+        assert_eq!(editor.apply(InsertAction::Cancel), ApplyOutcome::Cancel);
+        assert_eq!(editor.text(), "=1", "cancel must leave the drop to the app");
+    }
+
+    #[test]
+    fn empty_buffer_and_trailing_hard_line_cursor_placement() {
+        let mut empty = Editor::begin("", false);
+        assert_eq!(empty.apply(InsertAction::Home), ApplyOutcome::Edited);
+        assert_eq!(empty.cursor(), 0);
+        assert_eq!(empty.apply(InsertAction::End), ApplyOutcome::Edited);
+        assert_eq!(empty.cursor(), 0);
+        assert_eq!(empty.apply(InsertAction::Backspace), ApplyOutcome::Edited);
+        assert_eq!(empty.apply(InsertAction::Delete), ApplyOutcome::Edited);
+        assert_eq!(empty.text(), "");
+        empty.insert('x').expect("plain char");
+        assert_eq!(empty.text(), "x");
+        assert_eq!(empty.cursor(), 1);
+
+        // 尾端硬換行形成一個空硬行，游標可以停在那裡。
+        let mut trailing = Editor::begin("a\n", true);
+        assert_eq!(trailing.cursor(), 2);
+        assert_eq!(trailing.apply(InsertAction::Home), ApplyOutcome::Edited);
+        assert_eq!(trailing.cursor(), 2);
+        assert_eq!(trailing.apply(InsertAction::End), ApplyOutcome::Edited);
+        assert_eq!(trailing.cursor(), 2);
+        assert_eq!(trailing.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
+        assert_eq!(trailing.cursor(), 0);
+        assert_eq!(trailing.apply(InsertAction::End), ApplyOutcome::Edited);
+        assert_eq!(trailing.cursor(), 1, "End stops on the hard break");
+        assert_eq!(trailing.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(trailing.cursor(), 2, "empty last hard line stays reachable");
+        trailing.insert('b').expect("plain char");
+        assert_eq!(trailing.text(), "a\nb");
+        assert_eq!(trailing.cursor(), 3);
+
+        // Home/End 在硬換行分隔的行之間移動。
+        let mut lines = Editor::begin("ab\ncde", false);
+        for _ in 0..4 {
+            lines.apply(InsertAction::MoveRight);
+        }
+        assert_eq!(lines.cursor(), 4);
+        assert_eq!(lines.apply(InsertAction::Home), ApplyOutcome::Edited);
+        assert_eq!(lines.cursor(), 3);
+        assert_eq!(lines.apply(InsertAction::End), ApplyOutcome::Edited);
+        assert_eq!(lines.cursor(), 6);
+        assert_eq!(lines.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
+        assert_eq!(lines.cursor(), 2, "target column clamps to the line end");
+        assert_eq!(lines.apply(InsertAction::Home), ApplyOutcome::Edited);
+        assert_eq!(lines.cursor(), 0);
+        assert_eq!(lines.apply(InsertAction::End), ApplyOutcome::Edited);
+        assert_eq!(lines.cursor(), 2);
+        assert_eq!(lines.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
+        assert_eq!(lines.cursor(), 5);
+    }
+
+    #[test]
+    fn editor_has_no_sibling_dependency() {
+        let src = include_str!("editor.rs");
+        for sibling in ["app", "ui"] {
+            for prefix in ["crate::", "super::"] {
+                assert!(
+                    !src.contains(&format!("{prefix}{sibling}")),
+                    "editor.rs must not depend on sibling `{sibling}`"
+                );
+            }
+            assert!(
+                !src.contains(&format!("mod {sibling}")),
+                "editor.rs must not declare sibling `{sibling}`"
+            );
+        }
     }
 }
