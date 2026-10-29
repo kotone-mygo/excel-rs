@@ -9162,6 +9162,24 @@ mod tests {
         assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
         assert!(!h.state.is_dirty(), "undo of width stays clean");
 
+        // 有快取公式在簿時，版面提交仍不得重算（差分為空、種子為空）。
+        let mut with_formula = Harness::new(80, 20);
+        edit_commit(&mut with_formula, 0, 0, "=1+1");
+        let dirty_before = with_formula.state.is_dirty();
+        let widened = with_formula.state.widen_col();
+        assert!(widened.pushed, "width change stays undoable with formulas");
+        assert_eq!(
+            widened.evaluated, 0,
+            "width change must not recalc formulas"
+        );
+        assert_eq!(widened.circ, 0);
+        assert_eq!(with_formula.state.cell_display(0, 0), "2");
+        assert_eq!(
+            with_formula.state.is_dirty(),
+            dirty_before,
+            "width must not change unsaved state"
+        );
+
         let taller = h.state.taller_row();
         assert!(taller.pushed);
         assert_eq!(taller.evaluated, 0, "row height is view state");

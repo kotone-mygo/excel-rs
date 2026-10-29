@@ -419,10 +419,26 @@ mod tests {
             .set(0, 0, Cell::from_input("1"))
             .expect("in-bounds");
 
+        // 欄寬單獨變更：空差分。
+        let mut width = before.clone();
+        width.sheets[0].set_col_width(0, 30).expect("in-bounds");
+        let diff = stale_diff(&before, &width);
+        assert!(diff.is_empty(), "欄寬不得造成陳舊");
+        assert!(diff.seed(&width).is_empty(), "欄寬不得產生重算種子");
+        assert!(view_state_only_changed(&before, &width));
+
+        // 列高單獨變更：同樣空差分。
+        let mut height = before.clone();
+        height.sheets[0].set_row_height(3, 7).expect("in-bounds");
+        let diff = stale_diff(&before, &height);
+        assert!(diff.is_empty(), "列高不得造成陳舊");
+        assert!(diff.seed(&height).is_empty(), "列高不得產生重算種子");
+        assert!(view_state_only_changed(&before, &height));
+
+        // 兩者同時變更仍只差檢視狀態。
         let mut view = before.clone();
         view.sheets[0].set_col_width(0, 30).expect("in-bounds");
         view.sheets[0].set_row_height(3, 7).expect("in-bounds");
-
         let diff = stale_diff(&before, &view);
         assert!(diff.is_empty(), "欄寬與列高不得造成陳舊");
         assert!(!diff.whole_workbook);
