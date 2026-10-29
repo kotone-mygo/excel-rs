@@ -259,10 +259,24 @@ impl Editor {
                 Ok(()) => ApplyOutcome::Edited,
                 Err(reason) => ApplyOutcome::Rejected(reason),
             },
-            InsertAction::ConfirmStay => ApplyOutcome::Confirm(ConfirmMove::Stay),
-            InsertAction::ConfirmDown => ApplyOutcome::Confirm(ConfirmMove::Down),
-            InsertAction::ConfirmRight => ApplyOutcome::Confirm(ConfirmMove::Right),
-            InsertAction::Cancel => ApplyOutcome::Cancel,
+            // 工作階段回傳後即結束（app 立刻丟棄編輯器），此清除對使用者不可觀察；
+            // 仍清除是讓 ADR-0014 的確認／取消規則對未來保留編輯器的呼叫者成立。
+            InsertAction::ConfirmStay => {
+                self.goal_col = None;
+                ApplyOutcome::Confirm(ConfirmMove::Stay)
+            }
+            InsertAction::ConfirmDown => {
+                self.goal_col = None;
+                ApplyOutcome::Confirm(ConfirmMove::Down)
+            }
+            InsertAction::ConfirmRight => {
+                self.goal_col = None;
+                ApplyOutcome::Confirm(ConfirmMove::Right)
+            }
+            InsertAction::Cancel => {
+                self.goal_col = None;
+                ApplyOutcome::Cancel
+            }
         }
     }
 }
