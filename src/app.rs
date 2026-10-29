@@ -16,8 +16,8 @@ use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROW_HEIGHT,
-    MAX_ROWS, MIN_COL_WIDTH, MIN_ROW_HEIGHT, Workbook, col_name,
+    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROWS,
+    MIN_COL_WIDTH, Workbook, col_name,
 };
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
@@ -833,16 +833,18 @@ impl AppState {
     /// 加寬游標欄。
     pub fn widen_col(&mut self) -> Commit {
         let c = self.cursor_col;
-        let current = self.workbook.sheets[self.sheet].col_width(c) as isize;
-        let width = (current + 1).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16;
+        let width = self.workbook.sheets[self.sheet]
+            .adjusted_col_width(c, 1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].col_width(c));
         self.adjust_col_width(c, 1, width)
     }
 
     /// 收窄游標欄。
     pub fn narrow_col(&mut self) -> Commit {
         let c = self.cursor_col;
-        let current = self.workbook.sheets[self.sheet].col_width(c) as isize;
-        let width = (current - 1).clamp(MIN_COL_WIDTH as isize, u16::MAX as isize) as u16;
+        let width = self.workbook.sheets[self.sheet]
+            .adjusted_col_width(c, -1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].col_width(c));
         self.adjust_col_width(c, -1, width)
     }
 
@@ -928,16 +930,18 @@ impl AppState {
     /// 加高游標列。
     pub fn taller_row(&mut self) -> Commit {
         let r = self.cursor_row;
-        let current = self.workbook.sheets[self.sheet].row_height(r) as isize;
-        let height = (current + 1).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16;
+        let height = self.workbook.sheets[self.sheet]
+            .adjusted_row_height(r, 1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].row_height(r));
         self.adjust_row_height(r, 1, height)
     }
 
     /// 降低游標列。
     pub fn shorter_row(&mut self) -> Commit {
         let r = self.cursor_row;
-        let current = self.workbook.sheets[self.sheet].row_height(r) as isize;
-        let height = (current - 1).clamp(MIN_ROW_HEIGHT as isize, MAX_ROW_HEIGHT as isize) as u16;
+        let height = self.workbook.sheets[self.sheet]
+            .adjusted_row_height(r, -1)
+            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].row_height(r));
         self.adjust_row_height(r, -1, height)
     }
 
