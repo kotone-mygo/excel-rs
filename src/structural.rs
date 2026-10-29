@@ -1020,7 +1020,7 @@ mod tests {
         // ADR-0013：結構調整只改寫；陳舊推導與重算都屬提交接縫。
         let mut wb = Workbook::new();
         set(&mut wb, 0, 1, 0, "41");
-        // 哨兵快取：公式格已算過（dirty=false），結構調整不得自行重算或再標陳舊。
+        // 哨兵快取：結構調整不得自行重算（重算屬提交接縫）。
         wb.sheets[0]
             .set(
                 0,
@@ -1028,7 +1028,6 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=A2+1")),
                     value: Value::Number(999.0),
-                    dirty: false,
                 },
             )
             .expect("in-bounds");
@@ -1036,7 +1035,6 @@ mod tests {
         let cell = wb.sheets[0].get(1, 0);
         assert_eq!(cell.formula.unwrap().as_str(), "=A3+1");
         assert_eq!(cell.value, Value::Number(999.0), "結構調整不得自行重算");
-        assert!(!cell.dirty, "結構調整不得標陳舊");
         recalc(&mut wb);
         assert_eq!(
             wb.sheets[0].get(1, 0).value,

@@ -180,15 +180,13 @@ impl fmt::Display for Formula {
     }
 }
 
-/// 儲存格：公式原文（可空）+ 快取值 + dirty 旗。
+/// 儲存格：公式原文（可空）+ 快取值。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
     /// 公式原文：`None` 為空；`Some` 以 `=` 起頭者為公式。
     pub formula: Option<Formula>,
     /// 快取值。
     pub value: Value,
-    /// 是否待重算。
-    pub dirty: bool,
 }
 
 impl Cell {
@@ -202,7 +200,7 @@ impl Cell {
     /// 由使用者輸入字串建儲存格（#13 資料型別）。
     ///
     /// - 空白（`trim` 後空）→ 空儲存格（寫入時刪除）。
-    /// - `=` 起頭 → 公式格（原文存 `trim` 後字串，值空，`dirty` 待 #15 重算）。
+    /// - `=` 起頭 → 公式格（原文存 `trim` 後字串，值空，重算由提交接縫負責）。
     /// - 含 LF → 字串（#49 格內換行；不因 `trim` 分類吃掉尾端換行）。
     /// - `TRUE`/`FALSE`（大小寫無關）→ 布林。
     /// - 有限 `f64`（拒 `NaN`/`inf` 系）→ 數字。
@@ -217,28 +215,24 @@ impl Cell {
             return Self {
                 formula: Some(Formula::new(trimmed.to_string())),
                 value: Value::Empty,
-                dirty: true,
             };
         }
         if s.contains('\n') {
             return Self {
                 formula: None,
                 value: Value::Text(s.to_string()),
-                dirty: false,
             };
         }
         if trimmed.eq_ignore_ascii_case("true") {
             return Self {
                 formula: None,
                 value: Value::Bool(true),
-                dirty: false,
             };
         }
         if trimmed.eq_ignore_ascii_case("false") {
             return Self {
                 formula: None,
                 value: Value::Bool(false),
-                dirty: false,
             };
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -251,7 +245,6 @@ impl Cell {
                     return Self {
                         formula: None,
                         value: Value::Number(n),
-                        dirty: false,
                     };
                 }
             }
@@ -260,13 +253,11 @@ impl Cell {
             return Self {
                 formula: None,
                 value: Value::Date(trimmed.to_string()),
-                dirty: false,
             };
         }
         Self {
             formula: None,
             value: Value::Text(s.to_string()),
-            dirty: false,
         }
     }
 
@@ -437,7 +428,7 @@ impl Worksheet {
 
     /// 在 `at` 列前插入一列（`at` 上既有列下移；末列有格則拒絕防丟失）。
     ///
-    /// 只搬格與列高；參照改寫與 dirty 由 `structural::apply` 負責。
+    /// 只搬格與列高；參照改寫由 `structural::apply` 負責，重算由提交接縫負責。
     pub fn insert_row(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_ROWS {
             return Err(ModelError::OutOfBounds { row: at, col: 0 });
@@ -646,8 +637,8 @@ impl Worksheet {
 
     /// 貼上剪貼簿（左上對齊 `dst`；公式原文由 `app` 先用 `formula` 位移；超界格跳過）。
     ///
-    /// 只落格與公式格簿記（快取值清空、標 dirty），不讀寫公式文字。
-    /// 回傳實際落格 `(row, col)` 供 `app` 標 dirty。
+    /// 只落格與公式格簿記（快取值清空），不讀寫公式文字；重算由提交接縫負責。
+    /// 回傳實際落格 `(row, col)` 供 `app` 定位。
     pub fn paste_clipboard(
         &mut self,
         dst_row: usize,
@@ -674,22 +665,12 @@ impl Worksheet {
                 let mut cell = clip.cells[r][c].clone();
                 if cell.formula.is_some() {
                     cell.value = Value::Empty;
-                    cell.dirty = true;
                 }
                 let _ = self.set(tr, tc, cell);
                 pasted.push((tr, tc));
             }
         }
         Ok(pasted)
-    }
-
-    /// 全表公式標 dirty（`structural` 的結構調整／改名與 `remove_sheet` 共用）。
-    pub(crate) fn mark_all_formulas_dirty(&mut self) {
-        for cell in self.cells.values_mut() {
-            if cell.is_formula() {
-                cell.dirty = true;
-            }
-        }
     }
 }
 
@@ -741,7 +722,7 @@ impl Workbook {
 
     /// 工作表改名（Excel 規則：名稱合法、大小寫無關唯一；只驗證與設名）。
     ///
-    /// 公式前綴改寫、全簿標 dirty 與重算屬 `structural` 的職責。
+    /// 公式前綴改寫屬 `structural` 的職責；重算屬提交接縫的職責。
     pub fn rename_sheet(
         &mut self,
         index: usize,
@@ -765,7 +746,7 @@ impl Workbook {
         Ok(())
     }
 
-    /// 刪除工作表（末表不可刪；殘留公式待求值轉 `#REF!`，此處僅標 dirty）。
+    /// 刪除工作表（末表不可刪；殘留公式由提交接縫重算為 `#REF!`）。
     #[allow(dead_code)]
     pub fn remove_sheet(&mut self, index: usize) -> Result<(), ModelError> {
         if index >= self.sheets.len() {
@@ -775,9 +756,6 @@ impl Workbook {
             return Err(ModelError::LastSheet);
         }
         self.sheets.remove(index);
-        for ws in &mut self.sheets {
-            ws.mark_all_formulas_dirty();
-        }
         Ok(())
     }
 
@@ -977,7 +955,6 @@ mod tests {
         let cell = Cell {
             formula: Some("x".into()),
             value: Value::Text("x".into()),
-            dirty: false,
         };
         assert!(ws.set(MAX_ROWS, 0, cell.clone()).is_err());
         assert!(ws.set(0, MAX_COLS, cell).is_err());
@@ -1011,7 +988,6 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Text("hello".to_string()),
-                dirty: false,
             }
         );
         assert_eq!(
@@ -1019,7 +995,6 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(42.0),
-                dirty: false,
             }
         );
         assert_eq!(
@@ -1027,7 +1002,6 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(3.14),
-                dirty: false,
             }
         );
         assert_eq!(
@@ -1035,7 +1009,6 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Bool(true),
-                dirty: false,
             }
         );
         assert_eq!(
@@ -1043,7 +1016,6 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Bool(false),
-                dirty: false,
             }
         );
         assert_eq!(
@@ -1051,7 +1023,6 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Date("2024-01-02".to_string()),
-                dirty: false,
             }
         );
         assert_eq!(Cell::from_input(""), Cell::default());
@@ -1077,10 +1048,10 @@ mod tests {
             Cell::from_input("inf").value,
             Value::Text("inf".to_string())
         );
-        // 公式以 = 起頭：存原文 + dirty 待重算（#15 求值）。
+        // 公式以 = 起頭：存原文與空快取（重算屬提交接縫）。
         let f = Cell::from_input("=1+1");
         assert_eq!(f.formula, Some(Formula::new("=1+1")));
-        assert!(f.dirty);
+        assert_eq!(f.value, Value::Empty);
     }
 
     #[test]
@@ -1092,7 +1063,6 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(s.to_string()),
-                    dirty: false,
                 },
                 "{s:?} must stay Text with LF"
             );
@@ -1100,10 +1070,10 @@ mod tests {
         // 只有換行/空白仍是空儲存格（trim 後空）。
         assert_eq!(Cell::from_input("\n"), Cell::default());
         assert_eq!(Cell::from_input(" \n "), Cell::default());
-        // `=` 起頭仍公式（含前導空白）。
+        // `=` 起頭仍公式（含前導空白），快取空。
         let f = Cell::from_input("  =1+1");
         assert_eq!(f.formula, Some(Formula::new("=1+1")));
-        assert!(f.dirty);
+        assert_eq!(f.value, Value::Empty);
     }
 
     #[test]
@@ -1111,25 +1081,21 @@ mod tests {
         let mut c = Cell {
             formula: Some(Formula::new("=1+1")),
             value: Value::Number(2.0),
-            dirty: false,
         };
         assert_eq!(c.editable_text(), "=1+1");
         c = Cell {
             formula: None,
             value: Value::Number(42.0),
-            dirty: false,
         };
         assert_eq!(c.editable_text(), "42");
         c = Cell {
             formula: None,
             value: Value::Bool(true),
-            dirty: false,
         };
         assert_eq!(c.editable_text(), "TRUE");
         c = Cell {
             formula: None,
             value: Value::Text("a\nb".to_string()),
-            dirty: false,
         };
         assert_eq!(c.editable_text(), "a\nb");
         assert_eq!(Cell::default().editable_text(), "");
@@ -1195,7 +1161,7 @@ mod tests {
 
     #[test]
     fn paste_clipboard_places_cells_without_rewriting_formulas() {
-        // 只落格：公式原文原樣、快取清空並標 dirty（位移由 `app` 以文法負責）。
+        // 只落格：公式原文原樣、快取清空（位移與重算由 `app`／接縫負責）。
         let mut ws = Worksheet::new("Sheet1");
         ws.set(0, 0, Cell::from_input("1")).unwrap();
         ws.set(0, 1, Cell::from_input("=A1")).unwrap();
@@ -1206,7 +1172,6 @@ mod tests {
         let formula_cell = ws.get(2, 3);
         assert_eq!(formula_cell.formula, Some(Formula::new("=A1".to_string())));
         assert_eq!(formula_cell.value, Value::Empty);
-        assert!(formula_cell.dirty);
     }
 
     #[test]
@@ -1219,7 +1184,6 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("A1")),
                 value: Value::Number(1.0),
-                dirty: false,
             },
         )
         .unwrap();
@@ -1228,7 +1192,6 @@ mod tests {
         let pasted = ws.get(2, 2);
         assert_eq!(pasted.formula, Some(Formula::new("A1")));
         assert_eq!(pasted.value, Value::Empty);
-        assert!(pasted.dirty);
     }
 
     #[test]
@@ -1297,7 +1260,7 @@ mod tests {
         wb.sheets[1]
             .set(0, 0, Cell::from_input("=Sheet1!A1"))
             .unwrap();
-        // 只驗證與設名：公式文字與 dirty 狀態都不是 model 的事。
+        // 只驗證與設名：公式文字不是 model 的事。
         wb.rename_sheet(0, "Main").unwrap();
         assert_eq!(wb.sheets[0].name, "Main");
         assert_eq!(
