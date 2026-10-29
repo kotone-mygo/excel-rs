@@ -1421,10 +1421,10 @@ impl AppState {
     fn move_edit_vertical(&mut self, dir: isize) {
         let goal = self
             .edit_goal_col
-            .unwrap_or_else(|| crate::ui::edit_cursor_col(&self.edit_buffer, self.edit_cursor));
+            .unwrap_or_else(|| crate::editor::cursor_col(&self.edit_buffer, self.edit_cursor));
         self.edit_goal_col = Some(goal);
         self.edit_cursor =
-            crate::ui::edit_move_vertical(&self.edit_buffer, self.edit_cursor, dir, goal);
+            crate::editor::move_vertical(&self.edit_buffer, self.edit_cursor, dir, goal);
     }
 
     /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。
@@ -1449,11 +1449,11 @@ impl AppState {
             Some(InsertAction::MoveDown) => self.move_edit_vertical(1),
             Some(InsertAction::Home) => {
                 self.edit_goal_col = None;
-                self.edit_cursor = crate::ui::edit_line_start(&self.edit_buffer, self.edit_cursor);
+                self.edit_cursor = crate::editor::line_start(&self.edit_buffer, self.edit_cursor);
             }
             Some(InsertAction::End) => {
                 self.edit_goal_col = None;
-                self.edit_cursor = crate::ui::edit_line_end(&self.edit_buffer, self.edit_cursor);
+                self.edit_cursor = crate::editor::line_end(&self.edit_buffer, self.edit_cursor);
             }
             Some(InsertAction::Backspace) => {
                 self.edit_goal_col = None;
