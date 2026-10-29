@@ -1357,16 +1357,19 @@ impl AppState {
 
     /// 確認編輯：提交接縫內落格（陳舊由接縫差分得出），回 Normal 並依參數移格。
     ///
-    /// 內容真變才經提交入 undo 棧（空格確認等 no-op 不擋 `:q`；輸入中途不入
-    /// 棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
+    /// 內容真變才經提交入 undo 棧（空格確認與同公式原文確認等 no-op 不擋
+    /// `:q`；輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) -> Commit {
         self.paste_unconfirmed = false;
         let text: String = self.edit_buffer.iter().collect();
         let cell = ModelCell::from_input(&text);
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
         let changed = old != cell;
+        // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
+        // 內容，因此不重算、不入棧、不標未存檔（ADR-0013）。
+        let same_formula = old.formula.is_some() && old.formula == cell.formula;
         // no-op 不入棧（仍需清緩衝回 Normal，游標可按鍵移動）。
-        if !changed {
+        if !changed || same_formula {
             self.mode = Mode::Normal;
             self.edit_buffer.clear();
             self.edit_cursor = 0;
@@ -1383,13 +1386,10 @@ impl AppState {
         let sheet = self.sheet;
         let row = self.cursor_row;
         let col = self.cursor_col;
-        // 落格成功才把確認的移動補回來（見下方 no-op 回退）。
-        let mut applied = false;
         let committed = self.commit(format!("編輯 {a1}"), |state| {
             state.workbook.sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
-            applied = true;
             state.mode = Mode::Normal;
             state.edit_buffer.clear();
             state.edit_cursor = 0;
@@ -1401,15 +1401,6 @@ impl AppState {
             }
             Ok(())
         });
-        // 活頁簿重算後回到原樣時提交會還原游標（no-op）；但確認編輯的
-        // Enter/Tab 移動是使用者要求的，仍要照方向走一次。
-        if applied && !committed.pushed {
-            if drow != 0 || dcol != 0 {
-                self.move_cursor(drow, dcol);
-            } else {
-                self.clear_pending();
-            }
-        }
         // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫完成）。
         let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
@@ -5561,9 +5552,9 @@ mod tests {
             assert_eq!(h.state.edit_text(), "=1+1");
             let committed = h.state.confirm_edit(drow, dcol);
             assert!(!committed.pushed, "unchanged formula is a no-op");
-            assert!(
-                committed.evaluated >= 1,
-                "same-formula rewrite still gets its one recalc"
+            assert_eq!(
+                committed.evaluated, 0,
+                "unchanged formula exits before the seam"
             );
             assert_eq!(committed.circ, 0);
             assert_eq!(
