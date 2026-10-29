@@ -2211,7 +2211,7 @@ impl AppState {
             edit_cursor: self.edit_cursor,
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
-            file_dirty: self.is_dirty(),
+            unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,
         };
