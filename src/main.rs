@@ -3,6 +3,7 @@
 mod app;
 mod commit;
 mod config;
+mod editor;
 mod formula;
 mod io;
 mod model;

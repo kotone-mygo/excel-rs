@@ -1,15 +1,16 @@
 //! 視窗幾何：每幀一次的視窗推導、可見行／欄預算、顯示列高、高度感知原點與游標列可見性。
 //!
 //! 屬顯示層；[`derive`] 是唯一推導來源，回傳的 [`Slice`] 由 `app` 存回視窗並交給
-//! [`crate::ui::draw`] 繪製。依賴方向不變（只依 `model` 與共用 `text`）。
+//! [`crate::ui::draw`] 繪製。依賴方向不變（只依 `model`、`editor` 與共用 `text`）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::editor::{hard_line_count, hard_lines};
 use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
 use crate::text::split_at_display_width;
 
-use super::{GRID_OVERHEAD_W, cell_text, edit_hard_lines, edit_line_count, hard_line_slices};
+use super::{GRID_OVERHEAD_W, cell_text, hard_line_slices};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
@@ -190,14 +191,14 @@ fn measure_row(
     let end = painted_end(left, cols);
     let per_col: Vec<Vec<String>> = (left..end)
         .map(|c| match edit {
-            Some(edit) if edit.col == c => edit_hard_lines(edit.buffer),
+            Some(edit) if edit.col == c => hard_lines(edit.buffer),
             _ => wrap_cell_text(&cell_text(&sheet.get(row, c)), sheet.col_width(c) as usize),
         })
         .collect();
     let height = if !wrap_enabled {
         if let Some(edit) = edit {
             // ADR-0009：W 關的編輯列只看緩衝硬行數，鄰格折行不參與。
-            wrap_display_height(stored.max(edit_line_count(edit.buffer)), lines)
+            wrap_display_height(stored.max(hard_line_count(edit.buffer)), lines)
         } else {
             let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
             wrap_display_height(needed, lines)
