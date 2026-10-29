@@ -66,35 +66,50 @@ pub struct RenderState<'a> {
     pub help_scroll: usize,
 }
 
+/// 組合「游標前文字、反白游標格、游標後文字」的一行；空的 raw 段不佔 span。
+///
+/// 命令列列與編輯格共用同一種反白游標形狀；反白樣式由呼叫端決定。
+fn cursor_line(
+    before: &str,
+    cell: ratatui::text::Span<'static>,
+    after: &str,
+) -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+    let mut spans = Vec::with_capacity(3);
+    if !before.is_empty() {
+        spans.push(Span::raw(before.to_string()));
+    }
+    spans.push(cell);
+    if !after.is_empty() {
+        spans.push(Span::raw(after.to_string()));
+    }
+    Line::from(spans)
+}
+
 /// 命令列／搜尋列的游標文字：游標處反白（原型已驗證做法）。
 ///
 /// Insert 編輯格的游標改由編輯器的 paint 結果繪製（`paint_text`），本函式
 /// 只剩命令列／搜尋狀態列使用。
 pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> {
     use ratatui::style::{Color, Style};
-    use ratatui::text::{Line, Span};
+    use ratatui::text::Span;
     let cursor = cursor.min(chars.len());
-    let mut spans = Vec::new();
     let before: String = chars[..cursor].iter().collect();
-    if !before.is_empty() {
-        spans.push(Span::raw(before));
-    }
-    if cursor < chars.len() {
-        spans.push(Span::styled(
-            chars[cursor].to_string(),
-            Style::default().bg(Color::White).fg(Color::Black),
-        ));
-        let after: String = chars[cursor + 1..].iter().collect();
-        if !after.is_empty() {
-            spans.push(Span::raw(after));
-        }
+    let (cell, after) = if cursor < chars.len() {
+        (
+            Span::styled(
+                chars[cursor].to_string(),
+                Style::default().bg(Color::White).fg(Color::Black),
+            ),
+            chars[cursor + 1..].iter().collect::<String>(),
+        )
     } else {
-        spans.push(Span::styled(
-            " ".to_string(),
-            Style::default().bg(Color::White),
-        ));
-    }
-    Line::from(spans)
+        (
+            Span::styled(" ".to_string(), Style::default().bg(Color::White)),
+            String::new(),
+        )
+    };
+    cursor_line(&before, cell, &after)
 }
 
 /// 編輯器 paint → ratatui 文字：非游標行原樣；游標行拆成
@@ -109,34 +124,23 @@ fn paint_text(paint: &Paint) -> ratatui::text::Text<'static> {
         match &line.cursor {
             None => lines.push(Line::raw(line.text.clone())),
             Some(CursorCell::Char(i)) => {
-                let mut spans = Vec::new();
                 let before: String = line.text.chars().take(*i).collect();
-                if !before.is_empty() {
-                    spans.push(Span::raw(before));
-                }
                 let mut rest = line.text.chars().skip(*i);
-                match rest.next() {
-                    Some(ch) => spans.push(Span::styled(ch.to_string(), reverse)),
+                let cell = match rest.next() {
+                    Some(ch) => Span::styled(ch.to_string(), reverse),
                     // 游標在該行最後一字之後：畫反白空白（文末）。
-                    None => spans.push(Span::styled(
-                        " ".to_string(),
-                        Style::default().bg(Color::White),
-                    )),
-                }
+                    None => Span::styled(" ".to_string(), Style::default().bg(Color::White)),
+                };
                 let after: String = rest.collect();
-                if !after.is_empty() {
-                    spans.push(Span::raw(after));
-                }
-                lines.push(Line::from(spans));
+                lines.push(cursor_line(&before, cell, &after));
             }
             Some(CursorCell::Break) => {
-                let mut spans = Vec::new();
-                if !line.text.is_empty() {
-                    spans.push(Span::raw(line.text.clone()));
-                }
                 // 編輯器已為它保留 1 格寬度（`hard_break_glyph_is_one_cell_wide`）。
-                spans.push(Span::styled("⏎".to_string(), reverse));
-                lines.push(Line::from(spans));
+                lines.push(cursor_line(
+                    &line.text,
+                    Span::styled("⏎".to_string(), reverse),
+                    "",
+                ));
             }
         }
     }
