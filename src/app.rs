@@ -2073,10 +2073,10 @@ impl AppState {
                 .editable_text();
             self.editor.as_ref().map(Editor::text).unwrap_or_default() != target
         };
-        if !self
+        if self
             .editor
             .as_ref()
-            .is_none_or(|editor| editor.buffer().is_empty())
+            .is_some_and(|editor| !editor.text().is_empty())
             || pending_user_edit
         {
             self.confirm_edit(drow, dcol);
@@ -2119,7 +2119,6 @@ impl AppState {
             edit_row.as_ref(),
         );
         self.viewport = slice.viewport;
-        let edit_buffer = self.editor.as_ref().map(|editor| editor.buffer());
         let cmd_buffer = if self.mode.is_cmd_input() {
             Some(self.cmd_buffer.as_slice())
         } else {
@@ -2136,8 +2135,7 @@ impl AppState {
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix_text(),
             slice: &slice,
-            edit_buffer,
-            edit_cursor: self.editor.as_ref().map_or(0, Editor::cursor),
+            editor: self.editor.as_ref(),
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             unsaved: self.is_dirty(),

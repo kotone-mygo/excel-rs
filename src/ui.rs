@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{cursor_line, hard_line_ranges, scroll_window, vertical_window};
+use crate::editor::{CursorCell, Editor, Paint};
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -52,10 +52,8 @@ pub struct RenderState<'a> {
     pub pending_prefix: Option<String>,
     /// 當幀視窗與列切片（由 `app` 每幀推導一次，ADR-0011）。
     pub slice: &'a Slice,
-    /// Insert 編輯緩衝（`mode == Insert` 時 `Some`，否則 `None`）。
-    pub edit_buffer: Option<&'a [char]>,
-    /// Insert 文字游標（字元索引）。
-    pub edit_cursor: usize,
+    /// Insert 編輯器（`mode == Insert` 時 `Some`，否則 `None`）。
+    pub editor: Option<&'a Editor>,
     /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時 `Some`）。
     pub cmd_buffer: Option<&'a [char]>,
     /// 命令列 / 搜尋文字游標（字元索引）。
@@ -96,72 +94,50 @@ pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> 
     Line::from(spans)
 }
 
-/// 格內捲動版文字游標渲染：只畫可視窗，保證反白塊在欄寬內。
-pub fn edit_line_scrolled(
-    chars: &[char],
-    cursor: usize,
-    width: usize,
-) -> ratatui::text::Line<'static> {
+/// 編輯器 paint → ratatui 文字：非游標行原樣；游標行拆成
+/// 「前段、反白游標格、後段」。反白游標格是字元、文末反白空白或硬換行 `⏎`。
+fn paint_text(paint: &Paint) -> ratatui::text::Text<'static> {
     use ratatui::style::{Color, Style};
-    use ratatui::text::{Line, Span};
-    let n = chars.len();
-    let cursor = cursor.min(n);
-    let (s, e) = scroll_window(chars, cursor, width);
-    let mut spans = Vec::new();
-    let before: String = chars[s..cursor].iter().collect();
-    if !before.is_empty() {
-        spans.push(Span::raw(before));
-    }
-    if cursor < n {
-        spans.push(Span::styled(
-            chars[cursor].to_string(),
-            Style::default().bg(Color::White).fg(Color::Black),
-        ));
-        if cursor + 1 < e {
-            let after: String = chars[cursor + 1..e].iter().collect();
-            if !after.is_empty() {
-                spans.push(Span::raw(after));
-            }
-        }
-    } else {
-        spans.push(Span::styled(
-            " ".to_string(),
-            Style::default().bg(Color::White),
-        ));
-    }
-    Line::from(spans)
-}
+    use ratatui::text::{Line, Span, Text};
 
-/// 多行編輯渲染：每個硬行獨立水平捲動（只有游標行捲動），垂直窗保證游標行可見。
-///
-/// 游標停在 `\n` 時，行尾顯示反白 `⏎`；其他行尾不顯示（#49）。
-pub fn edit_lines_scrolled(
-    chars: &[char],
-    cursor: usize,
-    width: usize,
-    height: usize,
-) -> ratatui::text::Text<'static> {
-    use ratatui::text::{Line, Text};
-    let ranges = hard_line_ranges(chars);
-    let cursor = cursor.min(chars.len());
-    let cursor_line = cursor_line(chars, cursor);
-    let (vstart, vend) = vertical_window(ranges.len(), cursor_line, height);
-    let mut out: Vec<Line<'static>> = Vec::with_capacity(vend.saturating_sub(vstart));
-    for (idx, &(start, end)) in ranges.iter().enumerate().take(vend).skip(vstart) {
-        if idx == cursor_line {
-            let mut display: Vec<char> = chars[start..end].to_vec();
-            let local = cursor.saturating_sub(start).min(end - start);
-            if cursor == end && end < chars.len() {
-                display.push('⏎');
+    let reverse = Style::default().bg(Color::White).fg(Color::Black);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(paint.lines.len());
+    for line in &paint.lines {
+        match &line.cursor {
+            None => lines.push(Line::raw(line.text.clone())),
+            Some(CursorCell::Char(i)) => {
+                let mut spans = Vec::new();
+                let before: String = line.text.chars().take(*i).collect();
+                if !before.is_empty() {
+                    spans.push(Span::raw(before));
+                }
+                let mut rest = line.text.chars().skip(*i);
+                match rest.next() {
+                    Some(ch) => spans.push(Span::styled(ch.to_string(), reverse)),
+                    // 游標在該行最後一字之後：畫反白空白（文末）。
+                    None => spans.push(Span::styled(
+                        " ".to_string(),
+                        Style::default().bg(Color::White),
+                    )),
+                }
+                let after: String = rest.collect();
+                if !after.is_empty() {
+                    spans.push(Span::raw(after));
+                }
+                lines.push(Line::from(spans));
             }
-            out.push(edit_line_scrolled(&display, local, width));
-        } else {
-            let text: String = chars[start..end].iter().collect();
-            let (head, _) = split_at_display_width(&text, width);
-            out.push(Line::raw(head));
+            Some(CursorCell::Break) => {
+                let mut spans = Vec::new();
+                if !line.text.is_empty() {
+                    spans.push(Span::raw(line.text.clone()));
+                }
+                // 編輯器已為它保留 1 格寬度（`hard_break_glyph_is_one_cell_wide`）。
+                spans.push(Span::styled("⏎".to_string(), reverse));
+                lines.push(Line::from(spans));
+            }
         }
     }
-    Text::from(out)
+    Text::from(lines)
 }
 
 /// 字串版硬行切分（保留尾端空行），供折行與自動適寬共用。
@@ -248,11 +224,18 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     for (offset, layout) in state.slice.rows.iter().enumerate() {
         let r = top + offset;
         let sheet = &state.workbook.sheets[si];
-        // #49：編輯中列以緩衝取代模型內容參與換行/列高判定，已於推導時結算。
+        // #49：編輯中列以編輯器為內容來源參與換行/列高判定，已於推導時結算。
         let row_wrapped = layout.wrapped.is_some();
         let h = layout.height;
-        let editing_row =
-            state.mode == Mode::Insert && r == state.cursor_row && state.edit_buffer.is_some();
+        let editing_row = state.editor.is_some() && r == state.cursor_row;
+        // 每幀只為編輯列 paint 一次：同一份結果供溢出截斷頭與格內繪製。
+        let paint = if editing_row {
+            state
+                .editor
+                .map(|editor| editor.paint(sheet.col_width(state.cursor_col) as usize, h))
+        } else {
+            None
+        };
         // 本列作用中格：游標或選取；編輯中必為游標格，故不需另列條件。
         let active_at = |c: usize| (r == state.cursor_row && c == state.cursor_col) || in_sel(r, c);
         // #47：來源欄在視窗左側外時，從左緣往左找最近候選（顯示非空或作用中），
@@ -319,16 +302,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             styles.push(style);
             widths_row.push(sheet.col_width(c));
             if !row_wrapped {
-                // 編輯中游標格以截斷頭參與溢出長度計算（格內捲動：不外溢），
-                // 繪製時再換為捲動游標行。
+                // 編輯中游標格以 paint 的截斷頭參與溢出長度計算（格內捲動：不外溢），
+                // 繪製時再換為 paint 的可見硬行。
                 let t = if is_editing {
-                    let full: String = state
-                        .edit_buffer
-                        .map(|b| b.iter().collect())
-                        .unwrap_or_default();
-                    let w = sheet.col_width(c) as usize;
-                    let (head, _) = split_at_display_width(&full, w);
-                    head
+                    paint
+                        .as_ref()
+                        .map(|paint| paint.head.clone())
+                        .unwrap_or_default()
                 } else {
                     cell_text(&sheet.get(r, c))
                 };
@@ -352,19 +332,12 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (gi, c) in (prefix_len..capacity).zip(left..end_col) {
             let is_cursor = r == state.cursor_row && c == state.cursor_col;
-            // Insert 編輯格：多行時走垂直窗 + 逐硬行捲動；單行沿用既有捲動游標行。
+            // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
             if is_cursor
                 && editing_row
-                && let Some(edit) = state.edit_buffer
+                && let Some(paint) = paint.as_ref()
             {
-                let w = widths_row[gi] as usize;
-                if edit.contains(&'\n') {
-                    let text = edit_lines_scrolled(edit, state.edit_cursor, w, h);
-                    cells.push(CellWidget::from(text).style(styles[gi]));
-                } else {
-                    let line = edit_line_scrolled(edit, state.edit_cursor, w);
-                    cells.push(CellWidget::from(line).style(styles[gi]));
-                }
+                cells.push(CellWidget::from(paint_text(paint)).style(styles[gi]));
                 continue;
             }
             if let Some(per_col) = wrapped {
@@ -720,5 +693,76 @@ mod tests {
     fn hard_break_glyph_is_one_cell_wide() {
         // 編輯器為硬換行保留 1 格寬度；渲染層畫反白 `⏎` 時不得多佔一格。
         assert_eq!(crate::text::display_width("⏎"), 1);
+    }
+
+    #[test]
+    fn paint_converts_to_plain_and_reverse_video_lines() {
+        use crate::editor::{CursorCell, Paint, PaintLine};
+        use ratatui::style::{Color, Style};
+
+        let paint = Paint {
+            head: String::new(),
+            lines: vec![
+                PaintLine {
+                    text: "plain".to_string(),
+                    cursor: None,
+                },
+                PaintLine {
+                    text: "hello".to_string(),
+                    cursor: Some(CursorCell::Char(2)),
+                },
+                PaintLine {
+                    text: "abc".to_string(),
+                    cursor: Some(CursorCell::Char(3)),
+                },
+                PaintLine {
+                    text: "line".to_string(),
+                    cursor: Some(CursorCell::Break),
+                },
+                PaintLine {
+                    text: String::new(),
+                    cursor: Some(CursorCell::Char(0)),
+                },
+            ],
+        };
+        let text = paint_text(&paint);
+        assert_eq!(text.lines.len(), paint.lines.len());
+        let styled = Style::default().bg(Color::White).fg(Color::Black);
+
+        // 非游標行原樣輸出。
+        let spans = &text.lines[0].spans;
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content.as_ref(), "plain");
+        assert_eq!(spans[0].style, Style::default());
+
+        // 行中游標：前段、反白字元、後段。
+        let spans = &text.lines[1].spans;
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].content.as_ref(), "he");
+        assert_eq!(spans[0].style, Style::default());
+        assert_eq!(spans[1].content.as_ref(), "l");
+        assert_eq!(spans[1].style, styled);
+        assert_eq!(spans[2].content.as_ref(), "lo");
+        assert_eq!(spans[2].style, Style::default());
+
+        // 文末游標：反白空白（不帶前景色）。
+        let spans = &text.lines[2].spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content.as_ref(), "abc");
+        assert_eq!(spans[1].content.as_ref(), " ");
+        assert_eq!(spans[1].style, Style::default().bg(Color::White));
+
+        // 硬換行：反白 `⏎` 接在可見行文字之後。
+        let spans = &text.lines[3].spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content.as_ref(), "line");
+        assert_eq!(spans[1].content.as_ref(), "⏎");
+        assert_eq!(spans[1].style, styled);
+
+        // 空行游標：只有反白空白。
+        let spans = &text.lines[4].spans;
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content.as_ref(), " ");
+        assert_eq!(spans[0].style, Style::default().bg(Color::White));
     }
 }
