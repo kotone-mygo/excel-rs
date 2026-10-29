@@ -1430,10 +1430,13 @@ impl AppState {
         let sheet = self.sheet;
         let row = self.cursor_row;
         let col = self.cursor_col;
-        let committed = self.commit(format!("編輯 {a1}"), move |state| {
+        // 落格成功才把確認的移動補回來（見下方 no-op 回退）。
+        let mut applied = false;
+        let committed = self.commit(format!("編輯 {a1}"), |state| {
             state.workbook.sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
+            applied = true;
             state.mark_dirty(addr);
             state.mode = Mode::Normal;
             state.edit_buffer.clear();
@@ -1446,6 +1449,15 @@ impl AppState {
             }
             Ok(())
         });
+        // 活頁簿重算後回到原樣時提交會還原游標（no-op）；但確認編輯的
+        // Enter/Tab 移動是使用者要求的，仍要照方向走一次。
+        if applied && !committed.pushed {
+            if drow != 0 || dcol != 0 {
+                self.move_cursor(drow, dcol);
+            } else {
+                self.clear_pending();
+            }
+        }
         // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫完成）。
         let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
@@ -5573,6 +5585,46 @@ mod tests {
         h.press(KeyCode::Char('i'));
         h.press(KeyCode::Esc);
         assert_eq!(h.state.undo_stack.len(), 2, "no-op must not push");
+    }
+
+    #[test]
+    fn confirm_unchanged_formula_still_moves_without_history() {
+        // 未改公式原文的確認是 no-op，但游標移動照舊（與非公式同值確認一致）。
+        let mut h = Harness::new(80, 20);
+        let first = edit_commit(&mut h, 0, 0, "=1+1");
+        assert!(first.pushed);
+        assert_eq!(h.state.cell_display(0, 0), "2");
+        let undo_before = h.state.undo_stack.len();
+        let dirty_before = h.state.is_dirty();
+
+        for (drow, dcol, want_row, want_col) in [(1, 0, 1, 0), (0, 1, 0, 1)] {
+            h.state.cursor_row = 0;
+            h.state.cursor_col = 0;
+            h.state.enter_insert(true);
+            assert_eq!(h.state.edit_text(), "=1+1");
+            let committed = h.state.confirm_edit(drow, dcol);
+            assert!(!committed.pushed, "unchanged formula is a no-op");
+            assert_eq!(
+                (h.state.cursor_row, h.state.cursor_col),
+                (want_row, want_col),
+                "confirm direction must still apply"
+            );
+            assert_eq!(h.state.undo_stack.len(), undo_before);
+            assert_eq!(h.state.is_dirty(), dirty_before);
+        }
+
+        // 非公式同值確認走 early no-op，也要照樣移動。
+        edit_commit(&mut h, 2, 0, "keep");
+        let undo_before = h.state.undo_stack.len();
+        let dirty_before = h.state.is_dirty();
+        h.state.cursor_row = 2;
+        h.state.cursor_col = 0;
+        h.state.enter_insert(true);
+        let committed = h.state.confirm_edit(1, 0);
+        assert!(!committed.pushed);
+        assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 0));
+        assert_eq!(h.state.undo_stack.len(), undo_before);
+        assert_eq!(h.state.is_dirty(), dirty_before);
     }
 
     #[test]
