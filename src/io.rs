@@ -124,7 +124,7 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 /// 讀取 xlsx（值 + 公式字串，樣式/圖表丟棄）。
 ///
 /// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式。
-/// - 公式格 `dirty=true`（待 `app` 重算），值先留快取；非公式格 `dirty=false`。
+/// - 公式格保留檔案內快取值（重算由提交接縫負責）。
 /// - 超界格（>10k×256）跳過；超 32 表拒絕報錯（不靜默降級）。
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
@@ -159,7 +159,7 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
                 cached.insert((row, col), v);
             }
         }
-        // 公式覆蓋（含快取 + dirty）。
+        // 公式覆蓋（含檔案內快取）。
         let fstart = formulas.start().unwrap_or((0, 0));
         let (fsr, fsc) = (fstart.0 as usize, fstart.1 as usize);
         for (rr, cc, f) in formulas.cells() {
@@ -179,7 +179,6 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
             let cell = Cell {
                 formula: Some(Formula::new(raw)),
                 value: v,
-                dirty: true,
             };
             let _ = ws.set(row, col, cell);
         }
@@ -189,28 +188,23 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
                 Value::Error(e) => Cell {
                     formula: None,
                     value: Value::Error(e),
-                    dirty: false,
                 },
                 Value::Empty => Cell::default(),
                 Value::Text(s) => Cell {
                     formula: None,
                     value: Value::Text(s),
-                    dirty: false,
                 },
                 Value::Number(n) => Cell {
                     formula: None,
                     value: Value::Number(n),
-                    dirty: false,
                 },
                 Value::Bool(b) => Cell {
                     formula: None,
                     value: Value::Bool(b),
-                    dirty: false,
                 },
                 Value::Date(s) => Cell {
                     formula: None,
                     value: Value::Date(s),
-                    dirty: false,
                 },
             };
             let _ = ws.set(row, col, cell);
@@ -464,13 +458,8 @@ mod tests {
         wb.sheets[0].set(1, 1, Cell::from_input("=A2*2")).unwrap();
         // 先重算，公式快取值確定。
         {
-            let mut dirty = std::collections::HashSet::new();
-            for ((r, c), cell) in wb.sheets[0].iter_cells() {
-                if cell.is_formula() {
-                    dirty.insert(crate::model::Address::new(0, r, c));
-                }
-            }
-            crate::formula::recalc(&mut wb, &mut dirty);
+            let mut seed = crate::formula::all_formula_seed(&wb);
+            crate::formula::recalc(&mut wb, &mut seed);
         }
         assert_eq!(
             wb.sheets[0].get(1, 1).value,
@@ -489,15 +478,8 @@ mod tests {
         // 值一致（重算後比對，排除快取 0 假象）。
         let mut back = back;
         {
-            let mut dirty = std::collections::HashSet::new();
-            for (si, ws) in back.sheets.iter().enumerate() {
-                for ((r, c), cell) in ws.iter_cells() {
-                    if cell.is_formula() {
-                        dirty.insert(crate::model::Address::new(si, r, c));
-                    }
-                }
-            }
-            crate::formula::recalc(&mut back, &mut dirty);
+            let mut seed = crate::formula::all_formula_seed(&back);
+            crate::formula::recalc(&mut back, &mut seed);
         }
         for (r, c) in [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)] {
             assert_eq!(
@@ -700,15 +682,8 @@ mod tests {
             .set(1, 0, Cell::from_input("=Data!A1*2"))
             .unwrap();
         {
-            let mut dirty = std::collections::HashSet::new();
-            for (si, ws) in wb.sheets.iter().enumerate() {
-                for ((r, c), cell) in ws.iter_cells() {
-                    if cell.is_formula() {
-                        dirty.insert(crate::model::Address::new(si, r, c));
-                    }
-                }
-            }
-            crate::formula::recalc(&mut wb, &mut dirty);
+            let mut seed = crate::formula::all_formula_seed(&wb);
+            crate::formula::recalc(&mut wb, &mut seed);
         }
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Error(CellError::Div0));
         assert_eq!(wb.sheets[0].get(1, 0).value, Value::Number(14.0));
@@ -718,15 +693,8 @@ mod tests {
         assert_eq!(back.sheet_count(), 2);
         assert_eq!(back.sheets[1].name, "Data");
         {
-            let mut dirty = std::collections::HashSet::new();
-            for (si, ws) in back.sheets.iter().enumerate() {
-                for ((r, c), cell) in ws.iter_cells() {
-                    if cell.is_formula() {
-                        dirty.insert(crate::model::Address::new(si, r, c));
-                    }
-                }
-            }
-            crate::formula::recalc(&mut back, &mut dirty);
+            let mut seed = crate::formula::all_formula_seed(&back);
+            crate::formula::recalc(&mut back, &mut seed);
         }
         assert_eq!(
             back.sheets[0].get(0, 0).value,

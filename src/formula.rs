@@ -1,5 +1,5 @@
 //! 公式引擎（#15）：`=` 起頭 chumsky 解析、Excel 優先序、
-//! 10 函數、petgraph `toposort` 依賴圖 + dirty 閉包增量重算。
+//! 10 函數、petgraph `toposort` 依賴圖 + 陳舊閉包增量重算。
 //!
 //! - 解析：`=` 起頭，A1 / `$` / 範圍 / 跨表（`Sheet!` / `'My Sheet'!`），
 //!   運算子優先序照 Excel（`%` > 一元 `-/+` > `^` > `*` `/` > `+` `-` > `&` > 比較），
@@ -7,7 +7,7 @@
 //! - 求值：除零 `#DIV/0!`、循環圈 `#CIRC!`（自引用與互指整圈），
 //!   解析失敗 `#NAME?`（未知函數/裸名）或 `#VALUE!`（語法/型別），無效參照 `#REF!`。
 //! - 增量：`recalc` 以 petgraph `toposort` 排序依賴圖（單格節點、範圍展邊），
-//!   只重算 dirty 閉包，回傳 `evaluated` 計數供可觀測斷言。
+//!   只重算提交接縫給的陳舊閉包，回傳 `evaluated` 計數供可觀測斷言。
 //! - formualizer 僅作語義 oracle，不進依賴（ADR-0001）。
 
 use std::cell::RefCell;
@@ -1144,34 +1144,30 @@ fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mu
     }
 }
 
-/// 整簿重算（dirty 閉包增量：只算初 dirty + 其傳遞依賴者）。
+/// 整簿重算（陳舊閉包增量：只算初陳舊 + 其傳遞依賴者）。
 ///
-/// - 初 dirty = `dirty` 集 ∪ 各格 `dirty` 旗（結構操作後者為主）。
+/// - 初陳舊 = 呼叫端交給引擎的 `seed` 位址集（提交接縫的差分種子；#66 起
+///   不再讀任何格旗標）。
 /// - 依賴圖節點為單格、範圍展邊、跨表邊帶表 id；petgraph `toposort` 定序，
 ///   `tarjan_scc` 找圈（自引用 + 互指整圈 `#CIRC!`）。
-/// - 求值後清 `dirty` 集與命中格旗，回傳實算數（增量可觀測）。
-pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcStats {
+/// - 求值後清 `seed` 集，回傳實算數（增量可觀測）。
+pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcStats {
     // 1. 收集公式格（位址 → 原文 + 預設表）。
     let mut formulas: Vec<(Address, String, usize)> = Vec::new();
-    // 初 dirty（含格旗）。
-    let mut initial: HashSet<Address> = dirty.iter().cloned().collect();
+    // 初陳舊：只來自呼叫端交給引擎的位址集。
+    let initial: HashSet<Address> = seed.iter().cloned().collect();
     for (si, ws) in workbook.sheets.iter().enumerate() {
         for ((row, col), cell) in ws.iter_cells() {
             let addr = Address::new(si, row, col);
-            if cell.is_formula() {
-                if let Some(f) = &cell.formula {
-                    formulas.push((addr, f.as_str().to_string(), si));
-                }
-                if cell.dirty {
-                    initial.insert(addr);
-                }
-            } else if cell.dirty {
-                initial.insert(addr);
+            if cell.is_formula()
+                && let Some(f) = &cell.formula
+            {
+                formulas.push((addr, f.as_str().to_string(), si));
             }
         }
     }
     if formulas.is_empty() {
-        dirty.clear();
+        seed.clear();
         return RecalcStats {
             evaluated: 0,
             circ: 0,
@@ -1211,12 +1207,12 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
         }
     }
 
-    // 4. dirty 閉包：初 dirty + 傳遞依賴者（僅公式格需算）。
+    // 4. 陳舊閉包：初陳舊 + 傳遞依賴者（僅公式格需算）。
     let formula_set: HashSet<Address> = formulas.iter().map(|(a, _, _)| *a).collect();
     let mut closure: HashSet<Address> = HashSet::new();
     let mut queue: VecDeque<Address> = VecDeque::new();
     for a in &initial {
-        // 初 dirty 本身若為公式格，入閉包。
+        // 初陳舊本身若為公式格，入閉包。
         if formula_set.contains(a) {
             if closure.insert(*a) {
                 queue.push_back(*a);
@@ -1239,25 +1235,15 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
             }
         }
     }
-    // 解析失敗但 dirty 者亦入閉包（直接標錯）。
+    // 解析失敗但初陳舊者亦入閉包（直接標錯）。
     for (a, _) in &parse_err {
         if initial.contains(a) {
             closure.insert(*a);
         }
     }
     if closure.is_empty() {
-        // 無公式需算：仍清命中非公式 dirty。
-        for a in initial {
-            if a.sheet < workbook.sheets.len() {
-                let cur = workbook.sheets[a.sheet].get(a.row, a.col);
-                if cur.dirty {
-                    let mut next = cur.clone();
-                    next.dirty = false;
-                    let _ = workbook.sheets[a.sheet].set(a.row, a.col, next);
-                }
-            }
-        }
-        dirty.clear();
+        // 無公式需算：只清掉種子集。
+        seed.clear();
         return RecalcStats {
             evaluated: 0,
             circ: 0,
@@ -1307,14 +1293,13 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
         }
     }
 
-    // 7. 先標圈（值 `#CIRC!` + 清旗），計數。
+    // 7. 先標圈（值 `#CIRC!`），計數。
     let mut evaluated = 0usize;
     let circ_n = circ_set.len();
     for a in &circ_set {
         if a.sheet < workbook.sheets.len() {
             let mut cell = workbook.sheets[a.sheet].get(a.row, a.col);
             cell.value = Value::Error(CellError::Circ);
-            cell.dirty = false;
             let _ = workbook.sheets[a.sheet].set(a.row, a.col, cell);
             evaluated += 1;
         }
@@ -1358,7 +1343,6 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
                     if a.sheet < workbook.sheets.len() {
                         let mut cell = workbook.sheets[a.sheet].get(a.row, a.col);
                         cell.value = Value::Error(CellError::Circ);
-                        cell.dirty = false;
                         let _ = workbook.sheets[a.sheet].set(a.row, a.col, cell);
                         evaluated += 1;
                     }
@@ -1374,7 +1358,6 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
             if addr.sheet < workbook.sheets.len() {
                 let mut cell = workbook.sheets[addr.sheet].get(addr.row, addr.col);
                 cell.value = Value::Error(e.clone());
-                cell.dirty = false;
                 let _ = workbook.sheets[addr.sheet].set(addr.row, addr.col, cell);
                 evaluated += 1;
             }
@@ -1398,32 +1381,37 @@ pub fn recalc(workbook: &mut Workbook, dirty: &mut HashSet<Address>) -> RecalcSt
         if addr.sheet < workbook.sheets.len() {
             let mut cell = workbook.sheets[addr.sheet].get(addr.row, addr.col);
             cell.value = v;
-            cell.dirty = false;
             let _ = workbook.sheets[addr.sheet].set(addr.row, addr.col, cell);
             evaluated += 1;
         }
     }
 
-    // 9. 清 dirty（集 + 初 dirty 非公式格旗）。
-    dirty.clear();
-    for a in initial {
-        if circ_set.contains(&a) || remaining.contains(&a) {
-            continue;
-        }
-        if a.sheet < workbook.sheets.len() {
-            let cur = workbook.sheets[a.sheet].get(a.row, a.col);
-            if cur.dirty {
-                let mut next = cur.clone();
-                next.dirty = false;
-                let _ = workbook.sheets[a.sheet].set(a.row, a.col, next);
-            }
-        }
-    }
+    // 9. 清種子集。
+    seed.clear();
 
     RecalcStats {
         evaluated,
         circ: circ_n,
     }
+}
+
+/// 測試用全公式種子：每張表每個公式格的位址（整簿陳舊語義）。
+///
+/// 生產路徑只由提交接縫的差分提供種子；測試要重現「全量」重算時共用這支，
+/// 避免各測試模組重抄一遍走訪。
+#[cfg(test)]
+pub(crate) fn all_formula_seed(workbook: &Workbook) -> HashSet<Address> {
+    workbook
+        .sheets
+        .iter()
+        .enumerate()
+        .flat_map(|(sheet, worksheet)| {
+            worksheet
+                .iter_cells()
+                .filter(|(_, cell)| cell.is_formula())
+                .map(move |((row, col), _)| Address::new(sheet, row, col))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1459,17 +1447,9 @@ mod tests {
     }
 
     fn recalc_all(wb: &mut Workbook) -> RecalcStats {
-        let mut dirty: HashSet<Address> = HashSet::new();
-        // 全公式初 dirty（全量語義，供單測）。
-        for (si, ws) in wb.sheets.iter().enumerate() {
-            for ((row, col), cell) in ws.iter_cells() {
-                if cell.is_formula() {
-                    dirty.insert(Address::new(si, row, col));
-                }
-            }
-        }
-        // 非公式變更亦 dirty（依賴閉包起點）。
-        recalc(wb, &mut dirty)
+        // 全公式種子（全量語義，供單測）：模擬提交接縫的整簿陳舊種子。
+        let mut seed = all_formula_seed(wb);
+        recalc(wb, &mut seed)
     }
 
     fn value_at(wb: &Workbook, a1: &str) -> Value {
@@ -1596,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_only_recalcs_dirty_closure() {
+    fn incremental_only_recalcs_stale_closure() {
         // 100 無關公式 + 1 鏈：改一格只重算其閉包（計數可觀測）。
         let mut wb = Workbook::new();
         for i in 0..100 {
@@ -1617,9 +1597,8 @@ mod tests {
         assert_eq!(value_at(&wb, "A3"), Value::Number(3.0));
         // 改 A1 只重算 A1 鏈（A2/A3），不碰 F 列 100 格。
         wb.sheets[0].set(0, 0, Cell::from_input("10")).unwrap();
-        let mut dirty = HashSet::from([Address::new(0, 0, 0)]);
-        // 順帶把改格的格旗視 dirty（from_input 非公式無旗，此處顯式不需）。
-        let st = recalc(&mut wb, &mut dirty);
+        let mut seed = HashSet::from([Address::new(0, 0, 0)]);
+        let st = recalc(&mut wb, &mut seed);
         assert_eq!(value_at(&wb, "A3"), Value::Number(12.0));
         assert!(
             st.evaluated <= 3,
@@ -1631,6 +1610,27 @@ mod tests {
             "must not degrade to full, got {}",
             st.evaluated
         );
+    }
+
+    #[test]
+    fn recalc_seeds_only_from_the_handed_address_set() {
+        // #66：引擎不讀格旗標；空種子不重算任何公式格，快取值保持原樣。
+        let mut wb = wb_with(&[("A1", "2"), ("B1", "=A1+1")]);
+        let mut empty: HashSet<Address> = HashSet::new();
+        let stats = recalc(&mut wb, &mut empty);
+        assert_eq!(stats.evaluated, 0, "empty seed must not evaluate");
+        assert!(empty.is_empty(), "recalc clears the handed set");
+        assert_eq!(
+            value_at(&wb, "B1"),
+            Value::Empty,
+            "formula cache must stay untouched without a seed"
+        );
+
+        let mut seed = HashSet::from([Address::new(0, 0, 1)]);
+        let stats = recalc(&mut wb, &mut seed);
+        assert_eq!(stats.evaluated, 1);
+        assert!(seed.is_empty(), "recalc clears the handed set");
+        assert_eq!(value_at(&wb, "B1"), Value::Number(3.0));
     }
 
     #[test]

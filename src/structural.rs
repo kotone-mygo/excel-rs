@@ -1,14 +1,13 @@
 //! 結構調整：列／欄插入刪除與工作表改名都是一次活頁簿操作（ADR-0012）。
 //!
 //! 一次 [`apply`] 同時：經 `model` 的 primitive 搬格與欄寬／列高、把全簿參照
-//! 經 `formula` 的站點改寫、標記全簿公式 dirty、呼叫 `formula::recalc`，並
-//! 回傳 [`StructuralShift`] 供呼叫端映射格游標與錨點。[`rename_sheet`] 走同一
-//! 條路：`model` 只驗證與設名，這裡改寫全簿前綴、標 dirty、重算。
+//! 經 `formula` 的站點改寫，並回傳 [`StructuralShift`] 供呼叫端映射格游標與
+//! 錨點。[`rename_sheet`] 走同一條路：`model` 只驗證與設名，這裡改寫全簿前綴。
+//! 陳舊推導與重算都屬提交接縫（ADR-0013），本模組不標記、不呼叫重算。
 //!
 //! 架構約束：`structural` 可依賴 `model` 與 `formula`，不可依賴兄弟
 //! `app`／`ui`／`vim`／`io`／`config`。
 
-use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::formula::{self, ReferenceSite, SheetPrefix, splice_refs};
@@ -82,10 +81,11 @@ impl StructuralShift {
     }
 }
 
-/// 套用一次結構調整：搬格與尺寸、改寫全簿參照、標 dirty、重算。
+/// 套用一次結構調整：搬格與尺寸、改寫全簿參照。
 ///
-/// 插入的最後一列／欄佔用預檢由 `model` primitive 先跑；被拒絕時回
-/// [`ModelError::OutOfBounds`] 且活頁簿未留下任何改寫或重算。
+/// 插入的最後一列／欄佔用預檢由 `model` primitive 先跑；被拒絕時
+/// [`ModelError::OutOfBounds`] 且活頁簿未留下任何改寫。陳舊推導與重算由
+/// 提交接縫在命令完成後執行（ADR-0013）。
 pub fn apply(
     workbook: &mut Workbook,
     change: StructuralChange,
@@ -109,10 +109,7 @@ pub fn apply(
     let mut skipped = 0usize;
     for (sheet_index, worksheet) in workbook.sheets.iter_mut().enumerate() {
         skipped += rewrite_sheet(worksheet, sheet_index, &names, &change);
-        worksheet.mark_all_formulas_dirty();
     }
-    let mut dirty = HashSet::new();
-    formula::recalc(workbook, &mut dirty);
     Ok(StructuralShift {
         sheet: change.sheet,
         axis: change.axis,
@@ -131,12 +128,12 @@ pub struct RenameOutcome {
     pub skipped: usize,
 }
 
-/// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴、標 dirty、重算。
+/// 工作表改名：`model` 只驗證與設名，這裡改寫全簿前綴。
 ///
 /// 大小寫僅差異的改名不改寫任何前綴（與 `formula` 解析表名一樣用 ASCII 大小寫
-/// 比較，求值大小寫無關），但仍標記全簿公式並重算；完全相同的新名在驗證後
-/// 直接回報未改變，不改寫、不標 dirty、不重算。解析失敗的公式原文保留並
-/// 計入 [`RenameOutcome::skipped`]。
+/// 比較，求值大小寫無關）；完全相同的新名在驗證後直接回報未改變，不改寫。
+/// 解析失敗的公式原文保留並計入 [`RenameOutcome::skipped`]。整簿陳舊的
+/// 推導與重算由提交接縫負責（ADR-0013）。
 pub fn rename_sheet(
     workbook: &mut Workbook,
     index: usize,
@@ -161,10 +158,7 @@ pub fn rename_sheet(
     for worksheet in &mut workbook.sheets {
         // 即使不改寫（大小寫僅差異）也要掃描：語法外公式一樣要計數。
         skipped += rename_prefixes(worksheet, &old, rewrite.then_some(new_prefix.as_str()));
-        worksheet.mark_all_formulas_dirty();
     }
-    let mut dirty = HashSet::new();
-    formula::recalc(workbook, &mut dirty);
     Ok(RenameOutcome {
         changed: old != new_name,
         skipped,
@@ -495,6 +489,13 @@ mod tests {
         wb.sheets[sheet]
             .set(row, col, Cell::from_input(input))
             .expect("in-bounds set");
+    }
+
+    /// 測試端補算：結構調整與改名不再標陳舊或重算；這裡以全公式種子模擬
+    /// 提交接縫的整簿補算（ADR-0013）。
+    fn recalc(wb: &mut Workbook) {
+        let mut seed = crate::formula::all_formula_seed(wb);
+        formula::recalc(wb, &mut seed);
     }
 
     fn formula_at(wb: &Workbook, sheet: usize, row: usize, col: usize) -> Option<String> {
@@ -852,6 +853,7 @@ mod tests {
         set(&mut wb, 0, 0, 0, "top");
         set(&mut wb, 0, 1, 0, "=A1");
         apply(&mut wb, change(0, Axis::Row, 0, StructuralKind::Insert)).unwrap();
+        recalc(&mut wb);
         assert_eq!(wb.sheets[0].get(1, 0).value, Value::Text("top".to_string()));
         assert_eq!(formula_at(&wb, 0, 2, 0).as_deref(), Some("=A2"));
         assert_eq!(wb.sheets[0].get(2, 0).value, Value::Text("top".to_string()));
@@ -864,6 +866,7 @@ mod tests {
         let mut wb = Workbook::new();
         set(&mut wb, 0, 1, 1, "=A1");
         apply(&mut wb, change(0, Axis::Row, 0, StructuralKind::Delete)).unwrap();
+        recalc(&mut wb);
         assert_eq!(formula_at(&wb, 0, 0, 1).as_deref(), Some("=#REF!"));
         assert_eq!(wb.sheets[0].get(0, 1).value, Value::Error(CellError::Ref));
     }
@@ -991,6 +994,7 @@ mod tests {
             "語法外公式原文不得改寫"
         );
         assert_eq!(formula_at(&wb, 0, 0, 1).as_deref(), Some("=A6+1"));
+        recalc(&mut wb);
         assert_eq!(
             wb.sheets[0].get(0, 1).value,
             Value::Number(2.0),
@@ -999,12 +1003,40 @@ mod tests {
         assert_eq!(
             wb.sheets[0].get(0, 0).value,
             Value::Error(CellError::Value),
-            "語法外公式仍被標 dirty 並參與重算"
+            "語法外公式以種子參與接縫補算"
         );
     }
 
     #[test]
-    fn cross_sheet_cached_value_is_recalculated_inside_the_seam() {
+    fn structural_change_rewrites_formula_and_leaves_recalculation_to_the_seam() {
+        // ADR-0013：結構調整只改寫；陳舊推導與重算都屬提交接縫。
+        let mut wb = Workbook::new();
+        set(&mut wb, 0, 1, 0, "41");
+        // 哨兵快取：結構調整不得自行重算（重算屬提交接縫）。
+        wb.sheets[0]
+            .set(
+                0,
+                0,
+                Cell {
+                    formula: Some(Formula::new("=A2+1")),
+                    value: Value::Number(999.0),
+                },
+            )
+            .expect("in-bounds");
+        apply(&mut wb, change(0, Axis::Row, 0, StructuralKind::Insert)).expect("insert");
+        let cell = wb.sheets[0].get(1, 0);
+        assert_eq!(cell.formula.unwrap().as_str(), "=A3+1");
+        assert_eq!(cell.value, Value::Number(999.0), "結構調整不得自行重算");
+        recalc(&mut wb);
+        assert_eq!(
+            wb.sheets[0].get(1, 0).value,
+            Value::Number(42.0),
+            "接縫補算後快取值正確"
+        );
+    }
+
+    #[test]
+    fn cross_sheet_cached_value_is_recalculated_after_the_seam_recalc() {
         let mut wb = Workbook::new();
         wb.add_sheet("Data").unwrap();
         set(&mut wb, 0, 0, 0, "=SUM(Data!A1:A2)");
@@ -1017,8 +1049,9 @@ mod tests {
             formula_at(&wb, 0, 0, 0).as_deref(),
             Some("=SUM(Data!A1:A1)")
         );
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Empty);
+        recalc(&mut wb);
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(20.0));
-        assert!(!wb.sheets[0].get(0, 0).dirty, "接縫內已重算");
     }
 
     #[test]
@@ -1195,6 +1228,7 @@ mod tests {
         set(&mut wb, 2, 0, 0, "=Data!A1");
 
         let outcome = rename_sheet(&mut wb, 1, "My Sheet").expect("rename");
+        recalc(&mut wb);
 
         assert_eq!(
             outcome,
@@ -1260,6 +1294,7 @@ mod tests {
         set(&mut wb, 1, 1, 1, "2");
 
         let outcome = rename_sheet(&mut wb, 1, "Nums").expect("rename");
+        recalc(&mut wb);
 
         assert_eq!(outcome.skipped, 0);
         assert_eq!(
@@ -1288,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn case_only_rename_changes_name_rewrites_nothing_and_recalcs() {
+    fn case_only_rename_changes_name_and_rewrites_nothing() {
         let mut wb = Workbook::new();
         wb.add_sheet("Data").unwrap();
         set(&mut wb, 1, 0, 0, "5");
@@ -1309,10 +1344,11 @@ mod tests {
             Some("=Data!A1"),
             "大小寫僅差異不改寫前綴"
         );
+        recalc(&mut wb);
         assert_eq!(
             wb.sheets[0].get(0, 0).value,
             Value::Number(5.0),
-            "大小寫改名仍要重算"
+            "補算後大小寫改名的值正確"
         );
     }
 
@@ -1355,8 +1391,7 @@ mod tests {
                 skipped: 0
             }
         );
-        assert_eq!(wb, before, "同名改名不得改寫、標 dirty 或重算");
-        assert!(wb.sheets[0].get(0, 0).dirty, "快取不得被重算");
+        assert_eq!(wb, before, "同名改名不得改寫或重算");
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Empty);
     }
 
