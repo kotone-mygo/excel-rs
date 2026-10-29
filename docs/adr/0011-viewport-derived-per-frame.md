@@ -1,6 +1,8 @@
 # 視窗於幀邊界由單一模組推導
 
-Status: accepted
+Status: accepted（`EditScope` 由編輯器的 `EditRow` 取代，ADR-0014）
+
+> `EditScope` 已由編輯器的 `EditRow` 取代（ADR-0014）：viewport 的 `derive`／`row_display_height` 改收 `Option<&EditRow>`，推導契約不變；編輯格的捲動窗也改由編輯器擁有。其餘視窗推導、時機與不變式不變。
 
 視窗目前由兩處推導。`AppState` 快取 `viewport_top`、`viewport_left`、`vis_cols`、`vis_lines`、`last_grid_width`、`last_grid_height`，移動、編輯、結構與切表命令共 29 處 `keep_visible`，每次都重跑一次寬度預算與顯示列高；`ui::draw` 再自行重算可見欄數、以 `top.min(cursor_row)`／`left.min(cursor_col)` 夾取原點，並逐列重新量測顯示列高與折行文字。兩者只能靠註解保證一致：對同一個事實給出不同答案時，編譯器不會發現。
 
@@ -10,9 +12,9 @@ Status: accepted
 
 ## Decisions
 
-- **模組**：`src/ui/viewport.rs` 屬顯示層，擁有視窗原點（列與欄）、可見欄預算、可見行預算、顯示列高規則與當幀的列切片。`ui` 仍只依 `model`／`vim`，`app` 呼叫 `ui::viewport`，依賴方向不變。可見欄預算與表格排版共用同一欄距常數：預算以欄寬＋欄距計，表格以同一欄距排版。
-- **型別**：`Viewport { top, left, lines, cols }` 是跨幀保留的視窗與捲動錨點；`Slice { viewport, rows }` 是當幀結果；`RowLayout { height, wrapped }` 帶顯示列高，折行列另帶各可見欄已折行的文字；`EditScope` 是編輯中格對顯示列高的覆蓋。
-- **時機**：`draw_to` 每幀推導一次，輸入為格游標、前一個 `Viewport`（最小位移的滯後）、grid 寬高、`W` 與 `EditScope`；結果的 `viewport` 存回 `AppState`，`Slice` 交給 `draw`。
+- **模組**：`src/ui/viewport.rs` 屬顯示層，擁有視窗原點（列與欄）、可見欄預算、可見行預算、顯示列高規則與當幀的列切片。`ui` 仍只依 `model`／`vim` 與編輯器（ADR-0014），`app` 呼叫 `ui::viewport`，依賴方向不變。可見欄預算與表格排版共用同一欄距常數：預算以欄寬＋欄距計，表格以同一欄距排版。
+- **型別**：`Viewport { top, left, lines, cols }` 是跨幀保留的視窗與捲動錨點；`Slice { viewport, rows }` 是當幀結果；`RowLayout { height, wrapped }` 帶顯示列高，折行列另帶各可見欄已折行的文字；`EditRow` 是編輯中格的量測輸入（ADR-0014 取代原 `EditScope`）。
+- **時機**：`draw_to` 每幀推導一次，輸入為格游標、前一個 `Viewport`（最小位移的滯後）、grid 寬高、`W` 與 `Option<&EditRow>`；結果的 `viewport` 存回 `AppState`，`Slice` 交給 `draw`。
 - **繪製**：`draw` 只畫切片：不重算可見欄數、不夾取原點、不重量列高或折行；列起點即切片原點，欄終點為 `left + cols`。
 - **移動**：命令不再同步視窗；Ctrl-D/U 的步長讀已存視窗的 `lines`（仍為可用行數／2 個邏輯列），`列高` 狀態以單列顯示列高查詢反映剛寫入的存量列高。
 - **不變式**：ADR-0005 的「格游標所在列整列可見」（含存量列高超過可用行數的置頂降級）與欄可見性，在推導處以 `debug_assert` 檢查；`derive` 的性質測試涵蓋同一契約。
@@ -33,5 +35,5 @@ Status: accepted
 - `last_grid_width`／`last_grid_height`、`vis_cols` 快取、`vis_from_area`、`AppState::visible_lines`／`visible_cols` 包裝與 `viewport_budget` 刪除；`AppState` 的六個視窗欄位收斂為單一 `viewport` 值。此欄位本票暫為 crate 可見，供測試以賦值鋪排錨點；私有化與測試表面改造留待後續。
 - 折行結果在推導時計算一次並交給繪製；同一可見列不再於推導與繪製間重複量測（折行列一次，非折行列保留硬換行判定與繪製文字各一次）。
 - 測試：以賦值鋪排視窗原點的測試改寫入 `viewport` 錨點；在按鍵後、畫幀前斷言視窗的測試須先 `render()`；首幀前 `last_grid_width == 0` 的斷言移除，雙值列高狀態行為不變；`assert_cursor_row_visible` 輔助由推導處檢查取代。
-- ADR-0003、0004、0005、0008、0009 的顯示語意不變：溢出借欄、折行上限、高度感知原點、左緣溢出與硬換行列高沿用同一批規則；溢出組合、樣式與編輯格捲動窗仍屬渲染層。
+- ADR-0003、0004、0005、0008、0009 的顯示語意不變：溢出借欄、折行上限、高度感知原點、左緣溢出與硬換行列高沿用同一批規則；溢出組合與樣式仍屬渲染層，編輯格捲動窗改由編輯器擁有（ADR-0014）。
 - ADR-0005 的不變式檢查位置由渲染層改到推導處；該 ADR 的 Consequences 相應修訂。
