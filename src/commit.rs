@@ -1,9 +1,9 @@
-//! 提交接縫的純推導：`Commit` 統計與檔案內容投影。
+//! 提交接縫的純推導：`Commit` 統計、檔案內容投影與陳舊差分。
 //!
-//! 本模組只依賴 `model`：投影與比對不需要終端、渲染或輸入層，因此可以在
-//! 沒有 UI 的情況下單元測試。`AppState` 是唯一呼叫者（ADR-0013）。
+//! 本模組只依賴 `model`：投影、比對與差分不需要終端、渲染或輸入層，因此
+//! 可以在沒有 UI 的情況下單元測試。`AppState` 是唯一呼叫者（ADR-0013）。
 
-use crate::model::{Value, Workbook};
+use crate::model::{Address, Value, Workbook, Worksheet};
 
 /// 一次提交的可觀測統計。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -74,6 +74,110 @@ pub fn file_content(workbook: &Workbook) -> FileContent {
             })
             .collect(),
     }
+}
+
+/// 由前後快照差分出的陳舊集合（ADR-0013）。
+///
+/// 陳舊只由差分得出：格層級比較公式原文與值，新增或移除的格也算陳舊；
+/// 工作表數量、順序或名稱改變時整本活頁簿陳舊。欄寬、列高與格旗標不是
+/// 檔案內容，也不造成陳舊。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleDiff {
+    /// 整本活頁簿陳舊（工作表增刪、改名或重排）。
+    pub whole_workbook: bool,
+    /// 個別陳舊的格位址，依 `(sheet, row, col)` 排序且不重複。
+    pub cells: Vec<Address>,
+}
+
+impl StaleDiff {
+    /// 是否沒有任何陳舊格；欄寬或列高變更即此情況。
+    pub fn is_empty(&self) -> bool {
+        !self.whole_workbook && self.cells.is_empty()
+    }
+
+    /// 重算種子：整簿陳舊時取 `workbook`（後快照）的每個公式格，否則取
+    /// 個別陳舊位址。命令本身不需要回報位址，接縫只把這份種子交給重算。
+    pub fn seed(&self, workbook: &Workbook) -> Vec<Address> {
+        if !self.whole_workbook {
+            return self.cells.clone();
+        }
+        workbook
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(sheet, worksheet)| {
+                worksheet
+                    .iter_cells()
+                    .filter(|(_, cell)| cell.is_formula())
+                    .map(move |((row, col), _)| Address::new(sheet, row, col))
+            })
+            .collect()
+    }
+}
+
+/// 由前後活頁簿推導陳舊集。
+///
+/// 工作表數量或順序（以索引上的表名序列判定）改變時，公式解析與索引都會
+/// 移動，直接回報整簿陳舊；否則逐格比較公式原文與快取值，新增或移除的格
+/// 同樣陳舊。欄寬、列高與格旗標不參與比較。
+pub fn stale_diff(before: &Workbook, after: &Workbook) -> StaleDiff {
+    let sheet_structure_changed = before.sheets.len() != after.sheets.len()
+        || before
+            .sheets
+            .iter()
+            .zip(&after.sheets)
+            .any(|(before, after)| before.name != after.name);
+    if sheet_structure_changed {
+        return StaleDiff {
+            whole_workbook: true,
+            cells: Vec::new(),
+        };
+    }
+    let mut cells = Vec::new();
+    for (sheet, (before, after)) in before.sheets.iter().zip(&after.sheets).enumerate() {
+        for (row, col) in cell_positions(before, after) {
+            let before_cell = before.get(row, col);
+            let after_cell = after.get(row, col);
+            if before_cell.formula != after_cell.formula || before_cell.value != after_cell.value {
+                cells.push(Address::new(sheet, row, col));
+            }
+        }
+    }
+    StaleDiff {
+        whole_workbook: false,
+        cells,
+    }
+}
+
+/// 前後活頁簿是否只差檢視狀態（欄寬或列高）。
+///
+/// 工作表數量、順序、名稱與每格內容（公式原文、值、格旗標）都相同時，
+/// 剩下的差異只可能是欄寬或列高：可復原，但不重算也不影響檔案內容。
+/// 格旗標差異不算檢視狀態，呼叫端仍讓引擎收斂它。
+pub fn view_state_only_changed(before: &Workbook, after: &Workbook) -> bool {
+    before.sheets.len() == after.sheets.len()
+        && before
+            .sheets
+            .iter()
+            .zip(&after.sheets)
+            .all(|(before, after)| {
+                before.name == after.name
+                    && cell_positions(before, after)
+                        .into_iter()
+                        .all(|(row, col)| before.get(row, col) == after.get(row, col))
+            })
+}
+
+/// 兩張工作表所有格的聯集（排序且不重複），讓新增與移除的格都可比對。
+fn cell_positions(before: &Worksheet, after: &Worksheet) -> Vec<(usize, usize)> {
+    let mut positions: Vec<(usize, usize)> = before
+        .iter_cells()
+        .map(|(position, _)| position)
+        .chain(after.iter_cells().map(|(position, _)| position))
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
+    positions
 }
 
 #[cfg(test)]
@@ -176,6 +280,205 @@ mod tests {
         removed.sheets[1].name = "Sheet1".to_string();
         removed.sheets.remove(1);
         assert_ne!(file_content(&removed), baseline, "刪表必須看見");
+    }
+
+    #[test]
+    fn diff_reports_changed_formula_text_and_value() {
+        let mut before = Workbook::new();
+        before.sheets[0]
+            .set(0, 0, Cell::from_input("=1+1"))
+            .expect("in-bounds");
+        let addr = Address::new(0, 0, 0);
+
+        // 公式原文改變：即使快取值相同也算陳舊。
+        let mut text = before.clone();
+        text.sheets[0]
+            .set(0, 0, Cell::from_input("=2+2"))
+            .expect("in-bounds");
+        let diff = stale_diff(&before, &text);
+        assert!(!diff.whole_workbook, "格層級變更不是整簿陳舊");
+        assert_eq!(diff.cells, [addr], "公式原文改變必須陳舊");
+        assert_eq!(diff.seed(&text), vec![addr]);
+
+        // 只有快取值改變（同公式原文）也算陳舊。
+        let mut value = before.clone();
+        value.sheets[0]
+            .set(
+                0,
+                0,
+                Cell {
+                    formula: Some(Formula::new("=1+1")),
+                    value: Value::Number(2.0),
+                    dirty: false,
+                },
+            )
+            .expect("in-bounds");
+        let diff = stale_diff(&before, &value);
+        assert_eq!(diff.cells, [addr], "快取值改變必須陳舊");
+    }
+
+    #[test]
+    fn diff_reports_added_and_removed_cells() {
+        let mut before = Workbook::new();
+        before.sheets[0]
+            .set(1, 1, Cell::from_input("x"))
+            .expect("in-bounds");
+
+        let mut added = before.clone();
+        added.sheets[0]
+            .set(5, 2, Cell::from_input("y"))
+            .expect("in-bounds");
+        let diff = stale_diff(&before, &added);
+        assert_eq!(diff.cells, [Address::new(0, 5, 2)], "新增格必須陳舊");
+        assert_eq!(diff.seed(&added), vec![Address::new(0, 5, 2)]);
+
+        let mut removed = before.clone();
+        removed.sheets[0]
+            .set(1, 1, Cell::default())
+            .expect("in-bounds");
+        let diff = stale_diff(&before, &removed);
+        assert_eq!(diff.cells, [Address::new(0, 1, 1)], "移除格必須陳舊");
+    }
+
+    #[test]
+    fn diff_ignores_cell_flags() {
+        let mut before = Workbook::new();
+        before.sheets[0]
+            .set(
+                0,
+                0,
+                Cell {
+                    formula: Some(Formula::new("=1+1")),
+                    value: Value::Number(2.0),
+                    dirty: false,
+                },
+            )
+            .expect("in-bounds");
+        let mut flagged = before.clone();
+        flagged.sheets[0]
+            .set(
+                0,
+                0,
+                Cell {
+                    formula: Some(Formula::new("=1+1")),
+                    value: Value::Number(2.0),
+                    dirty: true,
+                },
+            )
+            .expect("in-bounds");
+        assert!(
+            stale_diff(&before, &flagged).is_empty(),
+            "格旗標不是檔案內容，不得造成陳舊"
+        );
+        assert!(
+            !view_state_only_changed(&before, &flagged),
+            "格旗標差異不是檢視狀態"
+        );
+    }
+
+    #[test]
+    fn diff_reports_sheet_add_remove_rename_and_reorder_as_whole_workbook() {
+        let mut before = Workbook::new();
+        before.add_sheet("Data").expect("add");
+        before.sheets[0]
+            .set(0, 0, Cell::from_input("=1+1"))
+            .expect("in-bounds");
+
+        let mut added = before.clone();
+        added.add_sheet("Extra").expect("add");
+        assert!(stale_diff(&before, &added).whole_workbook, "增表");
+
+        let mut removed = before.clone();
+        removed.sheets.remove(1);
+        assert!(stale_diff(&before, &removed).whole_workbook, "刪表");
+
+        let mut renamed = before.clone();
+        renamed.sheets[1].name = "Nums".to_string();
+        assert!(stale_diff(&before, &renamed).whole_workbook, "改名");
+
+        let mut reordered = before.clone();
+        reordered.sheets.swap(0, 1);
+        assert!(
+            stale_diff(&before, &reordered).whole_workbook,
+            "重排（索引移動）"
+        );
+
+        for changed in [&added, &removed, &renamed, &reordered] {
+            let diff = stale_diff(&before, changed);
+            assert!(
+                diff.whole_workbook && diff.cells.is_empty(),
+                "整簿陳舊以旗標表達，不列個別位址"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_ignores_column_widths_and_row_heights() {
+        let mut before = Workbook::new();
+        before.sheets[0]
+            .set(0, 0, Cell::from_input("1"))
+            .expect("in-bounds");
+
+        // 欄寬單獨變更：空差分。
+        let mut width = before.clone();
+        width.sheets[0].set_col_width(0, 30).expect("in-bounds");
+        let diff = stale_diff(&before, &width);
+        assert!(diff.is_empty(), "欄寬不得造成陳舊");
+        assert!(diff.seed(&width).is_empty(), "欄寬不得產生重算種子");
+        assert!(view_state_only_changed(&before, &width));
+
+        // 列高單獨變更：同樣空差分。
+        let mut height = before.clone();
+        height.sheets[0].set_row_height(3, 7).expect("in-bounds");
+        let diff = stale_diff(&before, &height);
+        assert!(diff.is_empty(), "列高不得造成陳舊");
+        assert!(diff.seed(&height).is_empty(), "列高不得產生重算種子");
+        assert!(view_state_only_changed(&before, &height));
+
+        // 兩者同時變更仍只差檢視狀態。
+        let mut view = before.clone();
+        view.sheets[0].set_col_width(0, 30).expect("in-bounds");
+        view.sheets[0].set_row_height(3, 7).expect("in-bounds");
+        let diff = stale_diff(&before, &view);
+        assert!(diff.is_empty(), "欄寬與列高不得造成陳舊");
+        assert!(!diff.whole_workbook);
+        assert!(diff.cells.is_empty());
+        assert!(diff.seed(&view).is_empty(), "檢視狀態不得產生重算種子");
+        assert!(view_state_only_changed(&before, &view));
+    }
+
+    #[test]
+    fn whole_workbook_seed_expands_to_every_formula_cell_in_the_post_workbook() {
+        let mut before = Workbook::new();
+        before.add_sheet("Data").expect("add");
+        before.sheets[0]
+            .set(0, 0, Cell::from_input("=1+1"))
+            .expect("in-bounds");
+        before.sheets[0]
+            .set(1, 0, Cell::from_input("text"))
+            .expect("in-bounds");
+        before.sheets[1]
+            .set(0, 0, Cell::from_input("=2+2"))
+            .expect("in-bounds");
+
+        let mut renamed = before.clone();
+        renamed.sheets[1].name = "Nums".to_string();
+        let diff = stale_diff(&before, &renamed);
+        assert!(diff.whole_workbook);
+        assert_eq!(
+            diff.seed(&renamed),
+            vec![Address::new(0, 0, 0), Address::new(1, 0, 0)],
+            "整簿陳舊時種子取後快照的每個公式格（非公式格除外）"
+        );
+
+        // 格層級陳舊只種子變動位址，不展開全簿。
+        let mut edited = before.clone();
+        edited.sheets[0]
+            .set(1, 0, Cell::from_input("changed"))
+            .expect("in-bounds");
+        let diff = stale_diff(&before, &edited);
+        assert!(!diff.whole_workbook);
+        assert_eq!(diff.seed(&edited), vec![Address::new(0, 1, 0)]);
     }
 
     #[test]
