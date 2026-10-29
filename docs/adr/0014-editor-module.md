@@ -41,8 +41,9 @@ Insert 模式編輯一格時，同一件事由兩個模組各描述一半。`App
 
 ## Consequences
 
-- 刪除：`ui::viewport::EditScope`、`src/ui.rs` 的編輯專用幾何與量測（`edit_line`、`edit_line_scrolled`、`edit_lines_scrolled`、`edit_scroll_window`、`edit_line_count`、`edit_hard_lines`、`edit_cursor_line`、`edit_line_start`、`edit_line_end`、`edit_cursor_col`、`edit_cursor_at_col`、`edit_move_vertical`、`edit_vertical_window`、`hard_line_ranges`）、`AppState::{edit_buffer, edit_cursor, edit_goal_col, edit_text, edit_scope}`、四處重置儀式（進入、確認 no-op、確認落格、取消）與 `enter_insert_blank` 的手動清除、`RenderState::{edit_buffer, edit_cursor}`。舊入口不得與新入口並存。
-- 每幀緩衝掃描由 4–5 次降到 2 次：viewport 的 `EditRow` 一次、繪製的 `paint` 一次；不再先拼一整格字串再切硬行。
+- 刪除：`ui::viewport::EditScope`、`src/ui.rs` 的編輯專用幾何與量測（`edit_line_scrolled`、`edit_lines_scrolled`、`edit_scroll_window`、`edit_line_count`、`edit_hard_lines`、`edit_cursor_line`、`edit_line_start`、`edit_line_end`、`edit_cursor_col`、`edit_cursor_at_col`、`edit_move_vertical`、`edit_vertical_window`、`hard_line_ranges`）、`AppState::{edit_buffer, edit_cursor, edit_goal_col, edit_text, edit_scope}`、四處重置儀式（進入、確認 no-op、確認落格、取消）與 `enter_insert_blank` 的手動清除、`RenderState::{edit_buffer, edit_cursor}`。舊入口不得與新入口並存。`hard_line_ranges` 的硬行切分移入 `editor` 作私有 helper，只是不得留在 `ui`。
+- `edit_line` 不刪：命令列／搜尋的狀態列仍以 `edit_line(cmd_buffer, cmd_cursor)` 繪製，其狀態機與緩衝擁有權不在本 ADR 範圍；它與編輯器的 paint 無關。
+- 每幀緩衝掃描由 4–5 次降到 2 次：viewport 的 `EditRow` 一次、繪製的 `paint` 一次；不再為量測與折行逐行重建字串，`paint` 只為截斷頭拼一次整格字串。
 - 測試：約 30 處直讀 `AppState` 編輯欄位改讀編輯器存取子，2 處直接賦值改用 `Editor::begin`（並把模式設為 Insert，維持 Insert ⇔ `Some`）；渲染層的游標幾何測試搬進 editor 並保留斷言；paint 以中性資料斷言；既有的 app harness 全套保留為 parity 契約，另有測試釘住進入／確認／取消的 Insert ⇔ `Some`。editor 單元測試不需要終端或活頁簿。
 - 依賴方向由測試釘住：`editor` 不得 import `app`／`ui`，渲染層仍不得依賴 `app`；編輯器因此不能反向取得格位址或提交。
 - 寬度只有一份：`text.rs` 的 `display_width`／`char_display_width`／`split_at_display_width`；不新增 `unicode-width`，搬移前後量測完全相同。
