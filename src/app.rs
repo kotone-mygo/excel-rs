@@ -1335,6 +1335,8 @@ impl AppState {
     /// `:q`；輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) -> Commit {
         self.paste_unconfirmed = false;
+        // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
+        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let text = self.editor.as_ref().map(Editor::text).unwrap_or_default();
         let cell = ModelCell::from_input(&text);
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
@@ -1399,7 +1401,8 @@ impl AppState {
         let Some(action) = translate_insert(code, mods) else {
             return;
         };
-        // Insert ⇔ `Some`；缺少編輯器時視為 no-op，不 panic。
+        // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
+        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -2035,6 +2038,8 @@ impl AppState {
     /// Insert 貼上的分段鍵義（#41）：一般字元累積進編輯器緩衝，遇 `\t`／
     /// `\n` 依確認鍵義落格；`\n` 的欄位移回貼上起始欄（Excel 式表格貼上）。
     fn paste_into_insert(&mut self, text: &str) {
+        // Insert ⇔ `Some`（ADR-0014）；防禦 `and_then` 只為讓主迴圈不 panic。
+        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let start_col = self.cursor_col;
         let normalized = normalize_paste(text);
         let mut chars = normalized.chars().peekable();
@@ -3917,7 +3922,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_shows_mode_and_edit_buffer_in_backend() {
+    fn insert_shows_mode_and_editor_in_backend() {
         let mut h = Harness::new(80, 20);
         put_text(&mut h, 0, 0, "Hi");
         h.press(KeyCode::Char('a'));
