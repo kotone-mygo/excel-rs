@@ -3,7 +3,7 @@
 //! 本模組只依賴 `model`：投影、比對與差分不需要終端、渲染或輸入層，因此
 //! 可以在沒有 UI 的情況下單元測試。`AppState` 是唯一呼叫者（ADR-0013）。
 
-use crate::model::{Address, Value, Workbook, Worksheet};
+use crate::model::{Address, Cell, Workbook, Worksheet};
 
 /// 一次提交的可觀測統計。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,17 +31,8 @@ pub struct FileContent {
 struct SheetContent {
     /// 表名（檔案內容的一部分）。
     name: String,
-    /// 依 `(row, col)` 排序的格投影。
-    cells: Vec<((usize, usize), CellContent)>,
-}
-
-/// 一格的檔案內容：公式原文與值。
-#[derive(Debug, Clone, PartialEq)]
-struct CellContent {
-    /// 公式原文；`None` 為非公式格。
-    formula: Option<String>,
-    /// 快取值。
-    value: Value,
+    /// 依 `(row, col)` 排序的格投影；[`Cell`] 只帶公式原文與值。
+    cells: Vec<((usize, usize), Cell)>,
 }
 
 /// 取活頁簿目前的檔案內容投影。
@@ -54,17 +45,9 @@ pub fn file_content(workbook: &Workbook) -> FileContent {
             .sheets
             .iter()
             .map(|worksheet| {
-                let mut cells: Vec<((usize, usize), CellContent)> = worksheet
+                let mut cells: Vec<((usize, usize), Cell)> = worksheet
                     .iter_cells()
-                    .map(|((row, col), cell)| {
-                        (
-                            (row, col),
-                            CellContent {
-                                formula: cell.formula.as_ref().map(|f| f.as_str().to_string()),
-                                value: cell.value.clone(),
-                            },
-                        )
-                    })
+                    .map(|(position, cell)| (position, cell.clone()))
                     .collect();
                 cells.sort_unstable_by_key(|(position, _)| *position);
                 SheetContent {
@@ -164,7 +147,7 @@ fn cell_positions(before: &Worksheet, after: &Worksheet) -> Vec<(usize, usize)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cell, Formula};
+    use crate::model::{Formula, Value};
 
     #[test]
     fn file_content_ignores_view_state() {
