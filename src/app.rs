@@ -1,7 +1,8 @@
 //! 單一 `AppState` 主迴圈雛形：crossterm 事件 → `vim` 轉命令 → 提交接縫
 //! （前快照 → 命令 → 重算 → 後快照）→ 每幀全量重繪視窗。
 //!
-//! 跨層只許 `app` 調度；`model` 不依賴兄弟；`commit` 只依賴 `model`。
+//! 跨層只許 `app` 調度；`model` 不依賴兄弟；`commit` 只依賴 `model`；
+//! `editor` 位在 `ui` 之下（`app → ui → editor`），不回頭依 `app`／`ui`。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use ratatui::{Terminal, backend::TestBackend};
 
 use crate::commit::{self, Commit};
 use crate::config::Config;
+use crate::editor::{ApplyOutcome, ConfirmMove, Editor};
 use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
@@ -21,8 +23,8 @@ use crate::model::{
 };
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
-    CmdlineAction, GPrefixAction, InsertAction, Mode, NormalAction, translate_commandline,
-    translate_g_prefix, translate_insert, translate_normal,
+    CmdlineAction, GPrefixAction, Mode, NormalAction, translate_commandline, translate_g_prefix,
+    translate_insert, translate_normal,
 };
 
 /// Undo 深度（沿 spec：100 步環形丟棄）。
@@ -149,12 +151,8 @@ pub struct AppState {
     pub anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     pub clipboard: Option<Clipboard>,
-    /// Insert 編輯緩衝（字元列，`mode == Insert` 時有效）。
-    pub edit_buffer: Vec<char>,
-    /// Insert 文字游標（字元索引 `0..=len`）。
-    pub edit_cursor: usize,
-    /// Insert 垂直移動的黏性目標顯示欄（#49；水平移動/輸入後清除）。
-    pub edit_goal_col: Option<usize>,
+    /// Insert 編輯工作階段（`mode == Insert` 時 `Some`，其餘 `None`）。
+    pub editor: Option<Editor>,
     /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
     /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
     pub paste_unconfirmed: bool,
@@ -211,9 +209,7 @@ impl AppState {
             pending_count: None,
             anchor: None,
             clipboard: None,
-            edit_buffer: Vec::new(),
-            edit_cursor: 0,
-            edit_goal_col: None,
+            editor: None,
             paste_unconfirmed: false,
             file_path: None,
             saved_content,
@@ -268,18 +264,6 @@ impl AppState {
     #[cfg(test)]
     pub fn cell_display(&self, row: usize, col: usize) -> String {
         crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
-    }
-
-    /// 編輯中第 `row` 列的緩衝覆蓋；非編輯列回 `None`。
-    fn edit_scope(&self, row: usize) -> Option<crate::ui::viewport::EditScope<'_>> {
-        if self.mode == Mode::Insert && row == self.cursor_row {
-            Some(crate::ui::viewport::EditScope {
-                col: self.cursor_col,
-                buffer: self.edit_buffer.as_slice(),
-            })
-        } else {
-            None
-        }
     }
 
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。
@@ -972,6 +956,15 @@ impl AppState {
         format!("列高 {stored}")
     }
 
+    /// 編輯器對游標列的量測輸入（欄＋完整硬行，ADR-0014）。
+    ///
+    /// 只對游標列有意義：`viewport::derive` 也只把這份結果套在該列上。
+    fn edit_row(&self) -> Option<crate::editor::EditRow> {
+        self.editor
+            .as_ref()
+            .map(|editor| editor.edit_row(self.cursor_col))
+    }
+
     /// 內容驅動的單列顯示列高（狀態列查詢）；非內容驅動回 `None`。
     ///
     /// 以已存視窗的 `left/cols/lines` 與剛寫入的存量列高查詢，沿用上一幀預算
@@ -979,6 +972,12 @@ impl AppState {
     fn display_height_for_row(&self, row: usize) -> Option<usize> {
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
         let sheet = self.workbook.sheets.get(si)?;
+        // 只有編輯列以編輯器的量測輸入取代模型內容（ADR-0014）。
+        let edit_row = if row == self.cursor_row {
+            self.edit_row()
+        } else {
+            None
+        };
         crate::ui::viewport::row_display_height(
             sheet,
             row,
@@ -986,7 +985,7 @@ impl AppState {
             self.viewport.cols.max(1),
             self.wrap_enabled,
             self.viewport.lines.max(1),
-            self.edit_scope(row),
+            edit_row.as_ref(),
         )
     }
 
@@ -1314,10 +1313,9 @@ impl AppState {
         })
     }
 
-    /// 進入 Insert 的共同收尾：設模式、清待定前綴、清垂直目標欄。
+    /// 進入 Insert 的共同收尾：設模式、清待定前綴（目標欄由編輯器建立時清除）。
     fn start_insert(&mut self) {
         self.mode = Mode::Insert;
-        self.edit_goal_col = None;
         self.clear_pending();
     }
 
@@ -1326,15 +1324,9 @@ impl AppState {
         let text = self.workbook.sheets[self.sheet]
             .get(self.cursor_row, self.cursor_col)
             .editable_text();
-        self.edit_buffer = text.chars().collect();
-        self.edit_cursor = if at_end { self.edit_buffer.len() } else { 0 };
+        self.editor = Some(Editor::begin(&text, at_end));
         self.paste_unconfirmed = false;
         self.start_insert();
-    }
-
-    /// Insert 緩衝文字。
-    pub fn edit_text(&self) -> String {
-        self.edit_buffer.iter().collect()
     }
 
     /// 確認編輯：提交接縫內落格（陳舊由接縫差分得出），回 Normal 並依參數移格。
@@ -1343,7 +1335,9 @@ impl AppState {
     /// `:q`；輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) -> Commit {
         self.paste_unconfirmed = false;
-        let text: String = self.edit_buffer.iter().collect();
+        // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
+        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
+        let text = self.editor.as_ref().map(Editor::text).unwrap_or_default();
         let cell = ModelCell::from_input(&text);
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
         let changed = old != cell;
@@ -1353,9 +1347,7 @@ impl AppState {
         // no-op 不入棧（仍需清緩衝回 Normal，游標可按鍵移動）。
         if !changed || same_formula {
             self.mode = Mode::Normal;
-            self.edit_buffer.clear();
-            self.edit_cursor = 0;
-            self.edit_goal_col = None;
+            self.editor = None;
             if drow != 0 || dcol != 0 {
                 self.move_cursor(drow, dcol);
             } else {
@@ -1372,10 +1364,9 @@ impl AppState {
             state.workbook.sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
+            // 先落格、成功才丟棄（失敗時編輯器與 Insert 原狀保留）。
             state.mode = Mode::Normal;
-            state.edit_buffer.clear();
-            state.edit_cursor = 0;
-            state.edit_goal_col = None;
+            state.editor = None;
             if drow != 0 || dcol != 0 {
                 state.move_cursor(drow, dcol);
             } else {
@@ -1395,36 +1386,8 @@ impl AppState {
     pub fn cancel_edit(&mut self) {
         self.paste_unconfirmed = false;
         self.mode = Mode::Normal;
-        self.edit_buffer.clear();
-        self.edit_cursor = 0;
-        self.edit_goal_col = None;
+        self.editor = None;
         self.clear_pending();
-    }
-
-    /// 在文字游標處插入一個字元並推進游標（水平輸入清除垂直目標欄）。
-    fn insert_edit_char(&mut self, ch: char) {
-        self.edit_buffer.insert(self.edit_cursor, ch);
-        self.edit_cursor += 1;
-        self.edit_goal_col = None;
-    }
-
-    /// `Ctrl+J`：插入格內換行；公式緩衝忽略並提示（#49、ADR-0010）。
-    fn insert_edit_newline(&mut self) {
-        if self.edit_text().trim_start().starts_with('=') {
-            self.set_status("公式不支援格內換行".to_string());
-            return;
-        }
-        self.insert_edit_char('\n');
-    }
-
-    /// Insert 垂直移動：保留黏性目標顯示欄（#49）。
-    fn move_edit_vertical(&mut self, dir: isize) {
-        let goal = self
-            .edit_goal_col
-            .unwrap_or_else(|| crate::ui::edit_cursor_col(&self.edit_buffer, self.edit_cursor));
-        self.edit_goal_col = Some(goal);
-        self.edit_cursor =
-            crate::ui::edit_move_vertical(&self.edit_buffer, self.edit_cursor, dir, goal);
     }
 
     /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。
@@ -1435,51 +1398,26 @@ impl AppState {
             self.cancel_edit();
             return;
         }
-        match translate_insert(code, mods) {
-            Some(InsertAction::Type(ch)) => self.insert_edit_char(ch),
-            Some(InsertAction::MoveLeft) => {
-                self.edit_goal_col = None;
-                self.edit_cursor = self.edit_cursor.saturating_sub(1);
+        let Some(action) = translate_insert(code, mods) else {
+            return;
+        };
+        // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
+        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        match editor.apply(action) {
+            ApplyOutcome::Edited => {}
+            ApplyOutcome::Rejected(reason) => self.set_status(reason.message().to_string()),
+            ApplyOutcome::Confirm(mv) => {
+                let (drow, dcol) = match mv {
+                    ConfirmMove::Stay => (0, 0),
+                    ConfirmMove::Down => (1, 0),
+                    ConfirmMove::Right => (0, 1),
+                };
+                self.confirm_edit(drow, dcol);
             }
-            Some(InsertAction::MoveRight) => {
-                self.edit_goal_col = None;
-                self.edit_cursor = (self.edit_cursor + 1).min(self.edit_buffer.len());
-            }
-            Some(InsertAction::MoveUp) => self.move_edit_vertical(-1),
-            Some(InsertAction::MoveDown) => self.move_edit_vertical(1),
-            Some(InsertAction::Home) => {
-                self.edit_goal_col = None;
-                self.edit_cursor = crate::ui::edit_line_start(&self.edit_buffer, self.edit_cursor);
-            }
-            Some(InsertAction::End) => {
-                self.edit_goal_col = None;
-                self.edit_cursor = crate::ui::edit_line_end(&self.edit_buffer, self.edit_cursor);
-            }
-            Some(InsertAction::Backspace) => {
-                self.edit_goal_col = None;
-                if self.edit_cursor > 0 {
-                    self.edit_cursor -= 1;
-                    self.edit_buffer.remove(self.edit_cursor);
-                }
-            }
-            Some(InsertAction::Delete) => {
-                self.edit_goal_col = None;
-                if self.edit_cursor < self.edit_buffer.len() {
-                    self.edit_buffer.remove(self.edit_cursor);
-                }
-            }
-            Some(InsertAction::Newline) => self.insert_edit_newline(),
-            Some(InsertAction::ConfirmStay) => {
-                self.confirm_edit(0, 0);
-            }
-            Some(InsertAction::ConfirmDown) => {
-                self.confirm_edit(1, 0);
-            }
-            Some(InsertAction::ConfirmRight) => {
-                self.confirm_edit(0, 1);
-            }
-            Some(InsertAction::Cancel) => self.cancel_edit(),
-            None => {}
+            ApplyOutcome::Cancel => self.cancel_edit(),
         }
     }
 
@@ -2097,9 +2035,11 @@ impl AppState {
         }
     }
 
-    /// Insert 貼上的分段鍵義（#41）：一般字元累積進 `edit_buffer`，遇 `\t`／
+    /// Insert 貼上的分段鍵義（#41）：一般字元累積進編輯器緩衝，遇 `\t`／
     /// `\n` 依確認鍵義落格；`\n` 的欄位移回貼上起始欄（Excel 式表格貼上）。
     fn paste_into_insert(&mut self, text: &str) {
+        // Insert ⇔ `Some`（ADR-0014）；防禦 `and_then` 只為讓主迴圈不 panic。
+        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let start_col = self.cursor_col;
         let normalized = normalize_paste(text);
         let mut chars = normalized.chars().peekable();
@@ -2116,7 +2056,13 @@ impl AppState {
                     is_first_segment = false;
                 }
                 _ => {
-                    self.insert_edit_char(ch);
+                    let rejection = self
+                        .editor
+                        .as_mut()
+                        .and_then(|editor| editor.insert(ch).err());
+                    if let Some(reason) = rejection {
+                        self.set_status(reason.message().to_string());
+                    }
                     self.paste_unconfirmed = true;
                 }
             }
@@ -2137,9 +2083,14 @@ impl AppState {
             let target = self.workbook.sheets[self.sheet]
                 .get(self.cursor_row, self.cursor_col)
                 .editable_text();
-            self.edit_text() != target
+            self.editor.as_ref().map(Editor::text).unwrap_or_default() != target
         };
-        if !self.edit_buffer.is_empty() || pending_user_edit {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| !editor.text().is_empty())
+            || pending_user_edit
+        {
             self.confirm_edit(drow, dcol);
         } else {
             self.move_cursor(drow, dcol);
@@ -2153,8 +2104,7 @@ impl AppState {
 
     /// 以空緩衝續進 Insert（貼上分段用；不載入目標格既有文字，#41）。
     fn enter_insert_blank(&mut self) {
-        self.edit_buffer.clear();
-        self.edit_cursor = 0;
+        self.editor = Some(Editor::begin("", false));
         self.start_insert();
     }
 
@@ -2166,7 +2116,7 @@ impl AppState {
         self.help_vis_lines = crate::ui::help_visible_lines(area.height).max(1);
         self.clamp_help_scroll();
         let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
-        let edit = self.edit_scope(self.cursor_row);
+        let edit_row = self.edit_row();
         let slice = crate::ui::viewport::derive(
             &self.workbook.sheets[self.sheet],
             self.cursor_row,
@@ -2175,14 +2125,9 @@ impl AppState {
             grid_width,
             grid_height,
             self.wrap_enabled,
-            edit,
+            edit_row.as_ref(),
         );
         self.viewport = slice.viewport;
-        let edit_buffer = if self.mode == Mode::Insert {
-            Some(self.edit_buffer.as_slice())
-        } else {
-            None
-        };
         let cmd_buffer = if self.mode.is_cmd_input() {
             Some(self.cmd_buffer.as_slice())
         } else {
@@ -2199,8 +2144,7 @@ impl AppState {
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix_text(),
             slice: &slice,
-            edit_buffer,
-            edit_cursor: self.edit_cursor,
+            editor: self.editor.as_ref(),
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             unsaved: self.is_dirty(),
@@ -2297,6 +2241,11 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 測試輔助：Insert 模式必擁有編輯器。
+    fn editing(state: &AppState) -> &Editor {
+        state.editor.as_ref().expect("Insert must own an editor")
+    }
 
     /// 去空白後比對（寬字元斷言共用，沿既有手法，#26）。
     fn compact(s: &str) -> String {
@@ -3402,15 +3351,15 @@ mod tests {
         // `i` 文首。
         h.press(KeyCode::Char('i'));
         assert_eq!(h.state.mode, Mode::Insert);
-        assert_eq!(h.state.edit_cursor, 0);
-        assert_eq!(h.state.edit_text(), "Hi");
+        assert_eq!(editing(&h.state).cursor(), 0);
+        assert_eq!(editing(&h.state).text(), "Hi");
         h.press(KeyCode::Esc);
         assert_eq!(h.state.mode, Mode::Normal);
         // `a` 文尾。
         h.press(KeyCode::Char('a'));
         assert_eq!(h.state.mode, Mode::Insert);
-        assert_eq!(h.state.edit_cursor, 2);
-        assert_eq!(h.state.edit_text(), "Hi");
+        assert_eq!(editing(&h.state).cursor(), 2);
+        assert_eq!(editing(&h.state).text(), "Hi");
         h.press(KeyCode::Esc);
     }
 
@@ -3419,27 +3368,27 @@ mod tests {
         let mut h = Harness::new(80, 20);
         put_text(&mut h, 0, 0, "Hi");
         h.press(KeyCode::Char('i'));
-        assert_eq!(h.state.edit_cursor, 0);
+        assert_eq!(editing(&h.state).cursor(), 0);
         h.press(KeyCode::Right);
-        assert_eq!(h.state.edit_cursor, 1);
+        assert_eq!(editing(&h.state).cursor(), 1);
         h.press(KeyCode::Char('X'));
-        assert_eq!(h.state.edit_text(), "HXi");
+        assert_eq!(editing(&h.state).text(), "HXi");
         h.press(KeyCode::Left);
         h.press(KeyCode::Left);
-        assert_eq!(h.state.edit_cursor, 0);
+        assert_eq!(editing(&h.state).cursor(), 0);
         // 左界夾取不 panic。
         h.press(KeyCode::Left);
-        assert_eq!(h.state.edit_cursor, 0);
+        assert_eq!(editing(&h.state).cursor(), 0);
         h.press(KeyCode::Backspace);
-        assert_eq!(h.state.edit_text(), "HXi");
+        assert_eq!(editing(&h.state).text(), "HXi");
         // 右界夾取。
         h.press(KeyCode::Right);
         h.press(KeyCode::Right);
         h.press(KeyCode::Right);
         h.press(KeyCode::Right);
-        assert_eq!(h.state.edit_cursor, 3);
+        assert_eq!(editing(&h.state).cursor(), 3);
         h.press(KeyCode::Backspace);
-        assert_eq!(h.state.edit_text(), "HX");
+        assert_eq!(editing(&h.state).text(), "HX");
         h.press(KeyCode::Esc);
     }
 
@@ -3451,8 +3400,8 @@ mod tests {
         type_str(&mut h, "alpha");
         h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
         type_str(&mut h, "beta");
-        assert_eq!(h.state.edit_text(), "alpha\nbeta");
-        assert_eq!(h.state.edit_cursor, 10);
+        assert_eq!(editing(&h.state).text(), "alpha\nbeta");
+        assert_eq!(editing(&h.state).cursor(), 10);
         assert_eq!(h.state.mode, Mode::Insert);
         h.render();
         // 編輯中 W 關也成長為 2 行（存量 1）。
@@ -3543,7 +3492,7 @@ mod tests {
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "=1+1");
         h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
-        assert_eq!(h.state.edit_text(), "=1+1");
+        assert_eq!(editing(&h.state).text(), "=1+1");
         assert_eq!(
             h.state.status_message.as_deref(),
             Some("公式不支援格內換行")
@@ -3557,34 +3506,118 @@ mod tests {
     }
 
     #[test]
+    fn insert_owns_an_editor_and_every_exit_drops_it() {
+        let mut h = Harness::new(80, 20);
+        // 非 Insert 模式一律沒有編輯器。
+        assert!(h.state.editor.is_none(), "Normal must not own an editor");
+        h.press(KeyCode::Char('v'));
+        assert_eq!(h.state.mode, Mode::Visual);
+        assert!(h.state.editor.is_none(), "Visual must not own an editor");
+        h.press(KeyCode::Esc);
+        h.press(KeyCode::Char(':'));
+        assert_eq!(h.state.mode, Mode::CommandLine);
+        assert!(
+            h.state.editor.is_none(),
+            "CommandLine must not own an editor"
+        );
+        h.press(KeyCode::Esc);
+        h.press(KeyCode::Char('/'));
+        assert_eq!(h.state.mode, Mode::Search);
+        assert!(h.state.editor.is_none(), "Search must not own an editor");
+        h.press(KeyCode::Esc);
+
+        // 每個進入路徑都建立編輯器，每個結束路徑都丟棄。
+        h.press(KeyCode::Char('i'));
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert!(h.state.editor.is_some(), "Insert must own an editor");
+        h.press(KeyCode::Esc); // 確認停留。
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert!(h.state.editor.is_none(), "Esc must drop the editor");
+
+        h.press(KeyCode::Char('a'));
+        assert!(h.state.editor.is_some());
+        h.press(KeyCode::Enter); // 確認下移。
+        assert!(h.state.editor.is_none(), "Enter must drop the editor");
+
+        h.press(KeyCode::Char('i'));
+        assert!(h.state.editor.is_some());
+        h.press(KeyCode::Tab); // 確認右移。
+        assert!(h.state.editor.is_none(), "Tab must drop the editor");
+
+        h.press(KeyCode::Char('i'));
+        assert!(h.state.editor.is_some());
+        h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL); // 取消。
+        assert!(h.state.editor.is_none(), "Ctrl-C must drop the editor");
+
+        // 貼上未確認的 `Esc` 取消整段。
+        h.press(KeyCode::Char('i'));
+        h.paste("x");
+        assert!(h.state.editor.is_some());
+        h.press(KeyCode::Esc);
+        assert!(h.state.editor.is_none(), "paste Esc must drop the editor");
+
+        // 尾端分隔符結束於 Normal；續段仍在 Insert。
+        h.press(KeyCode::Char('i'));
+        h.paste("x\n");
+        assert_eq!(h.state.mode, Mode::Normal);
+        assert!(h.state.editor.is_none(), "trailing separator ends Normal");
+        h.press(KeyCode::Char('i'));
+        h.paste("x\ny");
+        assert_eq!(h.state.mode, Mode::Insert);
+        assert!(h.state.editor.is_some(), "continued paste stays Insert");
+        h.press(KeyCode::Esc);
+
+        // vim 關閉時 Enter 進入 Insert 也建立編輯器。
+        let mut off = Harness::new(80, 20);
+        off.state.vim_enabled = false;
+        off.press(KeyCode::Enter);
+        assert_eq!(off.state.mode, Mode::Insert);
+        assert!(off.state.editor.is_some());
+        off.press(KeyCode::Esc);
+        assert!(off.state.editor.is_none());
+    }
+
+    #[test]
     fn insert_up_down_home_end_and_join_lines() {
         let mut h = Harness::new(80, 20);
         put_text(&mut h, 0, 0, "ab\ncde\nf");
         h.press(KeyCode::Char('i'));
         h.press(KeyCode::End);
-        assert_eq!(h.state.edit_cursor, 2);
+        assert_eq!(editing(&h.state).cursor(), 2);
         h.press(KeyCode::Down);
-        assert_eq!(h.state.edit_cursor, 5, "goal col 2 on cde -> index 5");
+        assert_eq!(
+            editing(&h.state).cursor(),
+            5,
+            "goal col 2 on cde -> index 5"
+        );
         h.press(KeyCode::Down);
-        assert_eq!(h.state.edit_cursor, 8, "short last line clamps to end");
+        assert_eq!(
+            editing(&h.state).cursor(),
+            8,
+            "short last line clamps to end"
+        );
         h.press(KeyCode::Up);
-        assert_eq!(h.state.edit_cursor, 5);
+        assert_eq!(editing(&h.state).cursor(), 5);
         h.press(KeyCode::Home);
-        assert_eq!(h.state.edit_cursor, 3);
+        assert_eq!(editing(&h.state).cursor(), 3);
         h.press(KeyCode::End);
-        assert_eq!(h.state.edit_cursor, 6, "End lands on the hard newline");
+        assert_eq!(
+            editing(&h.state).cursor(),
+            6,
+            "End lands on the hard newline"
+        );
 
         // 行首 Backspace 刪 `\n` 合併。
         h.press(KeyCode::Home);
         h.press(KeyCode::Backspace);
-        assert_eq!(h.state.edit_text(), "abcde\nf");
-        assert_eq!(h.state.edit_cursor, 2);
+        assert_eq!(editing(&h.state).text(), "abcde\nf");
+        assert_eq!(editing(&h.state).cursor(), 2);
         // 行尾 Delete 刪 `\n` 合併。
         h.press(KeyCode::End);
-        assert_eq!(h.state.edit_cursor, 5);
+        assert_eq!(editing(&h.state).cursor(), 5);
         h.press(KeyCode::Delete);
-        assert_eq!(h.state.edit_text(), "abcdef");
-        assert_eq!(h.state.edit_cursor, 5);
+        assert_eq!(editing(&h.state).text(), "abcdef");
+        assert_eq!(editing(&h.state).cursor(), 5);
 
         // Ctrl-C 取消：還原原格。
         h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -3630,8 +3663,8 @@ mod tests {
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "alpha");
         h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
-        assert_eq!(h.state.edit_text(), "alpha");
-        assert_eq!(h.state.edit_cursor, 5);
+        assert_eq!(editing(&h.state).text(), "alpha");
+        assert_eq!(editing(&h.state).cursor(), 5);
         assert_eq!(h.state.mode, Mode::Insert);
     }
 
@@ -3786,7 +3819,7 @@ mod tests {
         put_text(&mut h, 0, 0, "orig");
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "XXX");
-        assert_eq!(h.state.edit_text(), "XXXorig");
+        assert_eq!(editing(&h.state).text(), "XXXorig");
         let quit = h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(!quit, "Ctrl-C in Insert must not quit");
         assert_eq!(h.state.mode, Mode::Normal);
@@ -3876,7 +3909,7 @@ mod tests {
         // Enter 文尾進入。
         h.press(KeyCode::Enter);
         assert_eq!(h.state.mode, Mode::Insert);
-        assert_eq!(h.state.edit_cursor, 2);
+        assert_eq!(editing(&h.state).cursor(), 2);
         h.press(KeyCode::Char('Z'));
         h.press(KeyCode::Esc);
         assert_eq!(h.state.mode, Mode::Normal);
@@ -3889,7 +3922,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_shows_mode_and_edit_buffer_in_backend() {
+    fn insert_shows_mode_and_editor_in_backend() {
         let mut h = Harness::new(80, 20);
         put_text(&mut h, 0, 0, "Hi");
         h.press(KeyCode::Char('a'));
@@ -3906,7 +3939,7 @@ mod tests {
         h.press(KeyCode::Char('i'));
         let quit = h.press(KeyCode::Char('q'));
         assert!(!quit);
-        assert_eq!(h.state.edit_text(), "q");
+        assert_eq!(editing(&h.state).text(), "q");
         h.press(KeyCode::Esc);
         // #18 起 Normal 下 `q` 不再離開（改走 `:q`，dirty 則擋）。
         let quit2 = h.press(KeyCode::Char('q'));
@@ -3948,8 +3981,8 @@ mod tests {
         h.state.cursor_row = row;
         h.state.cursor_col = col;
         h.state.enter_insert(true);
-        h.state.edit_buffer = text.chars().collect();
-        h.state.edit_cursor = h.state.edit_buffer.len();
+        h.state.editor = Some(Editor::begin(text, true));
+        h.state.mode = Mode::Insert;
         h.state.confirm_edit(0, 0)
     }
 
@@ -4620,7 +4653,7 @@ mod tests {
         insert.press(KeyCode::Char('i'));
         insert.press(KeyCode::Char('='));
         assert_eq!(insert.state.mode, Mode::Insert);
-        assert_eq!(insert.state.edit_text(), "=");
+        assert_eq!(editing(&insert.state).text(), "=");
         assert_eq!(insert.state.workbook.sheets[0].col_width(0), 12);
         assert_eq!(insert.state.undo_stack.len(), 0);
 
@@ -5486,7 +5519,7 @@ mod tests {
         assert!(h.state.undo_stack.is_empty(), "typing must not push");
         // Insert 內 `u` 為輸入字非復原。
         h.press(KeyCode::Char('u'));
-        assert_eq!(h.state.edit_text(), "ABu");
+        assert_eq!(editing(&h.state).text(), "ABu");
         assert!(h.state.undo_stack.is_empty());
         // Ctrl-C 取消：原文保留且不入棧。
         h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -5524,7 +5557,7 @@ mod tests {
             h.state.cursor_row = 0;
             h.state.cursor_col = 0;
             h.state.enter_insert(true);
-            assert_eq!(h.state.edit_text(), "=1+1");
+            assert_eq!(editing(&h.state).text(), "=1+1");
             let committed = h.state.confirm_edit(drow, dcol);
             assert!(!committed.pushed, "unchanged formula is a no-op");
             assert_eq!(
@@ -5563,8 +5596,8 @@ mod tests {
             h.state.cursor_row = 0;
             h.state.cursor_col = 0;
             h.state.enter_insert(true);
-            h.state.edit_buffer = format!("v{i}").chars().collect();
-            h.state.edit_cursor = h.state.edit_buffer.len();
+            h.state.editor = Some(Editor::begin(&format!("v{i}"), true));
+            h.state.mode = Mode::Insert;
             h.state.confirm_edit(0, 0);
         }
         assert_eq!(h.state.undo_stack.len(), super::UNDO_DEPTH);
@@ -6129,7 +6162,7 @@ mod tests {
         h.press(KeyCode::Char('?'));
         assert!(!h.state.help_visible, "Insert ? must not open help overlay");
         assert_eq!(h.state.mode, Mode::Insert);
-        assert_eq!(h.state.edit_text(), "?");
+        assert_eq!(editing(&h.state).text(), "?");
         h.press(KeyCode::Esc);
         assert_eq!(h.state.mode, Mode::Normal);
         assert_eq!(h.state.cell_display(0, 0), "?");
@@ -7622,8 +7655,12 @@ mod tests {
         h.press(KeyCode::Char('i'));
         h.paste(&text);
         assert_eq!(h.state.mode, Mode::Insert, "paste must not change mode");
-        assert_eq!(h.state.edit_text(), text, "paste must land in full");
-        assert_eq!(h.state.edit_cursor, 3000, "cursor must advance to the end");
+        assert_eq!(editing(&h.state).text(), text, "paste must land in full");
+        assert_eq!(
+            editing(&h.state).cursor(),
+            3000,
+            "cursor must advance to the end"
+        );
         assert_eq!(
             h.state.undo_stack.len(),
             0,
@@ -7648,8 +7685,8 @@ mod tests {
         h.press(KeyCode::Char('i'));
         h.press(KeyCode::Right); // 文字游標在 H 與 i 之間。
         h.paste("XY");
-        assert_eq!(h.state.edit_text(), "HXYi");
-        assert_eq!(h.state.edit_cursor, 3);
+        assert_eq!(editing(&h.state).text(), "HXYi");
+        assert_eq!(editing(&h.state).cursor(), 3);
         h.press(KeyCode::Enter);
         assert_eq!(h.state.cell_display(0, 0), "HXYi");
     }
@@ -7667,9 +7704,9 @@ mod tests {
             Mode::Insert,
             "paste must never confirm/cancel"
         );
-        assert_eq!(h.state.edit_text(), "公文😀");
-        assert_eq!(h.state.edit_cursor, 3);
-        assert_eq!(h.state.edit_buffer, vec!['公', '文', '😀']);
+        assert_eq!(editing(&h.state).text(), "公文😀");
+        assert_eq!(editing(&h.state).cursor(), 3);
+        assert_eq!(editing(&h.state).buffer(), vec!['公', '文', '😀']);
         h.press(KeyCode::Enter);
         assert_eq!(
             h.state.workbook.sheets[0].get(0, 0).value,
@@ -7684,7 +7721,7 @@ mod tests {
         let mut h = Harness::new(80, 20);
         h.press(KeyCode::Char('i'));
         h.paste("a\u{85}b\u{9b}c");
-        assert_eq!(h.state.edit_text(), "abc");
+        assert_eq!(editing(&h.state).text(), "abc");
         h.press(KeyCode::Esc);
         h.press(KeyCode::Char(':'));
         h.paste("a\u{85}b\u{9b}c");
@@ -7828,13 +7865,26 @@ mod tests {
             case.name
         );
         assert_eq!(h.state.mode, case.mode, "{}: 模式", case.name);
-        assert_eq!(h.state.edit_text(), case.buffer, "{}: 編輯緩衝", case.name);
-        assert!(
-            h.state.edit_buffer.iter().all(|c| *c != '\n' && *c != '\t'),
-            "{}: 緩衝必須維持單行: {:?}",
-            case.name,
-            h.state.edit_buffer
-        );
+        match h.state.editor.as_ref() {
+            Some(editor) => {
+                assert_eq!(editor.text(), case.buffer, "{}: 編輯緩衝", case.name);
+                assert!(
+                    editor.buffer().iter().all(|c| *c != '\n' && *c != '\t'),
+                    "{}: 緩衝必須維持單行: {:?}",
+                    case.name,
+                    editor.buffer()
+                );
+            }
+            None => {
+                assert_eq!(
+                    case.mode,
+                    Mode::Normal,
+                    "{}: 無編輯器必為 Normal",
+                    case.name
+                );
+                assert_eq!(case.buffer, "", "{}: 無編輯器即無緩衝", case.name);
+            }
+        }
     }
 
     #[test]
@@ -8022,7 +8072,7 @@ mod tests {
         h.paste("a\nb\nc");
         assert_eq!(h.state.mode, Mode::Insert);
         assert_eq!(h.state.cursor_a1(), "A3");
-        assert_eq!(h.state.edit_text(), "c");
+        assert_eq!(editing(&h.state).text(), "c");
         assert_eq!(h.state.undo_stack.len(), 2, "前兩段各確認一筆");
         h.render();
         let text = h.buffer_text();
@@ -8048,7 +8098,7 @@ mod tests {
         h.paste("a\n");
         assert_eq!(h.state.mode, Mode::Normal);
         assert_eq!(h.state.cursor_a1(), "A2");
-        assert_eq!(h.state.edit_text(), "", "不留空 Insert 緩衝");
+        assert!(h.state.editor.is_none(), "尾端分隔符後不得留下編輯工作階段");
         assert_eq!(h.state.cell_display(0, 0), "a");
         assert_eq!(h.state.cell_display(1, 0), "kept", "跳過的格不寫入");
         h.press(KeyCode::Char('j'));
@@ -8072,7 +8122,7 @@ mod tests {
         assert_eq!(h.state.undo_stack.len(), 1, "貼上期間只有 A1 確認");
         assert!(h.state.is_dirty(), "真變更標未存檔");
         assert_eq!(h.state.cursor_a1(), "A3");
-        assert_eq!(h.state.edit_text(), "b");
+        assert_eq!(editing(&h.state).text(), "b");
         h.press(KeyCode::Enter);
         assert_eq!(h.state.undo_stack.len(), 2, "Enter 確認最後一段一筆");
         assert_eq!(h.state.cell_display(2, 0), "b", "後續段取代目標格既有內容");
@@ -8099,7 +8149,7 @@ mod tests {
         assert_eq!(h.state.undo_stack.len(), 0, "no-op 不入棧");
         assert!(!h.state.is_dirty(), "no-op 不動未存檔旗標");
         assert_eq!(h.state.cursor_a1(), "A2");
-        assert_eq!(h.state.edit_text(), "b");
+        assert_eq!(editing(&h.state).text(), "b");
         h.press(KeyCode::Enter);
         assert_eq!(h.state.cell_display(1, 0), "b");
         assert_eq!(h.state.undo_stack.len(), 1, "下一次確認才入棧");
@@ -8118,14 +8168,14 @@ mod tests {
         assert_eq!(h.state.cell_display(0, 0), "ABx", "既有編輯先確認落格");
         assert_eq!(h.state.undo_stack.len(), 1);
         assert_eq!(h.state.cursor_a1(), "A2");
-        assert_eq!(h.state.edit_text(), "Z");
+        assert_eq!(editing(&h.state).text(), "Z");
 
         let mut empty = Harness::new(80, 20);
         empty.press(KeyCode::Char('i'));
         empty.paste("\nb");
         assert_eq!(empty.state.cell_display(0, 0), "", "空緩衝只移動不寫入");
         assert_eq!(empty.state.cursor_a1(), "A2");
-        assert_eq!(empty.state.edit_text(), "b");
+        assert_eq!(editing(&empty.state).text(), "b");
         assert_eq!(empty.state.undo_stack.len(), 0, "純移動不入棧");
         assert!(!empty.state.is_dirty());
     }
@@ -8141,12 +8191,12 @@ mod tests {
         h.press(KeyCode::Delete);
         h.press(KeyCode::Delete);
         h.press(KeyCode::Delete);
-        assert_eq!(h.state.edit_text(), "");
+        assert_eq!(editing(&h.state).text(), "");
         h.paste("\nZ");
         assert_eq!(h.state.cell_display(0, 0), "", "待確認刪除先落格");
         assert_eq!(h.state.undo_stack.len(), 1, "刪除確認一筆");
         assert_eq!(h.state.cursor_a1(), "A2");
-        assert_eq!(h.state.edit_text(), "Z");
+        assert_eq!(editing(&h.state).text(), "Z");
         h.press(KeyCode::Esc); // 取消未確認的 Z（#38 貼上工作階段）。
         h.press(KeyCode::Char('u'));
         assert_eq!(h.state.cell_display(0, 0), "abc", "undo 還原刪除");
@@ -8160,7 +8210,7 @@ mod tests {
         assert_eq!(untouched.state.cell_display(0, 0), "keep");
         assert_eq!(untouched.state.undo_stack.len(), 0, "未變更不入棧");
         assert_eq!(untouched.state.cursor_a1(), "A2");
-        assert_eq!(untouched.state.edit_text(), "Z");
+        assert_eq!(editing(&untouched.state).text(), "Z");
     }
 
     #[test]
@@ -8174,7 +8224,7 @@ mod tests {
         h.press(KeyCode::Char('i'));
         h.paste("a\nb");
         assert_eq!(h.state.undo_stack.len(), 1, "A1 已確認");
-        assert_eq!(h.state.edit_text(), "b");
+        assert_eq!(editing(&h.state).text(), "b");
         h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(h.state.mode, Mode::Normal);
         assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
@@ -8198,7 +8248,7 @@ mod tests {
         assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
         assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
         assert_eq!(h.state.redo_stack.len(), 0);
-        assert_eq!(h.state.edit_text(), "", "取消丟棄緩衝");
+        assert!(h.state.editor.is_none(), "取消丟棄編輯器");
         assert_eq!(h.state.cursor_a1(), "A2", "取消停留原位");
     }
 
@@ -8213,7 +8263,7 @@ mod tests {
         h.press(KeyCode::Esc);
         assert_eq!(h.state.mode, Mode::Normal);
         assert_eq!(h.state.cell_display(0, 0), "orig", "模型不受貼上影響");
-        assert_eq!(h.state.edit_text(), "");
+        assert!(h.state.editor.is_none(), "取消丟棄編輯器");
         assert_eq!(h.state.undo_stack.len(), 0, "取消不入歷史");
         assert_eq!(h.state.redo_stack.len(), 0);
         assert!(!h.state.is_dirty(), "取消不動未存檔旗標");
@@ -8232,7 +8282,7 @@ mod tests {
         );
         assert_eq!(h.state.cell_display(0, 0), "2");
         assert_eq!(h.state.cursor_a1(), "A2");
-        assert_eq!(h.state.edit_text(), "=2+2");
+        assert_eq!(editing(&h.state).text(), "=2+2");
         assert_eq!(h.state.undo_stack.len(), 1);
         h.press(KeyCode::Enter);
         assert_eq!(
@@ -8252,8 +8302,8 @@ mod tests {
         h.press(KeyCode::Left);
         h.paste("\x1b\x08\x07\x7f");
         assert_eq!(h.state.mode, Mode::Insert);
-        assert_eq!(h.state.edit_text(), "hi");
-        assert_eq!(h.state.edit_cursor, 1);
+        assert_eq!(editing(&h.state).text(), "hi");
+        assert_eq!(editing(&h.state).cursor(), 1);
         assert_eq!(h.state.undo_stack.len(), 0);
         assert!(!h.state.is_dirty());
     }
@@ -8308,7 +8358,12 @@ mod tests {
             unsaved: h.state.is_dirty(),
             mode: h.state.mode,
             pending_count: h.state.pending_count,
-            edit_text: h.state.edit_text(),
+            edit_text: h
+                .state
+                .editor
+                .as_ref()
+                .map(Editor::text)
+                .unwrap_or_default(),
             cmd_text: h.state.cmd_text(),
             help_visible: h.state.help_visible,
             help_scroll: h.state.help_scroll,
