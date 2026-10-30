@@ -8,6 +8,8 @@ mod formula;
 mod io;
 mod model;
 mod structural;
+#[cfg(test)]
+mod tests;
 mod text;
 mod ui;
 mod vim;
