@@ -125,13 +125,13 @@ pub struct AppState {
     /// 活頁簿。
     pub workbook: Workbook,
     /// 作用中工作表。
-    pub sheet: usize,
+    sheet: usize,
     /// 游標列。
-    pub cursor_row: usize,
+    cursor_row: usize,
     /// 游標欄。
-    pub cursor_col: usize,
+    cursor_col: usize,
     /// 模式。
-    pub mode: Mode,
+    mode: Mode,
     /// Vim 開關。
     pub vim_enabled: bool,
     /// 全域自動換行旗標（#34 純檢視：預設關，不寫檔不入復原棧）。
@@ -145,20 +145,20 @@ pub struct AppState {
     /// Redo 棧（undo 後可重做；新操作清空）。
     pub redo_stack: Vec<UndoEntry>,
     /// `g` 前綴等待（`gg` 到頂；原型已驗證做法）。
-    pub pending_g: bool,
+    pending_g: bool,
     /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作，#14）。
-    pub pending_r: bool,
+    pending_r: bool,
     /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作，#14）。
-    pub pending_c: bool,
+    pending_c: bool,
     /// 數字前綴待定（`1-9` 起累、後續 `0-9` 附加；裸 `0` 仍為行首，#29）。
     ///
     /// 只在 Normal/Visual 且 Vim 開啟時累積；相對移動（`hjkl` 含方向鍵）
     /// 消費一次走 N 個儲存格（Visual 下錨點不動只動格游標），絕對跳轉
     /// （`G`/`gg`）消費為 1-based 列號（無數字時維持到底與到頂）；
     /// 其餘鍵由既有 `clear_pending` 連帶丟棄（#31 詞跳再接線）。
-    pub pending_count: Option<usize>,
+    pending_count: Option<usize>,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
-    pub anchor: Option<(usize, usize)>,
+    anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     pub clipboard: Option<Clipboard>,
     /// Insert 編輯工作階段（`mode == Insert` 時 `Some`，其餘 `None`）。
