@@ -713,8 +713,8 @@ impl AppState {
         self.pending_count.take().unwrap_or(1)
     }
 
-    /// 待定數字顯示文字（狀態列 `pending_prefix` 唯一轉換點，#29）。
-    pub fn pending_prefix(&self) -> Option<String> {
+    /// 待定數字顯示文字（狀態列唯一轉換點，#29；`draw_to` 的渲染內部步驟）。
+    fn pending_prefix(&self) -> Option<String> {
         self.pending_count.map(|n| n.to_string())
     }
 
