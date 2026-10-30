@@ -3,6 +3,8 @@
 //! #75：`Harness` 與行為測試住在 `app` 之外，讓 #76–#78 的欄位私有化由編譯器
 //! 守門。`app` 只留一個內部 seam（整快照與失敗回滾）。
 
+use std::path::PathBuf;
+
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -50,6 +52,41 @@ impl Harness {
     /// 情境 hook：把格游標放到指定格（只夾取；不動模式、錨點、前綴或歷史）。
     pub fn place_cursor(&mut self, row: usize, col: usize) {
         self.state.place_cursor(row, col);
+    }
+
+    /// 情境 hook：把原始格寫到作用中工作表（保留白空格、空字串與型別）。
+    pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
+        self.state.stage_cell(row, col, cell);
+    }
+
+    /// 情境 hook：把原始格寫到指定工作表（多表 fixture；越界忽略）。
+    pub fn stage_cell_in(&mut self, sheet: usize, row: usize, col: usize, cell: ModelCell) {
+        self.state.stage_cell_in(sheet, row, col, cell);
+    }
+
+    /// 情境 hook：設定作用中工作表欄寬（與命令同一套夾取規則）。
+    pub fn stage_col_width(&mut self, col: usize, width: u16) {
+        self.state.stage_col_width(col, width);
+    }
+
+    /// 情境 hook：設定指定工作表欄寬（多表 fixture；越界忽略）。
+    pub fn stage_col_width_in(&mut self, sheet: usize, col: usize, width: u16) {
+        self.state.stage_col_width_in(sheet, col, width);
+    }
+
+    /// 情境 hook：設定跨幀視窗錨點（只寫 top/left，保留 lines/cols）。
+    pub fn stage_viewport_anchor(&mut self, top: usize, left: usize) {
+        self.state.stage_viewport_anchor(top, left);
+    }
+
+    /// 情境 hook：設定存檔目標（不落盤、不改未存檔基準）。
+    pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
+        self.state.stage_file_path(path);
+    }
+
+    /// 情境 hook：全量餵公式種子後驅動引擎（略過提交接縫）。
+    pub fn recalc_for_test(&mut self) -> usize {
+        self.state.recalc_for_test()
     }
 
     /// 貼上文字（單一事件；與 `press` 同接縫，直接走 `handle_paste`）。
@@ -112,7 +149,7 @@ fn compact(s: &str) -> String {
 /// 情境 hook：只改視窗左錨點，保留 `top` 與 `lines`/`cols`（同直接寫 `viewport.left`）。
 fn stage_viewport_left(h: &mut Harness, left: usize) {
     let top = h.state.viewport().top;
-    h.state.stage_viewport_anchor(top, left);
+    h.stage_viewport_anchor(top, left);
 }
 
 #[test]
@@ -383,7 +420,7 @@ fn grid_edges_never_panic_and_clamp() {
 
 fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::{Cell, Value};
-    h.state.stage_cell(
+    h.stage_cell(
         row,
         col,
         Cell {
@@ -511,10 +548,10 @@ fn wrap_all_types_wrap_with_same_rule() {
     put_cell(&mut h, 3, 3, "FALSE");
     put_cell(&mut h, 4, 4, "=\"ABCDE12345\"&\"FGHIJ67890\"");
     put_cell(&mut h, 5, 5, "=1/0");
-    h.state.stage_col_width(2, 5);
-    h.state.stage_col_width(3, 4);
-    h.state.stage_col_width(5, 4);
-    h.state.recalc_for_test();
+    h.stage_col_width(2, 5);
+    h.stage_col_width(3, 4);
+    h.stage_col_width(5, 4);
+    h.recalc_for_test();
     assert_eq!(h.state.cell_text(4, 4), "ABCDE12345FGHIJ67890");
     assert_eq!(h.state.cell_text(5, 5), "#DIV/0!");
 
@@ -1295,7 +1332,7 @@ fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
 fn hard_break_row_wraps_without_w_flag_and_does_not_spill() {
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 0, 0, "0123456789ABCDEF\nsecond");
-    h.state.stage_col_width(0, 10);
+    h.stage_col_width(0, 10);
     assert!(!h.state.wrap_enabled());
     h.render();
     let text = h.buffer_text();
@@ -1669,7 +1706,7 @@ fn formula_edit_recalcs_and_shows_values_in_harness() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "1");
     put_cell(&mut h, 0, 1, "=A1+1");
-    let n = h.state.recalc_for_test();
+    let n = h.recalc_for_test();
     assert!(n >= 1, "must eval at least B1, got {n}");
     assert_eq!(h.state.cell_text(0, 1), "2");
     // 改 A1=10（`a` 文尾進，緩衝 "1" + "0" = "10"）。
@@ -1689,13 +1726,12 @@ fn harness_incremental_does_not_degrade_to_full() {
     use crate::model::Cell;
     let mut h = Harness::new(80, 20);
     for i in 0..50 {
-        h.state
-            .stage_cell(i, 5, Cell::from_input(&format!("={}+1", i + 1000)));
+        h.stage_cell(i, 5, Cell::from_input(&format!("={}+1", i + 1000)));
     }
     put_cell(&mut h, 0, 0, "1");
     put_cell(&mut h, 1, 0, "=A1+1");
     put_cell(&mut h, 2, 0, "=A2+1");
-    let full = h.state.recalc_for_test();
+    let full = h.recalc_for_test();
     assert!(full >= 52, "full must cover all, got {full}");
     // 改 A1=10 經提交接縫：差分只種 A1，重算閉包只有 A2/A3 鏈。
     let inc = edit_commit(&mut h, 0, 0, "10");
@@ -1781,7 +1817,7 @@ fn tmp_xlsx(name: &str) -> std::path::PathBuf {
 /// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
 fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
     let path = tmp_xlsx("baseline.xlsx");
-    h.state.stage_file_path(path.clone());
+    h.stage_file_path(path.clone());
     h.state.save().expect("baseline save");
     assert!(!h.state.is_dirty(), "baseline must be clean");
     path
@@ -1840,7 +1876,7 @@ fn colon_esc_cancels_and_backspace_edits_buffer() {
     assert_eq!(h.state.cmdline_text(), "");
     // Backspace 刪字：`wq` 刪成 `w`，執行後存檔不斷手（不離開）。
     let path = tmp_xlsx("cancel.xlsx");
-    h.state.stage_file_path(path.clone());
+    h.stage_file_path(path.clone());
     assert_eq!(
         h.state.file_path(),
         Some(path.as_path()),
@@ -1886,7 +1922,7 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     assert!(type_cmd(&mut h, "q"));
     // 再改一格：`:q` 拒絕並提示，不離開。
     let mut h2 = Harness::new(80, 20);
-    h2.state.stage_file_path(path.clone());
+    h2.stage_file_path(path.clone());
     h2.press(KeyCode::Char('i'));
     type_str(&mut h2, "v2");
     h2.press(KeyCode::Esc);
@@ -1920,7 +1956,7 @@ fn colon_help_lists_commands_in_status() {
 
 fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::Cell;
-    h.state.stage_cell(row, col, Cell::from_input(s));
+    h.stage_cell(row, col, Cell::from_input(s));
 }
 
 #[test]
@@ -2086,7 +2122,7 @@ fn paste_recalcs_dependent_formula_from_diff() {
     // 既有公式指著貼上目標：陳舊由差分得出，重算閉包帶上依賴公式。
     let mut h = Harness::new(120, 20);
     put_cell(&mut h, 4, 0, "=C3+10");
-    h.state.recalc_for_test();
+    h.recalc_for_test();
     assert_eq!(h.state.cell_text(4, 0), "10");
     put_cell(&mut h, 0, 0, "1");
     h.state.yank();
@@ -2247,7 +2283,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
     use crate::model::{Cell, CellError, Value};
 
     let mut h = Harness::new(100, 20);
-    h.state.stage_cell(
+    h.stage_cell(
         0,
         0,
         Cell {
@@ -2258,7 +2294,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
     put_cell(&mut h, 0, 1, "2024-01-02");
     put_cell(&mut h, 0, 2, "12345");
     put_cell(&mut h, 0, 3, "TRUE");
-    h.state.stage_cell(
+    h.stage_cell(
         0,
         4,
         Cell {
@@ -2315,7 +2351,7 @@ fn autofit_uses_cjk_width_and_counts_spaces() {
 fn autofit_empty_and_long_columns_are_exact_and_idempotent() {
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 0, 0, &"x".repeat(300));
-    h.state.stage_col_width(1, 20);
+    h.stage_col_width(1, 20);
     put_text(&mut h, 0, 2, "");
 
     // 超長不封頂，只受欄寬型別上限約束。
@@ -2353,7 +2389,7 @@ fn autofit_sparse_worksheet_is_noop_then_resets_preset_width() {
     assert_eq!(h.state.undo_depth(), 0, "no-op must not push undo");
 
     // 已有非預設寬時，空欄 g= 應重設回 12 並留下一筆 undo。
-    h.state.stage_col_width(0, 20);
+    h.stage_col_width(0, 20);
     press_autofit(&mut h);
     assert_eq!(h.state.col_width(0), 12);
     assert_eq!(h.state.status(), Some("自動適寬 A → 12"));
@@ -2471,7 +2507,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
 fn autofit_normal_changes_only_active_sheet() {
     let mut h = Harness::new(100, 20);
     h.state.add_sheet("Data");
-    h.state.stage_col_width_in(1, 0, 20);
+    h.stage_col_width_in(1, 0, 20);
     put_text(&mut h, 0, 0, "abcdefghij");
     h.state.switch_to_sheet(0);
     put_text(&mut h, 0, 0, "ab");
@@ -2583,8 +2619,8 @@ fn autofit_visual_uses_single_column_status_when_only_one_changes() {
     put_text(&mut h, 0, 2, "cccccccc");
     put_text(&mut h, 0, 3, "d");
     // B、D 已適寬；選取三欄但只有 C 實際變動。
-    h.state.stage_col_width(1, 4);
-    h.state.stage_col_width(3, 4);
+    h.stage_col_width(1, 4);
+    h.stage_col_width(3, 4);
     h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
@@ -2774,15 +2810,15 @@ fn sheets_e2e_create_rename_switch_cross_formula() {
     h.state.add_sheet("Data");
     assert_eq!(h.state.sheet_count(), 2);
     assert_eq!(h.state.active_sheet(), 1);
-    h.state.stage_cell_in(1, 0, 0, Cell::from_input("10"));
+    h.stage_cell_in(1, 0, 0, Cell::from_input("10"));
     // 改名 Data→Nums（跨表前綴跟著改）。
     h.state.rename_sheet(1, "Nums");
     assert_eq!(h.state.sheet_name(1), Some("Nums"));
     // 切回首表，跨表公式求值。
     h.state.switch_to_sheet(0);
     assert_eq!(h.state.active_sheet(), 0);
-    h.state.stage_cell(0, 1, Cell::from_input("=Nums!A1*2"));
-    let n = h.state.recalc_for_test();
+    h.stage_cell(0, 1, Cell::from_input("=Nums!A1*2"));
+    let n = h.recalc_for_test();
     assert!(n >= 1, "cross-sheet must eval, got {n}");
     assert_eq!(h.state.cell_text(0, 1), "20");
     // `gt` 下一表（含切表狀態可見）。
@@ -2892,10 +2928,10 @@ fn sheet_limit_and_delete_ref_to_error_without_panic() {
     // 跨表參照後刪表轉 `#REF!` 不 panic（含重繪）。
     let mut h2 = Harness::new(80, 20);
     h2.state.add_sheet("Data");
-    h2.state.stage_cell_in(1, 0, 0, Cell::from_input("5"));
+    h2.stage_cell_in(1, 0, 0, Cell::from_input("5"));
     h2.state.switch_to_sheet(0);
-    h2.state.stage_cell(0, 1, Cell::from_input("=Data!A1"));
-    h2.state.recalc_for_test();
+    h2.stage_cell(0, 1, Cell::from_input("=Data!A1"));
+    h2.recalc_for_test();
     assert_eq!(h2.state.cell_text(0, 1), "5");
     h2.state.delete_sheet(1);
     assert_eq!(h2.state.sheet_count(), 1);
@@ -2924,9 +2960,9 @@ fn move_sheet_remaps_active_and_keeps_values() {
     let mut h = Harness::new(80, 20);
     h.state.add_sheet("B");
     h.state.add_sheet("C");
-    h.state.stage_cell_in(0, 0, 0, Cell::from_input("a"));
-    h.state.stage_cell_in(1, 0, 0, Cell::from_input("b"));
-    h.state.stage_cell_in(2, 0, 0, Cell::from_input("c"));
+    h.stage_cell_in(0, 0, 0, Cell::from_input("a"));
+    h.stage_cell_in(1, 0, 0, Cell::from_input("b"));
+    h.stage_cell_in(2, 0, 0, Cell::from_input("c"));
     h.state.switch_to_sheet(0);
     h.state.move_sheet(0, 2);
     assert_eq!(h.state.sheet_name(0), Some("B"));
@@ -3132,7 +3168,7 @@ fn dirty_marker_shows_until_saved() {
         "dirty buffer must mark [+]"
     );
     let path = tmp_xlsx("marker.xlsx");
-    h.state.stage_file_path(path.clone());
+    h.stage_file_path(path.clone());
     assert!(!type_cmd(&mut h, "w"));
     h.render();
     assert!(
@@ -3301,7 +3337,7 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "1");
     put_cell(&mut h, 0, 1, "=A1+1");
-    h.state.recalc_for_test();
+    h.recalc_for_test();
     assert_eq!(h.state.cell_text(0, 1), "2");
     // setup 直接寫簿與 recalc，不入棧；公式變更即為第一步，無須清歷史。
     // 公式源變更：A1 1→10，B1 2→11。
@@ -3347,9 +3383,8 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.state.redo();
     assert_eq!(h.state.sheet_count(), n0 + 1);
     // 改名 undo：名與跨表公式同回。
-    h.state
-        .stage_cell_in(0, 2, 0, crate::model::Cell::from_input("=Tmp!A1"));
-    h.state.recalc_for_test();
+    h.stage_cell_in(0, 2, 0, crate::model::Cell::from_input("=Tmp!A1"));
+    h.recalc_for_test();
     // 改名提交疊在既有歷史之上；undo 取最新一筆（LIFO），無須清歷史。
     h.state.rename_sheet(n0, "Renamed");
     assert_eq!(h.state.sheet_name(n0), Some("Renamed"));
@@ -3426,8 +3461,7 @@ fn user_errors_surface_in_status_and_log() {
         "io failure must surface, got: {msg2}"
     );
     // IO 失敗：`:w` 到不可寫路徑亦報錯（失敗命令走狀態列，不呼叫私有 helper）。
-    h.state
-        .stage_file_path(dir.join("no-such-dir").join("x.xlsx"));
+    h.stage_file_path(dir.join("no-such-dir").join("x.xlsx"));
     assert!(!type_cmd(&mut h, "w"));
     let msg_io = h.state.status().unwrap_or_default();
     assert!(
@@ -4425,10 +4459,10 @@ fn structural_change_recalcs_cross_sheet_value_and_undo_restores() {
     let mut h = Harness::new(80, 20);
     h.state.add_sheet("Data");
     h.state.switch_to_sheet(0);
-    h.state.stage_cell_in(1, 0, 0, ModelCell::from_input("7"));
-    h.state.stage_cell_in(1, 1, 0, ModelCell::from_input("20"));
+    h.stage_cell_in(1, 0, 0, ModelCell::from_input("7"));
+    h.stage_cell_in(1, 1, 0, ModelCell::from_input("20"));
     put_cell(&mut h, 0, 0, "=SUM(Data!A1:A2)");
-    h.state.recalc_for_test();
+    h.recalc_for_test();
     assert_eq!(h.state.cell_text(0, 0), "27");
 
     h.state.switch_to_sheet(1);
@@ -4528,8 +4562,7 @@ fn refused_structural_insert_leaves_workbook_untouched() {
 
     // 欄鏡射。
     let mut c = Harness::new(80, 20);
-    c.state
-        .stage_cell(0, MAX_COLS - 1, ModelCell::from_input("last"));
+    c.stage_cell(0, MAX_COLS - 1, ModelCell::from_input("last"));
     let before = c.state.workbook_snapshot();
     c.press(KeyCode::Char('c'));
     c.press(KeyCode::Char('i'));
@@ -6229,7 +6262,7 @@ mod spill_left_tests {
     fn spill_off_left_cjk_never_splits_wide_char() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "中文測試長文本內容繼續延伸更多字元");
-        h.state.stage_col_width(0, 5);
+        h.stage_col_width(0, 5);
         h.place_cursor(2, 1);
         stage_viewport_left(&mut h, 1);
         h.render();
@@ -6248,7 +6281,7 @@ mod spill_left_tests {
         // 來源可見時 B 的續行片段必須相同，證明切分規則只有一套。
         let mut visible = Harness::new(100, 20);
         put_text(&mut visible, 0, 0, "中文測試長文本內容繼續延伸更多字元");
-        visible.state.stage_col_width(0, 5);
+        visible.stage_col_width(0, 5);
         visible.place_cursor(2, 0);
         visible.render();
         let visible_text = visible.buffer_text();
@@ -6320,9 +6353,9 @@ mod spill_left_tests {
     fn spill_off_left_uses_actual_column_widths() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.stage_col_width(0, 10);
-        h.state.stage_col_width(1, 4);
-        h.state.stage_col_width(2, 12);
+        h.stage_col_width(0, 10);
+        h.stage_col_width(1, 4);
+        h.stage_col_width(2, 12);
         h.place_cursor(2, 1);
         stage_viewport_left(&mut h, 1);
         h.render();
@@ -6345,7 +6378,7 @@ mod spill_left_tests {
             0,
             "=\"0123456789\"&\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\"",
         );
-        h.state.recalc_for_test();
+        h.recalc_for_test();
         assert_eq!(
             h.state.cell_text(0, 0),
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -6367,7 +6400,7 @@ mod spill_left_tests {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         put_cell(&mut h, 0, 1, "=\"\"");
-        h.state.recalc_for_test();
+        h.recalc_for_test();
         assert_eq!(
             h.state.cell_text(0, 1),
             "",
@@ -6396,11 +6429,11 @@ mod spill_left_tests {
         put_cell(&mut h, 0, 0, "1234567890");
         put_cell(&mut h, 1, 0, "FALSE");
         put_cell(&mut h, 2, 0, "=1/0");
-        h.state.recalc_for_test();
+        h.recalc_for_test();
         assert_eq!(h.state.cell_text(0, 0), "1234567890");
         assert_eq!(h.state.cell_text(1, 0), "FALSE");
         assert_eq!(h.state.cell_text(2, 0), "#DIV/0!");
-        h.state.stage_col_width(0, 4);
+        h.stage_col_width(0, 4);
         h.place_cursor(5, 1);
         stage_viewport_left(&mut h, 1);
         h.render();

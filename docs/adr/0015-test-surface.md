@@ -25,7 +25,7 @@ Status: accepted
 - **畫面優先**：畫面已呈現的事實優先以狀態列／grid 的 `buffer_text()` 斷言：位址、模式、選取範圍、`[+]`、待定數字、狀態訊息、可見格、說明覆蓋。查詢只用於畫面缺失的事實。理由：狀態列是使用者真正讀的介面，斷言它順便釘住渲染；把事實放上畫面再斷言，比讀欄位更接近使用者契約。
 - **鋪排**：先用按鍵與既有命令（`h.press`／`h.paste`、`set_vim`、`toggle_wrap`）；到不了的狀態才用 harness 的具名情境 hook：`place_cursor`、`stage_cell`、`stage_col_width`、`stage_viewport_anchor`、`stage_file_path`、`recalc_for_test`。hook 是測試專用、以情境命名、集中在一處；不得新增公開欄位，也不得為了測試把私有 helper 升成公開 API。
 - **畫幀接縫**：`AppState::render_frame` 收 `&mut Terminal<B>`（generic over backend）與 `&mut was_help`，負責「`was_help || help_visible` → clear → 更新 `was_help` → draw」。`run_loop` 與 `Harness::render` 都呼叫它，`main` 不再直接讀 `help_visible`。清除策略若抽成純函式，另以單元測試釘住；至少有一個 harness 測試釘住「關閉說明覆蓋後的第一幀不含說明文字」。
-- **唯一內部 seam**：只有一個測試（整快照 no-op 比較，`snapshot`／`push_history`）無法用公開命令表達，留在 `app` 的最小內部 `#[cfg(test)]` seam 模組；其餘 8 處私有 helper 呼叫（`commit`、`report_error`、`display_height_for_row`、`row_height_status`）改寫成公開命令、狀態列或查詢。內部 seam 模組不得再新增其他測試。
+- **唯一內部 seam**：只有一個測試（整快照 no-op 比較 `snapshot`／`push_history`，加上無法由公開命令表達的失敗命令回滾 `commit`）留在 `app` 的最小內部 `#[cfg(test)]` seam 模組；其餘 8 處私有 helper 呼叫（`report_error`、`display_height_for_row`、`row_height_status`、`autofit_cols`）改寫成公開命令、狀態列或查詢。內部 seam 模組不得再新增其他測試。
 - **工作表命令**：`add_sheet`、`rename_sheet`、`delete_sheet`、`move_sheet` 保留 `#[allow(dead_code)]` 與既有測試；接線另開產品票（#80），這次不刪、不改行為。它們是已測試的提交／結構行為，等產品入口出現再收掉 `allow`。
 - **遷移**：採 expand–contract：先把 harness 與行為測試搬出去，欄位暫為 crate 可見；再依事實叢集加查詢、遷移斷言、逐叢集私有化欄位：游標／模式／選取／工作表／待定；活頁簿／格／尺寸；歷史／狀態／說明／視窗／編輯器／命令列／剪貼簿／檔案路徑。最後一張票把剩餘欄位私有化、刪掉被查詢取代的測試存取器、做全庫審計。每個 ticket 各自綠燈。
 - **接縫與不變**：不新增 production 接縫；測試只有三個接縫——`Harness`（按鍵 → 畫面／查詢）、既有 `ui`／viewport／editor／model 單元測試（推導與渲染）、`render_frame` 的清除時機測試。沒有行為變更、沒有新依賴；不變更渲染、按鍵、狀態列格式、xlsx 形狀；`run_loop` 的事件讀取不變，只共用畫幀步驟。

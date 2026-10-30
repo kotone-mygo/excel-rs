@@ -165,7 +165,7 @@ pub struct AppState {
     editor: Option<Editor>,
     /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
     /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
-    pub paste_unconfirmed: bool,
+    paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     file_path: Option<PathBuf>,
     /// 上次載入或上次 `:w` 的檔案內容（未存檔比對基準）。
