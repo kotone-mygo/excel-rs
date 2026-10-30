@@ -1500,8 +1500,6 @@ impl AppState {
     }
 
     /// 新增工作表並切過去（名須合法唯一；超限/違規則狀態列報錯）。
-    /// 尚未接上命令列，現由測試覆蓋。
-    #[allow(dead_code)]
     pub fn add_sheet(&mut self, name: impl Into<String>) -> Commit {
         let name_str = name.into();
         let status = format!("工作表 {name_str}");
@@ -1521,8 +1519,6 @@ impl AppState {
     }
 
     /// 工作表改名（接縫改寫全簿前綴；違規則報錯）。
-    /// 尚未接上命令列，現由測試覆蓋。
-    #[allow(dead_code)]
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) -> Commit {
         let new_str = new_name.into();
         let status = format!("工作表 {new_str}");
@@ -1541,10 +1537,8 @@ impl AppState {
     }
 
     /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
-    /// 尚未接上命令列，現由測試覆蓋。
-    #[allow(dead_code)]
     pub fn delete_sheet(&mut self, index: usize) -> Commit {
-        self.commit(format!("刪除工作表 {index}"), move |state| {
+        self.commit(format!("刪除工作表 {}", index + 1), move |state| {
             if let Err(e) = state.workbook.remove_sheet(index) {
                 state.clear_pending();
                 return Err(e.to_string());
@@ -1571,28 +1565,29 @@ impl AppState {
     }
 
     /// 工作表重排（`from` 移到 `to`；作用中工作表跟著移到新索引）。
-    /// 尚未接上命令列，現由測試覆蓋。
-    #[allow(dead_code)]
     pub fn move_sheet(&mut self, from: usize, to: usize) -> Commit {
-        self.commit(format!("移動工作表 {from}->{to}"), move |state| {
-            if let Err(e) = state.workbook.move_sheet(from, to) {
-                state.clear_pending();
-                return Err(e.to_string());
-            }
-            if from != to {
-                if state.sheet == from {
-                    state.sheet = to;
-                } else if from < to && state.sheet > from && state.sheet <= to {
-                    state.sheet -= 1;
-                } else if from > to && state.sheet >= to && state.sheet < from {
-                    state.sheet += 1;
+        self.commit(
+            format!("移動工作表 {}->{}", from + 1, to + 1),
+            move |state| {
+                if let Err(e) = state.workbook.move_sheet(from, to) {
+                    state.clear_pending();
+                    return Err(e.to_string());
                 }
-            }
-            state.ensure_sheet_valid();
-            state.set_status(format!("工作表 {from}->{to}"));
-            state.clear_pending();
-            Ok(())
-        })
+                if from != to {
+                    if state.sheet == from {
+                        state.sheet = to;
+                    } else if from < to && state.sheet > from && state.sheet <= to {
+                        state.sheet -= 1;
+                    } else if from > to && state.sheet >= to && state.sheet < from {
+                        state.sheet += 1;
+                    }
+                }
+                state.ensure_sheet_valid();
+                state.set_status(format!("工作表 {}->{}", from + 1, to + 1));
+                state.clear_pending();
+                Ok(())
+            },
+        )
     }
 
     /// 進入 Insert 的共同收尾：設模式、清待定前綴（目標欄由編輯器建立時清除）。
@@ -1851,6 +1846,84 @@ impl AppState {
         }
     }
 
+    /// `:sheetnew <名稱>`：新增工作表並切過去（名可含空格；不支援引號）。
+    fn exec_sheet_new(&mut self, rest: &str) {
+        let name = rest.trim();
+        if name.is_empty() {
+            self.report_error("用法：:sheetnew <名稱>".to_string());
+            return;
+        }
+        self.add_sheet(name);
+    }
+
+    /// 解析 1 基工作表序號並驗證範圍；錯誤走狀態列，回 `None`。
+    fn sheet_ordinal_arg(&mut self, token: &str) -> Option<usize> {
+        match token.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= self.workbook.sheet_count() => Some(n),
+            Ok(n) => {
+                self.report_error(format!("工作表 {n} 不存在"));
+                None
+            }
+            Err(_) => {
+                self.report_error(format!("工作表編號必須是數字：{token}"));
+                None
+            }
+        }
+    }
+
+    /// 取出恰好 `N` 個 1 基工作表索引；數量不符或任一非法即報錯回 `None`。
+    fn sheet_ordinals<const N: usize>(&mut self, rest: &str, usage: &str) -> Option<[usize; N]> {
+        let mut tokens = rest.split_whitespace();
+        let mut ordinals = [0usize; N];
+        for slot in &mut ordinals {
+            let Some(token) = tokens.next() else {
+                self.report_error(usage.to_string());
+                return None;
+            };
+            *slot = self.sheet_ordinal_arg(token)?;
+        }
+        if tokens.next().is_some() {
+            self.report_error(usage.to_string());
+            return None;
+        }
+        Some(ordinals)
+    }
+
+    /// `:sheetrename <索引> <名稱>`：1 基索引；名稱可含空格。
+    fn exec_sheet_rename(&mut self, rest: &str) {
+        const USAGE: &str = "用法：:sheetrename <索引> <名稱>";
+        let Some((token, name)) = rest.split_once(char::is_whitespace) else {
+            self.report_error(USAGE.to_string());
+            return;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            self.report_error(USAGE.to_string());
+            return;
+        }
+        let Some(index) = self.sheet_ordinal_arg(token) else {
+            return;
+        };
+        self.rename_sheet(index - 1, name);
+    }
+
+    /// `:sheetdelete <索引>`：1 基索引；末表由 model 拒絕。
+    fn exec_sheet_delete(&mut self, rest: &str) {
+        let Some([index]) = self.sheet_ordinals(rest, "用法：:sheetdelete <索引>") else {
+            return;
+        };
+        self.delete_sheet(index - 1);
+    }
+
+    /// `:sheetmove <起點> <終點>`：1 基位置；終點為移動後位置。
+    fn exec_sheet_move(&mut self, rest: &str) {
+        let Some([from, to]) = self.sheet_ordinals(rest, "用法：:sheetmove <起點> <終點>")
+        else {
+            return;
+        };
+        self.move_sheet(from - 1, to - 1);
+    }
+
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
@@ -1902,6 +1975,7 @@ impl AppState {
             "help" => {
                 self.set_status(
                     ":w [路徑] 存檔 | :q 離開 | :wq [路徑] 存檔離開 | \
+                     :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
                      Ctrl-Alt-O 切換 | :help 說明 | ? 按鍵綁定一覽"
                         .to_string(),
@@ -1910,6 +1984,22 @@ impl AppState {
             }
             "set" => {
                 self.exec_set(&rest);
+                false
+            }
+            "sheetnew" => {
+                self.exec_sheet_new(&rest);
+                false
+            }
+            "sheetrename" => {
+                self.exec_sheet_rename(&rest);
+                false
+            }
+            "sheetdelete" => {
+                self.exec_sheet_delete(&rest);
+                false
+            }
+            "sheetmove" => {
+                self.exec_sheet_move(&rest);
                 false
             }
             _ => {

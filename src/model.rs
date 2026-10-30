@@ -706,7 +706,6 @@ impl Workbook {
     }
 
     /// 表名 → 索引（大小寫無關；失配回 `None`）。
-    #[allow(dead_code)]
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
         let lower = name.to_lowercase();
         self.sheets
@@ -717,7 +716,6 @@ impl Workbook {
     /// 新增工作表（名須合法且大小寫無關唯一；超 [`MAX_SHEETS`] 拒絕）。
     ///
     /// 回傳新表索引（尾端追加）。
-    #[allow(dead_code)]
     pub fn add_sheet(&mut self, name: impl Into<String>) -> Result<usize, ModelError> {
         if self.sheets.len() >= MAX_SHEETS {
             return Err(ModelError::TooManySheets);
@@ -758,7 +756,6 @@ impl Workbook {
     }
 
     /// 刪除工作表（末表不可刪；殘留公式由提交接縫重算為 `#REF!`）。
-    #[allow(dead_code)]
     pub fn remove_sheet(&mut self, index: usize) -> Result<(), ModelError> {
         if index >= self.sheets.len() {
             return Err(ModelError::OutOfBounds { row: index, col: 0 });
@@ -771,7 +768,6 @@ impl Workbook {
     }
 
     /// 工作表重排（`from` 移到 `to`；公式以表名參照故不改串，僅調序）。
-    #[allow(dead_code)]
     pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<(), ModelError> {
         let len = self.sheets.len();
         if from >= len {
@@ -893,7 +889,6 @@ impl Clipboard {
 }
 
 /// 表名是否合法（Excel 規則：非空、禁 `[]:*?/\`）。
-#[allow(dead_code)]
 pub fn validate_sheet_name(name: &str) -> Result<(), ModelError> {
     if name.is_empty() {
         return Err(ModelError::BadSheetName(name.to_string()));
@@ -913,13 +908,10 @@ pub enum ModelError {
     /// 超出 grid 上限。
     OutOfBounds { row: usize, col: usize },
     /// 超出工作表上限。
-    #[allow(dead_code)]
     TooManySheets,
     /// 非法表名。
-    #[allow(dead_code)]
     BadSheetName(String),
     /// 不可刪除最後一個工作表。
-    #[allow(dead_code)]
     LastSheet,
 }
 

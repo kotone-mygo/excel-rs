@@ -54,3 +54,7 @@ Status: accepted
 - ADR-0011 的「私有化與測試表面改造留待後續」由本 ADR 完成並改寫為指向 ADR-0015；ADR-0013 的 `Document` 延後仍然有效；ADR-0014 的編輯器欄位一併納入。`GLOSSARY.md` 不新增條目：測試面、呼叫面、觀察查詢與情境 hook 是架構語彙，不是領域語彙。
 - `src/tests.rs` 目前是約 7,200 行、211 個測試的單一檔案；依區域拆檔是 spec #72 明列的 out of scope，可在介面不變下另開工作。
 - 每個 ticket 各自綠燈；最終反向檢查是 `AppState` 沒有 `pub` 欄位、行為測試沒有欄位存取，唯一例外是 `app` 的內部 seam 模組。
+
+## 後續（#80）
+
+2026-10-30：工作表生命週期命令已接上命令列（`:sheetnew`、`:sheetrename`、`:sheetdelete`、`:sheetmove`，1 基索引、名稱取行尾、無確認提示）。四個 `AppState` 命令、`Workbook::remove_sheet`／`move_sheet`，以及接線路徑上的 `Workbook::sheet_index`／`add_sheet`、`validate_sheet_name` 與 `ModelError` 三個變體，其 `#[allow(dead_code)]` 已一併移除。上方原決策保留為歷史記錄。

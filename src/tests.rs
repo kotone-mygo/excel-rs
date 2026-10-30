@@ -1963,6 +1963,372 @@ fn colon_help_lists_commands_in_status() {
     );
 }
 
+#[test]
+fn colon_sheetnew_adds_named_sheet_and_undoes() {
+    // 工作表生命週期走產品入口：命令列輸入，不再只有方法呼叫。
+    let mut h = Harness::new(80, 20);
+    assert_eq!(h.state.sheet_count(), 1);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(1), Some("Data"));
+    assert_eq!(h.state.active_sheet(), 1);
+    assert_eq!(h.state.status(), Some("工作表 Data"));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("新增工作表 Data"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.active_sheet(), 0);
+}
+
+#[test]
+fn colon_sheetnew_takes_rest_of_line_as_name_with_spaces() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew   My Sheet  "));
+    assert_eq!(h.state.sheet_name(1), Some("My Sheet"));
+    assert_eq!(h.state.active_sheet(), 1);
+}
+
+#[test]
+fn colon_sheetnew_rejects_bad_names_usage_and_overflow_without_mutation() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew"));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|s| s.contains("用法：:sheetnew"))
+    );
+    assert_eq!((h.state.sheet_count(), h.state.undo_depth()), (1, 0));
+    assert_eq!(h.state.active_sheet(), 0);
+    assert!(!h.state.is_dirty());
+
+    assert!(!type_cmd(&mut h, "sheetnew A:B"));
+    assert!(h.state.status().is_some_and(|s| s.contains("非法工作表名")));
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.active_sheet(), 0);
+
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    assert_eq!(h.state.undo_depth(), 1);
+    let dirty = h.state.is_dirty();
+    assert!(dirty);
+    assert!(!type_cmd(&mut h, "sheetnew data"));
+    assert!(h.state.status().is_some_and(|s| s.contains("非法工作表名")));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.active_sheet(), 1);
+    assert_eq!(h.state.is_dirty(), dirty);
+
+    // 補到上限後再新增一張：拒絕且不入棧。
+    for i in 3..=crate::model::MAX_SHEETS {
+        assert!(!type_cmd(&mut h, &format!("sheetnew S{i}")));
+        assert_eq!(h.state.sheet_count(), i);
+    }
+    let before = h.state.undo_depth();
+    assert!(!type_cmd(&mut h, "sheetnew Overflow"));
+    assert!(h.state.status().is_some_and(|s| s.contains("超過上限")));
+    assert_eq!(h.state.sheet_count(), crate::model::MAX_SHEETS);
+    assert_eq!(h.state.undo_depth(), before);
+    assert_eq!(h.state.active_sheet(), crate::model::MAX_SHEETS - 1);
+}
+
+#[test]
+fn colon_sheetrename_uses_one_based_index_and_rewrites_prefixes() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    h.stage_cell_in(1, 0, 0, ModelCell::from_input("5"));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    assert_eq!(h.state.active_sheet(), 0);
+    put_cell(&mut h, 0, 1, "=Data!A1");
+    h.recalc_for_test();
+    assert_eq!(h.state.cell_text(0, 1), "5");
+    let before = h.state.undo_depth();
+    assert!(!type_cmd(&mut h, "sheetrename 2 Nums"));
+    assert_eq!(h.state.sheet_name(1), Some("Nums"));
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.formula_text(0, 1), Some("=Nums!A1".to_string()));
+    assert_eq!(h.state.cell_text(0, 1), "5");
+    assert_eq!(h.state.status(), Some("工作表 Nums"));
+    assert_eq!(h.state.undo_depth(), before + 1);
+    assert_eq!(h.state.last_undo_label(), Some("改名工作表 Nums"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_name(1), Some("Data"));
+    assert_eq!(h.state.formula_text(0, 1), Some("=Data!A1".to_string()));
+    assert_eq!(h.state.cell_text(0, 1), "5");
+    let depth = h.state.undo_depth();
+    assert!(!type_cmd(&mut h, "sheetrename 2 Data"));
+    assert_eq!(h.state.sheet_name(1), Some("Data"));
+    assert_eq!(h.state.status(), Some("工作表 Data"));
+    assert_eq!(
+        h.state.undo_depth(),
+        depth,
+        "same-name rename must not push"
+    );
+}
+
+#[test]
+fn colon_sheetrename_reports_unparseable_formula_kept() {
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    put_cell(&mut h, 0, 0, "=SUMIF(A:A,A1,B:B)");
+    assert!(!type_cmd(&mut h, "sheetrename 2 Nums"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains("工作表 Nums") && msg.contains("未改寫"),
+        "status must keep the skipped-formula note, got: {msg}"
+    );
+    assert_eq!(
+        h.state.formula_text(0, 0),
+        Some("=SUMIF(A:A,A1,B:B)".to_string())
+    );
+}
+
+#[test]
+fn colon_sheetrename_rejects_usage_bad_index_and_bad_names_without_mutation() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    let before = h.state.undo_depth();
+    let dirty = h.state.is_dirty();
+    assert!(dirty);
+    for (cmd, want) in [
+        ("sheetrename", "用法：:sheetrename"),
+        ("sheetrename 2", "用法：:sheetrename"),
+        ("sheetrename x Nums", "必須是數字"),
+        ("sheetrename 0 Nums", "工作表 0 不存在"),
+        ("sheetrename 9 Nums", "工作表 9 不存在"),
+        ("sheetrename 2 A:B", "非法工作表名"),
+        ("sheetrename 2 Sheet1", "非法工作表名"),
+    ] {
+        assert!(!type_cmd(&mut h, cmd));
+        let msg = h.state.status().unwrap_or_default().to_string();
+        assert!(msg.contains(want), "{cmd} must report {want}, got: {msg}");
+        assert_eq!(h.state.sheet_count(), 2);
+        assert_eq!(h.state.sheet_name(1), Some("Data"));
+        assert_eq!(h.state.active_sheet(), 1);
+        assert_eq!(h.state.undo_depth(), before);
+        assert_eq!(h.state.is_dirty(), dirty);
+    }
+}
+
+#[test]
+fn colon_sheetdelete_uses_one_based_index_and_undoes() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew B"));
+    assert!(!type_cmd(&mut h, "sheetnew C"));
+    assert_eq!(h.state.active_sheet(), 2);
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    assert_eq!(h.state.active_sheet(), 1);
+    let before = h.state.undo_depth();
+    assert!(!type_cmd(&mut h, "sheetdelete 1"));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(0), Some("B"));
+    assert_eq!(h.state.sheet_name(1), Some("C"));
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.undo_depth(), before + 1);
+    assert_eq!(h.state.last_undo_label(), Some("刪除工作表 1"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_count(), 3);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.active_sheet(), 1);
+}
+
+#[test]
+fn colon_sheetdelete_cross_sheet_ref_becomes_ref_error_and_undo_restores() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    h.stage_cell_in(1, 0, 0, ModelCell::from_input("5"));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    put_cell(&mut h, 0, 1, "=Data!A1");
+    h.recalc_for_test();
+    assert_eq!(h.state.cell_text(0, 1), "5");
+    assert!(!type_cmd(&mut h, "sheetdelete 2"));
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.cell_text(0, 1), "#REF!");
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.last_undo_label(), Some("刪除工作表 2"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(1), Some("Data"));
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.cell_text(0, 1), "5");
+    assert_eq!(h.state.formula_text(0, 1), Some("=Data!A1".to_string()));
+}
+
+#[test]
+fn colon_sheetdelete_active_middle_slides_in_and_undoes() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew B"));
+    assert!(!type_cmd(&mut h, "sheetnew C"));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    assert_eq!(h.state.active_sheet(), 1);
+    assert!(!type_cmd(&mut h, "sheetdelete 2"));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.sheet_name(1), Some("C"));
+    assert_eq!(
+        h.state.active_sheet(),
+        1,
+        "next sheet must slide into the same index"
+    );
+    assert_eq!(h.state.last_undo_label(), Some("刪除工作表 2"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_name(1), Some("B"));
+    assert_eq!(h.state.active_sheet(), 1);
+}
+
+#[test]
+fn colon_sheetdelete_active_last_clamps_and_undoes() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    assert_eq!(h.state.active_sheet(), 1);
+    assert!(!type_cmd(&mut h, "sheetdelete 2"));
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.last_undo_label(), Some("刪除工作表 2"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(1), Some("Data"));
+    assert_eq!(h.state.active_sheet(), 1);
+}
+
+#[test]
+fn colon_sheetdelete_rejects_last_sheet_and_bad_arguments_without_mutation() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetdelete 1"));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|s| s.contains("不可刪除最後一個工作表"))
+    );
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert!(!h.state.is_dirty());
+
+    for (cmd, want) in [
+        ("sheetdelete", "用法：:sheetdelete"),
+        ("sheetdelete 0", "工作表 0 不存在"),
+        ("sheetdelete 2", "工作表 2 不存在"),
+        ("sheetdelete x", "必須是數字"),
+        ("sheetdelete 1 extra", "用法：:sheetdelete"),
+    ] {
+        assert!(!type_cmd(&mut h, cmd));
+        let msg = h.state.status().unwrap_or_default().to_string();
+        assert!(msg.contains(want), "{cmd} must report {want}, got: {msg}");
+        assert_eq!(h.state.sheet_count(), 1);
+        assert_eq!(h.state.undo_depth(), 0);
+        assert_eq!(h.state.active_sheet(), 0);
+        assert!(!h.state.is_dirty());
+    }
+
+    assert!(!type_cmd(&mut h, "sheetnew B"));
+    assert!(!type_cmd(&mut h, "sheetnew C"));
+    let before = h.state.undo_depth();
+    assert!(!type_cmd(&mut h, "sheetdelete 4"));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|s| s.contains("工作表 4 不存在"))
+    );
+    assert_eq!(h.state.sheet_count(), 3);
+    assert_eq!(h.state.undo_depth(), before);
+    assert_eq!(h.state.active_sheet(), 2);
+}
+
+#[test]
+fn colon_sheetmove_uses_one_based_positions_and_carries_active() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew B"));
+    assert!(!type_cmd(&mut h, "sheetnew C"));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    assert_eq!(h.state.active_sheet(), 0);
+    let before = h.state.undo_depth();
+    assert!(!type_cmd(&mut h, "sheetmove 1 3"));
+    assert_eq!(h.state.sheet_name(0), Some("B"));
+    assert_eq!(h.state.sheet_name(1), Some("C"));
+    assert_eq!(h.state.sheet_name(2), Some("Sheet1"));
+    assert_eq!(h.state.active_sheet(), 2);
+    assert_eq!(h.state.status(), Some("工作表 1->3"));
+    assert_eq!(h.state.undo_depth(), before + 1);
+    assert_eq!(h.state.last_undo_label(), Some("移動工作表 1->3"));
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.sheet_name(1), Some("B"));
+    assert_eq!(h.state.sheet_name(2), Some("C"));
+    assert_eq!(h.state.active_sheet(), 0);
+}
+
+#[test]
+fn colon_sheetmove_noop_and_bad_arguments_leave_history_unchanged() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew B"));
+    assert!(!type_cmd(&mut h, "sheetnew C"));
+    let before = h.state.undo_depth();
+    let dirty = h.state.is_dirty();
+    assert!(!type_cmd(&mut h, "sheetmove 2 2"));
+    assert_eq!(h.state.undo_depth(), before);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.sheet_name(1), Some("B"));
+    assert_eq!(h.state.sheet_name(2), Some("C"));
+    assert_eq!(h.state.is_dirty(), dirty);
+
+    for (cmd, want) in [
+        ("sheetmove", "用法：:sheetmove"),
+        ("sheetmove 1", "用法：:sheetmove"),
+        ("sheetmove 1 2 extra", "用法：:sheetmove"),
+        ("sheetmove x 1", "必須是數字"),
+        ("sheetmove 1 x", "必須是數字"),
+        ("sheetmove 0 1", "工作表 0 不存在"),
+        ("sheetmove 1 4", "工作表 4 不存在"),
+    ] {
+        assert!(!type_cmd(&mut h, cmd));
+        let msg = h.state.status().unwrap_or_default().to_string();
+        assert!(msg.contains(want), "{cmd} must report {want}, got: {msg}");
+        assert_eq!(h.state.sheet_count(), 3);
+        assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+        assert_eq!(h.state.sheet_name(1), Some("B"));
+        assert_eq!(h.state.sheet_name(2), Some("C"));
+        assert_eq!(h.state.active_sheet(), 2);
+        assert_eq!(h.state.undo_depth(), before);
+        assert_eq!(h.state.is_dirty(), dirty);
+    }
+}
+
+#[test]
+fn colon_sheet_commands_appear_in_help_overlay_and_status() {
+    let mut h = Harness::new(120, 80);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    for want in [":sheetnew", ":sheetrename", ":sheetdelete", ":sheetmove"] {
+        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    }
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let text = compact(&h.buffer_text());
+    for want in [":sheetnew", ":sheetrename", ":sheetdelete", ":sheetmove"] {
+        assert!(
+            text.contains(&compact(want)),
+            "overlay must list {want}:\n{text}"
+        );
+    }
+    for want in ["<名稱>", "<索引>", "<起點>", "<終點>"] {
+        assert!(
+            text.contains(want),
+            "overlay must show argument syntax {want}:\n{text}"
+        );
+    }
+}
+
 fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::Cell;
     h.stage_cell(row, col, Cell::from_input(s));
@@ -3815,7 +4181,10 @@ fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
     }
     h.render();
     let bottom = h.buffer_text();
-    assert!(bottom.contains(":wq"), "bottom must show :wq:\n{bottom}");
+    assert!(
+        compact(&bottom).contains("上個命中"),
+        "bottom must show the last help entry:\n{bottom}"
+    );
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Down);
     h.render();
@@ -3841,7 +4210,7 @@ fn help_overlay_half_page_and_resize_reclamps() {
         h.press(KeyCode::Char('j'));
     }
     h.render();
-    assert!(h.buffer_text().contains(":wq"));
+    assert!(compact(&h.buffer_text()).contains("上個命中"));
     h.resize(80, 30);
     h.render();
     let enlarged = h.buffer_text();
@@ -4112,7 +4481,7 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     );
 
     // 一覽命令區列出存檔離開與開關設定（含搜尋走訪 n/N，沿 #20 故事 14）。
-    let mut o = Harness::new(100, 80);
+    let mut o = Harness::new(100, 90);
     o.press(KeyCode::Char('?'));
     assert!(o.state.help_visible());
     o.render();
@@ -4137,7 +4506,8 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
 fn help_overlay_columns_align_by_display_width() {
     // #26：六群全表共用欄寬，四欄左對齊右補空格，分隔符同顯示欄。
     // 以 buffer 格線（即顯示欄）量測分隔符 `|` 的 x 位置，全表一致。
-    let mut h = Harness::new(120, 80);
+    // #80 新增四個工作表命令後總行數超過 80，拉高終端機容納全量。
+    let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
@@ -4149,7 +4519,7 @@ fn help_overlay_columns_align_by_display_width() {
     for (y, xs) in sep_rows.iter().enumerate() {
         assert_eq!(xs.len(), 3, "each content row has 3 separators (y={y})");
     }
-    // 內容列：標頭 1 + 條目 63（群標題與一覽標題為獨立行，不含 `|`）。
+    // 內容列：標頭 1 + 全部條目（群標題與一覽標題為獨立行，不含 `|`）。
     assert_eq!(
         sep_rows.len(),
         1 + crate::vim::help_entries().len(),
@@ -4266,8 +4636,8 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     h.render();
     let bottom = h.buffer_text();
     assert!(
-        bottom.contains(":wq"),
-        "short bottom must show :wq:\n{bottom}"
+        compact(&bottom).contains("上個命中"),
+        "short bottom must show the last help entry:\n{bottom}"
     );
     h.render();
     assert_eq!(bottom, h.buffer_text(), "short bottom stable");
