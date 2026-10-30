@@ -2153,6 +2153,24 @@ impl AppState {
         };
         crate::ui::draw(frame, &rs);
     }
+
+    /// 畫一幀：清除策略、`was_help` 更新與繪製的唯一入口。
+    ///
+    /// #23：一覽為全螢幕 CJK 覆蓋，捲動與關閉後首幀的增量 diff 易殘留
+    /// 寬字元尾格；`was_help` 由呼叫端跨幀保存，`*was_help || help_visible`
+    /// 時先全量清除，再更新 `*was_help` 並畫入終端機。
+    pub fn render_frame<B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        was_help: &mut bool,
+    ) -> Result<(), B::Error> {
+        if *was_help || self.help_visible {
+            terminal.clear()?;
+        }
+        *was_help = self.help_visible;
+        terminal.draw(|f| self.draw_to(f))?;
+        Ok(())
+    }
 }
 
 /// Headless 測試 harness：腳本化按鍵 → `AppState` → `TestBackend` 斷言。
@@ -2162,6 +2180,8 @@ pub struct Harness {
     pub state: AppState,
     /// 記憶體終端。
     pub terminal: Terminal<TestBackend>,
+    /// 上一幀是否顯示說明覆蓋（跨 `render` 保存，清除策略與主迴圈共用）。
+    was_help: bool,
 }
 
 #[cfg(test)]
@@ -2173,6 +2193,7 @@ impl Harness {
         Self {
             state: AppState::with_defaults(),
             terminal,
+            was_help: false,
         }
     }
 
@@ -2191,15 +2212,10 @@ impl Harness {
         self.state.handle_paste(text);
     }
 
-    /// 重繪到 `TestBackend`（經 `AppState::draw_to` 同步視窗自適應）。
+    /// 重繪到 `TestBackend`（經 `AppState::render_frame` 與主迴圈共用清除策略）。
     pub fn render(&mut self) {
-        // #23：一覽捲動時寬字元 diff 易殘留，強制全量重繪（與主迴圈同策）。
-        if self.state.help_visible {
-            let _ = self.terminal.clear();
-        }
-        let state = &mut self.state;
-        self.terminal
-            .draw(|f| state.draw_to(f))
+        self.state
+            .render_frame(&mut self.terminal, &mut self.was_help)
             .expect("draw to TestBackend");
     }
 
@@ -5846,6 +5862,59 @@ mod tests {
         assert!(
             !text.contains("[N]") && !text.contains("[V]"),
             "help must cover grid status line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn help_overlay_close_clears_first_frame_without_remnants() {
+        // #74：關閉說明覆蓋後的第一幀須與主迴圈同策全量重繪；舊 harness 只在
+        // 覆蓋可見時清除，關閉後首幀會留下說明文字（diff 只覆寫有畫到的格）。
+        // A2 放寬字元：正常畫面的寬字元尾格會被 diff 跳過，若未清除覆蓋前的
+        // 緩衝，尾格會留下說明列的「導」字（寬字元殘影）。
+        let mut h = Harness::new(80, 20);
+        put_text(&mut h, 1, 0, "你");
+        h.press(KeyCode::Char('?'));
+        assert!(h.state.help_visible);
+        h.render();
+        let open = h.buffer_text();
+        assert!(
+            compact(&open).contains(&compact(crate::vim::HELP_TITLE)),
+            "help overlay must render its title while open:\n{open}"
+        );
+
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible);
+        h.render();
+        let text = h.buffer_text();
+        let compact_text = compact(&text);
+
+        // 獨立基準：同尺寸、同狀態的乾淨 harness 首幀；殘影會使兩者不同。
+        let mut baseline = Harness::new(80, 20);
+        put_text(&mut baseline, 1, 0, "你");
+        baseline.render();
+        assert_eq!(
+            text,
+            baseline.buffer_text(),
+            "first frame after closing help must be fully repainted:\n{text}"
+        );
+        for remnant in [crate::vim::HELP_TITLE, crate::vim::VIM_REQUIRED] {
+            assert!(
+                !compact_text.contains(&compact(remnant)),
+                "first frame after closing help must not keep {remnant:?}:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("hjkl"),
+            "first frame after closing help must not keep help entries:\n{text}"
+        );
+        // 舊 harness 的寬字元尾格殘影：A2「你」的下一格會留著說明列的「導」。
+        assert!(
+            !text.contains('導'),
+            "wide-character trailing cell must not retain help text:\n{text}"
+        );
+        assert!(
+            text.contains("[N]"),
+            "restored frame must show the status line:\n{text}"
         );
     }
 
