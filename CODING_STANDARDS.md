@@ -53,8 +53,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   a fact the screen cannot show.
 - Stage state with keys and existing commands (`press`/`paste`, `set_vim`,
   `toggle_wrap`). For states a user cannot reach, use the `Harness` scenario
-  hooks (`place_cursor`, `stage_cell`, `stage_col_width`,
-  `stage_viewport_anchor`, `stage_file_path`, `recalc_for_test`).
+  hooks (`place_cursor`, `stage_cell`/`stage_cell_in`,
+  `stage_col_width`/`stage_col_width_in`, `stage_viewport_anchor`,
+  `stage_file_path`, `recalc_for_test`).
 - Never add a public field or promote a private helper for a test. Observation
   queries are read-only crate-visible methods on `AppState`; new ones are
   test-only, and a new fact gets a named query before it gets a test. Do not
@@ -65,7 +66,7 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 ## Help directory (`src/vim.rs`)
 
 - Keep `help_entries()` `key` values stable; only amend `desc`. Renaming a
-  key breaks `help_directory_covers_*` in `src/app.rs` and the overlay counts
+  key breaks `help_directory_covers_*` in `src/vim.rs` and the overlay counts
   in `src/ui.rs`.
 
 ## Glossary
