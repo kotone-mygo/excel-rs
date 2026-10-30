@@ -108,18 +108,30 @@ fn normalize_paste(text: &str) -> String {
         .collect()
 }
 
+/// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKey {
+    /// `g` 前綴等待（`gg` 到頂）。
+    G,
+    /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作）。
+    R,
+    /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作）。
+    C,
+}
+
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
     /// 活頁簿。
     pub workbook: Workbook,
     /// 作用中工作表。
-    pub sheet: usize,
+    sheet: usize,
     /// 游標列。
-    pub cursor_row: usize,
+    cursor_row: usize,
     /// 游標欄。
-    pub cursor_col: usize,
+    cursor_col: usize,
     /// 模式。
-    pub mode: Mode,
+    mode: Mode,
     /// Vim 開關。
     pub vim_enabled: bool,
     /// 全域自動換行旗標（#34 純檢視：預設關，不寫檔不入復原棧）。
@@ -133,20 +145,20 @@ pub struct AppState {
     /// Redo 棧（undo 後可重做；新操作清空）。
     pub redo_stack: Vec<UndoEntry>,
     /// `g` 前綴等待（`gg` 到頂；原型已驗證做法）。
-    pub pending_g: bool,
+    pending_g: bool,
     /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作，#14）。
-    pub pending_r: bool,
+    pending_r: bool,
     /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作，#14）。
-    pub pending_c: bool,
+    pending_c: bool,
     /// 數字前綴待定（`1-9` 起累、後續 `0-9` 附加；裸 `0` 仍為行首，#29）。
     ///
     /// 只在 Normal/Visual 且 Vim 開啟時累積；相對移動（`hjkl` 含方向鍵）
     /// 消費一次走 N 個儲存格（Visual 下錨點不動只動格游標），絕對跳轉
     /// （`G`/`gg`）消費為 1-based 列號（無數字時維持到底與到頂）；
     /// 其餘鍵由既有 `clear_pending` 連帶丟棄（#31 詞跳再接線）。
-    pub pending_count: Option<usize>,
+    pending_count: Option<usize>,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
-    pub anchor: Option<(usize, usize)>,
+    anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     pub clipboard: Option<Clipboard>,
     /// Insert 編輯工作階段（`mode == Insert` 時 `Some`，其餘 `None`）。
@@ -250,6 +262,66 @@ impl AppState {
     /// 欄數（spec 上限）。
     pub fn col_count(&self) -> usize {
         MAX_COLS
+    }
+
+    /// 格游標 `(row, col)`（測試查詢）。
+    #[cfg(test)]
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.cursor_row, self.cursor_col)
+    }
+
+    /// 目前模式（測試查詢）。
+    #[cfg(test)]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// 作用中工作表索引（測試查詢）。
+    #[cfg(test)]
+    pub fn active_sheet(&self) -> usize {
+        self.sheet
+    }
+
+    /// 工作表數量（測試查詢）。
+    #[cfg(test)]
+    pub fn sheet_count(&self) -> usize {
+        self.workbook.sheet_count()
+    }
+
+    /// 指定索引的工作表名稱（測試查詢；越界回 `None`）。
+    #[cfg(test)]
+    pub fn sheet_name(&self, index: usize) -> Option<&str> {
+        self.workbook
+            .sheets
+            .get(index)
+            .map(|sheet| sheet.name.as_str())
+    }
+
+    /// 待定數字前綴（測試查詢；`1-9` 累積的數字）。
+    #[cfg(test)]
+    pub fn pending_count(&self) -> Option<usize> {
+        self.pending_count
+    }
+
+    /// 待定 `g`／`r`／`c` 前綴（測試查詢；一次至多一個）。
+    #[cfg(test)]
+    pub fn pending_key(&self) -> Option<PendingKey> {
+        if self.pending_g {
+            Some(PendingKey::G)
+        } else if self.pending_r {
+            Some(PendingKey::R)
+        } else if self.pending_c {
+            Some(PendingKey::C)
+        } else {
+            None
+        }
+    }
+
+    /// 情境 hook：把格游標放到指定格（測試專用；只夾取，無其他副作用）。
+    #[cfg(test)]
+    pub fn place_cursor(&mut self, row: usize, col: usize) {
+        self.cursor_row = row.min(MAX_ROWS - 1);
+        self.cursor_col = col.min(MAX_COLS - 1);
     }
 
     /// 游標 `A1` 字串（測試斷言用）。
@@ -466,7 +538,7 @@ impl AppState {
     }
 
     /// 待定數字顯示文字（狀態列 `pending_prefix` 唯一轉換點，#29）。
-    fn pending_prefix_text(&self) -> Option<String> {
+    pub fn pending_prefix(&self) -> Option<String> {
         self.pending_count.map(|n| n.to_string())
     }
 
@@ -2176,7 +2248,7 @@ impl AppState {
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
-            pending_prefix: self.pending_prefix_text(),
+            pending_prefix: self.pending_prefix(),
             slice: &slice,
             editor: self.editor.as_ref(),
             cmd_buffer,

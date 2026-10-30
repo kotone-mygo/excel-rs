@@ -6,7 +6,7 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
-use crate::app::AppState;
+use crate::app::{AppState, PendingKey};
 use crate::commit::Commit;
 use crate::config::Config;
 use crate::editor::Editor;
@@ -45,6 +45,11 @@ impl Harness {
     /// 按一鍵（無修飾）。
     pub fn press(&mut self, code: KeyCode) -> bool {
         self.press_with_mods(code, KeyModifiers::empty())
+    }
+
+    /// 情境 hook：把格游標放到指定格（只夾取；不動模式、錨點、前綴或歷史）。
+    pub fn place_cursor(&mut self, row: usize, col: usize) {
+        self.state.place_cursor(row, col);
     }
 
     /// 貼上文字（單一事件；與 `press` 同接縫，直接走 `handle_paste`）。
@@ -115,16 +120,16 @@ fn engine_recalc(state: &mut AppState) -> usize {
 fn hjkl_moves_cursor_and_renders_in_test_backend() {
     // Seam 1 demo：腳本化按鍵 → AppState → TestBackend 斷言。
     let mut h = Harness::new(80, 20);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
 
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(h.state.cursor_a1(), "B2");
 
     h.press(KeyCode::Char('k'));
     h.press(KeyCode::Char('h'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
 
     h.render();
     let text = h.buffer_text();
@@ -147,7 +152,7 @@ fn movement_clamps_at_grid_edges() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('h'));
     h.press(KeyCode::Char('k'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
 }
 
 #[test]
@@ -158,12 +163,12 @@ fn wrap_toggle_flips_flag_in_normal_with_status_and_stable_cursor() {
     assert!(!h.state.wrap_enabled, "wrap must default off");
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
 
     h.press(KeyCode::Char('W'));
     assert!(h.state.wrap_enabled, "W must flip wrap on");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert_eq!(h.state.mode(), Mode::Normal);
     let msg = h.state.status_message.clone().unwrap_or_default();
     assert!(
         msg.contains("開啟"),
@@ -178,7 +183,7 @@ fn wrap_toggle_flips_flag_in_normal_with_status_and_stable_cursor() {
 
     h.press(KeyCode::Char('W'));
     assert!(!h.state.wrap_enabled, "second W must flip wrap off");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
     let msg2 = h.state.status_message.clone().unwrap_or_default();
     assert!(
         msg2.contains("關閉"),
@@ -193,16 +198,16 @@ fn wrap_toggle_in_visual_keeps_selection_and_mode() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    let anchor = h.state.anchor;
+    assert_eq!(h.state.mode(), Mode::Visual);
+    let anchor = h.state.selection().anchor;
     assert_eq!(anchor, Some((0, 0)));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
 
     h.press(KeyCode::Char('W'));
     assert!(h.state.wrap_enabled, "Visual W must flip wrap on");
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, anchor);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, anchor);
+    assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
     let msg = h.state.status_message.clone().unwrap_or_default();
     assert!(msg.contains("開啟"), "status must show wrap open: {msg}");
@@ -213,13 +218,13 @@ fn wrap_toggle_with_numeric_prefix_toggles_once_and_discards() {
     // #34：`2W` 只切換一次並丟棄數字（後續 `j` 走單步）。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('2'));
-    assert_eq!(h.state.pending_count, Some(2));
+    assert_eq!(h.state.pending_count(), Some(2));
     h.press(KeyCode::Char('W'));
     assert!(h.state.wrap_enabled, "2W must toggle once");
-    assert_eq!(h.state.pending_count, None, "2W must discard count");
+    assert_eq!(h.state.pending_count(), None, "2W must discard count");
     h.press(KeyCode::Char('j'));
     assert_eq!(
-        (h.state.cursor_row, h.state.cursor_col),
+        h.state.cursor(),
         (1, 0),
         "count must not leak into next motion"
     );
@@ -233,7 +238,7 @@ fn wrap_toggle_ignored_when_vim_off_without_error() {
     h.state.status_message = None;
     h.press(KeyCode::Char('W'));
     assert!(!h.state.wrap_enabled, "vim-off W must not flip wrap");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     assert!(
         h.state.status_message.is_none(),
         "vim-off W must stay silent, got: {:?}",
@@ -283,35 +288,34 @@ fn help_overlay_lists_wrap_toggle_with_vim_marker() {
 #[test]
 fn gg_goes_to_first_row_keeping_col() {
     let mut h = Harness::new(80, 20);
-    h.state.cursor_row = 50;
-    h.state.cursor_col = 3;
+    h.place_cursor(50, 3);
     h.press(KeyCode::Char('g'));
     // 單 g 只 pend，不跳（原型已驗證做法）。
-    assert_eq!(h.state.cursor_row, 50);
-    assert!(h.state.pending_g);
+    assert_eq!(h.state.cursor().0, 50);
+    assert_eq!(h.state.pending_key(), Some(PendingKey::G));
     h.press(KeyCode::Char('g'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 3));
+    assert_eq!(h.state.cursor(), (0, 3));
     assert_eq!(h.state.cursor_a1(), "D1");
-    assert!(!h.state.pending_g);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
 }
 
 #[test]
 fn single_g_cleared_by_other_key() {
     let mut h = Harness::new(80, 20);
-    h.state.cursor_row = 10;
+    h.place_cursor(10, h.state.cursor().1);
     h.press(KeyCode::Char('g'));
-    assert!(h.state.pending_g);
+    assert_eq!(h.state.pending_key(), Some(PendingKey::G));
     h.press(KeyCode::Char('j'));
-    assert!(!h.state.pending_g);
-    assert_eq!(h.state.cursor_row, 11);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
+    assert_eq!(h.state.cursor().0, 11);
 }
 
 #[test]
 fn big_g_goes_to_last_row_keeping_col() {
     let mut h = Harness::new(80, 20);
-    h.state.cursor_col = 2;
+    h.place_cursor(h.state.cursor().0, 2);
     h.press(KeyCode::Char('G'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (MAX_ROWS - 1, 2));
+    assert_eq!(h.state.cursor(), (MAX_ROWS - 1, 2));
     assert_eq!(h.state.cursor_a1(), "C10000");
 }
 
@@ -319,10 +323,10 @@ fn big_g_goes_to_last_row_keeping_col() {
 fn zero_and_dollar_jump_row_ends() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor_col, MAX_COLS - 1);
+    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
     assert_eq!(h.state.cursor_a1(), "IV1");
     h.press(KeyCode::Char('0'));
-    assert_eq!(h.state.cursor_col, 0);
+    assert_eq!(h.state.cursor().1, 0);
     assert_eq!(h.state.cursor_a1(), "A1");
 }
 
@@ -330,8 +334,7 @@ fn zero_and_dollar_jump_row_ends() {
 fn vim_off_ignores_extended_motions() {
     let mut h = Harness::new(80, 20);
     h.state.vim_enabled = false;
-    h.state.cursor_row = 5;
-    h.state.cursor_col = 5;
+    h.place_cursor(5, 5);
     for code in [
         KeyCode::Char('g'),
         KeyCode::Char('G'),
@@ -346,10 +349,10 @@ fn vim_off_ignores_extended_motions() {
     }
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (5, 5));
+    assert_eq!(h.state.cursor(), (5, 5));
     // 方向鍵仍可用（無 modal 保證）。
     h.press(KeyCode::Right);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (5, 6));
+    assert_eq!(h.state.cursor(), (5, 6));
 }
 
 #[test]
@@ -362,32 +365,27 @@ fn grid_edges_never_panic_and_clamp() {
         h.press(KeyCode::Char('0'));
         h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
     }
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     // 右下超界夾取：$ 到末欄、G 到末列、再走不超界。
     h.press(KeyCode::Char('$'));
     h.press(KeyCode::Char('G'));
-    assert_eq!(
-        (h.state.cursor_row, h.state.cursor_col),
-        (MAX_ROWS - 1, MAX_COLS - 1)
-    );
+    assert_eq!(h.state.cursor(), (MAX_ROWS - 1, MAX_COLS - 1));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('w'));
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
-    assert_eq!(
-        (h.state.cursor_row, h.state.cursor_col),
-        (MAX_ROWS - 1, MAX_COLS - 1)
-    );
+    assert_eq!(h.state.cursor(), (MAX_ROWS - 1, MAX_COLS - 1));
     // 超界 `b`/`0`/`gg` 回界內亦不 panic。
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
-    assert_eq!(h.state.cursor_row, 0);
+    assert_eq!(h.state.cursor().0, 0);
 }
 
 fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::{Cell, Value};
-    h.state.workbook.sheets[h.state.sheet]
+    let sheet = h.state.active_sheet();
+    h.state.workbook.sheets[sheet]
         .set(
             row,
             col,
@@ -517,13 +515,14 @@ fn wrap_all_types_wrap_with_same_rule() {
     put_cell(&mut h, 3, 3, "FALSE");
     put_cell(&mut h, 4, 4, "=\"ABCDE12345\"&\"FGHIJ67890\"");
     put_cell(&mut h, 5, 5, "=1/0");
-    h.state.workbook.sheets[h.state.sheet]
+    let sheet = h.state.active_sheet();
+    h.state.workbook.sheets[sheet]
         .set_col_width(2, 5)
         .expect("narrow date col");
-    h.state.workbook.sheets[h.state.sheet]
+    h.state.workbook.sheets[sheet]
         .set_col_width(3, 4)
         .expect("narrow bool col");
-    h.state.workbook.sheets[h.state.sheet]
+    h.state.workbook.sheets[sheet]
         .set_col_width(5, 4)
         .expect("narrow error col");
     engine_recalc(&mut h.state);
@@ -591,7 +590,7 @@ fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
 
     // 文尾進入編輯並加字：格內捲動只顯單行（尾部可見，頭部捲出）。
     h.press(KeyCode::Char('a'));
-    assert_eq!(h.state.mode, crate::vim::Mode::Insert);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
     type_str(&mut h, "0123456789");
     h.render();
     let editing = h.buffer_text();
@@ -616,7 +615,7 @@ fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
 
     // 確認後回到折行顯示（31 字佔 3 列）。
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(
         h.state.cell_display(0, 0),
         "hello world long text0123456789"
@@ -772,7 +771,7 @@ fn wrap_cursor_row_fully_visible_for_tall_row() {
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('j'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 0));
+    assert_eq!(h.state.cursor(), (3, 0));
     h.render();
     let on_tall = h.buffer_text();
     assert!(
@@ -783,7 +782,7 @@ fn wrap_cursor_row_fully_visible_for_tall_row() {
 
     // 下移一列：游標列讓位，高列整列退出畫面。
     h.press(KeyCode::Char('j'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 0));
+    assert_eq!(h.state.cursor(), (4, 0));
     h.render();
     let below = h.buffer_text();
     assert_eq!(h.state.viewport.top, 4);
@@ -794,7 +793,7 @@ fn wrap_cursor_row_fully_visible_for_tall_row() {
 
     // 上移回來：高列回到置頂且看全。
     h.press(KeyCode::Char('k'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 0));
+    assert_eq!(h.state.cursor(), (3, 0));
     h.render();
     let back = h.buffer_text();
     assert!(
@@ -814,7 +813,7 @@ fn wrap_cursor_row_stays_visible_when_row_fills_viewport() {
     h.render();
     h.press(KeyCode::Char('j'));
     h.render();
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+    assert_eq!(h.state.cursor(), (1, 0));
     let text = h.buffer_text();
     assert!(
         text.contains("MARKA2"),
@@ -856,7 +855,7 @@ fn tall_row_keeps_cursor_visible_through_motions() {
     h.press(KeyCode::Char('9'));
     h.press(KeyCode::Char('G'));
     h.render();
-    assert_eq!(h.state.cursor_row, 8);
+    assert_eq!(h.state.cursor().0, 8);
     assert!(
         h.buffer_text().contains("MARKA9"),
         "absolute jump must keep cursor row visible:\n{}",
@@ -866,7 +865,7 @@ fn tall_row_keeps_cursor_visible_through_motions() {
     // `G` 到底（第 10,000 列）：游標列可見。
     h.press(KeyCode::Char('G'));
     h.render();
-    assert_eq!(h.state.cursor_row, crate::model::MAX_ROWS - 1);
+    assert_eq!(h.state.cursor().0, crate::model::MAX_ROWS - 1);
     assert!(
         h.buffer_text().contains("10000"),
         "G must keep cursor row visible:\n{}",
@@ -877,7 +876,7 @@ fn tall_row_keeps_cursor_visible_through_motions() {
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     h.render();
-    assert_eq!(h.state.cursor_row, 0);
+    assert_eq!(h.state.cursor().0, 0);
 
     // `Ctrl-D`/`Ctrl-U` 半頁：步長維持邏輯列，游標列仍可見。
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
@@ -1027,17 +1026,18 @@ fn w_jumps_to_next_word_start_on_same_row() {
     put_text(&mut h, 0, 2, "c");
     put_text(&mut h, 0, 3, "d");
     put_text(&mut h, 0, 5, "f");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     h.press(KeyCode::Char('w'));
     assert_eq!(
-        h.state.cursor_col, 2,
+        h.state.cursor().1,
+        2,
         "w from word start jumps to next word"
     );
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor_col, 5);
+    assert_eq!(h.state.cursor().1, 5);
     // 已無下個詞 → 行末夾取。
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor_col, MAX_COLS - 1);
+    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
 }
 
 #[test]
@@ -1047,14 +1047,14 @@ fn b_jumps_to_prev_word_start_on_same_row() {
     put_text(&mut h, 0, 2, "c");
     put_text(&mut h, 0, 3, "d");
     put_text(&mut h, 0, 5, "f");
-    h.state.cursor_col = 5;
+    h.place_cursor(h.state.cursor().0, 5);
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor_col, 2);
+    assert_eq!(h.state.cursor().1, 2);
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor_col, 0);
+    assert_eq!(h.state.cursor().1, 0);
     // 已在首詞詞首 → 行首夾取。
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor_col, 0);
+    assert_eq!(h.state.cursor().1, 0);
 }
 
 #[test]
@@ -1064,26 +1064,26 @@ fn w_b_inside_word_and_on_blank_behave_like_vim() {
     put_text(&mut h, 0, 3, "d");
     put_text(&mut h, 0, 4, "e");
     // 在詞中（D1）按 b 回本詞詞首 C1。
-    h.state.cursor_col = 3;
+    h.place_cursor(h.state.cursor().0, 3);
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor_col, 2);
+    assert_eq!(h.state.cursor().1, 2);
     // 在空白（B1）按 w 到下個詞首 C1。
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor_col, 2);
+    assert_eq!(h.state.cursor().1, 2);
     // 在空白（B1）按 b 到上個詞首 → 無上個詞則行首。
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor_col, 0);
+    assert_eq!(h.state.cursor().1, 0);
 }
 
 #[test]
 fn w_b_on_empty_row_clamp_without_panic() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor_col, MAX_COLS - 1);
+    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor_col, 0);
+    assert_eq!(h.state.cursor().1, 0);
 }
 
 #[test]
@@ -1094,15 +1094,15 @@ fn ctrl_d_u_move_half_page_by_visible_lines() {
     assert!(vis >= 2, "need at least 2 visible rows, got {vis}");
     let half = (vis / 2).max(1);
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cursor_row, half);
+    assert_eq!(h.state.cursor().0, half);
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cursor_row, half * 2);
+    assert_eq!(h.state.cursor().0, half * 2);
     h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cursor_row, half);
+    assert_eq!(h.state.cursor().0, half);
     // 頂部夾取不 panic。
     h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
     h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cursor_row, 0);
+    assert_eq!(h.state.cursor().0, 0);
 }
 
 #[test]
@@ -1154,8 +1154,7 @@ fn resize_adapts_visible_range() {
 fn grid_shows_headers_cursor_and_status_address() {
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 1, 1, "Hello");
-    h.state.cursor_row = 1;
-    h.state.cursor_col = 1;
+    h.place_cursor(1, 1);
     h.render();
     let text = h.buffer_text();
     // A1 位址制欄列頭。
@@ -1202,14 +1201,14 @@ fn i_enters_at_head_a_at_tail() {
     put_text(&mut h, 0, 0, "Hi");
     // `i` 文首。
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(editing(&h.state).cursor(), 0);
     assert_eq!(editing(&h.state).text(), "Hi");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     // `a` 文尾。
     h.press(KeyCode::Char('a'));
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(editing(&h.state).cursor(), 2);
     assert_eq!(editing(&h.state).text(), "Hi");
     h.press(KeyCode::Esc);
@@ -1254,7 +1253,7 @@ fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
     type_str(&mut h, "beta");
     assert_eq!(editing(&h.state).text(), "alpha\nbeta");
     assert_eq!(editing(&h.state).cursor(), 10);
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     h.render();
     // 編輯中 W 關也成長為 2 行（存量 1）。
     assert_eq!(h.state.display_height(), Some(2));
@@ -1271,7 +1270,7 @@ fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
     assert_ne!(a, b, "hard lines must render separately:\n{editing}");
 
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 0).value,
         Value::Text("alpha\nbeta".to_string())
@@ -1352,11 +1351,11 @@ fn ctrl_j_ignored_in_formula_buffer() {
         h.state.status_message.as_deref(),
         Some("公式不支援格內換行")
     );
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     // 一般 Enter 仍確認下移。
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.cursor_row, 1);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor().0, 1);
     assert!(h.state.workbook.sheets[0].get(0, 0).is_formula());
 }
 
@@ -1366,27 +1365,27 @@ fn insert_owns_an_editor_and_every_exit_drops_it() {
     // 非 Insert 模式一律沒有編輯器。
     assert!(h.state.editor.is_none(), "Normal must not own an editor");
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.mode, Mode::Visual);
+    assert_eq!(h.state.mode(), Mode::Visual);
     assert!(h.state.editor.is_none(), "Visual must not own an editor");
     h.press(KeyCode::Esc);
     h.press(KeyCode::Char(':'));
-    assert_eq!(h.state.mode, Mode::CommandLine);
+    assert_eq!(h.state.mode(), Mode::CommandLine);
     assert!(
         h.state.editor.is_none(),
         "CommandLine must not own an editor"
     );
     h.press(KeyCode::Esc);
     h.press(KeyCode::Char('/'));
-    assert_eq!(h.state.mode, Mode::Search);
+    assert_eq!(h.state.mode(), Mode::Search);
     assert!(h.state.editor.is_none(), "Search must not own an editor");
     h.press(KeyCode::Esc);
 
     // 每個進入路徑都建立編輯器，每個結束路徑都丟棄。
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert!(h.state.editor.is_some(), "Insert must own an editor");
     h.press(KeyCode::Esc); // 確認停留。
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert!(h.state.editor.is_none(), "Esc must drop the editor");
 
     h.press(KeyCode::Char('a'));
@@ -1414,11 +1413,11 @@ fn insert_owns_an_editor_and_every_exit_drops_it() {
     // 尾端分隔符結束於 Normal；續段仍在 Insert。
     h.press(KeyCode::Char('i'));
     h.paste("x\n");
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert!(h.state.editor.is_none(), "trailing separator ends Normal");
     h.press(KeyCode::Char('i'));
     h.paste("x\ny");
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert!(h.state.editor.is_some(), "continued paste stays Insert");
     h.press(KeyCode::Esc);
 
@@ -1426,7 +1425,7 @@ fn insert_owns_an_editor_and_every_exit_drops_it() {
     let mut off = Harness::new(80, 20);
     off.state.vim_enabled = false;
     off.press(KeyCode::Enter);
-    assert_eq!(off.state.mode, Mode::Insert);
+    assert_eq!(off.state.mode(), Mode::Insert);
     assert!(off.state.editor.is_some());
     off.press(KeyCode::Esc);
     assert!(off.state.editor.is_none());
@@ -1476,7 +1475,7 @@ fn insert_up_down_home_end_and_join_lines() {
 
     // Ctrl-C 取消：還原原格。
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 0).value,
         crate::model::Value::Text("ab\ncde\nf".to_string())
@@ -1492,8 +1491,8 @@ fn ctrl_j_newline_survives_tab_and_enter_confirms() {
     type_str(&mut h, "two");
     // Tab 確認右移，換行保留。
     h.press(KeyCode::Tab);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 1));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 1));
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 0).value,
         crate::model::Value::Text("one\ntwo".to_string())
@@ -1504,8 +1503,8 @@ fn ctrl_j_newline_survives_tab_and_enter_confirms() {
     h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
     type_str(&mut h, "y");
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 1).value,
         crate::model::Value::Text("x\ny".to_string())
@@ -1520,7 +1519,7 @@ fn alt_enter_is_ignored_after_rebind() {
     h.press_with_mods(KeyCode::Enter, KeyModifiers::ALT);
     assert_eq!(editing(&h.state).text(), "alpha");
     assert_eq!(editing(&h.state).cursor(), 5);
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
 }
 
 #[test]
@@ -1530,12 +1529,12 @@ fn shift_enter_confirms_down_not_newline() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "alpha");
     h.press_with_mods(KeyCode::Enter, KeyModifiers::SHIFT);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 0).value,
         Value::Text("alpha".to_string())
     );
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+    assert_eq!(h.state.cursor(), (1, 0));
 }
 
 #[test]
@@ -1583,29 +1582,28 @@ fn insert_confirm_lands_value_and_moves_per_key() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "hello");
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (1, 0));
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 0).value,
         Value::Text("hello".to_string())
     );
     assert_eq!(h.state.cell_display(0, 0), "hello");
     // Tab 確認右移。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "X");
     // 緩衝已有 hello，i 從文首進入故為 Xhello。
     h.press(KeyCode::Tab);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 1));
+    assert_eq!(h.state.cursor(), (0, 1));
     assert_eq!(h.state.cell_display(0, 0), "Xhello");
     // Esc 確認停留。
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "Z");
-    let (r, c) = (h.state.cursor_row, h.state.cursor_col);
+    let (r, c) = h.state.cursor();
     h.press(KeyCode::Esc);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.cursor(), (r, c));
+    assert_eq!(h.state.mode(), Mode::Normal);
 }
 
 #[test]
@@ -1622,7 +1620,7 @@ fn four_types_end_to_end_display_and_memory() {
     );
     assert_eq!(h.state.cell_display(0, 0), "hello");
     // number。
-    h.state.cursor_row = 1;
+    h.place_cursor(1, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "42");
     h.press(KeyCode::Esc);
@@ -1632,7 +1630,7 @@ fn four_types_end_to_end_display_and_memory() {
     );
     assert_eq!(h.state.cell_display(1, 0), "42");
     // bool。
-    h.state.cursor_row = 2;
+    h.place_cursor(2, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "TRUE");
     h.press(KeyCode::Esc);
@@ -1642,7 +1640,7 @@ fn four_types_end_to_end_display_and_memory() {
     );
     assert_eq!(h.state.cell_display(2, 0), "TRUE");
     // date。
-    h.state.cursor_row = 3;
+    h.place_cursor(3, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "2024-01-02");
     h.press(KeyCode::Esc);
@@ -1659,7 +1657,7 @@ fn four_types_end_to_end_display_and_memory() {
     );
     assert_eq!(wb.sheets[0].get(1, 0).value, Value::Number(42.0));
     // 渲染含四值 + Insert 標。
-    h.state.cursor_row = 0;
+    h.place_cursor(0, h.state.cursor().1);
     h.render();
     let text = h.buffer_text();
     assert!(text.contains("hello"), "must show text:\n{text}");
@@ -1677,8 +1675,8 @@ fn ctrl_c_cancels_and_restores_original() {
     assert_eq!(editing(&h.state).text(), "XXXorig");
     let quit = h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert!(!quit, "Ctrl-C in Insert must not quit");
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.cell_display(0, 0), "orig");
     // 取消不落格：不標未存檔。
     assert!(!h.state.is_dirty(), "cancel must not mark unsaved");
@@ -1690,19 +1688,19 @@ fn insert_lands_value_and_esc_stays_enter_down_tab_right() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "v");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 0));
     // 落格是真變更：未存檔由檔案內容比對得出。
     assert!(h.state.is_dirty(), "edit must mark unsaved");
     assert_eq!(h.state.cell_display(0, 0), "v");
     // Enter 下移。
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Enter);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+    assert_eq!(h.state.cursor(), (1, 0));
     // Tab 右移。
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Tab);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
 }
 
 #[test]
@@ -1715,8 +1713,7 @@ fn formula_edit_recalcs_and_shows_values_in_harness() {
     assert!(n >= 1, "must eval at least B1, got {n}");
     assert_eq!(h.state.cell_display(0, 1), "2");
     // 改 A1=10（`a` 文尾進，緩衝 "1" + "0" = "10"）。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('a'));
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Esc);
@@ -1758,16 +1755,16 @@ fn vim_off_enter_edits_and_esc_confirms_ctrl_c_cancels() {
     put_text(&mut h, 0, 0, "AB");
     // vim 關閉時 i/a 不進 Insert。
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Char('a'));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     // Enter 文尾進入。
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(editing(&h.state).cursor(), 2);
     h.press(KeyCode::Char('Z'));
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cell_display(0, 0), "ABZ");
     // Ctrl-C 取消。
     h.press(KeyCode::Enter);
@@ -1807,7 +1804,7 @@ fn insert_q_types_not_quit_and_normal_ctrl_c_quits() {
 fn type_cmd(h: &mut Harness, s: &str) -> bool {
     // 前導 `:` 進命令列，逐字輸入，`Enter` 執行；回傳是否離開。
     h.press(KeyCode::Char(':'));
-    assert_eq!(h.state.mode, Mode::CommandLine);
+    assert_eq!(h.state.mode(), Mode::CommandLine);
     for ch in s.chars() {
         h.press(KeyCode::Char(ch));
     }
@@ -1832,12 +1829,22 @@ fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
 }
 
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
+///
+/// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
+/// 文字 → 貼上輸入 → 確認。回傳 `confirm_edit` 的 [`Commit`]，統計語義不變。
 fn edit_commit(h: &mut Harness, row: usize, col: usize, text: &str) -> Commit {
-    h.state.cursor_row = row;
-    h.state.cursor_col = col;
-    h.state.enter_insert(true);
-    h.state.editor = Some(Editor::begin(text, true));
-    h.state.mode = Mode::Insert;
+    h.place_cursor(row, col);
+    h.press(KeyCode::Char('i'));
+    let existing = h.state.workbook.sheets[h.state.active_sheet()]
+        .get(row, col)
+        .editable_text();
+    h.press(KeyCode::Home);
+    for _ in 0..existing.chars().count() {
+        h.press(KeyCode::Delete);
+    }
+    if !text.is_empty() {
+        h.paste(text);
+    }
     h.state.confirm_edit(0, 0)
 }
 
@@ -1847,7 +1854,7 @@ fn colon_set_vim_switches_with_status_and_rejects_bad_arg() {
     assert!(h.state.vim_enabled);
     assert!(!type_cmd(&mut h, "set vim off"));
     assert!(!h.state.vim_enabled);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert!(
         h.state
             .status_message
@@ -1874,7 +1881,7 @@ fn colon_set_vim_switches_with_status_and_rejects_bad_arg() {
             .as_deref()
             .is_some_and(|s| s.contains("未知"))
     );
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
 }
 
 #[test]
@@ -1884,7 +1891,7 @@ fn colon_esc_cancels_and_backspace_edits_buffer() {
     h.press(KeyCode::Char('q'));
     assert_eq!(h.state.cmd_text(), "q");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cmd_text(), "");
     // Backspace 刪字：`wq` 刪成 `w`，執行後存檔不斷手（不離開）。
     let path = tmp_xlsx("cancel.xlsx");
@@ -1944,7 +1951,7 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     type_str(&mut h2, "v2");
     h2.press(KeyCode::Esc);
     assert!(!type_cmd(&mut h2, "q"));
-    assert_eq!(h2.state.mode, Mode::Normal);
+    assert_eq!(h2.state.mode(), Mode::Normal);
     assert!(
         h2.state
             .status_message
@@ -1962,7 +1969,7 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
 fn colon_help_lists_commands_in_status() {
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "help"));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     let msg = h.state.status_message.clone().unwrap_or_default();
     for want in [":w", ":q", ":wq", ":help", "set vim", "/"] {
         assert!(msg.contains(want), "help must mention {want}, got: {msg}");
@@ -1978,7 +1985,8 @@ fn colon_help_lists_commands_in_status() {
 
 fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::Cell;
-    h.state.workbook.sheets[h.state.sheet]
+    let sheet = h.state.active_sheet();
+    h.state.workbook.sheets[sheet]
         .set(row, col, Cell::from_input(s))
         .expect("in-bounds put");
 }
@@ -1987,13 +1995,13 @@ fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
 fn visual_enter_expand_and_esc_resets() {
     use crate::vim::Mode;
     let mut h = Harness::new(80, 20);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, Some((0, 0)));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
     assert_eq!(h.state.selection().normalized_bounds(), (0, 0, 1, 1));
     h.render();
@@ -2005,8 +2013,8 @@ fn visual_enter_expand_and_esc_resets() {
     );
     // Esc 回 Normal 且錨點清除。
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.selected_bounds(), (1, 1, 1, 1));
 }
 
@@ -2015,11 +2023,11 @@ fn second_v_in_visual_exits_selection() {
     // #55：Visual 下再按 v 退出選取：模式回 Normal、錨點清除。
     let mut h = Harness::new(80, 20);
     assert!(!h.press(KeyCode::Char('v')));
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, Some((0, 0)));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
     assert!(!h.press(KeyCode::Char('v')), "second v must not leave app");
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 }
 
 #[test]
@@ -2028,11 +2036,11 @@ fn visual_q_exits_selection_without_leaving_app() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, Some((0, 0)));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
     assert!(!h.press(KeyCode::Char('q')), "visual q must not leave app");
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.cursor_a1(), "B1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "B2");
@@ -2045,12 +2053,12 @@ fn visual_ctrl_c_exits_selection_without_leaving_app() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, Some((0, 0)));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
     let leave = h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert!(!leave, "visual Ctrl-C must not leave app");
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.cursor_a1(), "B1");
 }
 
@@ -2069,12 +2077,11 @@ fn yank_paste_block_shifts_values_and_formula_refs() {
     assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
     h.press(KeyCode::Char('y'));
     // 複製後復位 Normal 無殘留。
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     assert!(h.state.clipboard.is_some());
     // 移到 C3 貼上（delta +2,+2）。
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 2;
+    h.place_cursor(2, 2);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_display(2, 2), "1");
     assert_eq!(h.state.cell_display(3, 2), "2");
@@ -2089,7 +2096,7 @@ fn yank_paste_block_shifts_values_and_formula_refs() {
     assert_eq!(h.state.cell_display(2, 3), "1");
     assert_eq!(h.state.cell_display(3, 3), "2");
     // 貼後仍 Normal 無錨點，剪貼簿保留可連貼。
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.selection().anchor, None);
     assert!(h.state.clipboard.is_some());
     h.render();
     let text = h.buffer_text();
@@ -2102,8 +2109,7 @@ fn paste_unparseable_formula_keeps_text_and_warns_skipped() {
     let mut h = Harness::new(120, 20);
     put_cell(&mut h, 0, 0, "=SUMIF(A:A,A1,B:B)");
     h.press(KeyCode::Char('y'));
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 1;
+    h.place_cursor(2, 1);
     h.press(KeyCode::Char('p'));
     assert_eq!(
         h.state.workbook.sheets[0]
@@ -2132,9 +2138,9 @@ fn paste_reference_out_of_grid_becomes_bare_ref() {
     // 從 B1 貼到 A1（delta 0,-1）：=A1 的左移越界成裸 #REF!。
     let mut h = Harness::new(120, 20);
     put_cell(&mut h, 0, 1, "=A1");
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('y'));
-    h.state.cursor_col = 0;
+    h.place_cursor(h.state.cursor().0, 0);
     h.press(KeyCode::Char('p'));
     assert_eq!(
         h.state.workbook.sheets[0]
@@ -2162,8 +2168,7 @@ fn paste_recalcs_dependent_formula_from_diff() {
     assert_eq!(h.state.cell_display(4, 0), "10");
     put_cell(&mut h, 0, 0, "1");
     h.state.yank();
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 2;
+    h.place_cursor(2, 2);
     let pasted = h.state.paste();
     assert_eq!(h.state.cell_display(2, 2), "1");
     assert_eq!(
@@ -2190,11 +2195,10 @@ fn cut_clears_source_and_paste_keeps_clipboard() {
     // 來源清空。
     assert_eq!(h.state.cell_display(0, 0), "");
     assert_eq!(h.state.cell_display(0, 1), "");
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     // 貼到次列。
-    h.state.cursor_row = 1;
-    h.state.cursor_col = 0;
+    h.place_cursor(1, 0);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_display(1, 0), "x");
     assert_eq!(h.state.cell_display(1, 1), "y");
@@ -2207,15 +2211,14 @@ fn single_cell_yank_cut_paste_without_visual() {
     put_cell(&mut h, 0, 0, "solo");
     h.press(KeyCode::Char('y'));
     assert!(h.state.clipboard.is_some());
-    h.state.cursor_col = 2;
+    h.place_cursor(h.state.cursor().0, 2);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_display(0, 2), "solo");
     // d 剪下單格。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 2;
+    h.place_cursor(0, 2);
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.cell_display(0, 2), "");
-    h.state.cursor_col = 3;
+    h.place_cursor(h.state.cursor().0, 3);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_display(0, 3), "solo");
 }
@@ -2227,11 +2230,11 @@ fn row_insert_delete_keeps_addresses_coherent() {
     put_cell(&mut h, 1, 0, "R2");
     put_cell(&mut h, 2, 0, "=A1");
     // `ri` 在第 2 列前插入（游標先到 (1,0)）。
-    h.state.cursor_row = 1;
+    h.place_cursor(1, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
-    assert!(h.state.pending_r);
+    assert_eq!(h.state.pending_key(), Some(PendingKey::R));
     h.press(KeyCode::Char('i'));
-    assert!(!h.state.pending_r);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::R));
     assert_eq!(h.state.cell_display(0, 0), "R1");
     assert_eq!(h.state.cell_display(1, 0), "");
     assert_eq!(h.state.cell_display(2, 0), "R2");
@@ -2240,12 +2243,12 @@ fn row_insert_delete_keeps_addresses_coherent() {
     let f = h.state.workbook.sheets[0].get(3, 0);
     assert_eq!(f.formula.unwrap().as_str(), "=A1");
     // `rd` 刪剛插入的空列，位址回連貫。
-    h.state.cursor_row = 1;
+    h.place_cursor(1, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.cell_display(1, 0), "R2");
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 }
 
 #[test]
@@ -2254,35 +2257,35 @@ fn col_insert_delete_and_resize_via_keys() {
     put_cell(&mut h, 0, 0, "C1");
     put_cell(&mut h, 0, 1, "C2");
     // `ci` 在第 2 欄前插入。
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('c'));
-    assert!(h.state.pending_c);
+    assert_eq!(h.state.pending_key(), Some(PendingKey::C));
     h.press(KeyCode::Char('i'));
     assert_eq!(h.state.cell_display(0, 0), "C1");
     assert_eq!(h.state.cell_display(0, 1), "");
     assert_eq!(h.state.cell_display(0, 2), "C2");
     // `cd` 刪空欄回連貫。
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('c'));
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.cell_display(0, 1), "C2");
     // 調寬高：`>`/`<`/`+`/`-`。
     let w0 = h.state.workbook.sheets[0].col_width(1);
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('>'));
     assert_eq!(h.state.workbook.sheets[0].col_width(1), w0 + 1);
     h.press(KeyCode::Char('<'));
     assert_eq!(h.state.workbook.sheets[0].col_width(1), w0);
     let h0 = h.state.workbook.sheets[0].row_height(0);
-    h.state.cursor_row = 0;
+    h.place_cursor(0, h.state.cursor().1);
     h.press(KeyCode::Char('+'));
     assert_eq!(h.state.workbook.sheets[0].row_height(0), h0 + 1);
     h.press(KeyCode::Char('-'));
     assert_eq!(h.state.workbook.sheets[0].row_height(0), h0);
     // 連續操作無殘留。
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
-    assert!(!h.state.pending_r && !h.state.pending_c && !h.state.pending_g);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.pending_key(), None);
 }
 
 /// 依序按 `g`、`=` 觸發自動適寬（#43）。
@@ -2296,19 +2299,18 @@ fn autofit_normal_g_equals_fits_cursor_column_and_reports_width() {
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 0, 0, "hello");
     put_text(&mut h, 500, 0, "abcdefghij");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     let saved = save_baseline(&mut h);
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 10);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 10"));
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.undo_stack[0].label, "自動適寬 A → 10");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     assert!(!h.state.is_dirty());
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert!(!h.state.pending_g);
-    assert_eq!(h.state.pending_count, None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
+    assert_eq!(h.state.pending_count(), None);
     h.render();
     assert!(
         compact(&status_text(&h)).contains("自動適寬A→10"),
@@ -2355,7 +2357,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
         (3, 4, "D"),
         (4, 7, "E"),
     ] {
-        h.state.cursor_col = col;
+        h.place_cursor(h.state.cursor().0, col);
         press_autofit(&mut h);
         assert_eq!(
             h.state.workbook.sheets[0].col_width(col),
@@ -2377,7 +2379,7 @@ fn autofit_uses_cjk_width_and_counts_spaces() {
     put_text(&mut h, 0, 2, "  abc  ");
 
     for (col, width, name) in [(0, 6, "A"), (1, 4, "B"), (2, 7, "C")] {
-        h.state.cursor_col = col;
+        h.place_cursor(h.state.cursor().0, col);
         press_autofit(&mut h);
         assert_eq!(
             h.state.workbook.sheets[0].col_width(col),
@@ -2399,7 +2401,7 @@ fn autofit_empty_and_long_columns_are_exact_and_idempotent() {
     put_text(&mut h, 0, 2, "");
 
     // 超長不封頂，只受欄寬型別上限約束。
-    h.state.cursor_col = 0;
+    h.place_cursor(h.state.cursor().0, 0);
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 300);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 300"));
@@ -2410,11 +2412,11 @@ fn autofit_empty_and_long_columns_are_exact_and_idempotent() {
     assert_eq!(h.state.undo_stack.len(), 1, "no-op must not push undo");
 
     // 完全沒有顯示文字的欄回預設 12（含空顯示文字格）。
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(1), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 B → 12"));
-    h.state.cursor_col = 2;
+    h.place_cursor(h.state.cursor().0, 2);
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
@@ -2426,7 +2428,7 @@ fn autofit_sparse_worksheet_is_noop_then_resets_preset_width() {
     // 稀疏表：遠端有格，游標欄完全沒有顯示文字，仍不得 panic。
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 40, 5, "x");
-    h.state.cursor_col = 0;
+    h.place_cursor(h.state.cursor().0, 0);
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
@@ -2445,20 +2447,19 @@ fn autofit_sparse_worksheet_is_noop_then_resets_preset_width() {
 fn autofit_undo_restores_width_without_moving_cursor_or_flags() {
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 0, 0, "abcdef");
-    h.state.cursor_row = 5;
-    h.state.cursor_col = 0;
+    h.place_cursor(5, 0);
     h.state.wrap_enabled = true;
     let saved = save_baseline(&mut h);
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 6);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (5, 0));
+    assert_eq!(h.state.cursor(), (5, 0));
     assert!(h.state.wrap_enabled, "auto-fit must not change wrap");
     assert!(!h.state.is_dirty(), "auto-fit must not set dirty");
     assert_eq!(h.state.undo_stack.len(), 1);
 
     h.press(KeyCode::Char('u'));
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (5, 0));
+    assert_eq!(h.state.cursor(), (5, 0));
     assert!(h.state.wrap_enabled);
     assert!(!h.state.is_dirty());
     let _ = std::fs::remove_file(&saved);
@@ -2480,11 +2481,11 @@ fn autofit_discards_numeric_prefix_and_ignores_modified_second_key() {
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 0, 0, "abcdefghij");
     press_digits(&mut h, "3");
-    assert_eq!(h.state.pending_count, Some(3));
+    assert_eq!(h.state.pending_count(), Some(3));
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 10);
-    assert_eq!(h.state.pending_count, None);
-    assert!(!h.state.pending_g);
+    assert_eq!(h.state.pending_count(), None);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 10"));
 
@@ -2497,7 +2498,7 @@ fn autofit_discards_numeric_prefix_and_ignores_modified_second_key() {
     modified.press_with_mods(KeyCode::Char('='), KeyModifiers::ALT);
     modified.press(KeyCode::Char('='));
     assert_eq!(modified.state.workbook.sheets[0].col_width(0), 12);
-    assert!(!modified.state.pending_g);
+    assert_ne!(modified.state.pending_key(), Some(PendingKey::G));
     assert_eq!(modified.state.undo_stack.len(), 0);
     assert_eq!(modified.state.status_message, None);
 }
@@ -2507,7 +2508,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     let mut insert = Harness::new(100, 20);
     insert.press(KeyCode::Char('i'));
     insert.press(KeyCode::Char('='));
-    assert_eq!(insert.state.mode, Mode::Insert);
+    assert_eq!(insert.state.mode(), Mode::Insert);
     assert_eq!(editing(&insert.state).text(), "=");
     assert_eq!(insert.state.workbook.sheets[0].col_width(0), 12);
     assert_eq!(insert.state.undo_stack.len(), 0);
@@ -2515,7 +2516,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     let mut cmd = Harness::new(100, 20);
     cmd.press(KeyCode::Char(':'));
     cmd.press(KeyCode::Char('='));
-    assert_eq!(cmd.state.mode, Mode::CommandLine);
+    assert_eq!(cmd.state.mode(), Mode::CommandLine);
     assert_eq!(cmd.state.cmd_text(), "=");
     assert_eq!(cmd.state.workbook.sheets[0].col_width(0), 12);
     assert_eq!(cmd.state.undo_stack.len(), 0);
@@ -2523,7 +2524,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     let mut search = Harness::new(100, 20);
     search.press(KeyCode::Char('/'));
     search.press(KeyCode::Char('='));
-    assert_eq!(search.state.mode, Mode::Search);
+    assert_eq!(search.state.mode(), Mode::Search);
     assert_eq!(search.state.cmd_text(), "=");
     assert_eq!(search.state.workbook.sheets[0].col_width(0), 12);
     assert_eq!(search.state.undo_stack.len(), 0);
@@ -2533,7 +2534,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     off.state.vim_enabled = false;
     press_autofit(&mut off);
     assert_eq!(off.state.workbook.sheets[0].col_width(0), 12);
-    assert!(!off.state.pending_g);
+    assert_ne!(off.state.pending_key(), Some(PendingKey::G));
     assert_eq!(off.state.undo_stack.len(), 0);
     assert_eq!(off.state.status_message, None);
 }
@@ -2546,13 +2547,12 @@ fn autofit_normal_changes_only_active_sheet() {
     h.state.switch_to_sheet(0);
     put_text(&mut h, 0, 0, "ab");
     put_text(&mut h, 0, 1, "abcdef");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     let undo_before = h.state.undo_stack.len();
 
     press_autofit(&mut h);
 
-    assert_eq!(h.state.sheet, 0);
+    assert_eq!(h.state.active_sheet(), 0);
     assert_eq!(h.state.workbook.sheets[0].col_width(0), 4);
     assert_eq!(
         h.state.workbook.sheets[0].col_width(1),
@@ -2578,13 +2578,12 @@ fn autofit_visual_fits_every_selected_column_in_one_undo() {
     put_text(&mut h, 0, 1, "b");
     put_text(&mut h, 0, 2, "cc");
     put_text(&mut h, 0, 3, "ddddddd");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 1;
+    h.place_cursor(0, 1);
     let saved = save_baseline(&mut h);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.mode, Mode::Visual);
+    assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selected_bounds(), (0, 1, 0, 3));
 
     press_autofit(&mut h);
@@ -2596,10 +2595,10 @@ fn autofit_visual_fits_every_selected_column_in_one_undo() {
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 3 欄"));
     assert_eq!(h.state.undo_stack.len(), 1, "multi-column fit is one undo");
     assert_eq!(h.state.undo_stack[0].label, "自動適寬 3 欄");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 3));
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.anchor, None);
-    assert!(!h.state.pending_g);
+    assert_eq!(h.state.cursor(), (0, 3));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
     assert!(!h.state.is_dirty());
 
     h.render();
@@ -2614,7 +2613,7 @@ fn autofit_visual_fits_every_selected_column_in_one_undo() {
     assert_eq!(h.state.workbook.sheets[0].col_width(1), 12);
     assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
     assert_eq!(h.state.workbook.sheets[0].col_width(3), 12);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 3));
+    assert_eq!(h.state.cursor(), (0, 3));
     assert!(!h.state.is_dirty());
     let _ = std::fs::remove_file(&saved);
 }
@@ -2628,7 +2627,7 @@ fn autofit_visual_measures_long_cells_outside_selected_rows() {
     // 選取僅在第 0 列，但量測涵蓋整欄所有列。
     put_text(&mut h, 40, 1, "abcdefgh");
     put_text(&mut h, 200, 2, "0123456789");
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('l'));
@@ -2652,7 +2651,7 @@ fn autofit_visual_uses_single_column_status_when_only_one_changes() {
     // B、D 已適寬；選取三欄但只有 C 實際變動。
     h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
     h.state.workbook.sheets[0].set_col_width(3, 4).unwrap();
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('l'));
@@ -2681,8 +2680,8 @@ fn autofit_visual_exits_and_only_active_sheet_changes() {
         visual_noop.state.status_message.as_deref(),
         Some("欄寬未變")
     );
-    assert_eq!(visual_noop.state.mode, Mode::Normal);
-    assert_eq!(visual_noop.state.anchor, None);
+    assert_eq!(visual_noop.state.mode(), Mode::Normal);
+    assert_eq!(visual_noop.state.selection().anchor, None);
     assert_eq!(visual_noop.state.undo_stack.len(), 0);
 
     // 只量測／只改作用中工作表。
@@ -2694,12 +2693,12 @@ fn autofit_visual_exits_and_only_active_sheet_changes() {
     put_text(&mut sheets, 0, 1, "b");
     put_text(&mut sheets, 0, 2, "cc");
     put_text(&mut sheets, 0, 3, "dddddd");
-    sheets.state.cursor_col = 1;
+    sheets.place_cursor(sheets.state.cursor().0, 1);
     sheets.press(KeyCode::Char('v'));
     sheets.press(KeyCode::Char('l'));
     sheets.press(KeyCode::Char('l'));
     press_autofit(&mut sheets);
-    assert_eq!(sheets.state.sheet, 0);
+    assert_eq!(sheets.state.active_sheet(), 0);
     assert_eq!(sheets.state.workbook.sheets[0].col_width(1), 4);
     assert_eq!(sheets.state.workbook.sheets[0].col_width(2), 4);
     assert_eq!(sheets.state.workbook.sheets[0].col_width(3), 6);
@@ -2717,16 +2716,15 @@ fn autofit_visual_exits_and_only_active_sheet_changes() {
 fn autofit_keeps_cursor_visible_after_large_width_increase() {
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 0, 30, &"y".repeat(200));
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 30;
+    h.place_cursor(0, 30);
     h.render();
     press_autofit(&mut h);
     assert_eq!(h.state.workbook.sheets[0].col_width(30), 200);
     // 視窗在下一幀推導：先 render 再斷言 autofit 後的游標欄可見。
     h.render();
     assert!(
-        h.state.cursor_col >= h.state.viewport.left
-            && h.state.cursor_col < h.state.viewport.left + h.state.viewport.cols.max(1),
+        h.state.cursor().1 >= h.state.viewport.left
+            && h.state.cursor().1 < h.state.viewport.left + h.state.viewport.cols.max(1),
         "cursor column must stay visible: left={} cols={}",
         h.state.viewport.left,
         h.state.viewport.cols
@@ -2765,24 +2763,24 @@ fn multiple_ops_leave_no_anchor_or_mode_residue() {
     // v→y→移→p→d→p 連續。
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('y'));
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.selection().anchor, None);
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('p'));
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.selection().anchor, None);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('d'));
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.selection().anchor, None);
     h.press(KeyCode::Char('p'));
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
-    assert!(!h.state.pending_g && !h.state.pending_r && !h.state.pending_c);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.pending_key(), None);
     // r 前綴被他鍵取消不殘留。
     h.press(KeyCode::Char('r'));
-    assert!(h.state.pending_r);
+    assert_eq!(h.state.pending_key(), Some(PendingKey::R));
     h.press(KeyCode::Char('j'));
-    assert!(!h.state.pending_r);
-    assert_eq!(h.state.cursor_row, 1);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::R));
+    assert_eq!(h.state.cursor().0, 1);
 }
 
 #[test]
@@ -2791,7 +2789,7 @@ fn row_col_insert_below_right_via_ro_co() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "R1");
     put_cell(&mut h, 1, 0, "R2");
-    h.state.cursor_row = 0;
+    h.place_cursor(0, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('o'));
     assert_eq!(h.state.cell_display(0, 0), "R1");
@@ -2802,33 +2800,32 @@ fn row_col_insert_below_right_via_ro_co() {
     let mut h2 = Harness::new(80, 20);
     put_cell(&mut h2, 0, 0, "C1");
     put_cell(&mut h2, 0, 1, "C2");
-    h2.state.cursor_col = 0;
+    h2.place_cursor(h2.state.cursor().0, 0);
     h2.press(KeyCode::Char('c'));
     h2.press(KeyCode::Char('o'));
     assert_eq!(h2.state.cell_display(0, 0), "C1");
     assert_eq!(h2.state.cell_display(0, 1), "");
     assert_eq!(h2.state.cell_display(0, 2), "C2");
-    assert_eq!(h2.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h2.state.anchor, None);
+    assert_eq!(h2.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h2.state.selection().anchor, None);
 }
 
 #[test]
 fn visual_motions_beyond_hjkl_expand_and_vim_off_blocks_visual() {
     // Visual 下 gg/G/0/$ 亦展開（hjkl 外）。
     let mut h = Harness::new(80, 20);
-    h.state.cursor_row = 5;
-    h.state.cursor_col = 5;
+    h.place_cursor(5, 5);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 5));
+    assert_eq!(h.state.cursor(), (0, 5));
     assert_eq!(h.state.selected_bounds(), (0, 5, 5, 5));
     h.press(KeyCode::Esc);
     // vim 關閉時 v 不進 Visual。
     h.state.vim_enabled = false;
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 }
 
 #[test]
@@ -2836,20 +2833,20 @@ fn sheets_e2e_create_rename_switch_cross_formula() {
     // #16 主驗收：建表→改名→切表→跨表公式求值端到端。
     use crate::model::Cell;
     let mut h = Harness::new(80, 20);
-    assert_eq!(h.state.workbook.sheet_count(), 1);
+    assert_eq!(h.state.sheet_count(), 1);
     // 建表 Data 並切過去。
     h.state.add_sheet("Data");
-    assert_eq!(h.state.workbook.sheet_count(), 2);
-    assert_eq!(h.state.sheet, 1);
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.active_sheet(), 1);
     h.state.workbook.sheets[1]
         .set(0, 0, Cell::from_input("10"))
         .unwrap();
     // 改名 Data→Nums（跨表前綴跟著改）。
     h.state.rename_sheet(1, "Nums");
-    assert_eq!(h.state.workbook.sheets[1].name, "Nums");
+    assert_eq!(h.state.sheet_name(1), Some("Nums"));
     // 切回首表，跨表公式求值。
     h.state.switch_to_sheet(0);
-    assert_eq!(h.state.sheet, 0);
+    assert_eq!(h.state.active_sheet(), 0);
     h.state.workbook.sheets[0]
         .set(0, 1, Cell::from_input("=Nums!A1*2"))
         .unwrap();
@@ -2858,10 +2855,10 @@ fn sheets_e2e_create_rename_switch_cross_formula() {
     assert_eq!(h.state.cell_display(0, 1), "20");
     // `gt` 下一表（含切表狀態可見）。
     h.press(KeyCode::Char('g'));
-    assert!(h.state.pending_g);
+    assert_eq!(h.state.pending_key(), Some(PendingKey::G));
     h.press(KeyCode::Char('t'));
-    assert_eq!(h.state.sheet, 1);
-    assert!(!h.state.pending_g);
+    assert_eq!(h.state.active_sheet(), 1);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -2875,7 +2872,7 @@ fn sheets_e2e_create_rename_switch_cross_formula() {
     // `gT` 上一表回首表。
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('T'));
-    assert_eq!(h.state.sheet, 0);
+    assert_eq!(h.state.active_sheet(), 0);
     h.render();
     let text2 = h.buffer_text();
     assert!(
@@ -2893,31 +2890,31 @@ fn gt_g_t_wrap_and_vim_off_and_visual_exit() {
     let mut h = Harness::new(80, 20);
     h.state.add_sheet("B");
     h.state.add_sheet("C");
-    assert_eq!(h.state.workbook.sheet_count(), 3);
+    assert_eq!(h.state.sheet_count(), 3);
     h.state.switch_to_sheet(2);
     // 末表 `gt` 環繞到首表。
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('t'));
-    assert_eq!(h.state.sheet, 0);
+    assert_eq!(h.state.active_sheet(), 0);
     // 首表 `gT` 環繞到末表。
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('T'));
-    assert_eq!(h.state.sheet, 2);
+    assert_eq!(h.state.active_sheet(), 2);
     // Visual 中切表退 Visual 回 Normal。
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.mode, crate::vim::Mode::Visual);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('t'));
-    assert_eq!(h.state.sheet, 0);
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     // vim 關閉時 `g` 不進前綴，`gt` 不切表。
     h.state.vim_enabled = false;
     h.state.switch_to_sheet(0);
     h.press(KeyCode::Char('g'));
-    assert!(!h.state.pending_g);
+    assert_ne!(h.state.pending_key(), Some(PendingKey::G));
     h.press(KeyCode::Char('t'));
-    assert_eq!(h.state.sheet, 0);
+    assert_eq!(h.state.active_sheet(), 0);
 }
 
 #[test]
@@ -2932,7 +2929,7 @@ fn sheet_name_violations_report_via_status() {
             .as_deref()
             .is_some_and(|s| s.contains("非法"))
     );
-    assert_eq!(h.state.workbook.sheet_count(), 2);
+    assert_eq!(h.state.sheet_count(), 2);
     h.state.add_sheet("A:B");
     assert!(
         h.state
@@ -2954,7 +2951,7 @@ fn sheet_name_violations_report_via_status() {
             .as_deref()
             .is_some_and(|s| s.contains("非法"))
     );
-    assert_eq!(h.state.workbook.sheets[0].name, "Sheet1");
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
     h.state.rename_sheet(0, "x/y");
     assert!(
         h.state
@@ -2971,7 +2968,7 @@ fn sheet_name_violations_report_via_status() {
     );
     // 越界切表報錯不切。
     h.state.switch_to_sheet(9);
-    assert_eq!(h.state.sheet, 1);
+    assert_eq!(h.state.active_sheet(), 1);
     assert!(
         h.state
             .status_message
@@ -2987,7 +2984,7 @@ fn sheet_limit_and_delete_ref_to_error_without_panic() {
     for i in 2..=MAX_SHEETS {
         h.state.add_sheet(format!("S{i}"));
     }
-    assert_eq!(h.state.workbook.sheet_count(), MAX_SHEETS);
+    assert_eq!(h.state.sheet_count(), MAX_SHEETS);
     h.state.add_sheet("Overflow");
     assert!(
         h.state
@@ -2995,7 +2992,7 @@ fn sheet_limit_and_delete_ref_to_error_without_panic() {
             .as_deref()
             .is_some_and(|s| s.contains("超過上限") || s.contains("32"))
     );
-    assert_eq!(h.state.workbook.sheet_count(), MAX_SHEETS);
+    assert_eq!(h.state.sheet_count(), MAX_SHEETS);
     // 跨表參照後刪表轉 `#REF!` 不 panic（含重繪）。
     let mut h2 = Harness::new(80, 20);
     h2.state.add_sheet("Data");
@@ -3009,8 +3006,8 @@ fn sheet_limit_and_delete_ref_to_error_without_panic() {
     engine_recalc(&mut h2.state);
     assert_eq!(h2.state.cell_display(0, 1), "5");
     h2.state.delete_sheet(1);
-    assert_eq!(h2.state.workbook.sheet_count(), 1);
-    assert_eq!(h2.state.sheet, 0);
+    assert_eq!(h2.state.sheet_count(), 1);
+    assert_eq!(h2.state.active_sheet(), 0);
     assert_eq!(h2.state.cell_display(0, 1), "#REF!");
     h2.render();
     let text = h2.buffer_text();
@@ -3020,7 +3017,7 @@ fn sheet_limit_and_delete_ref_to_error_without_panic() {
     );
     // 末表不可刪。
     h2.state.delete_sheet(0);
-    assert_eq!(h2.state.workbook.sheet_count(), 1);
+    assert_eq!(h2.state.sheet_count(), 1);
     assert!(
         h2.state
             .status_message
@@ -3057,7 +3054,7 @@ fn move_sheet_remaps_active_and_keeps_values() {
         vec!["B".to_string(), "C".to_string(), "Sheet1".to_string()]
     );
     // 作用中跟著被搬的表走（0→2）。
-    assert_eq!(h.state.sheet, 2);
+    assert_eq!(h.state.active_sheet(), 2);
     assert_eq!(h.state.workbook.sheets[2].get(0, 0).value.to_string(), "a");
     // 越界重排報錯。
     h.state.move_sheet(0, 9);
@@ -3079,9 +3076,9 @@ fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
 
     // vim 開：hjkl 動，Enter 無 modal 動作。
     h.press(KeyCode::Char('l'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 1));
+    assert_eq!(h.state.cursor(), (0, 1));
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
 
     // Ctrl-Alt-O 關閉（不離開主迴圈）。
     let quit = h.press_with_mods(KeyCode::Char('o'), both);
@@ -3101,7 +3098,7 @@ fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
     );
 
     // 關閉後整組翻轉：vim 鍵一律無動作。
-    let (r, c) = (h.state.cursor_row, h.state.cursor_col);
+    let (r, c) = h.state.cursor();
     for code in [
         KeyCode::Char('h'),
         KeyCode::Char('j'),
@@ -3122,17 +3119,17 @@ fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
     ] {
         h.press(code);
     }
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
+    assert_eq!(h.state.cursor(), (r, c));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
 
     // fallback 路徑：方向鍵仍動、Enter 進編輯、Esc 確認停留。
     h.press(KeyCode::Right);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c + 1));
+    assert_eq!(h.state.cursor(), (r, c + 1));
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, crate::vim::Mode::Insert);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c + 1));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.cursor(), (r, c + 1));
 
     // Ctrl-Alt-O 重開：語義翻回。
     h.press_with_mods(KeyCode::Char('o'), both);
@@ -3144,7 +3141,7 @@ fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
             .is_some_and(|s| s.contains('開'))
     );
     h.press(KeyCode::Char('h'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (r, c));
+    assert_eq!(h.state.cursor(), (r, c));
     h.render();
     let on_text = h.buffer_text();
     assert!(
@@ -3153,22 +3150,22 @@ fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
     );
     // Visual 中關閉：退回 Normal 無殘留（無 modal 保證）。
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.mode, crate::vim::Mode::Visual);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
     h.press_with_mods(KeyCode::Char('o'), both);
     assert!(!h.state.vim_enabled);
-    assert_eq!(h.state.mode, crate::vim::Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 }
 
 fn type_search(h: &mut Harness, s: &str) {
     // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
     h.press(KeyCode::Char('/'));
-    assert_eq!(h.state.mode, Mode::Search);
+    assert_eq!(h.state.mode(), Mode::Search);
     for ch in s.chars() {
         h.press(KeyCode::Char(ch));
     }
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
 }
 
 #[test]
@@ -3179,10 +3176,9 @@ fn slash_search_jumps_and_n_n_walk_with_wrap() {
     put_cell(&mut h, 0, 2, "apple pie");
     put_cell(&mut h, 1, 0, "cherry");
     put_cell(&mut h, 1, 1, "apple");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 1; // 從 B1 往後找，首命中應為 C1。
+    h.place_cursor(0, 1); // 從 B1 往後找，首命中應為 C1。
     type_search(&mut h, "apple");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 2));
+    assert_eq!(h.state.cursor(), (0, 2));
     assert!(
         h.state
             .status_message
@@ -3191,12 +3187,12 @@ fn slash_search_jumps_and_n_n_walk_with_wrap() {
     );
     // `n` 前走：B2 → 繞回 A1。
     h.press(KeyCode::Char('n'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
     h.press(KeyCode::Char('n'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     // `N` 後走：B2。
     h.press(KeyCode::Char('N'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
     h.render();
     let text = h.buffer_text();
     assert!(text.contains("B2"), "status must follow to B2:\n{text}");
@@ -3208,7 +3204,7 @@ fn search_miss_hints_without_jumping_and_n_without_query_hints() {
     put_cell(&mut h, 0, 0, "apple");
     // 無命中：提示不跳。
     type_search(&mut h, "zzz");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     assert!(
         h.state
             .status_message
@@ -3218,7 +3214,7 @@ fn search_miss_hints_without_jumping_and_n_without_query_hints() {
     // 無查詢 `n`：提示不跳。
     let mut h2 = Harness::new(80, 20);
     h2.press(KeyCode::Char('n'));
-    assert_eq!((h2.state.cursor_row, h2.state.cursor_col), (0, 0));
+    assert_eq!(h2.state.cursor(), (0, 0));
     assert!(
         h2.state
             .status_message
@@ -3228,9 +3224,9 @@ fn search_miss_hints_without_jumping_and_n_without_query_hints() {
     // vim 關閉：`/` 與 `n` 皆無動作。
     h2.state.vim_enabled = false;
     h2.press(KeyCode::Char('/'));
-    assert_eq!(h2.state.mode, Mode::Normal);
+    assert_eq!(h2.state.mode(), Mode::Normal);
     h2.press(KeyCode::Char('N'));
-    assert_eq!((h2.state.cursor_row, h2.state.cursor_col), (0, 0));
+    assert_eq!(h2.state.cursor(), (0, 0));
 }
 
 #[test]
@@ -3238,13 +3234,13 @@ fn search_esc_cancels_and_keeps_prior_cursor() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 2, 2, "target");
     h.press(KeyCode::Char('/'));
-    assert_eq!(h.state.mode, Mode::Search);
+    assert_eq!(h.state.mode(), Mode::Search);
     for ch in "targ".chars() {
         h.press(KeyCode::Char(ch));
     }
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 0));
     assert!(h.state.search_query.is_none());
 }
 
@@ -3253,14 +3249,14 @@ fn cmdline_and_search_input_render_with_prefix() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char(':'));
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.mode, Mode::CommandLine);
+    assert_eq!(h.state.mode(), Mode::CommandLine);
     h.render();
     let text = h.buffer_text();
     assert!(text.contains(":w"), "status must show :w input:\n{text}");
     h.press(KeyCode::Esc);
     h.press(KeyCode::Char('/'));
     h.press(KeyCode::Char('a'));
-    assert_eq!(h.state.mode, Mode::Search);
+    assert_eq!(h.state.mode(), Mode::Search);
     h.render();
     let text2 = h.buffer_text();
     assert!(text2.contains("/a"), "status must show /a input:\n{text2}");
@@ -3369,7 +3365,7 @@ fn typing_mid_input_does_not_push_until_confirm() {
     // 輸入中途不入棧：Insert 內打字不推，取消不留步，確認才一步。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     type_str(&mut h, "AB");
     assert!(h.state.undo_stack.is_empty(), "typing must not push");
     // Insert 內 `u` 為輸入字非復原。
@@ -3378,7 +3374,7 @@ fn typing_mid_input_does_not_push_until_confirm() {
     assert!(h.state.undo_stack.is_empty());
     // Ctrl-C 取消：原文保留且不入棧。
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cell_display(0, 0), "");
     assert!(h.state.undo_stack.is_empty(), "cancel must not push");
     assert!(!h.state.is_dirty(), "cancel must not mark unsaved");
@@ -3409,8 +3405,7 @@ fn confirm_unchanged_formula_still_moves_without_history() {
     let dirty_before = h.state.is_dirty();
 
     for (drow, dcol, want_row, want_col) in [(1, 0, 1, 0), (0, 1, 0, 1)] {
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 0;
+        h.place_cursor(0, 0);
         h.state.enter_insert(true);
         assert_eq!(editing(&h.state).text(), "=1+1");
         let committed = h.state.confirm_edit(drow, dcol);
@@ -3421,7 +3416,7 @@ fn confirm_unchanged_formula_still_moves_without_history() {
         );
         assert_eq!(committed.circ, 0);
         assert_eq!(
-            (h.state.cursor_row, h.state.cursor_col),
+            h.state.cursor(),
             (want_row, want_col),
             "confirm direction must still apply"
         );
@@ -3433,12 +3428,11 @@ fn confirm_unchanged_formula_still_moves_without_history() {
     edit_commit(&mut h, 2, 0, "keep");
     let undo_before = h.state.undo_stack.len();
     let dirty_before = h.state.is_dirty();
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 0;
+    h.place_cursor(2, 0);
     h.state.enter_insert(true);
     let committed = h.state.confirm_edit(1, 0);
     assert!(!committed.pushed);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 0));
+    assert_eq!(h.state.cursor(), (3, 0));
     assert_eq!(h.state.undo_stack.len(), undo_before);
     assert_eq!(h.state.is_dirty(), dirty_before);
 }
@@ -3448,12 +3442,7 @@ fn undo_ring_drops_oldest_beyond_100() {
     // 100 步環形：105 步後最早丟棄，undo 100 步回到第 5 步態。
     let mut h = Harness::new(80, 20);
     for i in 0..105 {
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 0;
-        h.state.enter_insert(true);
-        h.state.editor = Some(Editor::begin(&format!("v{i}"), true));
-        h.state.mode = Mode::Insert;
-        h.state.confirm_edit(0, 0);
+        edit_commit(&mut h, 0, 0, &format!("v{i}"));
     }
     assert_eq!(h.state.undo_stack.len(), crate::app::UNDO_DEPTH);
     assert_eq!(h.state.cell_display(0, 0), "v104");
@@ -3491,8 +3480,7 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.state.undo_stack.clear();
     h.state.redo_stack.clear();
     // 公式源變更：A1 1→10，B1 2→11。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('a'));
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Esc);
@@ -3506,8 +3494,7 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     assert_eq!(h.state.cell_display(0, 1), "11");
     // 列插入 undo：上方插入使公式跟著移，undo 不錯位回來。
     // `ri` 在第 1 列前插入（游標先到 (0,0)）。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('i'));
     // 插入後：舊 A1(10)→A2，舊 B1(=A1+1)→B2(=A2+1)=11。
@@ -3522,20 +3509,20 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     let f_back = h.state.workbook.sheets[0].get(0, 1);
     assert_eq!(f_back.formula.unwrap().as_str(), "=A1+1");
     // 欄刪除 undo。
-    h.state.cursor_col = 1;
+    h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('c'));
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.cell_display(0, 1), "");
     h.press(KeyCode::Char('u'));
     assert_eq!(h.state.cell_display(0, 1), "11");
     // 加表 undo：表數回來。
-    let n0 = h.state.workbook.sheet_count();
+    let n0 = h.state.sheet_count();
     h.state.add_sheet("Tmp");
-    assert_eq!(h.state.workbook.sheet_count(), n0 + 1);
+    assert_eq!(h.state.sheet_count(), n0 + 1);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheet_count(), n0);
+    assert_eq!(h.state.sheet_count(), n0);
     h.state.redo();
-    assert_eq!(h.state.workbook.sheet_count(), n0 + 1);
+    assert_eq!(h.state.sheet_count(), n0 + 1);
     // 改名 undo：名與跨表公式同回。
     h.state.workbook.sheets[0]
         .set(2, 0, crate::model::Cell::from_input("=Tmp!A1"))
@@ -3544,7 +3531,7 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.state.undo_stack.clear();
     h.state.redo_stack.clear();
     h.state.rename_sheet(n0, "Renamed");
-    assert_eq!(h.state.workbook.sheets[n0].name, "Renamed");
+    assert_eq!(h.state.sheet_name(n0), Some("Renamed"));
     assert_eq!(
         h.state.workbook.sheets[0]
             .get(2, 0)
@@ -3554,7 +3541,7 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
         "=Renamed!A1"
     );
     h.state.undo();
-    assert_eq!(h.state.workbook.sheets[n0].name, "Tmp");
+    assert_eq!(h.state.sheet_name(n0), Some("Tmp"));
     assert_eq!(
         h.state.workbook.sheets[0]
             .get(2, 0)
@@ -3566,14 +3553,13 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     );
     // 刪表 undo：表與值同回。
     h.state.delete_sheet(n0);
-    assert_eq!(h.state.workbook.sheet_count(), n0);
+    assert_eq!(h.state.sheet_count(), n0);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheet_count(), n0 + 1);
-    assert_eq!(h.state.workbook.sheets[n0].name, "Tmp");
+    assert_eq!(h.state.sheet_count(), n0 + 1);
+    assert_eq!(h.state.sheet_name(n0), Some("Tmp"));
     // 剪下/貼上 undo。
     h.state.switch_to_sheet(0);
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.cell_display(0, 0), "");
     h.press(KeyCode::Char('u'));
@@ -3767,50 +3753,49 @@ fn help_overlay_opens_in_visual_and_closes_back_to_cursor_without_quit() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
-    let anchor = h.state.anchor;
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.cursor(), (1, 1));
+    let anchor = h.state.selection().anchor;
     assert_eq!(anchor, Some((0, 0)));
 
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible, "Visual ? must open help");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
+    assert_eq!(h.state.cursor(), (1, 1));
 
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible, "Esc must close help");
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
-    assert_eq!(h.state.anchor, anchor);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert_eq!(h.state.selection().anchor, anchor);
 
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     h.press(KeyCode::Char('?'));
     assert!(!h.state.help_visible, "? must close help");
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
-    assert_eq!(h.state.anchor, anchor);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert_eq!(h.state.selection().anchor, anchor);
 
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     let quit = h.press(KeyCode::Char('q'));
     assert!(!quit, "q closing help must not quit main loop");
     assert!(!h.state.help_visible, "q must close help");
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 1));
-    assert_eq!(h.state.anchor, anchor);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert_eq!(h.state.selection().anchor, anchor);
 
     // Normal 下 q 關閉同樣不離開，且游標原位。
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
-    h.state.cursor_row = 4;
-    h.state.cursor_col = 2;
+    assert_eq!(h.state.mode(), Mode::Normal);
+    h.place_cursor(4, 2);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     let quit2 = h.press(KeyCode::Char('q'));
     assert!(!quit2, "q closing help in Normal must not quit");
     assert!(!h.state.help_visible);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 2));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (4, 2));
 }
 
 #[test]
@@ -3819,16 +3804,15 @@ fn help_overlay_toggle_is_readonly() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "v");
     // 以真實編輯弄髒（A2），不用手寫旗標；A1 保留給下方內容斷言。
-    h.state.cursor_row = 1;
+    h.place_cursor(1, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "dirty");
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty(), "setup edit must dirty");
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 3;
+    h.place_cursor(2, 3);
     let wb = h.state.workbook.clone();
-    let sheet = h.state.sheet;
-    let anchor = h.state.anchor;
+    let sheet = h.state.active_sheet();
+    let anchor = h.state.selection().anchor;
     let undo_len = h.state.undo_stack.len();
 
     h.press(KeyCode::Char('?'));
@@ -3836,7 +3820,7 @@ fn help_overlay_toggle_is_readonly() {
     // 一覽內移動鍵不動游標（其餘鍵忽略）。
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
+    assert_eq!(h.state.cursor(), (2, 3));
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -3847,9 +3831,9 @@ fn help_overlay_toggle_is_readonly() {
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible);
     assert_eq!(h.state.workbook, wb, "help must not mutate workbook");
-    assert_eq!(h.state.sheet, sheet, "help must not switch sheet");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
-    assert_eq!(h.state.anchor, anchor);
+    assert_eq!(h.state.active_sheet(), sheet, "help must not switch sheet");
+    assert_eq!(h.state.cursor(), (2, 3));
+    assert_eq!(h.state.selection().anchor, anchor);
     assert!(h.state.is_dirty(), "help must not clear dirty flag");
     assert_eq!(h.state.undo_stack.len(), undo_len);
     assert_eq!(h.state.cell_display(0, 0), "v");
@@ -4013,25 +3997,24 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     type_str(&mut h, "x");
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty(), "setup edit must dirty");
-    h.state.cursor_row = 3;
-    h.state.cursor_col = 2;
+    h.place_cursor(3, 2);
     let wb = h.state.workbook.clone();
-    let sheet = h.state.sheet;
+    let sheet = h.state.active_sheet();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     h.press(KeyCode::Char('j'));
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     h.press(KeyCode::Down);
     h.render();
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+    assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.workbook, wb);
-    assert_eq!(h.state.sheet, sheet);
+    assert_eq!(h.state.active_sheet(), sheet);
     assert!(h.state.is_dirty());
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.cursor(), (3, 2));
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.workbook, wb);
     assert!(h.state.is_dirty());
     // 重開由頂開始（偏移歸零）。
@@ -4046,21 +4029,21 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     let mut v = Harness::new(80, 10);
     v.press(KeyCode::Char('v'));
     v.press(KeyCode::Char('l'));
-    assert_eq!(v.state.mode, Mode::Visual);
-    let anchor = v.state.anchor;
-    let cursor = (v.state.cursor_row, v.state.cursor_col);
+    assert_eq!(v.state.mode(), Mode::Visual);
+    let anchor = v.state.selection().anchor;
+    let cursor = v.state.cursor();
     v.press(KeyCode::Char('?'));
     assert!(v.state.help_visible);
     v.press(KeyCode::Char('j'));
     v.press(KeyCode::Down);
     v.render();
-    assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
-    assert_eq!(v.state.anchor, anchor);
+    assert_eq!(v.state.cursor(), cursor);
+    assert_eq!(v.state.selection().anchor, anchor);
     v.press(KeyCode::Esc);
     assert!(!v.state.help_visible);
-    assert_eq!(v.state.mode, Mode::Visual);
-    assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
-    assert_eq!(v.state.anchor, anchor);
+    assert_eq!(v.state.mode(), Mode::Visual);
+    assert_eq!(v.state.cursor(), cursor);
+    assert_eq!(v.state.selection().anchor, anchor);
 }
 
 #[test]
@@ -4069,40 +4052,40 @@ fn help_mode_semantics_insert_cmdline_question_is_text() {
     let mut h = Harness::new(80, 20);
     // Insert 內 `?` 為輸入問號。
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     h.press(KeyCode::Char('?'));
     assert!(!h.state.help_visible, "Insert ? must not open help overlay");
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(editing(&h.state).text(), "?");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cell_display(0, 0), "?");
 
     // 命令列內 `?` 為輸入問號（`:w?` 不受干擾）。
     let mut c = Harness::new(80, 20);
     c.press(KeyCode::Char(':'));
-    assert_eq!(c.state.mode, Mode::CommandLine);
+    assert_eq!(c.state.mode(), Mode::CommandLine);
     c.press(KeyCode::Char('?'));
     assert!(
         !c.state.help_visible,
         "CommandLine ? must not open help overlay"
     );
-    assert_eq!(c.state.mode, Mode::CommandLine);
+    assert_eq!(c.state.mode(), Mode::CommandLine);
     assert_eq!(c.state.cmd_text(), "?");
     c.press(KeyCode::Esc);
-    assert_eq!(c.state.mode, Mode::Normal);
+    assert_eq!(c.state.mode(), Mode::Normal);
     assert!(!c.state.help_visible);
 
     // 搜尋輸入內 `?` 為輸入問號。
     let mut s = Harness::new(80, 20);
     s.press(KeyCode::Char('/'));
-    assert_eq!(s.state.mode, Mode::Search);
+    assert_eq!(s.state.mode(), Mode::Search);
     s.press(KeyCode::Char('?'));
     assert!(!s.state.help_visible, "Search ? must not open help overlay");
-    assert_eq!(s.state.mode, Mode::Search);
+    assert_eq!(s.state.mode(), Mode::Search);
     assert_eq!(s.state.cmd_text(), "?");
     s.press(KeyCode::Esc);
-    assert_eq!(s.state.mode, Mode::Normal);
+    assert_eq!(s.state.mode(), Mode::Normal);
     assert!(!s.state.help_visible);
 }
 
@@ -4114,7 +4097,7 @@ fn help_opens_with_vim_off_and_marks_vim() {
     let mut h = Harness::new(100, 20);
     h.state.set_vim(false);
     assert!(!h.state.vim_enabled);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible, "vim off Normal ? must open help");
     h.render();
@@ -4131,19 +4114,19 @@ fn help_opens_with_vim_off_and_marks_vim() {
     );
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert!(!h.state.vim_enabled);
 
     // 可達路徑：Visual 中 Ctrl-Alt-O 關 Vim（退回 Normal）後 `?` 仍可開啟。
     let mut r = Harness::new(80, 20);
     r.press(KeyCode::Char('v'));
-    assert_eq!(r.state.mode, Mode::Visual);
+    assert_eq!(r.state.mode(), Mode::Visual);
     r.press_with_mods(
         KeyCode::Char('o'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     );
     assert!(!r.state.vim_enabled);
-    assert_eq!(r.state.mode, Mode::Normal);
+    assert_eq!(r.state.mode(), Mode::Normal);
     r.press(KeyCode::Char('?'));
     assert!(
         r.state.help_visible,
@@ -4152,31 +4135,9 @@ fn help_opens_with_vim_off_and_marks_vim() {
     r.press(KeyCode::Esc);
     assert!(!r.state.help_visible);
 
-    // Vim 關閉 + Visual 下亦可開啟（直接置 Visual 模擬無 modal 下的選取態）。
-    // #26：同上以全寬視窗斷言標註（80 欄窄窗右側截斷為已知取捨）。
-    let mut v = Harness::new(100, 20);
-    v.state.set_vim(false);
-    v.state.mode = Mode::Visual;
-    v.state.anchor = Some((0, 0));
-    v.state.cursor_row = 1;
-    v.state.cursor_col = 1;
-    v.press(KeyCode::Char('?'));
-    assert!(v.state.help_visible, "vim off Visual ? must open help");
-    v.render();
-    let vtext = v.buffer_text();
-    let vcompact: String = vtext.chars().filter(|c| *c != ' ').collect();
-    assert!(
-        vtext.contains("需 Vim") || vcompact.contains("需Vim"),
-        "vim off help must keep Vim markers:\n{vtext}"
-    );
-    assert!(
-        vcompact.contains("開關無關"),
-        "vim off help must keep 開關無關:\n{vtext}"
-    );
-    v.press(KeyCode::Char('?'));
-    assert!(!v.state.help_visible);
-    assert_eq!(v.state.mode, Mode::Visual);
-    assert_eq!(v.state.anchor, Some((0, 0)));
+    // Vim 關閉 + Visual 不可達：`set_vim(false)` 會退出 Visual，且 Vim 關閉後
+    // `v` 不再進 Visual。此狀態沒有使用者路徑，依 #76 約定不鋪排、不新增 hook；
+    // Vim-off 的標註已由上方 Normal 路徑的全寬視窗斷言釘住。
 }
 
 #[test]
@@ -4188,17 +4149,17 @@ fn help_visual_selection_return_is_preserved_and_documented() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    let anchor = h.state.anchor;
+    assert_eq!(h.state.mode(), Mode::Visual);
+    let anchor = h.state.selection().anchor;
     assert_eq!(anchor, Some((0, 0)));
-    let cursor = (h.state.cursor_row, h.state.cursor_col);
+    let cursor = h.state.cursor();
     assert_eq!(cursor, (1, 1));
 
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     // 開啟期間錨點與游標不動。
-    assert_eq!(h.state.anchor, anchor);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+    assert_eq!(h.state.selection().anchor, anchor);
+    assert_eq!(h.state.cursor(), cursor);
     h.render();
     let text = h.buffer_text();
     let compact: String = text.chars().filter(|c| *c != ' ').collect();
@@ -4210,18 +4171,18 @@ fn help_visual_selection_return_is_preserved_and_documented() {
     // Esc 關閉：模式/錨點/游標原位返回。
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible);
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, anchor);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, anchor);
+    assert_eq!(h.state.cursor(), cursor);
 
     // `?` 關閉同樣保留。
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     h.press(KeyCode::Char('?'));
     assert!(!h.state.help_visible);
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, anchor);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, anchor);
+    assert_eq!(h.state.cursor(), cursor);
 
     // `q` 關閉不離開主迴圈，同樣保留。
     h.press(KeyCode::Char('?'));
@@ -4229,9 +4190,9 @@ fn help_visual_selection_return_is_preserved_and_documented() {
     let quit = h.press(KeyCode::Char('q'));
     assert!(!quit, "q closing help must not quit main loop");
     assert!(!h.state.help_visible);
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, anchor);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), cursor);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, anchor);
+    assert_eq!(h.state.cursor(), cursor);
 
     // 返回後選取範圍顯示回到狀態列。
     h.render();
@@ -4247,7 +4208,7 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     // #24：`:help` 仍含原命令字串並新增 `?` 指引；一覽含命令區。
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "help"));
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     let msg = h.state.status_message.clone().unwrap_or_default();
     for want in [":w", ":q", ":wq", ":help", "set vim", "/"] {
         assert!(msg.contains(want), "help must mention {want}, got: {msg}");
@@ -4402,10 +4363,9 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     type_str(&mut h, "x");
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty(), "setup edit must dirty");
-    h.state.cursor_row = 3;
-    h.state.cursor_col = 2;
+    h.place_cursor(3, 2);
     let wb = h.state.workbook.clone();
-    let sheet = h.state.sheet;
+    let sheet = h.state.active_sheet();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
     h.render();
@@ -4454,13 +4414,13 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     let max3 = crate::ui::help_max_scroll(h.state.help_vis_lines.max(1));
     assert!(h.state.help_scroll <= max3);
     assert!(h.buffer_text().contains('|'));
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+    assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.workbook, wb);
-    assert_eq!(h.state.sheet, sheet);
+    assert_eq!(h.state.active_sheet(), sheet);
     assert!(h.state.is_dirty());
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 2));
+    assert_eq!(h.state.cursor(), (3, 2));
     h.press(KeyCode::Char('?'));
     assert_eq!(h.state.help_scroll, 0);
     h.render();
@@ -4471,17 +4431,17 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     let mut v = Harness::new(80, 10);
     v.press(KeyCode::Char('v'));
     v.press(KeyCode::Char('l'));
-    let cursor = (v.state.cursor_row, v.state.cursor_col);
-    let anchor = v.state.anchor;
+    let cursor = v.state.cursor();
+    let anchor = v.state.selection().anchor;
     v.press(KeyCode::Char('?'));
     v.press(KeyCode::Char('j'));
     v.render();
-    assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
-    assert_eq!(v.state.anchor, anchor);
+    assert_eq!(v.state.cursor(), cursor);
+    assert_eq!(v.state.selection().anchor, anchor);
     v.press(KeyCode::Esc);
-    assert_eq!(v.state.mode, Mode::Visual);
-    assert_eq!((v.state.cursor_row, v.state.cursor_col), cursor);
-    assert_eq!(v.state.anchor, anchor);
+    assert_eq!(v.state.mode(), Mode::Visual);
+    assert_eq!(v.state.cursor(), cursor);
+    assert_eq!(v.state.selection().anchor, anchor);
 }
 
 #[test]
@@ -4492,7 +4452,7 @@ fn widen_col_shrinks_visible_count_by_width_budget() {
     let base = h.state.viewport.cols;
     assert!(base >= 3, "need baseline cols, got {base}");
     // 游標欄加寬 40 次（無上限，ADR-0003）：12 + 40 = 52。
-    h.state.cursor_col = 0;
+    h.place_cursor(h.state.cursor().0, 0);
     for _ in 0..40 {
         h.state.widen_col();
     }
@@ -4505,7 +4465,7 @@ fn widen_col_shrinks_visible_count_by_width_budget() {
     );
     // 游標仍可見（左錨定，Q6）。
     assert_eq!(h.state.viewport.left, 0);
-    assert!(h.state.cursor_col < h.state.viewport.left + narrowed);
+    assert!(h.state.cursor().1 < h.state.viewport.left + narrowed);
 }
 
 #[test]
@@ -4515,7 +4475,7 @@ fn narrow_col_fills_right_columns_by_width_budget() {
     h.render();
     let base = h.state.viewport.cols;
     let base_left = h.state.viewport.left;
-    h.state.cursor_col = 0;
+    h.place_cursor(h.state.cursor().0, 0);
     for _ in 0..20 {
         h.state.narrow_col();
     }
@@ -4537,8 +4497,7 @@ fn spill_empty_right_shows_continuation_in_buffer() {
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 0, 0, "hello world long text");
     put_text(&mut h, 0, 3, "D");
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 0;
+    h.place_cursor(2, 0);
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -4557,8 +4516,7 @@ fn spill_blocked_by_value_hides_continuation() {
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 0, 0, "hello world long text");
     put_text(&mut h, 0, 1, "X");
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 0;
+    h.place_cursor(2, 0);
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -4590,7 +4548,7 @@ fn six_structural_commands_move_cells_and_keep_status() {
         let mut h = Harness::new(80, 20);
         put_cell(&mut h, 1, 0, "A");
         put_cell(&mut h, 3, 0, "B");
-        h.state.cursor_row = 1;
+        h.place_cursor(1, h.state.cursor().1);
         h.press(KeyCode::Char('r'));
         h.press(KeyCode::Char(key));
         assert_eq!(h.state.status_message.as_deref(), Some(status), "r{key}");
@@ -4599,8 +4557,8 @@ fn six_structural_commands_move_cells_and_keep_status() {
             None => assert_eq!(h.state.cell_display(1, 0), "", "r{key} 刪除 A"),
         }
         assert_eq!(h.state.cell_display(b_row, 0), "B", "r{key} 的 B");
-        assert_eq!(h.state.cursor_row, cursor, "r{key} 的游標");
-        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cursor().0, cursor, "r{key} 的游標");
+        assert_eq!(h.state.mode(), Mode::Normal);
         assert!(h.state.is_dirty());
         assert_eq!(h.state.undo_stack.len(), 1, "r{key} 入棧一步");
     }
@@ -4613,7 +4571,7 @@ fn six_structural_commands_move_cells_and_keep_status() {
         let mut h = Harness::new(80, 20);
         put_cell(&mut h, 0, 1, "A");
         put_cell(&mut h, 0, 3, "B");
-        h.state.cursor_col = 1;
+        h.place_cursor(h.state.cursor().0, 1);
         h.press(KeyCode::Char('c'));
         h.press(KeyCode::Char(key));
         assert_eq!(h.state.status_message.as_deref(), Some(status), "c{key}");
@@ -4622,8 +4580,8 @@ fn six_structural_commands_move_cells_and_keep_status() {
             None => assert_eq!(h.state.cell_display(0, 1), "", "c{key} 刪除 A"),
         }
         assert_eq!(h.state.cell_display(0, b_col), "B", "c{key} 的 B");
-        assert_eq!(h.state.cursor_col, cursor, "c{key} 的游標");
-        assert_eq!(h.state.mode, Mode::Normal);
+        assert_eq!(h.state.cursor().1, cursor, "c{key} 的游標");
+        assert_eq!(h.state.mode(), Mode::Normal);
     }
 }
 
@@ -4643,8 +4601,7 @@ fn structural_change_recalcs_cross_sheet_value_and_undo_restores() {
     assert_eq!(h.state.cell_display(0, 0), "27");
 
     h.state.switch_to_sheet(1);
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.status_message.as_deref(), Some("已刪除一列"));
@@ -4658,8 +4615,8 @@ fn structural_change_recalcs_cross_sheet_value_and_undo_restores() {
 
     // undo：文字、快取值與游標一起回來。
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.sheet, 1);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.active_sheet(), 1);
+    assert_eq!(h.state.cursor(), (0, 0));
     let back = h.state.workbook.sheets[0].get(0, 0);
     assert_eq!(back.formula.unwrap().as_str(), "=SUM(Data!A1:A2)");
     assert_eq!(back.value, crate::model::Value::Number(27.0));
@@ -4674,25 +4631,35 @@ fn structural_shift_moves_cursor_and_anchor_and_clamps_overflow() {
     let mut h = Harness::new(80, 20);
     // 被搬動的格讓插入成為真變更（空白表插入是 no-op）。
     put_cell(&mut h, 3, 0, "x");
-    h.state.cursor_row = 3;
-    h.state.cursor_col = 1;
-    h.state.anchor = Some((2, 1));
+    // 錨點只存在於 Visual；以可達的按鍵鋪排後再叫結構命令。
+    // 結構命令一律退出 Visual 並清錨點，因此「映射後的錨點」不可觀察；
+    // 這裡釘住游標映射、模式與選取收尾（見 #76 的覆蓋取捨）。
+    h.place_cursor(2, 1);
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.selection().anchor, Some((2, 1)));
+    h.place_cursor(3, 1);
     h.state.insert_row_at(2);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (4, 1));
-    assert_eq!(h.state.anchor, Some((3, 1)), "錨點走同一條 map_row");
+    assert_eq!(h.state.cursor(), (4, 1));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.selection().anchor,
+        None,
+        "結構命令後退出 Visual，錨點清除"
+    );
 
-    // 刪除命中游標／錨點：留在原位；上方錨點不動。
-    h.state.cursor_row = 3;
-    h.state.cursor_col = 1;
-    h.state.anchor = Some((0, 0));
+    // 刪除命中游標：留在原位；Visual 收尾同樣清錨點。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.place_cursor(3, 1);
     h.state.delete_row_at(3);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (3, 1));
-    assert_eq!(h.state.anchor, Some((0, 0)));
+    assert_eq!(h.state.cursor(), (3, 1));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 
     // 插入導致游標越界：夾取回 grid 末列。
-    h.state.cursor_row = MAX_ROWS - 1;
+    h.place_cursor(MAX_ROWS - 1, 1);
     h.state.insert_row_at(MAX_ROWS - 1);
-    assert_eq!(h.state.cursor_row, MAX_ROWS - 1);
+    assert_eq!(h.state.cursor().0, MAX_ROWS - 1);
 
     // Visual 收尾行為不變：退出並清錨點。
     let mut v = Harness::new(80, 20);
@@ -4702,9 +4669,9 @@ fn structural_shift_moves_cursor_and_anchor_and_clamps_overflow() {
     v.press(KeyCode::Char('j'));
     v.press(KeyCode::Char('r'));
     v.press(KeyCode::Char('i'));
-    assert_eq!(v.state.mode, Mode::Normal);
-    assert_eq!(v.state.anchor, None);
-    assert_eq!((v.state.cursor_row, v.state.cursor_col), (2, 1));
+    assert_eq!(v.state.mode(), Mode::Normal);
+    assert_eq!(v.state.selection().anchor, None);
+    assert_eq!(v.state.cursor(), (2, 1));
 }
 
 #[test]
@@ -4713,7 +4680,7 @@ fn refused_structural_insert_leaves_workbook_untouched() {
     put_cell(&mut h, MAX_ROWS - 1, 0, "last");
     put_cell(&mut h, 0, 1, "=A5+1");
     let before = h.state.workbook.clone();
-    h.state.cursor_row = 0;
+    h.place_cursor(0, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('i'));
     assert_eq!(h.state.workbook, before, "被拒絕的插入不得改寫或重算");
@@ -4744,7 +4711,7 @@ fn structural_skipped_formula_warns_on_status_and_neighbours_shift() {
     put_cell(&mut h, 0, 0, "=SUMIF(A:A,A1,B:B)");
     put_cell(&mut h, 0, 1, "=A5+1");
     put_cell(&mut h, 4, 0, "1");
-    h.state.cursor_row = 2;
+    h.place_cursor(2, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('i'));
     let msg = h.state.status_message.clone().unwrap_or_default();
@@ -4779,7 +4746,7 @@ fn rename_sheet_sets_unsaved_only_when_name_changes() {
     assert_eq!(h.state.status_message.as_deref(), Some("工作表 Sheet1"));
     h.state.rename_sheet(0, "SHEET1");
     assert!(h.state.is_dirty(), "大小寫改名是真變更");
-    assert_eq!(h.state.workbook.sheets[0].name, "SHEET1");
+    assert_eq!(h.state.sheet_name(0), Some("SHEET1"));
     assert_eq!(h.state.status_message.as_deref(), Some("工作表 SHEET1"));
 }
 
@@ -5106,7 +5073,8 @@ fn visual_absolute_jump_keeps_anchor_and_expands() {
 
 fn put_word_text(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::{Cell, Value};
-    h.state.workbook.sheets[h.state.sheet]
+    let sheet = h.state.active_sheet();
+    h.state.workbook.sheets[sheet]
         .set(
             row,
             col,
@@ -5150,29 +5118,27 @@ fn word_prefix_stops_at_row_edge_without_changing_row() {
     let mut h = Harness::new(80, 20);
     seed_word_row(&mut h);
     // 撞行末：K1 之後已無詞首，5w 應停在行末 IV1 且列不變。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 10;
+    h.place_cursor(0, 10);
     press_digits(&mut h, "5");
     h.press(KeyCode::Char('w'));
     assert_eq!(h.state.cursor_a1(), "IV1");
-    assert_eq!(h.state.cursor_row, 0);
+    assert_eq!(h.state.cursor().0, 0);
     // 撞行首：A1 之上已無詞首，5b 應停在行首 A1 且列不變。
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     press_digits(&mut h, "5");
     h.press(KeyCode::Char('b'));
     assert_eq!(h.state.cursor_a1(), "A1");
-    assert_eq!(h.state.cursor_row, 0);
+    assert_eq!(h.state.cursor().0, 0);
     // 超大數字飽和不 panic：全空列上 99999w 夾取行末、99999b 夾取行首。
     let mut e = Harness::new(80, 20);
     press_digits(&mut e, "99999");
     e.press(KeyCode::Char('w'));
     assert_eq!(e.state.cursor_a1(), "IV1");
-    assert_eq!(e.state.cursor_row, 0);
+    assert_eq!(e.state.cursor().0, 0);
     press_digits(&mut e, "99999");
     e.press(KeyCode::Char('b'));
     assert_eq!(e.state.cursor_a1(), "A1");
-    assert_eq!(e.state.cursor_row, 0);
+    assert_eq!(e.state.cursor().0, 0);
 }
 
 #[test]
@@ -5267,7 +5233,7 @@ fn nonrepeatable_y_d_p_i_discard_prefix_and_leave_no_residue() {
     let mut p = Harness::new(80, 20);
     put_cell(&mut p, 0, 0, "solo");
     p.press(KeyCode::Char('y'));
-    p.state.cursor_row = 2;
+    p.place_cursor(2, p.state.cursor().1);
     press_digits(&mut p, "3");
     p.press(KeyCode::Char('p'));
     assert_eq!(p.state.cursor_a1(), "A3");
@@ -5339,8 +5305,7 @@ fn nonrepeatable_misc_keys_discard_prefix_single_step() {
     }
     s.press(KeyCode::Enter);
     assert_eq!(s.state.cursor_a1(), "C1");
-    s.state.cursor_row = 0;
-    s.state.cursor_col = 0;
+    s.place_cursor(0, 0);
     press_digits(&mut s, "3");
     s.press(KeyCode::Char('n'));
     assert_eq!(s.state.cursor_a1(), "C1");
@@ -5451,8 +5416,8 @@ fn visual_count_then_v_exits_selection_and_discards_count() {
     h.press(KeyCode::Char('v'));
     press_digits(&mut h, "3");
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!(h.state.anchor, None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.cursor_a1(), "A1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
@@ -5465,8 +5430,8 @@ fn visual_count_then_unmapped_key_discards_count_and_keeps_selection() {
     h.press(KeyCode::Char('v'));
     press_digits(&mut h, "3");
     h.press(KeyCode::Char('z'));
-    assert_eq!(h.state.mode, Mode::Visual);
-    assert_eq!(h.state.anchor, Some((0, 0)));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
     assert_eq!(h.state.cursor_a1(), "A1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
@@ -5565,7 +5530,7 @@ fn paste_single_line_lands_fully_and_enter_confirms() {
     assert_eq!(text.chars().count(), 3000);
     h.press(KeyCode::Char('i'));
     h.paste(&text);
-    assert_eq!(h.state.mode, Mode::Insert, "paste must not change mode");
+    assert_eq!(h.state.mode(), Mode::Insert, "paste must not change mode");
     assert_eq!(editing(&h.state).text(), text, "paste must land in full");
     assert_eq!(
         editing(&h.state).cursor(),
@@ -5578,8 +5543,8 @@ fn paste_single_line_lands_fully_and_enter_confirms() {
         "buffer edit must not push undo"
     );
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Normal);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (1, 0));
     assert_eq!(
         h.state.workbook.sheets[0].get(0, 0).value,
         Value::Text(text),
@@ -5611,7 +5576,7 @@ fn paste_drops_control_chars_and_keeps_cjk_emoji_whole() {
     h.press(KeyCode::Char('i'));
     h.paste("公\x1b\x08\x07\x7f文😀");
     assert_eq!(
-        h.state.mode,
+        h.state.mode(),
         Mode::Insert,
         "paste must never confirm/cancel"
     );
@@ -5695,7 +5660,7 @@ fn paste_cmdline_and_search_insert_without_executing() {
     // `:q!` 貼上只進緩衝：不執行、不離開、模式不變。
     h.press(KeyCode::Char(':'));
     h.paste("q!\r\n");
-    assert_eq!(h.state.mode, Mode::CommandLine);
+    assert_eq!(h.state.mode(), Mode::CommandLine);
     assert_eq!(h.state.cmd_text(), "q!");
     assert_eq!(h.state.cmd_cursor, 2);
     h.render();
@@ -5705,11 +5670,11 @@ fn paste_cmdline_and_search_insert_without_executing() {
         h.buffer_text()
     );
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     // 裸 `:q` 亦不執行（不離開）。
     h.press(KeyCode::Char(':'));
     h.paste("q");
-    assert_eq!(h.state.mode, Mode::CommandLine);
+    assert_eq!(h.state.mode(), Mode::CommandLine);
     assert_eq!(h.state.cmd_text(), "q");
     h.press(KeyCode::Esc);
     // 文字游標不在文尾：自 `cmd_cursor` 插入。
@@ -5728,13 +5693,12 @@ fn paste_cmdline_and_search_insert_without_executing() {
     h.press(KeyCode::Esc);
     // `/q` 貼上（含 `\r`）：不執行搜尋、格游標不動、無查詢。
     put_cell(&mut h, 1, 1, "q");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('/'));
     h.paste("q\r");
-    assert_eq!(h.state.mode, Mode::Search);
+    assert_eq!(h.state.mode(), Mode::Search);
     assert_eq!(h.state.cmd_text(), "q");
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (0, 0));
+    assert_eq!(h.state.cursor(), (0, 0));
     assert!(h.state.search_query.is_none(), "paste must not run search");
     h.press(KeyCode::Esc);
 }
@@ -5769,13 +5733,8 @@ fn assert_paste_seg_case(case: &PasteSegCase) {
             case.name
         );
     }
-    assert_eq!(
-        (h.state.cursor_row, h.state.cursor_col),
-        case.cursor,
-        "{}: 格游標",
-        case.name
-    );
-    assert_eq!(h.state.mode, case.mode, "{}: 模式", case.name);
+    assert_eq!(h.state.cursor(), case.cursor, "{}: 格游標", case.name);
+    assert_eq!(h.state.mode(), case.mode, "{}: 模式", case.name);
     match h.state.editor.as_ref() {
         Some(editor) => {
             assert_eq!(editor.text(), case.buffer, "{}: 編輯緩衝", case.name);
@@ -5833,7 +5792,7 @@ fn paste_segmentation_table_lands_tab_and_newline_cells() {
         PasteSegCase {
             name: "自 B1 起換行回起始欄",
             setup: |h| {
-                h.state.cursor_col = 1;
+                h.place_cursor(h.state.cursor().0, 1);
                 h.press(KeyCode::Char('i'));
             },
             text: "a\tb\nc",
@@ -5981,7 +5940,7 @@ fn paste_segmentation_final_segment_stays_insert_until_enter() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('i'));
     h.paste("a\nb\nc");
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(h.state.cursor_a1(), "A3");
     assert_eq!(editing(&h.state).text(), "c");
     assert_eq!(h.state.undo_stack.len(), 2, "前兩段各確認一筆");
@@ -5990,7 +5949,7 @@ fn paste_segmentation_final_segment_stays_insert_until_enter() {
     assert!(text.contains("[I]"), "狀態列須顯示 Insert:\n{text}");
     assert!(text.contains("Sheet1!A3"), "狀態列須顯示 A3:\n{text}");
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor_a1(), "A4");
     assert_eq!(
         h.state.workbook.sheets[0].get(2, 0).value,
@@ -6007,7 +5966,7 @@ fn paste_segmentation_trailing_separator_ends_normal_without_empty_insert() {
     put_text(&mut h, 1, 0, "kept");
     h.press(KeyCode::Char('i'));
     h.paste("a\n");
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor_a1(), "A2");
     assert!(h.state.editor.is_none(), "尾端分隔符後不得留下編輯工作階段");
     assert_eq!(h.state.cell_display(0, 0), "a");
@@ -6137,7 +6096,7 @@ fn paste_segmentation_cancel_cancels_last_segment_without_history() {
     assert_eq!(h.state.undo_stack.len(), 1, "A1 已確認");
     assert_eq!(editing(&h.state).text(), "b");
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
     assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
     assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
@@ -6154,7 +6113,7 @@ fn paste_segmentation_esc_cancels_unconfirmed_last_segment() {
     h.press(KeyCode::Char('i'));
     h.paste("a\nb");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
     assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
     assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
@@ -6172,7 +6131,7 @@ fn paste_esc_cancels_single_line_without_history_or_dirty() {
     h.press(KeyCode::Char('i'));
     h.paste("discard");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode, Mode::Normal);
+    assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cell_display(0, 0), "orig", "模型不受貼上影響");
     assert!(h.state.editor.is_none(), "取消丟棄編輯器");
     assert_eq!(h.state.undo_stack.len(), 0, "取消不入歷史");
@@ -6212,7 +6171,7 @@ fn paste_segmentation_control_only_is_noop_mid_edit() {
     type_str(&mut h, "hi");
     h.press(KeyCode::Left);
     h.paste("\x1b\x08\x07\x7f");
-    assert_eq!(h.state.mode, Mode::Insert);
+    assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(editing(&h.state).text(), "hi");
     assert_eq!(editing(&h.state).cursor(), 1);
     assert_eq!(h.state.undo_stack.len(), 0);
@@ -6261,14 +6220,14 @@ struct PasteInvariant {
 fn paste_invariant(h: &Harness) -> PasteInvariant {
     PasteInvariant {
         workbook: h.state.workbook.clone(),
-        sheet: h.state.sheet,
-        cursor: (h.state.cursor_row, h.state.cursor_col),
-        anchor: h.state.anchor,
+        sheet: h.state.active_sheet(),
+        cursor: h.state.cursor(),
+        anchor: h.state.selection().anchor,
         undo_len: h.state.undo_stack.len(),
         redo_len: h.state.redo_stack.len(),
         unsaved: h.state.is_dirty(),
-        mode: h.state.mode,
-        pending_count: h.state.pending_count,
+        mode: h.state.mode(),
+        pending_count: h.state.pending_count(),
         edit_text: h
             .state
             .editor
@@ -6321,8 +6280,7 @@ fn paste_ignored_in_normal_visual_and_help_overlay() {
         type_str(&mut h, "b");
         h.press(KeyCode::Esc);
         h.press(KeyCode::Char('u'));
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 2;
+        h.place_cursor(2, 2);
         (setup.setup)(&mut h);
         let before = paste_invariant(&h);
         h.paste("?vq:\x1b\r\n貼");
@@ -6350,8 +6308,7 @@ mod spill_left_tests {
     fn spill_off_left_at_left_two_continues_previous_slice() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 2;
+        h.place_cursor(2, 2);
         h.state.viewport.left = 2;
         h.render();
         assert_eq!(h.state.viewport.left, 2);
@@ -6372,8 +6329,7 @@ mod spill_left_tests {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         put_text(&mut h, 0, 3, "BLOCK");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 4;
+        h.place_cursor(2, 4);
         h.state.viewport.left = 4;
         h.render();
         assert_eq!(h.state.viewport.left, 4);
@@ -6394,8 +6350,7 @@ mod spill_left_tests {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         put_text(&mut h, 0, 1, "VISIBLE");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6416,8 +6371,7 @@ mod spill_left_tests {
         let source = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, source);
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 5; // F blocks.
+        h.place_cursor(0, 5); // F blocks.
         h.state.viewport.left = 2;
         h.render();
         assert_eq!(h.state.viewport.left, 2);
@@ -6431,7 +6385,7 @@ mod spill_left_tests {
             "F cursor cell must block its own slice:\n{text}"
         );
 
-        h.state.cursor_col = 6; // G blocks; F is now empty and gets filled.
+        h.place_cursor(h.state.cursor().0, 6); // G blocks; F is now empty and gets filled.
         h.render();
         assert_eq!(h.state.viewport.left, 2);
         let text = h.buffer_text();
@@ -6445,10 +6399,10 @@ mod spill_left_tests {
     fn spill_off_left_blocked_by_visual_selection() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.anchor = Some((0, 0));
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 5;
-        h.state.mode = Mode::Visual;
+        // Visual 是可達的選取鋪排：錨點在 A1，游標在 F1。
+        h.place_cursor(0, 0);
+        h.press(KeyCode::Char('v'));
+        h.place_cursor(0, 5);
         h.state.viewport.left = 2;
         h.render();
         assert_eq!(h.state.viewport.left, 2);
@@ -6464,8 +6418,7 @@ mod spill_left_tests {
     fn spill_off_left_disabled_by_wrap_and_restored_when_off() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.state.wrap_enabled = true;
         h.render();
@@ -6488,8 +6441,7 @@ mod spill_left_tests {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "中文測試長文本內容繼續延伸更多字元");
         h.state.workbook.sheets[0].set_col_width(0, 5).unwrap();
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         assert_eq!(h.state.viewport.left, 1);
@@ -6510,8 +6462,7 @@ mod spill_left_tests {
         visible.state.workbook.sheets[0]
             .set_col_width(0, 5)
             .unwrap();
-        visible.state.cursor_row = 2;
-        visible.state.cursor_col = 0;
+        visible.place_cursor(2, 0);
         visible.render();
         let visible_text = visible.buffer_text();
         let visible_line = compact(row_line(&visible_text, 0));
@@ -6525,8 +6476,7 @@ mod spill_left_tests {
     fn spill_off_left_source_ending_before_viewport_stays_blank() {
         let mut short = Harness::new(100, 20);
         put_text(&mut short, 0, 0, "0123456789XYABC");
-        short.state.cursor_row = 2;
-        short.state.cursor_col = 1;
+        short.place_cursor(2, 1);
         short.state.viewport.left = 1;
         short.render();
         assert!(
@@ -6536,8 +6486,7 @@ mod spill_left_tests {
 
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789XYABC");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 2;
+        h.place_cursor(2, 2);
         h.state.viewport.left = 2;
         h.render();
         let text = h.buffer_text();
@@ -6551,8 +6500,7 @@ mod spill_left_tests {
     fn spill_off_left_short_source_never_borrows() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "short");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6567,8 +6515,7 @@ mod spill_left_tests {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "ROWONE012345ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         put_text(&mut h, 1, 0, "ROWTWO987654ZYXWVUTSRQPONMLKJIHGFEDCBA");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6589,8 +6536,7 @@ mod spill_left_tests {
         h.state.workbook.sheets[0].set_col_width(0, 10).unwrap();
         h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
         h.state.workbook.sheets[0].set_col_width(2, 12).unwrap();
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6617,8 +6563,7 @@ mod spill_left_tests {
             h.state.cell_display(0, 0),
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         );
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6641,8 +6586,7 @@ mod spill_left_tests {
             "",
             "empty formula result must be empty display"
         );
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 2;
+        h.place_cursor(2, 2);
         h.state.viewport.left = 2;
         h.render();
         assert_eq!(h.state.viewport.left, 2);
@@ -6670,8 +6614,7 @@ mod spill_left_tests {
         assert_eq!(h.state.cell_display(1, 0), "FALSE");
         assert_eq!(h.state.cell_display(2, 0), "#DIV/0!");
         h.state.workbook.sheets[0].set_col_width(0, 4).unwrap();
-        h.state.cursor_row = 5;
-        h.state.cursor_col = 1;
+        h.place_cursor(5, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6710,8 +6653,7 @@ mod spill_left_tests {
         );
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, source);
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         assert_eq!(h.state.viewport.left, 1);
@@ -6737,8 +6679,7 @@ mod spill_left_tests {
     fn spill_off_left_render_keeps_viewport_cursor_and_cols() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         // 第一次 render 執行正常的 viewport sync；之後的 spill 路徑不得再改動狀態。
         h.render();
@@ -6746,16 +6687,14 @@ mod spill_left_tests {
         let before = (
             h.state.viewport.left,
             h.state.viewport.top,
-            h.state.cursor_row,
-            h.state.cursor_col,
+            h.state.cursor(),
             h.state.viewport.cols,
         );
         h.render();
         let after = (
             h.state.viewport.left,
             h.state.viewport.top,
-            h.state.cursor_row,
-            h.state.cursor_col,
+            h.state.cursor(),
             h.state.viewport.cols,
         );
         assert_eq!(
@@ -6773,8 +6712,7 @@ mod spill_left_tests {
             0,
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
         );
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
@@ -6806,15 +6744,13 @@ mod spill_left_tests {
     fn spill_off_left_does_not_leak_across_sheet_switch() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         assert!(row_line(&h.buffer_text(), 0).contains("CDEFGHIJKLMN"));
 
         h.state.add_sheet("Data");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let other = h.buffer_text();
@@ -6824,8 +6760,7 @@ mod spill_left_tests {
         );
 
         h.state.switch_to_sheet(0);
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let back = h.buffer_text();
@@ -6839,11 +6774,10 @@ mod spill_left_tests {
     fn spill_off_left_near_max_col_does_not_panic() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 0;
-        h.state.cursor_col = crate::model::MAX_COLS - 1;
+        h.place_cursor(0, crate::model::MAX_COLS - 1);
         h.state.viewport.left = crate::model::MAX_COLS - 1;
         h.render();
-        assert_eq!(h.state.cursor_col, crate::model::MAX_COLS - 1);
+        assert_eq!(h.state.cursor().1, crate::model::MAX_COLS - 1);
         let text = h.buffer_text();
         let line = row_line(&text, 0);
         assert!(
@@ -6856,12 +6790,11 @@ mod spill_left_tests {
     fn spill_off_left_insert_edit_line_does_not_leak_buffer() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 0;
-        h.state.cursor_col = 2;
+        h.place_cursor(0, 2);
         h.state.viewport.left = 1;
         h.press(KeyCode::Char('i'));
         type_str(&mut h, "EDITBUFFERLONGTEXT");
-        assert_eq!(h.state.mode, Mode::Insert);
+        assert_eq!(h.state.mode(), Mode::Insert);
         h.render();
         let text = h.buffer_text();
         let line = row_line(&text, 0);
@@ -6889,8 +6822,7 @@ mod spill_left_tests {
         use ratatui::style::Color;
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         let text = h.buffer_text();
@@ -6915,8 +6847,7 @@ mod spill_left_tests {
     fn spill_off_left_shows_middle_slice_not_head() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.cursor_row = 2;
-        h.state.cursor_col = 1;
+        h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
         assert_eq!(h.state.viewport.left, 1, "test must scroll source off left");
@@ -6997,14 +6928,13 @@ fn save_then_undo_reports_unsaved_blocks_q_and_redo_clears_it() {
 fn no_change_commands_keep_status_without_history_or_unsaved() {
     // 空剪下：狀態訊息照舊，但不入棧、不動未存檔、不動游標。
     let mut h = Harness::new(80, 20);
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 3;
+    h.place_cursor(2, 3);
     let cut = h.state.cut();
     assert_eq!(cut, Commit::default());
     assert_eq!(h.state.status_message.as_deref(), Some("已剪下 1x1"));
     assert!(h.state.undo_stack.is_empty(), "empty cut must not push");
     assert!(!h.state.is_dirty());
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
+    assert_eq!(h.state.cursor(), (2, 3));
 
     // 空貼上（剪貼簿只有空格）：同樣 no-op，狀態訊息照舊。
     h.press(KeyCode::Char('y'));
@@ -7013,7 +6943,7 @@ fn no_change_commands_keep_status_without_history_or_unsaved() {
     assert_eq!(h.state.status_message.as_deref(), Some("已貼上 1 格"));
     assert!(h.state.undo_stack.is_empty(), "empty paste must not push");
     assert!(!h.state.is_dirty());
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 3));
+    assert_eq!(h.state.cursor(), (2, 3));
 
     // 空剪貼簿：提示不變，回空提交。
     let mut none = Harness::new(80, 20);
@@ -7025,8 +6955,7 @@ fn no_change_commands_keep_status_without_history_or_unsaved() {
 
     // 空白表插入：不是一次變更，游標回到命令前。
     let mut blank = Harness::new(80, 20);
-    blank.state.cursor_row = 4;
-    blank.state.cursor_col = 2;
+    blank.place_cursor(4, 2);
     let insert = blank.state.insert_row_at(4);
     assert_eq!(insert, Commit::default());
     assert_eq!(blank.state.status_message.as_deref(), Some("已插入一列"));
@@ -7036,7 +6965,7 @@ fn no_change_commands_keep_status_without_history_or_unsaved() {
     );
     assert!(!blank.state.is_dirty());
     assert_eq!(
-        (blank.state.cursor_row, blank.state.cursor_col),
+        blank.state.cursor(),
         (4, 2),
         "blank insert must restore the pre-commit cursor"
     );
@@ -7045,8 +6974,7 @@ fn no_change_commands_keep_status_without_history_or_unsaved() {
     let mut formula = Harness::new(80, 20);
     edit_commit(&mut formula, 0, 0, "1");
     edit_commit(&mut formula, 1, 0, "=A1+1");
-    formula.state.cursor_row = 5;
-    formula.state.cursor_col = 3;
+    formula.place_cursor(5, 3);
     let undo_before = formula.state.undo_stack.len();
     let insert = formula.state.insert_row_at(5);
     assert!(!insert.pushed);
@@ -7060,7 +6988,7 @@ fn no_change_commands_keep_status_without_history_or_unsaved() {
         "structural no-op must not push"
     );
     assert_eq!(
-        (formula.state.cursor_row, formula.state.cursor_col),
+        formula.state.cursor(),
         (5, 3),
         "structural no-op restores the cursor"
     );
@@ -7087,8 +7015,7 @@ fn empty_cut_and_paste_leave_dirty_state_unchanged() {
     let undo_before = h.state.undo_stack.len();
 
     // 空剪貼簿貼上：提示不變，不進棧、不動未存檔。
-    h.state.cursor_row = 2;
-    h.state.cursor_col = 3;
+    h.place_cursor(2, 3);
     assert!(h.state.clipboard.is_none());
     let empty_paste = h.state.paste();
     assert_eq!(empty_paste, Commit::default());
@@ -7301,8 +7228,7 @@ fn all_sixteen_commands_go_through_commit() {
     // 1 cut：刪除直接 setup 的內容後回到空白基準。
     let mut h = Harness::new(80, 20);
     edit_commit(&mut h, 0, 0, "x");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     let cut = h.state.cut();
     assert!(cut.pushed, "cut of a non-empty cell pushes");
     assert_eq!(h.state.cell_display(0, 0), "");
@@ -7312,10 +7238,9 @@ fn all_sixteen_commands_go_through_commit() {
     // 2 paste。
     let mut h = Harness::new(80, 20);
     edit_commit(&mut h, 0, 0, "x");
-    h.state.cursor_row = 0;
-    h.state.cursor_col = 0;
+    h.place_cursor(0, 0);
     h.state.yank();
-    h.state.cursor_row = 1;
+    h.place_cursor(1, h.state.cursor().1);
     let paste = h.state.paste();
     assert!(paste.pushed, "non-empty paste pushes");
     assert_eq!(h.state.cell_display(1, 0), "x");
@@ -7325,18 +7250,14 @@ fn all_sixteen_commands_go_through_commit() {
     // 3 insert_row_at：游標停在位移後的位置，redo 也回到那裡。
     let mut h = Harness::new(80, 20);
     edit_commit(&mut h, 1, 0, "x");
-    h.state.cursor_row = 1;
+    h.place_cursor(1, h.state.cursor().1);
     let insert = h.state.insert_row_at(0);
     assert!(insert.pushed);
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (2, 0));
+    assert_eq!(h.state.cursor(), (2, 0));
     h.state.undo();
-    assert_eq!((h.state.cursor_row, h.state.cursor_col), (1, 0));
+    assert_eq!(h.state.cursor(), (1, 0));
     h.state.redo();
-    assert_eq!(
-        (h.state.cursor_row, h.state.cursor_col),
-        (2, 0),
-        "redo restores post-shift cursor"
-    );
+    assert_eq!(h.state.cursor(), (2, 0), "redo restores post-shift cursor");
     h.state.undo();
     assert_eq!(h.state.cell_display(1, 0), "x");
     h.state.undo();
@@ -7405,32 +7326,32 @@ fn all_sixteen_commands_go_through_commit() {
     // 12 add_sheet。
     let mut h = Harness::new(80, 20);
     assert!(h.state.add_sheet("Data").pushed);
-    assert_eq!(h.state.workbook.sheet_count(), 2);
+    assert_eq!(h.state.sheet_count(), 2);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheet_count(), 1);
+    assert_eq!(h.state.sheet_count(), 1);
 
     // 13 rename_sheet。
     let mut h = Harness::new(80, 20);
     assert!(h.state.rename_sheet(0, "Renamed").pushed);
-    assert_eq!(h.state.workbook.sheets[0].name, "Renamed");
+    assert_eq!(h.state.sheet_name(0), Some("Renamed"));
     h.state.undo();
-    assert_eq!(h.state.workbook.sheets[0].name, "Sheet1");
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
 
     // 14 delete_sheet。
     let mut h = Harness::new(80, 20);
     h.state.workbook.add_sheet("Data").expect("setup");
     assert!(h.state.delete_sheet(1).pushed);
-    assert_eq!(h.state.workbook.sheet_count(), 1);
+    assert_eq!(h.state.sheet_count(), 1);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheet_count(), 2);
+    assert_eq!(h.state.sheet_count(), 2);
 
     // 15 move_sheet。
     let mut h = Harness::new(80, 20);
     h.state.workbook.add_sheet("Data").expect("setup");
     assert!(h.state.move_sheet(0, 1).pushed);
-    assert_eq!(h.state.workbook.sheets[0].name, "Data");
+    assert_eq!(h.state.sheet_name(0), Some("Data"));
     h.state.undo();
-    assert_eq!(h.state.workbook.sheets[0].name, "Sheet1");
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
 
     // 16 confirm_edit。
     let mut h = Harness::new(80, 20);
