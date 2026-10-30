@@ -47,10 +47,12 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - Behavior tests and `Harness` live in the crate-root `#[cfg(test)]` module,
   outside `app`; `app` keeps only the single internal seam test. Tests must not
   read `AppState` fields or call private helpers (ADR-0015).
-- Assert facts the screen already shows through the status line or grid
-  (`buffer_text()`): address, mode, selection, `[+]`, pending digits, status
-  message, visible cells, help overlay. Use a named observation query only for
-  a fact the screen cannot show.
+- When a test already asserts the rendered screen, assert the facts the screen
+  shows through the status line or grid (`buffer_text()`): address, mode,
+  selection, `[+]`, pending digits, status message, visible cells, help
+  overlay. Pre-render assertions and facts the screen cannot show use a named
+  observation query. Screen-first is a preference at the screen seam, not a
+  rule that every screen fact must be read from the buffer.
 - Stage state with keys and existing commands (`press`/`paste`, `set_vim`,
   `toggle_wrap`). For states a user cannot reach, use the `Harness` scenario
   hooks (`place_cursor`, `stage_cell`/`stage_cell_in`,

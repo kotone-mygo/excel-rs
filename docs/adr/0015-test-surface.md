@@ -12,18 +12,18 @@ Status: accepted
 
 ## Decisions
 
-- **語彙**：測試面（test surface）＝測試使用的介面：送進按鍵／貼上，讀出畫面、狀態列、`Commit` 與具名查詢。呼叫面（caller surface）＝產品呼叫端使用的介面：`main` 只用 `AppState::new`、`handle_key`、`handle_paste`、`render_frame` 與公開查詢。觀察查詢（observation query）＝以事實命名的唯讀查詢，只回傳值或唯讀參照。情境 hook（scenario hook）＝`Harness` 上測試專用、以情境命名的鋪排入口；鋪排（staging）＝在送按鍵前把狀態帶到測試起點。本 ADR 的目標是讓測試面收斂到呼叫面：測試不再有穿過欄位的特權。這些是架構語彙，不進 `GLOSSARY.md`；後者收的是領域語彙。
+- **語彙**：測試面（test surface）＝測試使用的介面：送進按鍵／貼上，讀出畫面、狀態列、`Commit` 與具名查詢。呼叫面（caller surface）＝產品呼叫端使用的介面：`main` 只用 `AppState::new`、`handle_key`、`handle_paste`、`render_frame` 與公開查詢。觀察查詢（observation query）＝以事實命名的唯讀查詢，只回傳值或唯讀參照。情境 hook（scenario hook）＝`AppState` 上 `#[cfg(test)]` 的測試專用方法，以情境命名、集中一處，經 `Harness` 的一行委派露出；`Harness` 是 `app` 的兄弟模組，讀不到私有欄位，所以 hook 本體只能住在 `AppState`，不能只寫在 `Harness`。鋪排（staging）＝在送按鍵前把狀態帶到測試起點。本 ADR 的目標是讓測試面收斂到呼叫面：測試不再有穿過欄位的特權。這些是架構語彙，不進 `GLOSSARY.md`；後者收的是領域語彙。
 - **位置與可見性**：`AppState` 的欄位全部私有；型別本身維持 crate 可見。命令維持 crate 可見；觀察查詢通常是測試專用的 crate 可見方法，`is_dirty()` 是既有的 production 查詢。`Harness` 與行為測試住在 `app` 之外的 crate 根 `#[cfg(test)]` 模組（`main` 是 crate 根，模組由 `main.rs` 宣告）；`app` 只保留一個最小的內部 `#[cfg(test)]` seam 模組。`main` 只透過 `AppState::new`、`handle_key`、`handle_paste`、`render_frame` 與公開查詢互動。
 - **為何是搬位置**：Rust 的隱私以模組子樹為界；`app::tests` 是 `app` 的子孫，永遠讀得到私有欄位。把行為測試放到 `app` 的兄弟模組，欄位私有才是編譯期規則，而不是註解。`Harness` 的 API（`press`、`paste`、`render`、`resize`、`buffer_text`、`pipe_columns`）不變。
-- **觀察查詢**：畫面看不到的事實才用查詢。查詢以事實命名，回傳唯讀值或唯讀參照；不得回傳可變參照，也不得提供一個鏡像 31 個欄位的 `observe()` struct——那是換名字，不是接縫。必要集合：
+- **觀察查詢**：以事實命名，回傳唯讀值或唯讀參照；不得回傳可變參照，也不得提供一個鏡像 31 個欄位的 `observe()` struct——那是換名字，不是接縫。畫面看不到的事實與畫幀前的斷言用查詢；已經在斷言畫面的測試則優先讀狀態列／grid（見「畫面優先」）。必要集合：
   - 游標與選取：`cursor()`、`cursor_a1()`、`selection()`、`selected_bounds()`。
-  - 模式與輸入：`mode()`、`vim_enabled()`、`wrap_enabled()`、`pending_prefix()`、`pending_key()`。
-  - 活頁簿：`cell()`（作用中工作表）、`cell_in()`、`cell_text()`、`formula_text()`、`value()`、`col_width()`、`row_height()`、`sheet_count()`、`sheet_name()`、`active_sheet()`。
+  - 模式與輸入：`mode()`、`vim_enabled()`、`wrap_enabled()`、`pending_count()`、`pending_key()`。
+  - 活頁簿：`cell()`（作用中工作表）、`cell_text()`、`formula_text()`、`value()`、`col_width()`、`row_height()`、`sheet_count()`、`sheet_name()`、`active_sheet()`；`_in` 變體（`cell_in()`、`value_in()`、`col_width_in()`）供非作用中工作表的事實（多表 fixture 與跨表斷言）。
   - 歷史與檔案：`is_dirty()`（既有 production 查詢）、`undo_depth()`、`redo_depth()`、`last_undo_label()`、`file_path()`。
-  - 畫面相關：`viewport()`、`display_height()`、`help_visible()`、`help_scroll()`、`editor()`、`cmdline_text()`、`cmdline_cursor()`、`clipboard()`、`search_query()`。
+  - 畫面相關：`status()`、`viewport()`、`display_height()`、`help_visible()`、`help_scroll()`、`help_scroll_limit()`、`editor()`、`cmdline_text()`、`cmdline_cursor()`、`clipboard()`、`search_query()`。
   - 整體不變式：`workbook_snapshot()`（回傳活頁簿複本供前後比較）。
-- **畫面優先**：畫面已呈現的事實優先以狀態列／grid 的 `buffer_text()` 斷言：位址、模式、選取範圍、`[+]`、待定數字、狀態訊息、可見格、說明覆蓋。查詢只用於畫面缺失的事實。理由：狀態列是使用者真正讀的介面，斷言它順便釘住渲染；把事實放上畫面再斷言，比讀欄位更接近使用者契約。
-- **鋪排**：先用按鍵與既有命令（`h.press`／`h.paste`、`set_vim`、`toggle_wrap`）；到不了的狀態才用 harness 的具名情境 hook：`place_cursor`、`stage_cell`、`stage_col_width`、`stage_viewport_anchor`、`stage_file_path`、`recalc_for_test`。hook 是測試專用、以情境命名、集中在一處；不得新增公開欄位，也不得為了測試把私有 helper 升成公開 API。
+- **畫面優先**：當測試已經在斷言繪製後的畫面，優先以狀態列／grid 的 `buffer_text()` 斷言畫面已呈現的事實：位址、模式、選取範圍、`[+]`、待定數字、狀態訊息、可見格、說明覆蓋。畫幀前的鋪排／前後比較，以及畫面看不到的內部事實，改用具名查詢。查詢清單刻意保留位址、模式、選取、狀態等畫面事實，因為許多測試在畫幀前後斷言同一個事實，重點不在渲染；這不是「所有測試都只讀畫面」的規則。理由：狀態列是使用者真正讀的介面，測試若本來就在斷言畫面，順便釘住渲染比讀欄位更接近使用者契約。
+- **鋪排**：先用按鍵與既有命令（`h.press`／`h.paste`、`set_vim`、`toggle_wrap`）；到不了的狀態才用 harness 露出的具名情境 hook：`place_cursor`、`stage_cell`、`stage_col_width`、`stage_viewport_anchor`、`stage_file_path`、`recalc_for_test`。hook 是測試專用、以情境命名、集中在一處；不得新增公開欄位，也不得為了測試把私有 helper 升成公開 API。
 - **畫幀接縫**：`AppState::render_frame` 收 `&mut Terminal<B>`（generic over backend）與 `&mut was_help`，負責「`was_help || help_visible` → clear → 更新 `was_help` → draw」。`run_loop` 與 `Harness::render` 都呼叫它，`main` 不再直接讀 `help_visible`。清除策略若抽成純函式，另以單元測試釘住；至少有一個 harness 測試釘住「關閉說明覆蓋後的第一幀不含說明文字」。
 - **唯一內部 seam**：只有一個測試（整快照 no-op 比較 `snapshot`／`push_history`，加上無法由公開命令表達的失敗命令回滾 `commit`）留在 `app` 的最小內部 `#[cfg(test)]` seam 模組；其餘 8 處私有 helper 呼叫（`report_error`、`display_height_for_row`、`row_height_status`、`autofit_cols`）改寫成公開命令、狀態列或查詢。內部 seam 模組不得再新增其他測試。
 - **工作表命令**：`add_sheet`、`rename_sheet`、`delete_sheet`、`move_sheet` 保留 `#[allow(dead_code)]` 與既有測試；接線另開產品票（#80），這次不刪、不改行為。它們是已測試的提交／結構行為，等產品入口出現再收掉 `allow`。
@@ -37,18 +37,20 @@ Status: accepted
 ## Considered Options
 
 - **測試留在 `app`，只把欄位私有**：拒絕。Rust 的隱私以模組子樹為界；`app::tests` 是 `app` 的子孫，永遠讀得到私有欄位。欄位私有只會讓 `ui`／`main` 更乾淨，測試面不變，1,700+ 處欄位斷言與 216 處賦值鋪排全部留著。
-- **純畫面（frame-only）測試**：拒絕。有些事實不在畫面上：undo／redo 深度、最後復原標籤、公式原文、視窗錨點、檔案路徑、編輯器緩衝、命令列緩衝、內部剪貼簿、`g`／`r`／`c` 待定旗標。純畫面測試會失去這些覆蓋，或為了可測而把內部細節畫上螢幕；兩者都把測試需求反向塞進產品。本 ADR 保留具名查詢，只把「畫面已呈現」的事實優先走畫面。
+- **純畫面（frame-only）測試**：拒絕。有些事實不在畫面上：undo／redo 深度、最後復原標籤、公式原文、視窗錨點、檔案路徑、編輯器緩衝、命令列緩衝、內部剪貼簿、`g`／`r`／`c` 待定旗標。純畫面測試會失去這些覆蓋，或為了可測而把內部細節畫上螢幕；兩者都把測試需求反向塞進產品。本 ADR 保留具名查詢，只在測試已經在斷言畫面時優先走畫面。
 - **鏡像全部欄位的 snapshot struct**：拒絕。一個鏡像 31 個欄位的 `observe()`／snapshot struct 只是把欄位換名字：欄位一改，struct 與所有斷言仍要改，測試面沒有縮小。`workbook_snapshot()` 是例外而非範本：它回傳活頁簿複本，只用於整體不變式的前後比較，不鏡像 `AppState`。
 - **抽出 `Document` 或 `Session` 型別**：拒絕（延後）。它會把活頁簿、工作表生命週期與檔案基準一起搬離 `AppState`，牽動 #57 剛釘住的結構語意與整批 app harness；ADR-0013 已明確延後。本次只需把測試面收進命令與查詢，不需要換擁有者；等未接線的工作表命令或 autosave 真的需要獨立擁有者時再抽。
 
 ## Consequences
 
 - `AppState` 的 31 個欄位全部私有；行為測試與 `Harness` 搬到 crate 根 `#[cfg(test)]` 模組；`app` 只剩一個內部 seam 測試。編譯器會阻止測試再讀欄位，`pub` 欄位與測試專用存取器不得回流。
-- 212 個 app 測試中 211 個搬出 `app`，1 個留在內部 seam；`Harness` API 不變，`put_text`／`put_cell`／`editing`／`engine_recalc` 改成情境 hook 或查詢。全套測試數與今日相當（±白盒改寫的合併），所有既有行為斷言仍存在。
-- 新增事實的順序固定：先加具名查詢，再加測試；查詢不得回傳可變參照，不得鏡像欄位。畫面已呈現的事實先用 `buffer_text()` 斷言。
-- 鋪排只能走按鍵或 harness 情境 hook；測試不能再造出使用者到不了的任意狀態。若真的需要新狀態，必須在 harness 新增具名 hook，並在 review 中說明為什麼按鍵到不了。
+- 基線 212 個 app 測試＝211 個行為測試＋1 個 seam 測試；#74 新增 `help_overlay_close_clears_first_frame_without_remnants`，成為 212 個行為＋1 個 seam（213）；#75 把 210 個原行為測試加上 #74 那個（共 211）搬到 `src/tests.rs`，並把 `failed_closure_restores_workbook_after_mutation` 併進單一 app seam 測試 `whole_snapshot_history_and_failed_mutation_rollback`（連同 `push_history_compares_the_whole_snapshot`），`app` 只剩 1 個 seam 測試；最終 212 個 app 層測試（211 個在 `src/tests.rs`＋1 個 seam）、全套 368 個測試。`Harness` API 不變，`put_text`／`put_cell`／`editing`／`engine_recalc` 改成情境 hook 或查詢。
+- 行為斷言不是逐字全留：錨點在 Normal 的結構映射斷言（結構命令一律退出 Visual 並清錨點，映射後的錨點不可觀察）與 vim-off＋Visual 的說明分支（`set_vim(false)` 會退出 Visual，Vim 關閉後 `v` 也不再進 Visual）在使用者按鍵下到不了，因此改成可達的等價斷言：游標映射＋退出 Visual／清錨點，以及 vim-off Normal 的標註；其餘行為斷言保留。
+- 新增事實的順序固定：先加具名查詢（或確認畫面已能觀察），再加測試；查詢不得回傳可變參照，不得鏡像欄位。測試若本來就在斷言畫面，畫面已呈現的事實走 `buffer_text()`；畫幀前的斷言與畫面看不到的事實用查詢。
+- 鋪排只能走按鍵或 harness 露出的情境 hook；hook 本體是 `AppState` 的 `#[cfg(test)]` 方法（`Harness` 讀不到私有欄位），只經 `Harness` 的一行委派使用。測試不能再造出使用者到不了的任意狀態。若真的需要新狀態，必須新增具名 hook，並在 review 中說明為什麼按鍵到不了。
 - `render_frame` 成為唯一畫幀步驟：`run_loop` 與 `Harness::render` 共用清除策略，`main` 不再讀 `help_visible`；關閉說明覆蓋後的第一幀由 harness 測試釘住，測試與正式路徑不再漂移。
 - 四個工作表命令保留 `#[allow(dead_code)]` 與既有測試，不刪、不改行為、不接線；產品入口另開票（#80）。`allow(dead_code)` 只保留真正規劃中的入口；四個工作表命令仍由既有測試覆蓋，等產品票接線。
 - 代價：畫面斷言比欄位斷言更容易因狀態列格式或渲染改動而失敗；這是刻意的，因為那些是使用者可見契約，改了本來就該改測試。相對地，內部表示（棧、視窗、編輯器緩衝）改動不再牽動上千處斷言。
 - ADR-0011 的「私有化與測試表面改造留待後續」由本 ADR 完成並改寫為指向 ADR-0015；ADR-0013 的 `Document` 延後仍然有效；ADR-0014 的編輯器欄位一併納入。`GLOSSARY.md` 不新增條目：測試面、呼叫面、觀察查詢與情境 hook 是架構語彙，不是領域語彙。
+- `src/tests.rs` 目前是約 7,200 行、211 個測試的單一檔案；依區域拆檔是 spec #72 明列的 out of scope，可在介面不變下另開工作。
 - 每個 ticket 各自綠燈；最終反向檢查是 `AppState` 沒有 `pub` 欄位、行為測試沒有欄位存取，唯一例外是 `app` 的內部 seam 模組。

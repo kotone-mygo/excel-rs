@@ -32,7 +32,7 @@ Status: accepted（`EditScope` 由編輯器的 `EditRow` 取代，ADR-0014）
 - 命令改讀已存預算：`Ctrl-D/U` 以 `viewport.lines` 為步長（仍為可用行數／2 個邏輯列）；`列高` 狀態以模組的單列顯示列高查詢搭配已存 `left`／`cols`／`lines` 與剛寫入的存量列高，按鍵後、畫幀前的查詢因此沿用上一幀預算。
 - `toggle_wrap` 不需再顯式同步；下一幀推導自然套用新旗標。
 - 首幀前回退（以預設 8 欄計的 `viewport_origin`、均勻欄寬假設）刪除；首幀前視窗為預設 `{ top: 0, left: 0, lines: 20, cols: 8 }`，正式路徑在第一次按鍵前必先畫幀。
-- `last_grid_width`／`last_grid_height`、`vis_cols` 快取、`vis_from_area`、`AppState::visible_lines`／`visible_cols` 包裝與 `viewport_budget` 刪除；`AppState` 的六個視窗欄位收斂為單一 `viewport` 值。此欄位本票暫為 crate 可見，供測試以賦值鋪排錨點；私有化與測試表面改造已由 ADR-0015 完成，測試改以具名查詢觀察、以情境 hook 鋪排。
+- `last_grid_width`／`last_grid_height`、`vis_cols` 快取、`vis_from_area`、`AppState::visible_lines`／`visible_cols` 包裝與 `viewport_budget` 刪除；`AppState` 的六個視窗欄位收斂為單一 `viewport` 值。此欄位現已私有（本票當時暫為 crate 可見，供測試以賦值鋪排錨點）；私有化與測試表面改造由 ADR-0015 完成，測試改以具名查詢觀察、以情境 hook 鋪排。
 - 折行結果在推導時計算一次並交給繪製；同一可見列不再於推導與繪製間重複量測（折行列一次，非折行列保留硬換行判定與繪製文字各一次）。
 - 測試：以賦值鋪排視窗原點的測試改寫入 `viewport` 錨點；在按鍵後、畫幀前斷言視窗的測試須先 `render()`；首幀前 `last_grid_width == 0` 的斷言移除，雙值列高狀態行為不變；`assert_cursor_row_visible` 輔助由推導處檢查取代。
 - ADR-0003、0004、0005、0008、0009 的顯示語意不變：溢出借欄、折行上限、高度感知原點、左緣溢出與硬換行列高沿用同一批規則；溢出組合與樣式仍屬渲染層，編輯格捲動窗改由編輯器擁有（ADR-0014）。

@@ -39,6 +39,17 @@ impl Harness {
         }
     }
 
+    /// 建立 harness，啟動時狀態列帶一則警告（例如 `Config` 解析失敗）。
+    pub fn with_status(width: u16, height: u16, message: impl Into<String>) -> Self {
+        let backend = TestBackend::new(width, height);
+        let terminal = Terminal::new(backend).expect("test terminal");
+        Self {
+            state: AppState::new(&Config::default(), Some(message.into())),
+            terminal,
+            was_help: false,
+        }
+    }
+
     /// 按一鍵（含修飾鍵）。
     pub fn press_with_mods(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         self.state.handle_key(code, mods)
@@ -1199,9 +1210,7 @@ fn grid_shows_headers_cursor_and_status_address() {
 
 #[test]
 fn bad_config_warning_surfaces_in_status_bar() {
-    let cfg = Config::default();
-    let mut h = Harness::new(80, 20);
-    h.state = AppState::new(&cfg, Some("config 解析失敗，已用預設啟動".to_string()));
+    let mut h = Harness::with_status(80, 20, "config 解析失敗，已用預設啟動");
     h.render();
     let text = h.buffer_text();
     // 寬字元在 buffer 佔 2 列（延續格為空白），壓掉空白再斷言。
