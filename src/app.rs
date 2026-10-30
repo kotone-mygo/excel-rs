@@ -122,8 +122,8 @@ pub enum PendingKey {
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
-    /// 活頁簿。
-    pub workbook: Workbook,
+    /// 活頁簿（測試只能經具名查詢或情境 hook 存取）。
+    workbook: Workbook,
     /// 作用中工作表。
     sheet: usize,
     /// 游標列。
@@ -330,12 +330,6 @@ impl AppState {
         Address::new(self.sheet, self.cursor_row, self.cursor_col).to_a1()
     }
 
-    /// 格顯示文字（渲染層 `ui::cell_text` 擁有；測試斷言用）。
-    #[cfg(test)]
-    pub fn cell_display(&self, row: usize, col: usize) -> String {
-        crate::ui::cell_text(&self.workbook.sheets[self.sheet].get(row, col))
-    }
-
     /// 狀態列訊息（測試查詢；畫面優先規則下的預渲染斷言）。
     #[cfg(test)]
     pub fn status(&self) -> Option<&str> {
@@ -370,6 +364,103 @@ impl AppState {
     #[cfg(test)]
     pub fn workbook_snapshot(&self) -> Workbook {
         self.workbook.clone()
+    }
+
+    /// 作用中工作表的格（測試查詢；空位回空儲存格，同 [`crate::model::Worksheet::get`]）。
+    #[cfg(test)]
+    pub fn cell(&self, row: usize, col: usize) -> ModelCell {
+        self.workbook.sheets[self.sheet].get(row, col)
+    }
+
+    /// 指定工作表的格（測試查詢；越界工作表回 `None`）。
+    #[cfg(test)]
+    pub fn cell_in(&self, sheet: usize, row: usize, col: usize) -> Option<ModelCell> {
+        self.workbook.sheets.get(sheet).map(|ws| ws.get(row, col))
+    }
+
+    /// 作用中工作表格的顯示文字（測試查詢；與渲染層共用 [`crate::ui::cell_text`]）。
+    #[cfg(test)]
+    pub fn cell_text(&self, row: usize, col: usize) -> String {
+        crate::ui::cell_text(&self.cell(row, col))
+    }
+
+    /// 作用中工作表格的公式原文（測試查詢；非公式格回 `None`）。
+    #[cfg(test)]
+    pub fn formula_text(&self, row: usize, col: usize) -> Option<String> {
+        self.cell(row, col)
+            .formula
+            .map(|formula| formula.as_str().to_string())
+    }
+
+    /// 作用中工作表格的值（測試查詢）。
+    #[cfg(test)]
+    pub fn value(&self, row: usize, col: usize) -> crate::model::Value {
+        self.cell(row, col).value
+    }
+
+    /// 指定工作表格的值（測試查詢；越界工作表回 `None`）。
+    #[cfg(test)]
+    pub fn value_in(&self, sheet: usize, row: usize, col: usize) -> Option<crate::model::Value> {
+        self.cell_in(sheet, row, col).map(|cell| cell.value)
+    }
+
+    /// 作用中工作表欄寬（測試查詢）。
+    #[cfg(test)]
+    pub fn col_width(&self, col: usize) -> u16 {
+        self.workbook.sheets[self.sheet].col_width(col)
+    }
+
+    /// 指定工作表欄寬（測試查詢；越界工作表回 `None`）。
+    #[cfg(test)]
+    pub fn col_width_in(&self, sheet: usize, col: usize) -> Option<u16> {
+        self.workbook.sheets.get(sheet).map(|ws| ws.col_width(col))
+    }
+
+    /// 作用中工作表列高（測試查詢）。
+    #[cfg(test)]
+    pub fn row_height(&self, row: usize) -> u16 {
+        self.workbook.sheets[self.sheet].row_height(row)
+    }
+
+    /// 情境 hook：把原始 [`crate::model::Cell`] 寫到作用中工作表的指定格。
+    ///
+    /// 保留呼叫端給的原始值：白空格、空字串與數字樣字串不得經
+    /// [`crate::model::Cell::from_input`] 改寫。越界忽略（fixture 只在界內用）。
+    #[cfg(test)]
+    pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
+        let _ = self.workbook.sheets[self.sheet].set(row, col, cell);
+    }
+
+    /// 情境 hook：把原始格寫到指定工作表（多表 fixture；越界忽略）。
+    #[cfg(test)]
+    pub fn stage_cell_in(&mut self, sheet: usize, row: usize, col: usize, cell: ModelCell) {
+        if let Some(ws) = self.workbook.sheets.get_mut(sheet) {
+            let _ = ws.set(row, col, cell);
+        }
+    }
+
+    /// 情境 hook：設定作用中工作表欄寬（與命令同一套夾取規則）。
+    #[cfg(test)]
+    pub fn stage_col_width(&mut self, col: usize, width: u16) {
+        let _ = self.workbook.sheets[self.sheet].set_col_width(col, width);
+    }
+
+    /// 情境 hook：設定指定工作表欄寬（多表 fixture；越界忽略）。
+    #[cfg(test)]
+    pub fn stage_col_width_in(&mut self, sheet: usize, col: usize, width: u16) {
+        if let Some(ws) = self.workbook.sheets.get_mut(sheet) {
+            let _ = ws.set_col_width(col, width);
+        }
+    }
+
+    /// 情境 hook：全量餵公式種子後驅動引擎（略過提交接縫）。
+    ///
+    /// 引擎只吃呼叫端給的種子，因此這裡顯式餵每個公式格（全量語義）；
+    /// 回傳求值格數，供公式引擎測試比對增量。
+    #[cfg(test)]
+    pub fn recalc_for_test(&mut self) -> usize {
+        let mut seed = formula::all_formula_seed(&self.workbook);
+        formula::recalc(&mut self.workbook, &mut seed).evaluated
     }
 
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。

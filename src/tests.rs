@@ -109,13 +109,6 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| *c != ' ').collect()
 }
 
-/// 測試 setup：略過提交接縫直接驅動公式引擎（公開 `recalc` 已由接縫取代）。
-/// 引擎只吃呼叫端給的種子，因此這裡顯式餵每個公式格（全量語義）。
-fn engine_recalc(state: &mut AppState) -> usize {
-    let mut seed = crate::formula::all_formula_seed(&state.workbook);
-    crate::formula::recalc(&mut state.workbook, &mut seed).evaluated
-}
-
 #[test]
 fn hjkl_moves_cursor_and_renders_in_test_backend() {
     // Seam 1 demo：腳本化按鍵 → AppState → TestBackend 斷言。
@@ -384,17 +377,14 @@ fn grid_edges_never_panic_and_clamp() {
 
 fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::{Cell, Value};
-    let sheet = h.state.active_sheet();
-    h.state.workbook.sheets[sheet]
-        .set(
-            row,
-            col,
-            Cell {
-                formula: None,
-                value: Value::Text(s.to_string()),
-            },
-        )
-        .expect("in-bounds put");
+    h.state.stage_cell(
+        row,
+        col,
+        Cell {
+            formula: None,
+            value: Value::Text(s.to_string()),
+        },
+    );
 }
 
 #[test]
@@ -515,19 +505,12 @@ fn wrap_all_types_wrap_with_same_rule() {
     put_cell(&mut h, 3, 3, "FALSE");
     put_cell(&mut h, 4, 4, "=\"ABCDE12345\"&\"FGHIJ67890\"");
     put_cell(&mut h, 5, 5, "=1/0");
-    let sheet = h.state.active_sheet();
-    h.state.workbook.sheets[sheet]
-        .set_col_width(2, 5)
-        .expect("narrow date col");
-    h.state.workbook.sheets[sheet]
-        .set_col_width(3, 4)
-        .expect("narrow bool col");
-    h.state.workbook.sheets[sheet]
-        .set_col_width(5, 4)
-        .expect("narrow error col");
-    engine_recalc(&mut h.state);
-    assert_eq!(h.state.cell_display(4, 4), "ABCDE12345FGHIJ67890");
-    assert_eq!(h.state.cell_display(5, 5), "#DIV/0!");
+    h.state.stage_col_width(2, 5);
+    h.state.stage_col_width(3, 4);
+    h.state.stage_col_width(5, 4);
+    h.state.recalc_for_test();
+    assert_eq!(h.state.cell_text(4, 4), "ABCDE12345FGHIJ67890");
+    assert_eq!(h.state.cell_text(5, 5), "#DIV/0!");
 
     h.press(KeyCode::Char('W'));
     h.render();
@@ -616,10 +599,7 @@ fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
     // 確認後回到折行顯示（31 字佔 3 列）。
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
-    assert_eq!(
-        h.state.cell_display(0, 0),
-        "hello world long text0123456789"
-    );
+    assert_eq!(h.state.cell_text(0, 0), "hello world long text0123456789");
     h.render();
     let done = h.buffer_text();
     let dlines: Vec<&str> = done.lines().collect();
@@ -679,7 +659,7 @@ fn wrap_manual_row_height_overridden_but_stored_with_dual_status() {
 
     h.press(KeyCode::Char('+'));
     h.press(KeyCode::Char('+'));
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 3);
+    assert_eq!(h.state.row_height(0), 3);
     let msg = h.state.status_message.clone().unwrap_or_default();
     assert!(
         msg.contains("列高 3"),
@@ -706,14 +686,14 @@ fn wrap_manual_row_height_overridden_but_stored_with_dual_status() {
 
     // 較矮路徑亦揭露兩值。
     h.press(KeyCode::Char('-'));
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 2);
+    assert_eq!(h.state.row_height(0), 2);
     let msg2 = h.state.status_message.clone().unwrap_or_default();
     assert!(
         msg2.contains("列高 2") && msg2.contains("顯示 2"),
         "shorter must show both values, got: {msg2}"
     );
     h.press(KeyCode::Char('+'));
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 3);
+    assert_eq!(h.state.row_height(0), 3);
 
     // 關閉後恢復存量高度。
     h.press(KeyCode::Char('W'));
@@ -830,7 +810,7 @@ fn manual_row_height_cursor_row_stays_visible() {
     put_text(&mut h, 1, 0, "MARKA2");
     h.press(KeyCode::Char('+'));
     h.render();
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 2);
+    assert_eq!(h.state.row_height(0), 2);
     h.press(KeyCode::Char('j'));
     h.render();
     let text = h.buffer_text();
@@ -918,7 +898,7 @@ fn oversized_manual_row_height_pins_cursor_row_to_top() {
         h.press(KeyCode::Char('+'));
     }
     h.render();
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 8);
+    assert_eq!(h.state.row_height(0), 8);
     assert_eq!(h.state.viewport.top, 0);
 
     // 下移一列：游標列（一般列）完整可見，高列讓位。
@@ -1271,14 +1251,11 @@ fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
 
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Text("alpha\nbeta".to_string())
-    );
+    assert_eq!(h.state.value(0, 0), Value::Text("alpha\nbeta".to_string()));
     assert!(h.state.is_dirty());
     assert!(!h.state.wrap_enabled);
     // 顯示列高不寫回存量。
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 1);
+    assert_eq!(h.state.row_height(0), 1);
     h.render();
     let after = h.buffer_text();
     let lines: Vec<&str> = after.lines().collect();
@@ -1300,10 +1277,10 @@ fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
     h.press(KeyCode::Char('-'));
     assert_eq!(h.state.status(), Some("列高 1（顯示 2）"));
 
-    // 存量列高是地板：手動加高後不壓縮。
-    h.state.workbook.sheets[0]
-        .set_row_height(0, 4)
-        .expect("stored row height");
+    // 存量列高是地板：按 `+` 加高後不壓縮（1→4）。
+    for _ in 0..3 {
+        h.press(KeyCode::Char('+'));
+    }
     h.render();
     assert_eq!(h.state.display_height(), Some(4));
 }
@@ -1312,9 +1289,7 @@ fn ctrl_j_inserts_newline_and_confirm_keeps_it() {
 fn hard_break_row_wraps_without_w_flag_and_does_not_spill() {
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 0, 0, "0123456789ABCDEF\nsecond");
-    h.state.workbook.sheets[0]
-        .set_col_width(0, 10)
-        .expect("narrow col");
+    h.state.stage_col_width(0, 10);
     assert!(!h.state.wrap_enabled);
     h.render();
     let text = h.buffer_text();
@@ -1356,7 +1331,7 @@ fn ctrl_j_ignored_in_formula_buffer() {
     h.press(KeyCode::Enter);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor().0, 1);
-    assert!(h.state.workbook.sheets[0].get(0, 0).is_formula());
+    assert!(h.state.formula_text(0, 0).is_some());
 }
 
 #[test]
@@ -1477,7 +1452,7 @@ fn insert_up_down_home_end_and_join_lines() {
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
+        h.state.value(0, 0),
         crate::model::Value::Text("ab\ncde\nf".to_string())
     );
 }
@@ -1494,7 +1469,7 @@ fn ctrl_j_newline_survives_tab_and_enter_confirms() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (0, 1));
     assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
+        h.state.value(0, 0),
         crate::model::Value::Text("one\ntwo".to_string())
     );
     // Enter 確認下移，換行保留。
@@ -1506,7 +1481,7 @@ fn ctrl_j_newline_survives_tab_and_enter_confirms() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(
-        h.state.workbook.sheets[0].get(0, 1).value,
+        h.state.value(0, 1),
         crate::model::Value::Text("x\ny".to_string())
     );
 }
@@ -1530,10 +1505,7 @@ fn shift_enter_confirms_down_not_newline() {
     type_str(&mut h, "alpha");
     h.press_with_mods(KeyCode::Enter, KeyModifiers::SHIFT);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Text("alpha".to_string())
-    );
+    assert_eq!(h.state.value(0, 0), Value::Text("alpha".to_string()));
     assert_eq!(h.state.cursor(), (1, 0));
 }
 
@@ -1571,7 +1543,7 @@ fn autofit_uses_longest_hard_line() {
     put_text(&mut h, 0, 0, "abc\ndefgh");
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('='));
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 5);
+    assert_eq!(h.state.col_width(0), 5);
 }
 
 #[test]
@@ -1584,11 +1556,8 @@ fn insert_confirm_lands_value_and_moves_per_key() {
     h.press(KeyCode::Enter);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (1, 0));
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Text("hello".to_string())
-    );
-    assert_eq!(h.state.cell_display(0, 0), "hello");
+    assert_eq!(h.state.value(0, 0), Value::Text("hello".to_string()));
+    assert_eq!(h.state.cell_text(0, 0), "hello");
     // Tab 確認右移。
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('i'));
@@ -1596,7 +1565,7 @@ fn insert_confirm_lands_value_and_moves_per_key() {
     // 緩衝已有 hello，i 從文首進入故為 Xhello。
     h.press(KeyCode::Tab);
     assert_eq!(h.state.cursor(), (0, 1));
-    assert_eq!(h.state.cell_display(0, 0), "Xhello");
+    assert_eq!(h.state.cell_text(0, 0), "Xhello");
     // Esc 確認停留。
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "Z");
@@ -1614,43 +1583,31 @@ fn four_types_end_to_end_display_and_memory() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "hello");
     h.press(KeyCode::Esc);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Text("hello".to_string())
-    );
-    assert_eq!(h.state.cell_display(0, 0), "hello");
+    assert_eq!(h.state.value(0, 0), Value::Text("hello".to_string()));
+    assert_eq!(h.state.cell_text(0, 0), "hello");
     // number。
     h.place_cursor(1, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "42");
     h.press(KeyCode::Esc);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(1, 0).value,
-        Value::Number(42.0)
-    );
-    assert_eq!(h.state.cell_display(1, 0), "42");
+    assert_eq!(h.state.value(1, 0), Value::Number(42.0));
+    assert_eq!(h.state.cell_text(1, 0), "42");
     // bool。
     h.place_cursor(2, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "TRUE");
     h.press(KeyCode::Esc);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(2, 0).value,
-        Value::Bool(true)
-    );
-    assert_eq!(h.state.cell_display(2, 0), "TRUE");
+    assert_eq!(h.state.value(2, 0), Value::Bool(true));
+    assert_eq!(h.state.cell_text(2, 0), "TRUE");
     // date。
     h.place_cursor(3, h.state.cursor().1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "2024-01-02");
     h.press(KeyCode::Esc);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(3, 0).value,
-        Value::Date("2024-01-02".to_string())
-    );
-    assert_eq!(h.state.cell_display(3, 0), "2024-01-02");
+    assert_eq!(h.state.value(3, 0), Value::Date("2024-01-02".to_string()));
+    assert_eq!(h.state.cell_text(3, 0), "2024-01-02");
     // 重開仍在：以記憶體態為準（clone 後一致）。
-    let wb = h.state.workbook.clone();
+    let wb = h.state.workbook_snapshot();
     assert_eq!(
         wb.sheets[0].get(0, 0).value,
         Value::Text("hello".to_string())
@@ -1677,7 +1634,7 @@ fn ctrl_c_cancels_and_restores_original() {
     assert!(!quit, "Ctrl-C in Insert must not quit");
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (0, 0));
-    assert_eq!(h.state.cell_display(0, 0), "orig");
+    assert_eq!(h.state.cell_text(0, 0), "orig");
     // 取消不落格：不標未存檔。
     assert!(!h.state.is_dirty(), "cancel must not mark unsaved");
 }
@@ -1692,7 +1649,7 @@ fn insert_lands_value_and_esc_stays_enter_down_tab_right() {
     assert_eq!(h.state.cursor(), (0, 0));
     // 落格是真變更：未存檔由檔案內容比對得出。
     assert!(h.state.is_dirty(), "edit must mark unsaved");
-    assert_eq!(h.state.cell_display(0, 0), "v");
+    assert_eq!(h.state.cell_text(0, 0), "v");
     // Enter 下移。
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Enter);
@@ -1709,15 +1666,15 @@ fn formula_edit_recalcs_and_shows_values_in_harness() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "1");
     put_cell(&mut h, 0, 1, "=A1+1");
-    let n = engine_recalc(&mut h.state);
+    let n = h.state.recalc_for_test();
     assert!(n >= 1, "must eval at least B1, got {n}");
-    assert_eq!(h.state.cell_display(0, 1), "2");
+    assert_eq!(h.state.cell_text(0, 1), "2");
     // 改 A1=10（`a` 文尾進，緩衝 "1" + "0" = "10"）。
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('a'));
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.cell_display(0, 1), "11");
+    assert_eq!(h.state.cell_text(0, 1), "11");
     h.render();
     let text = h.buffer_text();
     assert!(text.contains("11"), "grid must show recalced 11:\n{text}");
@@ -1729,18 +1686,17 @@ fn harness_incremental_does_not_degrade_to_full() {
     use crate::model::Cell;
     let mut h = Harness::new(80, 20);
     for i in 0..50 {
-        h.state.workbook.sheets[0]
-            .set(i, 5, Cell::from_input(&format!("={}+1", i + 1000)))
-            .expect("in-bounds");
+        h.state
+            .stage_cell(i, 5, Cell::from_input(&format!("={}+1", i + 1000)));
     }
     put_cell(&mut h, 0, 0, "1");
     put_cell(&mut h, 1, 0, "=A1+1");
     put_cell(&mut h, 2, 0, "=A2+1");
-    let full = engine_recalc(&mut h.state);
+    let full = h.state.recalc_for_test();
     assert!(full >= 52, "full must cover all, got {full}");
     // 改 A1=10 經提交接縫：差分只種 A1，重算閉包只有 A2/A3 鏈。
     let inc = edit_commit(&mut h, 0, 0, "10");
-    assert_eq!(h.state.cell_display(2, 0), "12");
+    assert_eq!(h.state.cell_text(2, 0), "12");
     assert!(
         inc.evaluated <= 2,
         "incremental must be <=2 (A2/A3), got {} (full {full})",
@@ -1765,12 +1721,12 @@ fn vim_off_enter_edits_and_esc_confirms_ctrl_c_cancels() {
     h.press(KeyCode::Char('Z'));
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.cell_display(0, 0), "ABZ");
+    assert_eq!(h.state.cell_text(0, 0), "ABZ");
     // Ctrl-C 取消。
     h.press(KeyCode::Enter);
     type_str(&mut h, "Q");
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cell_display(0, 0), "ABZ");
+    assert_eq!(h.state.cell_text(0, 0), "ABZ");
 }
 
 #[test]
@@ -1835,9 +1791,10 @@ fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
 fn edit_commit(h: &mut Harness, row: usize, col: usize, text: &str) -> Commit {
     h.place_cursor(row, col);
     h.press(KeyCode::Char('i'));
-    let existing = h.state.workbook.sheets[h.state.active_sheet()]
-        .get(row, col)
-        .editable_text();
+    let existing = h
+        .state
+        .formula_text(row, col)
+        .unwrap_or_else(|| h.state.cell_text(row, col));
     h.press(KeyCode::Home);
     for _ in 0..existing.chars().count() {
         h.press(KeyCode::Delete);
@@ -1985,10 +1942,7 @@ fn colon_help_lists_commands_in_status() {
 
 fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::Cell;
-    let sheet = h.state.active_sheet();
-    h.state.workbook.sheets[sheet]
-        .set(row, col, Cell::from_input(s))
-        .expect("in-bounds put");
+    h.state.stage_cell(row, col, Cell::from_input(s));
 }
 
 #[test]
@@ -2083,18 +2037,16 @@ fn yank_paste_block_shifts_values_and_formula_refs() {
     // 移到 C3 貼上（delta +2,+2）。
     h.place_cursor(2, 2);
     h.press(KeyCode::Char('p'));
-    assert_eq!(h.state.cell_display(2, 2), "1");
-    assert_eq!(h.state.cell_display(3, 2), "2");
+    assert_eq!(h.state.cell_text(2, 2), "1");
+    assert_eq!(h.state.cell_text(3, 2), "2");
     // 公式偏移：C3 格為 =C3？驗原文（B1(=A1)→D2(=C2)? 算 delta）。
     // 來源左上 A1(0,0) → 貼上左上 C3(2,2)，delta (2,2)：
     // B1(=A1)→D3(=C3)，B2(=A2)→D4(=C4)。
-    let f1 = h.state.workbook.sheets[0].get(2, 3);
-    assert_eq!(f1.formula.unwrap().as_str(), "=C3");
-    let f2 = h.state.workbook.sheets[0].get(3, 3);
-    assert_eq!(f2.formula.unwrap().as_str(), "=C4");
+    assert_eq!(h.state.formula_text(2, 3).unwrap(), "=C3");
+    assert_eq!(h.state.formula_text(3, 3).unwrap(), "=C4");
     // 貼上的公式由提交接縫的差分種子重算（不再有格旗標）。
-    assert_eq!(h.state.cell_display(2, 3), "1");
-    assert_eq!(h.state.cell_display(3, 3), "2");
+    assert_eq!(h.state.cell_text(2, 3), "1");
+    assert_eq!(h.state.cell_text(3, 3), "2");
     // 貼後仍 Normal 無錨點，剪貼簿保留可連貼。
     assert_eq!(h.state.selection().anchor, None);
     assert!(h.state.clipboard.is_some());
@@ -2112,11 +2064,7 @@ fn paste_unparseable_formula_keeps_text_and_warns_skipped() {
     h.place_cursor(2, 1);
     h.press(KeyCode::Char('p'));
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(2, 1)
-            .formula
-            .expect("pasted formula")
-            .as_str(),
+        h.state.formula_text(2, 1).expect("pasted formula"),
         "=SUMIF(A:A,A1,B:B)",
         "語法外公式原文不得被手寫 lexer 改寫"
     );
@@ -2143,15 +2091,11 @@ fn paste_reference_out_of_grid_becomes_bare_ref() {
     h.place_cursor(h.state.cursor().0, 0);
     h.press(KeyCode::Char('p'));
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(0, 0)
-            .formula
-            .expect("pasted formula")
-            .as_str(),
+        h.state.formula_text(0, 0).expect("pasted formula"),
         "=#REF!",
         "越界參照須成裸 #REF!，不得留下表前綴"
     );
-    assert_eq!(h.state.cell_display(0, 0), "#REF!");
+    assert_eq!(h.state.cell_text(0, 0), "#REF!");
     let msg = h.state.status_message.clone().unwrap_or_default();
     assert!(
         msg.contains("已貼上 1 格") && !msg.contains("無法解析"),
@@ -2164,18 +2108,14 @@ fn paste_recalcs_dependent_formula_from_diff() {
     // 既有公式指著貼上目標：陳舊由差分得出，重算閉包帶上依賴公式。
     let mut h = Harness::new(120, 20);
     put_cell(&mut h, 4, 0, "=C3+10");
-    engine_recalc(&mut h.state);
-    assert_eq!(h.state.cell_display(4, 0), "10");
+    h.state.recalc_for_test();
+    assert_eq!(h.state.cell_text(4, 0), "10");
     put_cell(&mut h, 0, 0, "1");
     h.state.yank();
     h.place_cursor(2, 2);
     let pasted = h.state.paste();
-    assert_eq!(h.state.cell_display(2, 2), "1");
-    assert_eq!(
-        h.state.cell_display(4, 0),
-        "11",
-        "被貼上位址的依賴公式須重算"
-    );
+    assert_eq!(h.state.cell_text(2, 2), "1");
+    assert_eq!(h.state.cell_text(4, 0), "11", "被貼上位址的依賴公式須重算");
     assert!(pasted.pushed, "貼上非空內容是真變更");
     assert!(
         pasted.evaluated >= 1,
@@ -2193,15 +2133,15 @@ fn cut_clears_source_and_paste_keeps_clipboard() {
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('d'));
     // 來源清空。
-    assert_eq!(h.state.cell_display(0, 0), "");
-    assert_eq!(h.state.cell_display(0, 1), "");
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert_eq!(h.state.cell_text(0, 1), "");
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
     // 貼到次列。
     h.place_cursor(1, 0);
     h.press(KeyCode::Char('p'));
-    assert_eq!(h.state.cell_display(1, 0), "x");
-    assert_eq!(h.state.cell_display(1, 1), "y");
+    assert_eq!(h.state.cell_text(1, 0), "x");
+    assert_eq!(h.state.cell_text(1, 1), "y");
 }
 
 #[test]
@@ -2213,14 +2153,14 @@ fn single_cell_yank_cut_paste_without_visual() {
     assert!(h.state.clipboard.is_some());
     h.place_cursor(h.state.cursor().0, 2);
     h.press(KeyCode::Char('p'));
-    assert_eq!(h.state.cell_display(0, 2), "solo");
+    assert_eq!(h.state.cell_text(0, 2), "solo");
     // d 剪下單格。
     h.place_cursor(0, 2);
     h.press(KeyCode::Char('d'));
-    assert_eq!(h.state.cell_display(0, 2), "");
+    assert_eq!(h.state.cell_text(0, 2), "");
     h.place_cursor(h.state.cursor().0, 3);
     h.press(KeyCode::Char('p'));
-    assert_eq!(h.state.cell_display(0, 3), "solo");
+    assert_eq!(h.state.cell_text(0, 3), "solo");
 }
 
 #[test]
@@ -2235,18 +2175,17 @@ fn row_insert_delete_keeps_addresses_coherent() {
     assert_eq!(h.state.pending_key(), Some(PendingKey::R));
     h.press(KeyCode::Char('i'));
     assert_ne!(h.state.pending_key(), Some(PendingKey::R));
-    assert_eq!(h.state.cell_display(0, 0), "R1");
-    assert_eq!(h.state.cell_display(1, 0), "");
-    assert_eq!(h.state.cell_display(2, 0), "R2");
+    assert_eq!(h.state.cell_text(0, 0), "R1");
+    assert_eq!(h.state.cell_text(1, 0), "");
+    assert_eq!(h.state.cell_text(2, 0), "R2");
     // 公式 =A1 在插入後應為 =A1？原 (2,0)=A1 參照 (0,0)，插入點 1 在參照後？
     // 原 A3(=A1)：參照列 0 < 插入點 1 不移，格本身 2→3，故 (3,0) 仍 =A1。
-    let f = h.state.workbook.sheets[0].get(3, 0);
-    assert_eq!(f.formula.unwrap().as_str(), "=A1");
+    assert_eq!(h.state.formula_text(3, 0).unwrap(), "=A1");
     // `rd` 刪剛插入的空列，位址回連貫。
     h.place_cursor(1, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('d'));
-    assert_eq!(h.state.cell_display(1, 0), "R2");
+    assert_eq!(h.state.cell_text(1, 0), "R2");
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
 }
@@ -2261,27 +2200,27 @@ fn col_insert_delete_and_resize_via_keys() {
     h.press(KeyCode::Char('c'));
     assert_eq!(h.state.pending_key(), Some(PendingKey::C));
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.cell_display(0, 0), "C1");
-    assert_eq!(h.state.cell_display(0, 1), "");
-    assert_eq!(h.state.cell_display(0, 2), "C2");
+    assert_eq!(h.state.cell_text(0, 0), "C1");
+    assert_eq!(h.state.cell_text(0, 1), "");
+    assert_eq!(h.state.cell_text(0, 2), "C2");
     // `cd` 刪空欄回連貫。
     h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('c'));
     h.press(KeyCode::Char('d'));
-    assert_eq!(h.state.cell_display(0, 1), "C2");
+    assert_eq!(h.state.cell_text(0, 1), "C2");
     // 調寬高：`>`/`<`/`+`/`-`。
-    let w0 = h.state.workbook.sheets[0].col_width(1);
+    let w0 = h.state.col_width(1);
     h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('>'));
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), w0 + 1);
+    assert_eq!(h.state.col_width(1), w0 + 1);
     h.press(KeyCode::Char('<'));
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), w0);
-    let h0 = h.state.workbook.sheets[0].row_height(0);
+    assert_eq!(h.state.col_width(1), w0);
+    let h0 = h.state.row_height(0);
     h.place_cursor(0, h.state.cursor().1);
     h.press(KeyCode::Char('+'));
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), h0 + 1);
+    assert_eq!(h.state.row_height(0), h0 + 1);
     h.press(KeyCode::Char('-'));
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), h0);
+    assert_eq!(h.state.row_height(0), h0);
     // 連續操作無殘留。
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
@@ -2302,7 +2241,7 @@ fn autofit_normal_g_equals_fits_cursor_column_and_reports_width() {
     h.place_cursor(0, 0);
     let saved = save_baseline(&mut h);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 10);
+    assert_eq!(h.state.col_width(0), 10);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 10"));
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.undo_stack[0].label, "自動適寬 A → 10");
@@ -2325,29 +2264,25 @@ fn autofit_measures_formula_results_and_value_display_strings() {
     use crate::model::{Cell, CellError, Value};
 
     let mut h = Harness::new(100, 20);
-    h.state.workbook.sheets[0]
-        .set(
-            0,
-            0,
-            Cell {
-                formula: Some("=1".into()),
-                value: Value::Number(123456.0),
-            },
-        )
-        .unwrap();
+    h.state.stage_cell(
+        0,
+        0,
+        Cell {
+            formula: Some("=1".into()),
+            value: Value::Number(123456.0),
+        },
+    );
     put_cell(&mut h, 0, 1, "2024-01-02");
     put_cell(&mut h, 0, 2, "12345");
     put_cell(&mut h, 0, 3, "TRUE");
-    h.state.workbook.sheets[0]
-        .set(
-            0,
-            4,
-            Cell {
-                formula: None,
-                value: Value::Error(CellError::Div0),
-            },
-        )
-        .unwrap();
+    h.state.stage_cell(
+        0,
+        4,
+        Cell {
+            formula: None,
+            value: Value::Error(CellError::Div0),
+        },
+    );
 
     // 公式原文 `=1` 寬 2，但顯示結果 `123456` 寬 6 才是量測依據。
     for (col, width, name) in [
@@ -2360,7 +2295,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
         h.place_cursor(h.state.cursor().0, col);
         press_autofit(&mut h);
         assert_eq!(
-            h.state.workbook.sheets[0].col_width(col),
+            h.state.col_width(col),
             width,
             "{name} width must use display text"
         );
@@ -2382,7 +2317,7 @@ fn autofit_uses_cjk_width_and_counts_spaces() {
         h.place_cursor(h.state.cursor().0, col);
         press_autofit(&mut h);
         assert_eq!(
-            h.state.workbook.sheets[0].col_width(col),
+            h.state.col_width(col),
             width,
             "{name} width must use display width"
         );
@@ -2397,28 +2332,28 @@ fn autofit_uses_cjk_width_and_counts_spaces() {
 fn autofit_empty_and_long_columns_are_exact_and_idempotent() {
     let mut h = Harness::new(100, 20);
     put_text(&mut h, 0, 0, &"x".repeat(300));
-    h.state.workbook.sheets[0].set_col_width(1, 20).unwrap();
+    h.state.stage_col_width(1, 20);
     put_text(&mut h, 0, 2, "");
 
     // 超長不封頂，只受欄寬型別上限約束。
     h.place_cursor(h.state.cursor().0, 0);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 300);
+    assert_eq!(h.state.col_width(0), 300);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 300"));
     // 已適寬再按：狀態明示未變且不入 undo。
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 300);
+    assert_eq!(h.state.col_width(0), 300);
     assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
     assert_eq!(h.state.undo_stack.len(), 1, "no-op must not push undo");
 
     // 完全沒有顯示文字的欄回預設 12（含空顯示文字格）。
     h.place_cursor(h.state.cursor().0, 1);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), 12);
+    assert_eq!(h.state.col_width(1), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 B → 12"));
     h.place_cursor(h.state.cursor().0, 2);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
+    assert_eq!(h.state.col_width(2), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
     assert_eq!(h.state.undo_stack.len(), 2);
 }
@@ -2430,14 +2365,14 @@ fn autofit_sparse_worksheet_is_noop_then_resets_preset_width() {
     put_text(&mut h, 40, 5, "x");
     h.place_cursor(h.state.cursor().0, 0);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(h.state.col_width(0), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("欄寬未變"));
     assert_eq!(h.state.undo_stack.len(), 0, "no-op must not push undo");
 
     // 已有非預設寬時，空欄 g= 應重設回 12 並留下一筆 undo。
-    h.state.workbook.sheets[0].set_col_width(0, 20).unwrap();
+    h.state.stage_col_width(0, 20);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(h.state.col_width(0), 12);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 12"));
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.undo_stack[0].label, "自動適寬 A → 12");
@@ -2451,14 +2386,14 @@ fn autofit_undo_restores_width_without_moving_cursor_or_flags() {
     h.state.wrap_enabled = true;
     let saved = save_baseline(&mut h);
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 6);
+    assert_eq!(h.state.col_width(0), 6);
     assert_eq!(h.state.cursor(), (5, 0));
     assert!(h.state.wrap_enabled, "auto-fit must not change wrap");
     assert!(!h.state.is_dirty(), "auto-fit must not set dirty");
     assert_eq!(h.state.undo_stack.len(), 1);
 
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(h.state.col_width(0), 12);
     assert_eq!(h.state.cursor(), (5, 0));
     assert!(h.state.wrap_enabled);
     assert!(!h.state.is_dirty());
@@ -2483,7 +2418,7 @@ fn autofit_discards_numeric_prefix_and_ignores_modified_second_key() {
     press_digits(&mut h, "3");
     assert_eq!(h.state.pending_count(), Some(3));
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 10);
+    assert_eq!(h.state.col_width(0), 10);
     assert_eq!(h.state.pending_count(), None);
     assert_ne!(h.state.pending_key(), Some(PendingKey::G));
     assert_eq!(h.state.undo_stack.len(), 1);
@@ -2497,7 +2432,7 @@ fn autofit_discards_numeric_prefix_and_ignores_modified_second_key() {
     modified.press(KeyCode::Char('g'));
     modified.press_with_mods(KeyCode::Char('='), KeyModifiers::ALT);
     modified.press(KeyCode::Char('='));
-    assert_eq!(modified.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(modified.state.col_width(0), 12);
     assert_ne!(modified.state.pending_key(), Some(PendingKey::G));
     assert_eq!(modified.state.undo_stack.len(), 0);
     assert_eq!(modified.state.status_message, None);
@@ -2510,7 +2445,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     insert.press(KeyCode::Char('='));
     assert_eq!(insert.state.mode(), Mode::Insert);
     assert_eq!(editing(&insert.state).text(), "=");
-    assert_eq!(insert.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(insert.state.col_width(0), 12);
     assert_eq!(insert.state.undo_stack.len(), 0);
 
     let mut cmd = Harness::new(100, 20);
@@ -2518,7 +2453,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     cmd.press(KeyCode::Char('='));
     assert_eq!(cmd.state.mode(), Mode::CommandLine);
     assert_eq!(cmd.state.cmd_text(), "=");
-    assert_eq!(cmd.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(cmd.state.col_width(0), 12);
     assert_eq!(cmd.state.undo_stack.len(), 0);
 
     let mut search = Harness::new(100, 20);
@@ -2526,14 +2461,14 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
     search.press(KeyCode::Char('='));
     assert_eq!(search.state.mode(), Mode::Search);
     assert_eq!(search.state.cmd_text(), "=");
-    assert_eq!(search.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(search.state.col_width(0), 12);
     assert_eq!(search.state.undo_stack.len(), 0);
 
     let mut off = Harness::new(100, 20);
     put_text(&mut off, 0, 0, "abcdefghij");
     off.state.vim_enabled = false;
     press_autofit(&mut off);
-    assert_eq!(off.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(off.state.col_width(0), 12);
     assert_ne!(off.state.pending_key(), Some(PendingKey::G));
     assert_eq!(off.state.undo_stack.len(), 0);
     assert_eq!(off.state.status_message, None);
@@ -2543,6 +2478,7 @@ fn autofit_is_ignored_in_input_modes_and_when_vim_off() {
 fn autofit_normal_changes_only_active_sheet() {
     let mut h = Harness::new(100, 20);
     h.state.add_sheet("Data");
+    h.state.stage_col_width_in(1, 0, 20);
     put_text(&mut h, 0, 0, "abcdefghij");
     h.state.switch_to_sheet(0);
     put_text(&mut h, 0, 0, "ab");
@@ -2553,15 +2489,15 @@ fn autofit_normal_changes_only_active_sheet() {
     press_autofit(&mut h);
 
     assert_eq!(h.state.active_sheet(), 0);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 4);
+    assert_eq!(h.state.col_width(0), 4);
     assert_eq!(
-        h.state.workbook.sheets[0].col_width(1),
+        h.state.col_width(1),
         12,
         "normal g= must not fit neighboring columns"
     );
     assert_eq!(
-        h.state.workbook.sheets[1].col_width(0),
-        12,
+        h.state.col_width_in(1, 0),
+        Some(20),
         "inactive sheet must keep its width"
     );
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 A → 4"));
@@ -2589,9 +2525,9 @@ fn autofit_visual_fits_every_selected_column_in_one_undo() {
     press_autofit(&mut h);
 
     // B、C、D 皆依各自整欄顯示文字適寬（短字取 MIN_COL_WIDTH）。
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), 4);
-    assert_eq!(h.state.workbook.sheets[0].col_width(2), 4);
-    assert_eq!(h.state.workbook.sheets[0].col_width(3), 7);
+    assert_eq!(h.state.col_width(1), 4);
+    assert_eq!(h.state.col_width(2), 4);
+    assert_eq!(h.state.col_width(3), 7);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 3 欄"));
     assert_eq!(h.state.undo_stack.len(), 1, "multi-column fit is one undo");
     assert_eq!(h.state.undo_stack[0].label, "自動適寬 3 欄");
@@ -2610,9 +2546,9 @@ fn autofit_visual_fits_every_selected_column_in_one_undo() {
 
     // 一次 undo 還原所有受影響欄寬。
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), 12);
-    assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
-    assert_eq!(h.state.workbook.sheets[0].col_width(3), 12);
+    assert_eq!(h.state.col_width(1), 12);
+    assert_eq!(h.state.col_width(2), 12);
+    assert_eq!(h.state.col_width(3), 12);
     assert_eq!(h.state.cursor(), (0, 3));
     assert!(!h.state.is_dirty());
     let _ = std::fs::remove_file(&saved);
@@ -2635,9 +2571,9 @@ fn autofit_visual_measures_long_cells_outside_selected_rows() {
 
     press_autofit(&mut h);
 
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), 8);
-    assert_eq!(h.state.workbook.sheets[0].col_width(2), 10);
-    assert_eq!(h.state.workbook.sheets[0].col_width(3), 4);
+    assert_eq!(h.state.col_width(1), 8);
+    assert_eq!(h.state.col_width(2), 10);
+    assert_eq!(h.state.col_width(3), 4);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 3 欄"));
     assert_eq!(h.state.undo_stack.len(), 1);
 }
@@ -2649,8 +2585,8 @@ fn autofit_visual_uses_single_column_status_when_only_one_changes() {
     put_text(&mut h, 0, 2, "cccccccc");
     put_text(&mut h, 0, 3, "d");
     // B、D 已適寬；選取三欄但只有 C 實際變動。
-    h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
-    h.state.workbook.sheets[0].set_col_width(3, 4).unwrap();
+    h.state.stage_col_width(1, 4);
+    h.state.stage_col_width(3, 4);
     h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
@@ -2658,14 +2594,14 @@ fn autofit_visual_uses_single_column_status_when_only_one_changes() {
 
     press_autofit(&mut h);
 
-    assert_eq!(h.state.workbook.sheets[0].col_width(2), 8);
+    assert_eq!(h.state.col_width(2), 8);
     assert_eq!(h.state.status_message.as_deref(), Some("自動適寬 C → 8"));
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.undo_stack[0].label, "自動適寬 C → 8");
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.workbook.sheets[0].col_width(1), 4);
-    assert_eq!(h.state.workbook.sheets[0].col_width(2), 12);
-    assert_eq!(h.state.workbook.sheets[0].col_width(3), 4);
+    assert_eq!(h.state.col_width(1), 4);
+    assert_eq!(h.state.col_width(2), 12);
+    assert_eq!(h.state.col_width(3), 4);
 }
 
 #[test]
@@ -2675,7 +2611,7 @@ fn autofit_visual_exits_and_only_active_sheet_changes() {
     put_text(&mut visual_noop, 0, 0, "123456789012");
     visual_noop.press(KeyCode::Char('v'));
     press_autofit(&mut visual_noop);
-    assert_eq!(visual_noop.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(visual_noop.state.col_width(0), 12);
     assert_eq!(
         visual_noop.state.status_message.as_deref(),
         Some("欄寬未變")
@@ -2699,17 +2635,17 @@ fn autofit_visual_exits_and_only_active_sheet_changes() {
     sheets.press(KeyCode::Char('l'));
     press_autofit(&mut sheets);
     assert_eq!(sheets.state.active_sheet(), 0);
-    assert_eq!(sheets.state.workbook.sheets[0].col_width(1), 4);
-    assert_eq!(sheets.state.workbook.sheets[0].col_width(2), 4);
-    assert_eq!(sheets.state.workbook.sheets[0].col_width(3), 6);
+    assert_eq!(sheets.state.col_width(1), 4);
+    assert_eq!(sheets.state.col_width(2), 4);
+    assert_eq!(sheets.state.col_width(3), 6);
     for col in 1..=3 {
         assert_eq!(
-            sheets.state.workbook.sheets[1].col_width(col),
-            12,
+            sheets.state.col_width_in(1, col),
+            Some(12),
             "inactive sheet column {col} must keep its width"
         );
     }
-    assert_eq!(sheets.state.cell_display(0, 2), "cc");
+    assert_eq!(sheets.state.cell_text(0, 2), "cc");
 }
 
 #[test]
@@ -2719,7 +2655,7 @@ fn autofit_keeps_cursor_visible_after_large_width_increase() {
     h.place_cursor(0, 30);
     h.render();
     press_autofit(&mut h);
-    assert_eq!(h.state.workbook.sheets[0].col_width(30), 200);
+    assert_eq!(h.state.col_width(30), 200);
     // 視窗在下一幀推導：先 render 再斷言 autofit 後的游標欄可見。
     h.render();
     assert!(
@@ -2792,9 +2728,9 @@ fn row_col_insert_below_right_via_ro_co() {
     h.place_cursor(0, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('o'));
-    assert_eq!(h.state.cell_display(0, 0), "R1");
-    assert_eq!(h.state.cell_display(1, 0), "");
-    assert_eq!(h.state.cell_display(2, 0), "R2");
+    assert_eq!(h.state.cell_text(0, 0), "R1");
+    assert_eq!(h.state.cell_text(1, 0), "");
+    assert_eq!(h.state.cell_text(2, 0), "R2");
     put_cell(&mut h, 0, 0, "C1");
     // 清表重測欄：回到單列情境。
     let mut h2 = Harness::new(80, 20);
@@ -2803,9 +2739,9 @@ fn row_col_insert_below_right_via_ro_co() {
     h2.place_cursor(h2.state.cursor().0, 0);
     h2.press(KeyCode::Char('c'));
     h2.press(KeyCode::Char('o'));
-    assert_eq!(h2.state.cell_display(0, 0), "C1");
-    assert_eq!(h2.state.cell_display(0, 1), "");
-    assert_eq!(h2.state.cell_display(0, 2), "C2");
+    assert_eq!(h2.state.cell_text(0, 0), "C1");
+    assert_eq!(h2.state.cell_text(0, 1), "");
+    assert_eq!(h2.state.cell_text(0, 2), "C2");
     assert_eq!(h2.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(h2.state.selection().anchor, None);
 }
@@ -2838,21 +2774,17 @@ fn sheets_e2e_create_rename_switch_cross_formula() {
     h.state.add_sheet("Data");
     assert_eq!(h.state.sheet_count(), 2);
     assert_eq!(h.state.active_sheet(), 1);
-    h.state.workbook.sheets[1]
-        .set(0, 0, Cell::from_input("10"))
-        .unwrap();
+    h.state.stage_cell_in(1, 0, 0, Cell::from_input("10"));
     // 改名 Data→Nums（跨表前綴跟著改）。
     h.state.rename_sheet(1, "Nums");
     assert_eq!(h.state.sheet_name(1), Some("Nums"));
     // 切回首表，跨表公式求值。
     h.state.switch_to_sheet(0);
     assert_eq!(h.state.active_sheet(), 0);
-    h.state.workbook.sheets[0]
-        .set(0, 1, Cell::from_input("=Nums!A1*2"))
-        .unwrap();
-    let n = engine_recalc(&mut h.state);
+    h.state.stage_cell(0, 1, Cell::from_input("=Nums!A1*2"));
+    let n = h.state.recalc_for_test();
     assert!(n >= 1, "cross-sheet must eval, got {n}");
-    assert_eq!(h.state.cell_display(0, 1), "20");
+    assert_eq!(h.state.cell_text(0, 1), "20");
     // `gt` 下一表（含切表狀態可見）。
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.pending_key(), Some(PendingKey::G));
@@ -2996,19 +2928,15 @@ fn sheet_limit_and_delete_ref_to_error_without_panic() {
     // 跨表參照後刪表轉 `#REF!` 不 panic（含重繪）。
     let mut h2 = Harness::new(80, 20);
     h2.state.add_sheet("Data");
-    h2.state.workbook.sheets[1]
-        .set(0, 0, Cell::from_input("5"))
-        .unwrap();
+    h2.state.stage_cell_in(1, 0, 0, Cell::from_input("5"));
     h2.state.switch_to_sheet(0);
-    h2.state.workbook.sheets[0]
-        .set(0, 1, Cell::from_input("=Data!A1"))
-        .unwrap();
-    engine_recalc(&mut h2.state);
-    assert_eq!(h2.state.cell_display(0, 1), "5");
+    h2.state.stage_cell(0, 1, Cell::from_input("=Data!A1"));
+    h2.state.recalc_for_test();
+    assert_eq!(h2.state.cell_text(0, 1), "5");
     h2.state.delete_sheet(1);
     assert_eq!(h2.state.sheet_count(), 1);
     assert_eq!(h2.state.active_sheet(), 0);
-    assert_eq!(h2.state.cell_display(0, 1), "#REF!");
+    assert_eq!(h2.state.cell_text(0, 1), "#REF!");
     h2.render();
     let text = h2.buffer_text();
     assert!(
@@ -3033,29 +2961,20 @@ fn move_sheet_remaps_active_and_keeps_values() {
     let mut h = Harness::new(80, 20);
     h.state.add_sheet("B");
     h.state.add_sheet("C");
-    h.state.workbook.sheets[0]
-        .set(0, 0, Cell::from_input("a"))
-        .unwrap();
-    h.state.workbook.sheets[1]
-        .set(0, 0, Cell::from_input("b"))
-        .unwrap();
-    h.state.workbook.sheets[2]
-        .set(0, 0, Cell::from_input("c"))
-        .unwrap();
+    h.state.stage_cell_in(0, 0, 0, Cell::from_input("a"));
+    h.state.stage_cell_in(1, 0, 0, Cell::from_input("b"));
+    h.state.stage_cell_in(2, 0, 0, Cell::from_input("c"));
     h.state.switch_to_sheet(0);
     h.state.move_sheet(0, 2);
-    assert_eq!(
-        h.state
-            .workbook
-            .sheets
-            .iter()
-            .map(|s| s.name.clone())
-            .collect::<Vec<_>>(),
-        vec!["B".to_string(), "C".to_string(), "Sheet1".to_string()]
-    );
+    assert_eq!(h.state.sheet_name(0), Some("B"));
+    assert_eq!(h.state.sheet_name(1), Some("C"));
+    assert_eq!(h.state.sheet_name(2), Some("Sheet1"));
     // 作用中跟著被搬的表走（0→2）。
     assert_eq!(h.state.active_sheet(), 2);
-    assert_eq!(h.state.workbook.sheets[2].get(0, 0).value.to_string(), "a");
+    assert_eq!(
+        h.state.value_in(2, 0, 0).expect("moved cell").to_string(),
+        "a"
+    );
     // 越界重排報錯。
     h.state.move_sheet(0, 9);
     assert!(
@@ -3302,12 +3221,12 @@ fn edit_undo_redo_roundtrip_via_u_ctrl_r() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "hello");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.cell_display(0, 0), "hello");
+    assert_eq!(h.state.cell_text(0, 0), "hello");
     assert_eq!(h.state.undo_stack.len(), 1);
     assert!(h.state.redo_stack.is_empty());
     // `u` 復原：值還原為空。
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 0), "");
+    assert_eq!(h.state.cell_text(0, 0), "");
     assert!(h.state.undo_stack.is_empty());
     assert_eq!(h.state.redo_stack.len(), 1);
     assert!(
@@ -3325,7 +3244,7 @@ fn edit_undo_redo_roundtrip_via_u_ctrl_r() {
     );
     // `Ctrl-R` 重做：值回來。
     h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cell_display(0, 0), "hello");
+    assert_eq!(h.state.cell_text(0, 0), "hello");
     assert_eq!(h.state.undo_stack.len(), 1);
     assert!(h.state.redo_stack.is_empty());
     assert!(
@@ -3340,7 +3259,7 @@ fn edit_undo_redo_roundtrip_via_u_ctrl_r() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "new");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.cell_display(0, 0), "new");
+    assert_eq!(h.state.cell_text(0, 0), "new");
     assert!(h.state.redo_stack.is_empty(), "new op must clear redo");
     // 空棧 undo/redo 報錯可見（不 panic）。
     let mut h2 = Harness::new(80, 20);
@@ -3375,7 +3294,7 @@ fn typing_mid_input_does_not_push_until_confirm() {
     // Ctrl-C 取消：原文保留且不入棧。
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.cell_display(0, 0), "");
+    assert_eq!(h.state.cell_text(0, 0), "");
     assert!(h.state.undo_stack.is_empty(), "cancel must not push");
     assert!(!h.state.is_dirty(), "cancel must not mark unsaved");
     // 確認才一步：兩次確認兩步。
@@ -3386,7 +3305,7 @@ fn typing_mid_input_does_not_push_until_confirm() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "y");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.cell_display(0, 0), "yx");
+    assert_eq!(h.state.cell_text(0, 0), "yx");
     assert_eq!(h.state.undo_stack.len(), 2);
     // no-op 確認不入棧（同值再確認）。
     h.press(KeyCode::Char('i'));
@@ -3400,7 +3319,7 @@ fn confirm_unchanged_formula_still_moves_without_history() {
     let mut h = Harness::new(80, 20);
     let first = edit_commit(&mut h, 0, 0, "=1+1");
     assert!(first.pushed);
-    assert_eq!(h.state.cell_display(0, 0), "2");
+    assert_eq!(h.state.cell_text(0, 0), "2");
     let undo_before = h.state.undo_stack.len();
     let dirty_before = h.state.is_dirty();
 
@@ -3445,12 +3364,12 @@ fn undo_ring_drops_oldest_beyond_100() {
         edit_commit(&mut h, 0, 0, &format!("v{i}"));
     }
     assert_eq!(h.state.undo_stack.len(), crate::app::UNDO_DEPTH);
-    assert_eq!(h.state.cell_display(0, 0), "v104");
+    assert_eq!(h.state.cell_text(0, 0), "v104");
     // undo 100 步：回到 v4（前 5 步已丟棄，v0..v4 不可回）。
     for _ in 0..100 {
         h.state.undo();
     }
-    assert_eq!(h.state.cell_display(0, 0), "v4");
+    assert_eq!(h.state.cell_text(0, 0), "v4");
     assert!(h.state.undo_stack.is_empty());
     assert_eq!(h.state.redo_stack.len(), 100);
     // 再 undo 報錯（已到底）。
@@ -3465,7 +3384,7 @@ fn undo_ring_drops_oldest_beyond_100() {
     for _ in 0..100 {
         h.state.redo();
     }
-    assert_eq!(h.state.cell_display(0, 0), "v104");
+    assert_eq!(h.state.cell_text(0, 0), "v104");
 }
 
 #[test]
@@ -3474,8 +3393,8 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "1");
     put_cell(&mut h, 0, 1, "=A1+1");
-    engine_recalc(&mut h.state);
-    assert_eq!(h.state.cell_display(0, 1), "2");
+    h.state.recalc_for_test();
+    assert_eq!(h.state.cell_text(0, 1), "2");
     // 清歷史，以公式變更為第一步（避免 setup 污染）。
     h.state.undo_stack.clear();
     h.state.redo_stack.clear();
@@ -3484,37 +3403,35 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.press(KeyCode::Char('a'));
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.cell_display(0, 0), "10");
-    assert_eq!(h.state.cell_display(0, 1), "11");
+    assert_eq!(h.state.cell_text(0, 0), "10");
+    assert_eq!(h.state.cell_text(0, 1), "11");
     // undo：兩格同回，不錯位。
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 0), "1");
-    assert_eq!(h.state.cell_display(0, 1), "2");
+    assert_eq!(h.state.cell_text(0, 0), "1");
+    assert_eq!(h.state.cell_text(0, 1), "2");
     h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.cell_display(0, 1), "11");
+    assert_eq!(h.state.cell_text(0, 1), "11");
     // 列插入 undo：上方插入使公式跟著移，undo 不錯位回來。
     // `ri` 在第 1 列前插入（游標先到 (0,0)）。
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('i'));
     // 插入後：舊 A1(10)→A2，舊 B1(=A1+1)→B2(=A2+1)=11。
-    assert_eq!(h.state.cell_display(0, 0), "");
-    assert_eq!(h.state.cell_display(1, 0), "10");
-    assert_eq!(h.state.cell_display(1, 1), "11");
-    let f_shifted = h.state.workbook.sheets[0].get(1, 1);
-    assert_eq!(f_shifted.formula.unwrap().as_str(), "=A2+1");
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert_eq!(h.state.cell_text(1, 0), "10");
+    assert_eq!(h.state.cell_text(1, 1), "11");
+    assert_eq!(h.state.formula_text(1, 1).unwrap(), "=A2+1");
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 0), "10");
-    assert_eq!(h.state.cell_display(0, 1), "11");
-    let f_back = h.state.workbook.sheets[0].get(0, 1);
-    assert_eq!(f_back.formula.unwrap().as_str(), "=A1+1");
+    assert_eq!(h.state.cell_text(0, 0), "10");
+    assert_eq!(h.state.cell_text(0, 1), "11");
+    assert_eq!(h.state.formula_text(0, 1).unwrap(), "=A1+1");
     // 欄刪除 undo。
     h.place_cursor(h.state.cursor().0, 1);
     h.press(KeyCode::Char('c'));
     h.press(KeyCode::Char('d'));
-    assert_eq!(h.state.cell_display(0, 1), "");
+    assert_eq!(h.state.cell_text(0, 1), "");
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 1), "11");
+    assert_eq!(h.state.cell_text(0, 1), "11");
     // 加表 undo：表數回來。
     let n0 = h.state.sheet_count();
     h.state.add_sheet("Tmp");
@@ -3524,17 +3441,17 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.state.redo();
     assert_eq!(h.state.sheet_count(), n0 + 1);
     // 改名 undo：名與跨表公式同回。
-    h.state.workbook.sheets[0]
-        .set(2, 0, crate::model::Cell::from_input("=Tmp!A1"))
-        .unwrap();
-    engine_recalc(&mut h.state);
+    h.state
+        .stage_cell_in(0, 2, 0, crate::model::Cell::from_input("=Tmp!A1"));
+    h.state.recalc_for_test();
     h.state.undo_stack.clear();
     h.state.redo_stack.clear();
     h.state.rename_sheet(n0, "Renamed");
     assert_eq!(h.state.sheet_name(n0), Some("Renamed"));
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(2, 0)
+        h.state
+            .cell_in(0, 2, 0)
+            .expect("sheet A3 exists")
             .formula
             .unwrap()
             .as_str(),
@@ -3543,8 +3460,9 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.state.undo();
     assert_eq!(h.state.sheet_name(n0), Some("Tmp"));
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(2, 0)
+        h.state
+            .cell_in(0, 2, 0)
+            .expect("sheet A3 exists")
             .formula
             .unwrap()
             .as_str(),
@@ -3561,9 +3479,9 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.state.switch_to_sheet(0);
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('d'));
-    assert_eq!(h.state.cell_display(0, 0), "");
+    assert_eq!(h.state.cell_text(0, 0), "");
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 0), "10");
+    assert_eq!(h.state.cell_text(0, 0), "10");
 }
 
 #[test]
@@ -3586,7 +3504,7 @@ fn user_errors_surface_in_status_and_log() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "=1/0");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.cell_display(0, 0), "#DIV/0!");
+    assert_eq!(h.state.cell_text(0, 0), "#DIV/0!");
     let msg = h.state.status_message.clone().unwrap_or_default();
     assert!(
         msg.contains("公式錯誤") && msg.contains("#DIV/0!"),
@@ -3810,7 +3728,7 @@ fn help_overlay_toggle_is_readonly() {
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty(), "setup edit must dirty");
     h.place_cursor(2, 3);
-    let wb = h.state.workbook.clone();
+    let wb = h.state.workbook_snapshot();
     let sheet = h.state.active_sheet();
     let anchor = h.state.selection().anchor;
     let undo_len = h.state.undo_stack.len();
@@ -3830,13 +3748,17 @@ fn help_overlay_toggle_is_readonly() {
 
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible);
-    assert_eq!(h.state.workbook, wb, "help must not mutate workbook");
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        wb,
+        "help must not mutate workbook"
+    );
     assert_eq!(h.state.active_sheet(), sheet, "help must not switch sheet");
     assert_eq!(h.state.cursor(), (2, 3));
     assert_eq!(h.state.selection().anchor, anchor);
     assert!(h.state.is_dirty(), "help must not clear dirty flag");
     assert_eq!(h.state.undo_stack.len(), undo_len);
-    assert_eq!(h.state.cell_display(0, 0), "v");
+    assert_eq!(h.state.cell_text(0, 0), "v");
 
     // 乾淨態開關不誤設髒。
     let mut h2 = Harness::new(80, 20);
@@ -3998,7 +3920,7 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty(), "setup edit must dirty");
     h.place_cursor(3, 2);
-    let wb = h.state.workbook.clone();
+    let wb = h.state.workbook_snapshot();
     let sheet = h.state.active_sheet();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
@@ -4007,7 +3929,7 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     h.press(KeyCode::Down);
     h.render();
     assert_eq!(h.state.cursor(), (3, 2));
-    assert_eq!(h.state.workbook, wb);
+    assert_eq!(h.state.workbook_snapshot(), wb);
     assert_eq!(h.state.active_sheet(), sheet);
     assert!(h.state.is_dirty());
     assert_eq!(h.state.mode(), Mode::Normal);
@@ -4015,7 +3937,7 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     assert!(!h.state.help_visible);
     assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.workbook, wb);
+    assert_eq!(h.state.workbook_snapshot(), wb);
     assert!(h.state.is_dirty());
     // 重開由頂開始（偏移歸零）。
     h.press(KeyCode::Char('?'));
@@ -4059,7 +3981,7 @@ fn help_mode_semantics_insert_cmdline_question_is_text() {
     assert_eq!(editing(&h.state).text(), "?");
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.cell_display(0, 0), "?");
+    assert_eq!(h.state.cell_text(0, 0), "?");
 
     // 命令列內 `?` 為輸入問號（`:w?` 不受干擾）。
     let mut c = Harness::new(80, 20);
@@ -4364,7 +4286,7 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty(), "setup edit must dirty");
     h.place_cursor(3, 2);
-    let wb = h.state.workbook.clone();
+    let wb = h.state.workbook_snapshot();
     let sheet = h.state.active_sheet();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible);
@@ -4415,7 +4337,7 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     assert!(h.state.help_scroll <= max3);
     assert!(h.buffer_text().contains('|'));
     assert_eq!(h.state.cursor(), (3, 2));
-    assert_eq!(h.state.workbook, wb);
+    assert_eq!(h.state.workbook_snapshot(), wb);
     assert_eq!(h.state.active_sheet(), sheet);
     assert!(h.state.is_dirty());
     h.press(KeyCode::Esc);
@@ -4456,7 +4378,7 @@ fn widen_col_shrinks_visible_count_by_width_budget() {
     for _ in 0..40 {
         h.state.widen_col();
     }
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 52);
+    assert_eq!(h.state.col_width(0), 52);
     h.render();
     let narrowed = h.state.viewport.cols;
     assert!(
@@ -4479,7 +4401,7 @@ fn narrow_col_fills_right_columns_by_width_budget() {
     for _ in 0..20 {
         h.state.narrow_col();
     }
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 4);
+    assert_eq!(h.state.col_width(0), 4);
     h.render();
     let grown = h.state.viewport.cols;
     assert!(
@@ -4553,10 +4475,10 @@ fn six_structural_commands_move_cells_and_keep_status() {
         h.press(KeyCode::Char(key));
         assert_eq!(h.state.status_message.as_deref(), Some(status), "r{key}");
         match a_row {
-            Some(row) => assert_eq!(h.state.cell_display(row, 0), "A", "r{key} 的 A"),
-            None => assert_eq!(h.state.cell_display(1, 0), "", "r{key} 刪除 A"),
+            Some(row) => assert_eq!(h.state.cell_text(row, 0), "A", "r{key} 的 A"),
+            None => assert_eq!(h.state.cell_text(1, 0), "", "r{key} 刪除 A"),
         }
-        assert_eq!(h.state.cell_display(b_row, 0), "B", "r{key} 的 B");
+        assert_eq!(h.state.cell_text(b_row, 0), "B", "r{key} 的 B");
         assert_eq!(h.state.cursor().0, cursor, "r{key} 的游標");
         assert_eq!(h.state.mode(), Mode::Normal);
         assert!(h.state.is_dirty());
@@ -4576,10 +4498,10 @@ fn six_structural_commands_move_cells_and_keep_status() {
         h.press(KeyCode::Char(key));
         assert_eq!(h.state.status_message.as_deref(), Some(status), "c{key}");
         match a_col {
-            Some(col) => assert_eq!(h.state.cell_display(0, col), "A", "c{key} 的 A"),
-            None => assert_eq!(h.state.cell_display(0, 1), "", "c{key} 刪除 A"),
+            Some(col) => assert_eq!(h.state.cell_text(0, col), "A", "c{key} 的 A"),
+            None => assert_eq!(h.state.cell_text(0, 1), "", "c{key} 刪除 A"),
         }
-        assert_eq!(h.state.cell_display(0, b_col), "B", "c{key} 的 B");
+        assert_eq!(h.state.cell_text(0, b_col), "B", "c{key} 的 B");
         assert_eq!(h.state.cursor().1, cursor, "c{key} 的游標");
         assert_eq!(h.state.mode(), Mode::Normal);
     }
@@ -4589,40 +4511,37 @@ fn six_structural_commands_move_cells_and_keep_status() {
 fn structural_change_recalcs_cross_sheet_value_and_undo_restores() {
     // 跨表快取值：Data 刪列後 Sheet1 的 SUM 範圍收縮並重算。
     let mut h = Harness::new(80, 20);
-    h.state.workbook.add_sheet("Data").unwrap();
-    h.state.workbook.sheets[1]
-        .set(0, 0, ModelCell::from_input("7"))
-        .unwrap();
-    h.state.workbook.sheets[1]
-        .set(1, 0, ModelCell::from_input("20"))
-        .unwrap();
+    h.state.add_sheet("Data");
+    h.state.switch_to_sheet(0);
+    h.state.stage_cell_in(1, 0, 0, ModelCell::from_input("7"));
+    h.state.stage_cell_in(1, 1, 0, ModelCell::from_input("20"));
     put_cell(&mut h, 0, 0, "=SUM(Data!A1:A2)");
-    engine_recalc(&mut h.state);
-    assert_eq!(h.state.cell_display(0, 0), "27");
+    h.state.recalc_for_test();
+    assert_eq!(h.state.cell_text(0, 0), "27");
 
     h.state.switch_to_sheet(1);
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('d'));
     assert_eq!(h.state.status_message.as_deref(), Some("已刪除一列"));
-    let f = h.state.workbook.sheets[0].get(0, 0);
+    let f = h.state.cell_in(0, 0, 0).expect("sheet A1 exists");
     assert_eq!(f.formula.unwrap().as_str(), "=SUM(Data!A1:A1)");
     assert_eq!(f.value, crate::model::Value::Number(20.0));
     assert_eq!(
-        h.state.workbook.sheets[1].get(0, 0).value,
-        crate::model::Value::Number(20.0)
+        h.state.value_in(1, 0, 0),
+        Some(crate::model::Value::Number(20.0))
     );
 
     // undo：文字、快取值與游標一起回來。
     h.press(KeyCode::Char('u'));
     assert_eq!(h.state.active_sheet(), 1);
     assert_eq!(h.state.cursor(), (0, 0));
-    let back = h.state.workbook.sheets[0].get(0, 0);
+    let back = h.state.cell_in(0, 0, 0).expect("sheet A1 exists");
     assert_eq!(back.formula.unwrap().as_str(), "=SUM(Data!A1:A2)");
     assert_eq!(back.value, crate::model::Value::Number(27.0));
     assert_eq!(
-        h.state.workbook.sheets[1].get(0, 0).value,
-        crate::model::Value::Number(7.0)
+        h.state.value_in(1, 0, 0),
+        Some(crate::model::Value::Number(7.0))
     );
 }
 
@@ -4679,11 +4598,15 @@ fn refused_structural_insert_leaves_workbook_untouched() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, MAX_ROWS - 1, 0, "last");
     put_cell(&mut h, 0, 1, "=A5+1");
-    let before = h.state.workbook.clone();
+    let before = h.state.workbook_snapshot();
     h.place_cursor(0, h.state.cursor().1);
     h.press(KeyCode::Char('r'));
     h.press(KeyCode::Char('i'));
-    assert_eq!(h.state.workbook, before, "被拒絕的插入不得改寫或重算");
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "被拒絕的插入不得改寫或重算"
+    );
     assert!(
         h.state
             .status_message
@@ -4696,13 +4619,12 @@ fn refused_structural_insert_leaves_workbook_untouched() {
 
     // 欄鏡射。
     let mut c = Harness::new(80, 20);
-    c.state.workbook.sheets[0]
-        .set(0, MAX_COLS - 1, ModelCell::from_input("last"))
-        .unwrap();
-    let before = c.state.workbook.clone();
+    c.state
+        .stage_cell(0, MAX_COLS - 1, ModelCell::from_input("last"));
+    let before = c.state.workbook_snapshot();
     c.press(KeyCode::Char('c'));
     c.press(KeyCode::Char('i'));
-    assert_eq!(c.state.workbook, before);
+    assert_eq!(c.state.workbook_snapshot(), before);
 }
 
 #[test]
@@ -4720,15 +4642,11 @@ fn structural_skipped_formula_warns_on_status_and_neighbours_shift() {
         "狀態列須帶 skipped 尾註，實得 {msg}"
     );
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(0, 0)
-            .formula
-            .unwrap()
-            .as_str(),
+        h.state.formula_text(0, 0).unwrap(),
         "=SUMIF(A:A,A1,B:B)",
         "語法外公式原文不得改寫"
     );
-    assert_eq!(h.state.cell_display(0, 1), "2", "鄰居照常改寫與重算");
+    assert_eq!(h.state.cell_text(0, 1), "2", "鄰居照常改寫與重算");
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -4764,20 +4682,12 @@ fn rename_skipped_formula_warns_and_neighbour_prefix_rewrites() {
         "狀態列須帶 skipped 尾註，實得 {msg}"
     );
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(0, 0)
-            .formula
-            .unwrap()
-            .as_str(),
+        h.state.formula_text(0, 0).unwrap(),
         "=SUMIF(A:A,A1,B:B)",
         "語法外公式原文不得改寫"
     );
     assert_eq!(
-        h.state.workbook.sheets[0]
-            .get(0, 1)
-            .formula
-            .unwrap()
-            .as_str(),
+        h.state.formula_text(0, 1).unwrap(),
         "=Nums!A1",
         "可解析鄰居照常改寫"
     );
@@ -5071,25 +4981,10 @@ fn visual_absolute_jump_keeps_anchor_and_expands() {
     assert_eq!(h.state.selected_bounds(), (9, 0, 289, 0));
 }
 
-fn put_word_text(h: &mut Harness, row: usize, col: usize, s: &str) {
-    use crate::model::{Cell, Value};
-    let sheet = h.state.active_sheet();
-    h.state.workbook.sheets[sheet]
-        .set(
-            row,
-            col,
-            Cell {
-                formula: None,
-                value: Value::Text(s.to_string()),
-            },
-        )
-        .expect("in-bounds put");
-}
-
 fn seed_word_row(h: &mut Harness) {
     // 列 0：A1/C1/E1/G1/I1/K1 六個單格詞（偶數欄），供 5w/5b 連跳。
     for col in [0, 2, 4, 6, 8, 10] {
-        put_word_text(h, 0, col, "x");
+        put_text(h, 0, col, "x");
     }
 }
 
@@ -5546,7 +5441,7 @@ fn paste_single_line_lands_fully_and_enter_confirms() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (1, 0));
     assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
+        h.state.value(0, 0),
         Value::Text(text),
         "confirmed cell must match paste char-for-char"
     );
@@ -5564,7 +5459,7 @@ fn paste_inserts_from_current_text_cursor_mid_buffer() {
     assert_eq!(editing(&h.state).text(), "HXYi");
     assert_eq!(editing(&h.state).cursor(), 3);
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.cell_display(0, 0), "HXYi");
+    assert_eq!(h.state.cell_text(0, 0), "HXYi");
 }
 
 #[test]
@@ -5584,10 +5479,7 @@ fn paste_drops_control_chars_and_keeps_cjk_emoji_whole() {
     assert_eq!(editing(&h.state).cursor(), 3);
     assert_eq!(editing(&h.state).buffer(), vec!['公', '文', '😀']);
     h.press(KeyCode::Enter);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Text("公文😀".to_string())
-    );
+    assert_eq!(h.state.value(0, 0), Value::Text("公文😀".to_string()));
 }
 
 #[test]
@@ -5617,14 +5509,11 @@ fn paste_formula_prefix_matches_typing_on_confirm() {
     type_str(&mut typed, "=1+2");
     typed.press(KeyCode::Enter);
     assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0),
-        typed.state.workbook.sheets[0].get(0, 0),
+        h.state.cell(0, 0),
+        typed.state.cell(0, 0),
         "pasted formula must equal typed formula"
     );
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Number(3.0)
-    );
+    assert_eq!(h.state.value(0, 0), Value::Number(3.0));
 }
 
 #[test]
@@ -5703,7 +5592,7 @@ fn paste_cmdline_and_search_insert_without_executing() {
     h.press(KeyCode::Esc);
 }
 
-/// #41 分段貼上表驅動案例；期望格內容為 `cell_display` 所見（公式為求值
+/// #41 分段貼上表驅動案例；期望格內容為 `cell_text` 所見（公式為求值
 /// 結果），未列出的格不驗。
 struct PasteSegCase {
     name: &'static str,
@@ -5727,7 +5616,7 @@ fn assert_paste_seg_case(case: &PasteSegCase) {
     h.paste(case.text);
     for ((row, col), want) in case.cells {
         assert_eq!(
-            h.state.cell_display(*row, *col),
+            h.state.cell_text(*row, *col),
             *want,
             "{}: cell ({row},{col})",
             case.name
@@ -5952,7 +5841,7 @@ fn paste_segmentation_final_segment_stays_insert_until_enter() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor_a1(), "A4");
     assert_eq!(
-        h.state.workbook.sheets[0].get(2, 0).value,
+        h.state.value(2, 0),
         Value::Text("c".to_string()),
         "Enter 確認最後一段"
     );
@@ -5969,11 +5858,11 @@ fn paste_segmentation_trailing_separator_ends_normal_without_empty_insert() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor_a1(), "A2");
     assert!(h.state.editor.is_none(), "尾端分隔符後不得留下編輯工作階段");
-    assert_eq!(h.state.cell_display(0, 0), "a");
-    assert_eq!(h.state.cell_display(1, 0), "kept", "跳過的格不寫入");
+    assert_eq!(h.state.cell_text(0, 0), "a");
+    assert_eq!(h.state.cell_text(1, 0), "kept", "跳過的格不寫入");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A3", "j 必須是 Normal 移動");
-    assert_eq!(h.state.cell_display(1, 0), "kept");
+    assert_eq!(h.state.cell_text(1, 0), "kept");
     assert_eq!(h.state.undo_stack.len(), 1);
 }
 
@@ -5987,21 +5876,21 @@ fn paste_segmentation_undo_grain_and_dirty_only_on_change() {
     let saved = save_baseline(&mut h);
     h.press(KeyCode::Char('i'));
     h.paste("a\n\nb");
-    assert_eq!(h.state.cell_display(0, 0), "a");
-    assert_eq!(h.state.cell_display(1, 0), "mid", "空段不得清空既有值");
+    assert_eq!(h.state.cell_text(0, 0), "a");
+    assert_eq!(h.state.cell_text(1, 0), "mid", "空段不得清空既有值");
     assert_eq!(h.state.undo_stack.len(), 1, "貼上期間只有 A1 確認");
     assert!(h.state.is_dirty(), "真變更標未存檔");
     assert_eq!(h.state.cursor_a1(), "A3");
     assert_eq!(editing(&h.state).text(), "b");
     h.press(KeyCode::Enter);
     assert_eq!(h.state.undo_stack.len(), 2, "Enter 確認最後一段一筆");
-    assert_eq!(h.state.cell_display(2, 0), "b", "後續段取代目標格既有內容");
+    assert_eq!(h.state.cell_text(2, 0), "b", "後續段取代目標格既有內容");
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(2, 0), "keep", "undo 還原被取代的格");
+    assert_eq!(h.state.cell_text(2, 0), "keep", "undo 還原被取代的格");
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.redo_stack.len(), 1);
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 0), "", "再 undo 還原 A1");
+    assert_eq!(h.state.cell_text(0, 0), "", "再 undo 還原 A1");
     assert!(!h.state.is_dirty(), "還原到起點清除未存檔旗標");
     let _ = std::fs::remove_file(&saved);
 }
@@ -6015,13 +5904,13 @@ fn paste_segmentation_noop_confirm_keeps_history_clean() {
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Delete); // 清成空緩衝，使首段確認與格內容相同。
     h.paste("a\nb");
-    assert_eq!(h.state.cell_display(0, 0), "a", "no-op 確認原文保留");
+    assert_eq!(h.state.cell_text(0, 0), "a", "no-op 確認原文保留");
     assert_eq!(h.state.undo_stack.len(), 0, "no-op 不入棧");
     assert!(!h.state.is_dirty(), "no-op 不動未存檔旗標");
     assert_eq!(h.state.cursor_a1(), "A2");
     assert_eq!(editing(&h.state).text(), "b");
     h.press(KeyCode::Enter);
-    assert_eq!(h.state.cell_display(1, 0), "b");
+    assert_eq!(h.state.cell_text(1, 0), "b");
     assert_eq!(h.state.undo_stack.len(), 1, "下一次確認才入棧");
     assert!(h.state.is_dirty());
 }
@@ -6035,7 +5924,7 @@ fn paste_segmentation_leading_separator_confirms_pending_edit() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "AB");
     h.paste("\nZ");
-    assert_eq!(h.state.cell_display(0, 0), "ABx", "既有編輯先確認落格");
+    assert_eq!(h.state.cell_text(0, 0), "ABx", "既有編輯先確認落格");
     assert_eq!(h.state.undo_stack.len(), 1);
     assert_eq!(h.state.cursor_a1(), "A2");
     assert_eq!(editing(&h.state).text(), "Z");
@@ -6043,7 +5932,7 @@ fn paste_segmentation_leading_separator_confirms_pending_edit() {
     let mut empty = Harness::new(80, 20);
     empty.press(KeyCode::Char('i'));
     empty.paste("\nb");
-    assert_eq!(empty.state.cell_display(0, 0), "", "空緩衝只移動不寫入");
+    assert_eq!(empty.state.cell_text(0, 0), "", "空緩衝只移動不寫入");
     assert_eq!(empty.state.cursor_a1(), "A2");
     assert_eq!(editing(&empty.state).text(), "b");
     assert_eq!(empty.state.undo_stack.len(), 0, "純移動不入棧");
@@ -6063,13 +5952,13 @@ fn paste_segmentation_leading_separator_confirms_pending_deletion() {
     h.press(KeyCode::Delete);
     assert_eq!(editing(&h.state).text(), "");
     h.paste("\nZ");
-    assert_eq!(h.state.cell_display(0, 0), "", "待確認刪除先落格");
+    assert_eq!(h.state.cell_text(0, 0), "", "待確認刪除先落格");
     assert_eq!(h.state.undo_stack.len(), 1, "刪除確認一筆");
     assert_eq!(h.state.cursor_a1(), "A2");
     assert_eq!(editing(&h.state).text(), "Z");
     h.press(KeyCode::Esc); // 取消未確認的 Z（#38 貼上工作階段）。
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.cell_display(0, 0), "abc", "undo 還原刪除");
+    assert_eq!(h.state.cell_text(0, 0), "abc", "undo 還原刪除");
     assert_eq!(h.state.undo_stack.len(), 0);
 
     // 未動過的緩衝與目標格相同：首段 no-op，不寫入、不入棧。
@@ -6077,7 +5966,7 @@ fn paste_segmentation_leading_separator_confirms_pending_deletion() {
     put_text(&mut untouched, 0, 0, "keep");
     untouched.press(KeyCode::Char('i'));
     untouched.paste("\nZ");
-    assert_eq!(untouched.state.cell_display(0, 0), "keep");
+    assert_eq!(untouched.state.cell_text(0, 0), "keep");
     assert_eq!(untouched.state.undo_stack.len(), 0, "未變更不入棧");
     assert_eq!(untouched.state.cursor_a1(), "A2");
     assert_eq!(editing(&untouched.state).text(), "Z");
@@ -6097,8 +5986,8 @@ fn paste_segmentation_cancel_cancels_last_segment_without_history() {
     assert_eq!(editing(&h.state).text(), "b");
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
-    assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
+    assert_eq!(h.state.cell_text(0, 0), "a", "已確認段落保留");
+    assert_eq!(h.state.cell_text(1, 0), "keep", "取消段不落格");
     assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
     assert_eq!(h.state.redo_stack.len(), 0);
 }
@@ -6114,8 +6003,8 @@ fn paste_segmentation_esc_cancels_unconfirmed_last_segment() {
     h.paste("a\nb");
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.cell_display(0, 0), "a", "已確認段落保留");
-    assert_eq!(h.state.cell_display(1, 0), "keep", "取消段不落格");
+    assert_eq!(h.state.cell_text(0, 0), "a", "已確認段落保留");
+    assert_eq!(h.state.cell_text(1, 0), "keep", "取消段不落格");
     assert_eq!(h.state.undo_stack.len(), 1, "取消不動歷史");
     assert_eq!(h.state.redo_stack.len(), 0);
     assert!(h.state.editor.is_none(), "取消丟棄編輯器");
@@ -6132,7 +6021,7 @@ fn paste_esc_cancels_single_line_without_history_or_dirty() {
     h.paste("discard");
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.cell_display(0, 0), "orig", "模型不受貼上影響");
+    assert_eq!(h.state.cell_text(0, 0), "orig", "模型不受貼上影響");
     assert!(h.state.editor.is_none(), "取消丟棄編輯器");
     assert_eq!(h.state.undo_stack.len(), 0, "取消不入歷史");
     assert_eq!(h.state.redo_stack.len(), 0);
@@ -6146,20 +6035,14 @@ fn paste_segmentation_formula_segments_evaluate_like_typing() {
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('i'));
     h.paste("=1+1\n=2+2");
-    assert_eq!(
-        h.state.workbook.sheets[0].get(0, 0).value,
-        Value::Number(2.0)
-    );
-    assert_eq!(h.state.cell_display(0, 0), "2");
+    assert_eq!(h.state.value(0, 0), Value::Number(2.0));
+    assert_eq!(h.state.cell_text(0, 0), "2");
     assert_eq!(h.state.cursor_a1(), "A2");
     assert_eq!(editing(&h.state).text(), "=2+2");
     assert_eq!(h.state.undo_stack.len(), 1);
     h.press(KeyCode::Enter);
-    assert_eq!(
-        h.state.workbook.sheets[0].get(1, 0).value,
-        Value::Number(4.0)
-    );
-    assert_eq!(h.state.cell_display(1, 0), "4");
+    assert_eq!(h.state.value(1, 0), Value::Number(4.0));
+    assert_eq!(h.state.cell_text(1, 0), "4");
     assert_eq!(h.state.undo_stack.len(), 2);
 }
 
@@ -6219,7 +6102,7 @@ struct PasteInvariant {
 
 fn paste_invariant(h: &Harness) -> PasteInvariant {
     PasteInvariant {
-        workbook: h.state.workbook.clone(),
+        workbook: h.state.workbook_snapshot(),
         sheet: h.state.active_sheet(),
         cursor: h.state.cursor(),
         anchor: h.state.selection().anchor,
@@ -6440,7 +6323,7 @@ mod spill_left_tests {
     fn spill_off_left_cjk_never_splits_wide_char() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "中文測試長文本內容繼續延伸更多字元");
-        h.state.workbook.sheets[0].set_col_width(0, 5).unwrap();
+        h.state.stage_col_width(0, 5);
         h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
@@ -6459,9 +6342,7 @@ mod spill_left_tests {
         // 來源可見時 B 的續行片段必須相同，證明切分規則只有一套。
         let mut visible = Harness::new(100, 20);
         put_text(&mut visible, 0, 0, "中文測試長文本內容繼續延伸更多字元");
-        visible.state.workbook.sheets[0]
-            .set_col_width(0, 5)
-            .unwrap();
+        visible.state.stage_col_width(0, 5);
         visible.place_cursor(2, 0);
         visible.render();
         let visible_text = visible.buffer_text();
@@ -6533,9 +6414,9 @@ mod spill_left_tests {
     fn spill_off_left_uses_actual_column_widths() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.state.workbook.sheets[0].set_col_width(0, 10).unwrap();
-        h.state.workbook.sheets[0].set_col_width(1, 4).unwrap();
-        h.state.workbook.sheets[0].set_col_width(2, 12).unwrap();
+        h.state.stage_col_width(0, 10);
+        h.state.stage_col_width(1, 4);
+        h.state.stage_col_width(2, 12);
         h.place_cursor(2, 1);
         h.state.viewport.left = 1;
         h.render();
@@ -6558,9 +6439,9 @@ mod spill_left_tests {
             0,
             "=\"0123456789\"&\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\"",
         );
-        engine_recalc(&mut h.state);
+        h.state.recalc_for_test();
         assert_eq!(
-            h.state.cell_display(0, 0),
+            h.state.cell_text(0, 0),
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         );
         h.place_cursor(2, 1);
@@ -6580,9 +6461,9 @@ mod spill_left_tests {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         put_cell(&mut h, 0, 1, "=\"\"");
-        engine_recalc(&mut h.state);
+        h.state.recalc_for_test();
         assert_eq!(
-            h.state.cell_display(0, 1),
+            h.state.cell_text(0, 1),
             "",
             "empty formula result must be empty display"
         );
@@ -6609,11 +6490,11 @@ mod spill_left_tests {
         put_cell(&mut h, 0, 0, "1234567890");
         put_cell(&mut h, 1, 0, "FALSE");
         put_cell(&mut h, 2, 0, "=1/0");
-        engine_recalc(&mut h.state);
-        assert_eq!(h.state.cell_display(0, 0), "1234567890");
-        assert_eq!(h.state.cell_display(1, 0), "FALSE");
-        assert_eq!(h.state.cell_display(2, 0), "#DIV/0!");
-        h.state.workbook.sheets[0].set_col_width(0, 4).unwrap();
+        h.state.recalc_for_test();
+        assert_eq!(h.state.cell_text(0, 0), "1234567890");
+        assert_eq!(h.state.cell_text(1, 0), "FALSE");
+        assert_eq!(h.state.cell_text(2, 0), "#DIV/0!");
+        h.state.stage_col_width(0, 4);
         h.place_cursor(5, 1);
         h.state.viewport.left = 1;
         h.render();
@@ -7065,7 +6946,7 @@ fn layout_commits_are_undoable_but_never_unsaved() {
     assert!(widen.pushed);
     assert_eq!(widen.evaluated, 0, "layout changes need no formula recalc");
     assert_eq!(widen.circ, 0, "layout changes never evaluate cycles");
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 13);
+    assert_eq!(h.state.col_width(0), 13);
     assert!(!h.state.is_dirty(), "column width is view state");
     assert!(
         type_cmd(&mut h, "q"),
@@ -7073,7 +6954,7 @@ fn layout_commits_are_undoable_but_never_unsaved() {
     );
     assert_eq!(h.state.undo_stack.len(), 1);
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(h.state.col_width(0), 12);
     assert!(!h.state.is_dirty(), "undo of width stays clean");
 
     // 有快取公式在簿時，版面提交仍不得重算（差分為空、種子為空）。
@@ -7087,7 +6968,7 @@ fn layout_commits_are_undoable_but_never_unsaved() {
         "width change must not recalc formulas"
     );
     assert_eq!(widened.circ, 0);
-    assert_eq!(with_formula.state.cell_display(0, 0), "2");
+    assert_eq!(with_formula.state.cell_text(0, 0), "2");
     assert_eq!(
         with_formula.state.is_dirty(),
         dirty_before,
@@ -7098,14 +6979,14 @@ fn layout_commits_are_undoable_but_never_unsaved() {
     assert!(taller.pushed);
     assert_eq!(taller.evaluated, 0, "row height is view state");
     assert_eq!(taller.circ, 0);
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 2);
+    assert_eq!(h.state.row_height(0), 2);
     assert!(!h.state.is_dirty(), "row height is view state");
     assert!(
         type_cmd(&mut h, "q"),
         ":q must leave after height-only change"
     );
     h.press(KeyCode::Char('u'));
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 1);
+    assert_eq!(h.state.row_height(0), 1);
     assert!(!h.state.is_dirty(), "undo of height stays clean");
     let _ = std::fs::remove_file(&saved);
 }
@@ -7114,14 +6995,18 @@ fn layout_commits_are_undoable_but_never_unsaved() {
 fn failed_commands_leave_workbook_identical_and_push_nothing() {
     let mut h = Harness::new(80, 20);
     h.state.add_sheet("Data");
-    let before = h.state.workbook.clone();
+    let before = h.state.workbook_snapshot();
     let undo_before = h.state.undo_stack.len();
     let dirty_before = h.state.is_dirty();
 
     // 重複表名：model 在改寫前拒絕。
     let duplicate = h.state.rename_sheet(1, "Sheet1");
     assert_eq!(duplicate, Commit::default());
-    assert_eq!(h.state.workbook, before, "failed rename must not mutate");
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "failed rename must not mutate"
+    );
     assert_eq!(
         h.state.undo_stack.len(),
         undo_before,
@@ -7138,16 +7023,16 @@ fn failed_commands_leave_workbook_identical_and_push_nothing() {
     // 非法表名同樣不動簿、不入棧。
     let invalid = h.state.rename_sheet(1, "");
     assert_eq!(invalid, Commit::default());
-    assert_eq!(h.state.workbook, before);
+    assert_eq!(h.state.workbook_snapshot(), before);
 
     // 被拒絕的結構插入：活頁簿逐位元相同。
     let mut full = Harness::new(80, 20);
     put_cell(&mut full, MAX_ROWS - 1, 0, "last");
     let saved = save_baseline(&mut full);
-    let before = full.state.workbook.clone();
+    let before = full.state.workbook_snapshot();
     let refused = full.state.insert_row_at(0);
     assert_eq!(refused, Commit::default());
-    assert_eq!(full.state.workbook, before);
+    assert_eq!(full.state.workbook_snapshot(), before);
     assert!(full.state.undo_stack.is_empty());
     assert!(!full.state.is_dirty());
     assert!(
@@ -7166,7 +7051,7 @@ fn commit_stats_report_recalc_and_history() {
     assert!(formula.pushed);
     assert!(formula.evaluated >= 1, "formula edit must evaluate");
     assert_eq!(formula.circ, 0);
-    assert_eq!(h.state.cell_display(0, 0), "2");
+    assert_eq!(h.state.cell_text(0, 0), "2");
 
     // 循環一對：第二次提交把兩格都標 `#CIRC!`。
     let mut cycle = Harness::new(80, 20);
@@ -7176,8 +7061,8 @@ fn commit_stats_report_recalc_and_history() {
     assert!(second.pushed);
     assert!(second.evaluated >= 2, "both cycle cells evaluated");
     assert_eq!(second.circ, 2, "circular pair marks both cells");
-    assert_eq!(cycle.state.cell_display(0, 0), "#CIRC!");
-    assert_eq!(cycle.state.cell_display(0, 1), "#CIRC!");
+    assert_eq!(cycle.state.cell_text(0, 0), "#CIRC!");
+    assert_eq!(cycle.state.cell_text(0, 1), "#CIRC!");
 
     // 結構調整：被搬動的公式仍由提交接縫重算。
     let mut structural = Harness::new(80, 20);
@@ -7186,7 +7071,7 @@ fn commit_stats_report_recalc_and_history() {
     assert!(moved.pushed, "moving a formula is a real change");
     assert!(moved.evaluated >= 1, "structural op recalculates once");
     assert_eq!(moved.circ, 0);
-    assert_eq!(structural.state.cell_display(2, 0), "2");
+    assert_eq!(structural.state.cell_text(2, 0), "2");
 
     // 刪除列：被搬動的公式同樣只重算一次。
     let mut deleted = Harness::new(80, 20);
@@ -7201,7 +7086,7 @@ fn commit_stats_report_recalc_and_history() {
         "delete recalculates the moved formula once"
     );
     assert_eq!(removed.circ, 0);
-    assert_eq!(deleted.state.cell_display(0, 0), "2");
+    assert_eq!(deleted.state.cell_text(0, 0), "2");
 
     // 工作表改名：整簿陳舊（公式解析移動），仍只重算一次且值正確。
     let mut renamed = Harness::new(80, 20);
@@ -7213,7 +7098,7 @@ fn commit_stats_report_recalc_and_history() {
         "rename seeds every formula in the workbook"
     );
     assert_eq!(rename.circ, 0);
-    assert_eq!(renamed.state.cell_display(0, 0), "2");
+    assert_eq!(renamed.state.cell_text(0, 0), "2");
 
     // 無變更提交不重算、不入棧。
     let mut noop = Harness::new(80, 20);
@@ -7231,9 +7116,9 @@ fn all_sixteen_commands_go_through_commit() {
     h.place_cursor(0, 0);
     let cut = h.state.cut();
     assert!(cut.pushed, "cut of a non-empty cell pushes");
-    assert_eq!(h.state.cell_display(0, 0), "");
+    assert_eq!(h.state.cell_text(0, 0), "");
     h.state.undo();
-    assert_eq!(h.state.cell_display(0, 0), "x");
+    assert_eq!(h.state.cell_text(0, 0), "x");
 
     // 2 paste。
     let mut h = Harness::new(80, 20);
@@ -7243,9 +7128,9 @@ fn all_sixteen_commands_go_through_commit() {
     h.place_cursor(1, h.state.cursor().1);
     let paste = h.state.paste();
     assert!(paste.pushed, "non-empty paste pushes");
-    assert_eq!(h.state.cell_display(1, 0), "x");
+    assert_eq!(h.state.cell_text(1, 0), "x");
     h.state.undo();
-    assert_eq!(h.state.cell_display(1, 0), "");
+    assert_eq!(h.state.cell_text(1, 0), "");
 
     // 3 insert_row_at：游標停在位移後的位置，redo 也回到那裡。
     let mut h = Harness::new(80, 20);
@@ -7259,46 +7144,46 @@ fn all_sixteen_commands_go_through_commit() {
     h.state.redo();
     assert_eq!(h.state.cursor(), (2, 0), "redo restores post-shift cursor");
     h.state.undo();
-    assert_eq!(h.state.cell_display(1, 0), "x");
+    assert_eq!(h.state.cell_text(1, 0), "x");
     h.state.undo();
-    assert_eq!(h.state.cell_display(1, 0), "");
+    assert_eq!(h.state.cell_text(1, 0), "");
 
     // 4 delete_row_at。
     let mut h = Harness::new(80, 20);
     edit_commit(&mut h, 1, 0, "x");
     let delete = h.state.delete_row_at(0);
     assert!(delete.pushed);
-    assert_eq!(h.state.cell_display(0, 0), "x");
+    assert_eq!(h.state.cell_text(0, 0), "x");
     h.state.undo();
-    assert_eq!(h.state.cell_display(1, 0), "x");
+    assert_eq!(h.state.cell_text(1, 0), "x");
 
     // 5 insert_col_at。
     let mut h = Harness::new(80, 20);
     edit_commit(&mut h, 0, 1, "x");
     let insert = h.state.insert_col_at(0);
     assert!(insert.pushed);
-    assert_eq!(h.state.cell_display(0, 2), "x");
+    assert_eq!(h.state.cell_text(0, 2), "x");
     h.state.undo();
-    assert_eq!(h.state.cell_display(0, 1), "x");
+    assert_eq!(h.state.cell_text(0, 1), "x");
 
     // 6 delete_col_at。
     let mut h = Harness::new(80, 20);
     edit_commit(&mut h, 0, 1, "x");
     let delete = h.state.delete_col_at(0);
     assert!(delete.pushed);
-    assert_eq!(h.state.cell_display(0, 0), "x");
+    assert_eq!(h.state.cell_text(0, 0), "x");
     h.state.undo();
-    assert_eq!(h.state.cell_display(0, 1), "x");
+    assert_eq!(h.state.cell_text(0, 1), "x");
 
     // 7 widen_col / 8 narrow_col。
     let mut h = Harness::new(80, 20);
     assert!(h.state.widen_col().pushed);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 13);
+    assert_eq!(h.state.col_width(0), 13);
     h.state.undo();
     assert!(h.state.narrow_col().pushed);
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 11);
+    assert_eq!(h.state.col_width(0), 11);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(h.state.col_width(0), 12);
 
     // 9 autofit（`g=` 走公開命令）。
     let mut h = Harness::new(80, 20);
@@ -7306,22 +7191,21 @@ fn all_sixteen_commands_go_through_commit() {
     press_autofit(&mut h);
     assert_eq!(h.state.undo_depth(), 1);
     assert_eq!(h.state.last_undo_label(), Some("自動適寬 A → 6"));
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 6);
+    assert_eq!(h.state.col_width(0), 6);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheets[0].col_width(0), 12);
+    assert_eq!(h.state.col_width(0), 12);
 
     // 10 taller_row / 11 shorter_row。
     let mut h = Harness::new(80, 20);
     assert!(h.state.taller_row().pushed);
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 2);
+    assert_eq!(h.state.row_height(0), 2);
     h.state.undo();
-    h.state.workbook.sheets[0]
-        .set_row_height(0, 3)
-        .expect("setup");
+    h.press(KeyCode::Char('+'));
+    h.press(KeyCode::Char('+'));
     assert!(h.state.shorter_row().pushed);
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 2);
+    assert_eq!(h.state.row_height(0), 2);
     h.state.undo();
-    assert_eq!(h.state.workbook.sheets[0].row_height(0), 3);
+    assert_eq!(h.state.row_height(0), 3);
 
     // 12 add_sheet。
     let mut h = Harness::new(80, 20);
@@ -7339,7 +7223,7 @@ fn all_sixteen_commands_go_through_commit() {
 
     // 14 delete_sheet。
     let mut h = Harness::new(80, 20);
-    h.state.workbook.add_sheet("Data").expect("setup");
+    h.state.add_sheet("Data");
     assert!(h.state.delete_sheet(1).pushed);
     assert_eq!(h.state.sheet_count(), 1);
     h.state.undo();
@@ -7347,7 +7231,7 @@ fn all_sixteen_commands_go_through_commit() {
 
     // 15 move_sheet。
     let mut h = Harness::new(80, 20);
-    h.state.workbook.add_sheet("Data").expect("setup");
+    h.state.add_sheet("Data");
     assert!(h.state.move_sheet(0, 1).pushed);
     assert_eq!(h.state.sheet_name(0), Some("Data"));
     h.state.undo();
@@ -7357,7 +7241,7 @@ fn all_sixteen_commands_go_through_commit() {
     let mut h = Harness::new(80, 20);
     let edit = edit_commit(&mut h, 0, 0, "v");
     assert!(edit.pushed);
-    assert_eq!(h.state.cell_display(0, 0), "v");
+    assert_eq!(h.state.cell_text(0, 0), "v");
     h.state.undo();
-    assert_eq!(h.state.cell_display(0, 0), "");
+    assert_eq!(h.state.cell_text(0, 0), "");
 }
