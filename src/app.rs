@@ -324,6 +324,19 @@ impl AppState {
         self.cursor_col = col.min(MAX_COLS - 1);
     }
 
+    /// 情境 hook：設定跨幀視窗錨點（測試專用；只寫 top/left，保留 lines/cols）。
+    #[cfg(test)]
+    pub fn stage_viewport_anchor(&mut self, top: usize, left: usize) {
+        self.viewport.top = top;
+        self.viewport.left = left;
+    }
+
+    /// 情境 hook：設定存檔目標（測試專用；不落盤、不改未存檔基準）。
+    #[cfg(test)]
+    pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
+        self.file_path = Some(path.into());
+    }
+
     /// 游標 `A1` 字串（測試斷言用）。
     #[cfg(test)]
     pub fn cursor_a1(&self) -> String {
@@ -358,6 +371,78 @@ impl AppState {
     #[cfg(test)]
     pub fn display_height(&self) -> Option<usize> {
         self.display_height_for_row(self.cursor_row)
+    }
+
+    /// 說明覆蓋是否可見（測試查詢）。
+    #[cfg(test)]
+    pub fn help_visible(&self) -> bool {
+        self.help_visible
+    }
+
+    /// 說明覆蓋捲動偏移（測試查詢）。
+    #[cfg(test)]
+    pub fn help_scroll(&self) -> usize {
+        self.help_scroll
+    }
+
+    /// 說明覆蓋最大合法捲動偏移（測試查詢；與夾取共用同一個私有推導）。
+    #[cfg(test)]
+    pub fn help_scroll_limit(&self) -> usize {
+        self.help_max_scroll()
+    }
+
+    /// 跨幀視窗錨點（測試查詢）。
+    #[cfg(test)]
+    pub fn viewport(&self) -> crate::ui::viewport::Viewport {
+        self.viewport
+    }
+
+    /// Insert 編輯工作階段（測試查詢；非 Insert 回 `None`）。
+    #[cfg(test)]
+    pub fn editor(&self) -> Option<&Editor> {
+        self.editor.as_ref()
+    }
+
+    /// 命令列／搜尋緩衝文字（測試查詢）。
+    #[cfg(test)]
+    pub fn cmdline_text(&self) -> String {
+        self.cmd_buffer.iter().collect()
+    }
+
+    /// 命令列／搜尋文字游標（測試查詢）。
+    #[cfg(test)]
+    pub fn cmdline_cursor(&self) -> usize {
+        self.cmd_cursor
+    }
+
+    /// 內部剪貼簿（測試查詢）。
+    #[cfg(test)]
+    pub fn clipboard(&self) -> Option<&Clipboard> {
+        self.clipboard.as_ref()
+    }
+
+    /// 存檔目標（測試查詢；尚未指定回 `None`）。
+    #[cfg(test)]
+    pub fn file_path(&self) -> Option<&std::path::Path> {
+        self.file_path.as_deref()
+    }
+
+    /// Vim 開關（測試查詢）。
+    #[cfg(test)]
+    pub fn vim_enabled(&self) -> bool {
+        self.vim_enabled
+    }
+
+    /// 全域自動換行旗標（測試查詢）。
+    #[cfg(test)]
+    pub fn wrap_enabled(&self) -> bool {
+        self.wrap_enabled
+    }
+
+    /// 上次搜尋字串（測試查詢）。
+    #[cfg(test)]
+    pub fn search_query(&self) -> Option<&str> {
+        self.search_query.as_deref()
     }
 
     /// 活頁簿複本（測試查詢；只用於整體不變式的前後比較）。
@@ -1730,12 +1815,6 @@ impl AppState {
     /// 進入命令列（`:`）。
     pub fn enter_command(&mut self) {
         self.enter_cmd_input(Mode::CommandLine);
-    }
-
-    /// 命令列 / 搜尋輸入緩衝文字（測試斷言用）。
-    #[cfg(test)]
-    pub fn cmd_text(&self) -> String {
-        self.cmd_buffer.iter().collect()
     }
 
     /// 取消命令列 / 搜尋輸入（緩衝丟棄，回 Normal 停留）。
