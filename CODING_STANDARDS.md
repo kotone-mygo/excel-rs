@@ -42,6 +42,26 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - A new structural operation is one entry in `StructuralChange`, not a new
   per-sheet loop. Cursor moves reuse `StructuralShift::map_row`/`map_col`.
 
+## Test surface（測試面）
+
+- Behavior tests and `Harness` live in the crate-root `#[cfg(test)]` module,
+  outside `app`; `app` keeps only the single internal seam test. Tests must not
+  read `AppState` fields or call private helpers (ADR-0015).
+- Assert facts the screen already shows through the status line or grid
+  (`buffer_text()`): address, mode, selection, `[+]`, pending digits, status
+  message, visible cells, help overlay. Use a named observation query only for
+  a fact the screen cannot show.
+- Stage state with keys and existing commands (`press`/`paste`, `set_vim`,
+  `toggle_wrap`). For states a user cannot reach, use the `Harness` scenario
+  hooks (`place_cursor`, `stage_cell`, `stage_col_width`,
+  `stage_viewport_anchor`, `stage_file_path`, `recalc_for_test`).
+- Never add a public field or promote a private helper for a test. Observation
+  queries are read-only crate-visible methods on `AppState`; new ones are
+  test-only, and a new fact gets a named query before it gets a test. Do not
+  return mutable references or mirror fields in an `observe()` struct.
+- `AppState::render_frame` is the only frame step shared by `run_loop` and
+  `Harness::render`; do not add a second clear/draw path for tests.
+
 ## Help directory (`src/vim.rs`)
 
 - Keep `help_entries()` `key` values stable; only amend `desc`. Renaming a
