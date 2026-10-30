@@ -123,7 +123,7 @@ pub enum PendingKey {
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
     /// 活頁簿（測試只能經具名查詢或情境 hook 存取）。
-    pub workbook: Workbook,
+    workbook: Workbook,
     /// 作用中工作表。
     sheet: usize,
     /// 游標列。
