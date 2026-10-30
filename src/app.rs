@@ -133,17 +133,17 @@ pub struct AppState {
     /// 模式。
     mode: Mode,
     /// Vim 開關。
-    pub vim_enabled: bool,
+    vim_enabled: bool,
     /// 全域自動換行旗標（#34 純檢視：預設關，不寫檔不入復原棧）。
-    pub wrap_enabled: bool,
+    wrap_enabled: bool,
     /// 狀態列訊息（含 config 警告）。
-    pub status_message: Option<String>,
+    status_message: Option<String>,
     /// 跨幀保留的視窗（每幀由 [`crate::ui::viewport::derive`] 推導一次，ADR-0011）。
-    pub viewport: crate::ui::viewport::Viewport,
+    viewport: crate::ui::viewport::Viewport,
     /// Undo 棧（前後快照，至多 [`UNDO_DEPTH`] 步，環形丟棄最早）。
-    pub undo_stack: Vec<UndoEntry>,
+    undo_stack: Vec<UndoEntry>,
     /// Redo 棧（undo 後可重做；新操作清空）。
-    pub redo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
     /// `g` 前綴等待（`gg` 到頂；原型已驗證做法）。
     pending_g: bool,
     /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作，#14）。
@@ -160,36 +160,36 @@ pub struct AppState {
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
-    pub clipboard: Option<Clipboard>,
+    clipboard: Option<Clipboard>,
     /// Insert 編輯工作階段（`mode == Insert` 時 `Some`，其餘 `None`）。
-    pub editor: Option<Editor>,
+    editor: Option<Editor>,
     /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
     /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
     pub paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
-    pub file_path: Option<PathBuf>,
+    file_path: Option<PathBuf>,
     /// 上次載入或上次 `:w` 的檔案內容（未存檔比對基準）。
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
     unsaved: bool,
     /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時有效）。
-    pub cmd_buffer: Vec<char>,
+    cmd_buffer: Vec<char>,
     /// 命令列 / 搜尋文字游標（字元索引 `0..=len`）。
-    pub cmd_cursor: usize,
+    cmd_cursor: usize,
     /// 上次搜尋字串（`n`/`N` 走訪依據，作用中工作表即時重算）。
-    pub search_query: Option<String>,
+    search_query: Option<String>,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
-    pub help_visible: bool,
+    help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
-    pub help_scroll: usize,
+    help_scroll: usize,
     /// 一覽上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#23）。
-    pub help_vis_lines: usize,
+    help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
-    pub help_return_mode: Mode,
+    help_return_mode: Mode,
     /// 開啟一覽前的游標（關閉後原位返回；一覽內不改游標）。
-    pub help_return_cursor: (usize, usize),
+    help_return_cursor: (usize, usize),
     /// 開啟一覽前的選取錨點（`Visual` 保留，關閉後還原）。
-    pub help_return_anchor: Option<(usize, usize)>,
+    help_return_anchor: Option<(usize, usize)>,
 }
 
 impl AppState {
