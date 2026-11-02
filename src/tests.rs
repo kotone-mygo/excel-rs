@@ -5197,7 +5197,11 @@ fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
     assert_eq!(f1.len(), 1, "directory must have exactly one F1 entry");
     assert_eq!(f1[0].group, "全域");
     assert_eq!(f1[0].action, "公式速查");
-    assert!(!f1[0].desc.is_empty());
+    assert!(
+        f1[0].desc.contains("公式速查"),
+        "F1 desc must name the feature, not just say it is an overlay: {:?}",
+        f1[0].desc
+    );
 
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
@@ -5210,8 +5214,8 @@ fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
         "help overlay must list the F1 公式速查 entry:\n{text}"
     );
     assert!(
-        c.contains(&compact("開啟或關閉唯讀覆蓋")),
-        "F1 entry must describe the read-only overlay:\n{text}"
+        c.contains(&compact("開關公式速查覆蓋")),
+        "F1 entry must describe the formula cheat sheet:\n{text}"
     );
 }
 
