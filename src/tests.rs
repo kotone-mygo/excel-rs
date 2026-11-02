@@ -5036,6 +5036,52 @@ fn cheat_sheet_80x10_close_clears_first_frame_without_remnants() {
 }
 
 #[test]
+fn cheat_sheet_open_discards_pending_count() {
+    // #81 review：開速查要清待定數字；否則 `3 F1 Esc j` 會把 3 帶回來移動 3 列。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('3'));
+    h.press(KeyCode::F(1));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("新手入口")),
+        "F1 must open the cheat sheet"
+    );
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('j'));
+    assert_eq!(
+        h.state.cursor(),
+        (1, 0),
+        "pending 3 must not survive opening the cheat sheet"
+    );
+}
+
+#[test]
+fn cheat_sheet_open_discards_g_r_c_prefix() {
+    // #81 review：`r` 前綴不得穿過速查；回來按 `i` 要進 Insert，不是插入列。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('r'));
+    h.press(KeyCode::F(1));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("新手入口")),
+        "F1 must open the cheat sheet"
+    );
+    h.press(KeyCode::Esc);
+    h.render();
+    assert!(
+        !compact(&h.buffer_text()).contains(&compact("新手入口")),
+        "Esc must close the cheat sheet"
+    );
+    h.press(KeyCode::Char('i'));
+    assert_eq!(
+        h.state.mode(),
+        Mode::Insert,
+        "the r prefix must not survive opening the cheat sheet"
+    );
+    assert_eq!(h.state.cursor(), (0, 0), "no row may be inserted");
+}
+
+#[test]
 fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
     // #85：命令列／搜尋輸入時 `F1` 不開（維持既有輸入模式）；`?` 一覽
     // 開著時由一覽優先，`F1` 既不開速查也不關一覽。

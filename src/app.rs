@@ -892,11 +892,13 @@ impl AppState {
     /// 開啟公式速查（#85 全螢幕唯讀覆蓋）。
     ///
     /// 只動自己的可見旗標與捲動偏移：模式、游標、錨點與編輯器原樣，
-    /// 關閉後結構性返回；捲動由頂開始。
+    /// 關閉後結構性返回；捲動由頂開始。與 [`open_help`] 一致，開覆蓋
+    /// 即清待定狀態（`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋）。
     pub fn open_cheat_sheet(&mut self) {
         if self.cheat_sheet_visible || !self.can_open_cheat_sheet() {
             return;
         }
+        self.clear_pending();
         self.cheat_sheet_scroll = 0;
         self.clamp_cheat_sheet_scroll();
         self.cheat_sheet_visible = true;
