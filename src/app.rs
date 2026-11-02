@@ -2609,7 +2609,7 @@ impl AppState {
     /// 公式列文字（#83）：Normal／Visual 時為游標格的公式原文；該格值是
     /// 錯誤值時改顯示白話原因（#82）。其餘模式與非公式格為空。唯讀呈現，
     /// 不經編輯器、不改檔案內容。
-    fn formula_bar_text(&self) -> String {
+    fn formula_line_text(&self) -> String {
         if !matches!(self.mode, Mode::Normal | Mode::Visual) {
             return String::new();
         }
@@ -2628,7 +2628,7 @@ impl AppState {
     /// 公式提示列文字（#84）：Insert 且編輯緩衝（trim 後）以 `=` 起頭時，依
     /// 文字游標前的文字取函數清單／該函數簽名與說明／參照語法摘要；其餘
     /// 模式與非公式文字空白。每幀推導一次，`ui` 只排版與截斷。
-    fn hint_bar_text(&self) -> String {
+    fn hint_line_text(&self) -> String {
         if self.mode != Mode::Insert {
             return String::new();
         }
@@ -2683,8 +2683,8 @@ impl AppState {
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix(),
-            formula_bar: self.formula_bar_text(),
-            hint_bar: self.hint_bar_text(),
+            formula_line: self.formula_line_text(),
+            hint_line: self.hint_line_text(),
             slice: &slice,
             editor: self.editor.as_ref(),
             cmd_buffer,
