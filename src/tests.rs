@@ -8460,17 +8460,21 @@ fn empty_cut_and_paste_leave_dirty_state_unchanged() {
         "empty clipboard paste must keep unsaved state"
     );
 
-    // 空剪下（空白格）：狀態訊息照舊，不進棧、不動未存檔。
+    // 空剪下（空白格）：狀態訊息照舊，不進棧、不動未存檔、不覆寫剪貼簿。
     let cut = h.state.cut();
     assert_eq!(cut, Commit::default());
     assert_eq!(h.state.status(), Some("已剪下 1x1"));
     assert_eq!(h.state.undo_depth(), undo_before, "empty cut must not push");
     assert!(h.state.is_dirty(), "empty cut must keep unsaved state");
+    assert!(
+        h.state.clipboard().is_none(),
+        "empty cut must not replace the clipboard"
+    );
 
-    // 貼上空白剪貼簿：同樣 no-op，不進棧、不動未存檔。
+    // 剪貼簿仍是空：貼上提示不變，不進棧、不動未存檔。
     let blank_paste = h.state.paste();
     assert_eq!(blank_paste, Commit::default());
-    assert_eq!(h.state.status(), Some("已貼上 1 格"));
+    assert_eq!(h.state.status(), Some("剪貼簿為空"));
     assert_eq!(
         h.state.undo_depth(),
         undo_before,
@@ -9009,5 +9013,67 @@ fn dot_repeats_paste_at_current_cursor() {
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('.'));
     assert_eq!(h.state.cell_text(2, 0), "a");
+    assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn empty_cut_keeps_clipboard_for_paste() {
+    // #86 review：空剪下是 no-op，不覆寫剪貼簿；之後 `p` 仍貼得出先前複製的內容。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    h.press(KeyCode::Char('y'));
+    h.place_cursor(2, 3);
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已剪下 1x1"));
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.cell_text(2, 3), "a");
+}
+
+#[test]
+fn dot_repeat_shows_only_the_command_status() {
+    // #86：重播不額外加「重複」訊息，狀態列仍是命令自己的訊息。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('>'));
+    let widened = h.state.col_width(0);
+    h.press(KeyCode::Char('.'));
+    let status = h.state.status().unwrap_or_default();
+    assert_eq!(status, format!("欄寬 {}", widened + 1));
+    assert!(
+        !status.contains("重複"),
+        "no extra repeat message: {status}"
+    );
+}
+
+#[test]
+fn dot_visual_ignored_keeps_register() {
+    // #86：Visual 內 `.` 忽略且不清暫存器；離開 Visual 後仍可重播。
+    use crate::vim::Mode;
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('>'));
+    let widened = h.state.col_width(0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.col_width(0), widened + 1);
+}
+
+#[test]
+fn dot_repeats_row_insert_below_at_cursor() {
+    // #86：`ro` 重播仍在游標列後插入（側別由 Side 記錄）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 1, 0, "b");
+    h.press(KeyCode::Char('r'));
+    h.press(KeyCode::Char('o'));
+    assert_eq!(h.state.cell_text(0, 0), "a");
+    assert_eq!(h.state.cell_text(1, 0), "");
+    assert_eq!(h.state.cell_text(2, 0), "b");
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(0, 0), "a");
+    assert_eq!(h.state.cell_text(1, 0), "");
+    assert_eq!(h.state.cell_text(2, 0), "");
+    assert_eq!(h.state.cell_text(3, 0), "b");
     assert_eq!(h.state.undo_depth(), 2);
 }

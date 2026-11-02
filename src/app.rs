@@ -137,12 +137,36 @@ pub enum PendingKey {
     C,
 }
 
+/// 列／欄插入的相對側（`ri`/`ro`、`ci`/`co`；ADR-0017）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// 游標前／上（`ri`/`ci`）。
+    Before,
+    /// 游標後／下（`ro`/`co`）。
+    After,
+}
+
+/// 編輯重播的上下文（`.` 以整格文字重播；ADR-0017）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditRepeat {
+    /// 上次落格的最終編輯緩衝。
+    text: String,
+    /// 上次確認鍵的列移動。
+    drow: isize,
+    /// 上次確認鍵的欄移動。
+    dcol: isize,
+    /// 來源列（公式位移用）。
+    row: usize,
+    /// 來源欄（公式位移用）。
+    col: usize,
+}
+
 /// 可重播的變更（`.`；ADR-0017）。
 ///
 /// 只記命令與重播所需的上下文，不記座標效果：重播一律在當前游標位置
-/// 重新求值（位置語意）。記錄點在按鍵層（`dispatch_normal_action`／前綴
-/// 第二鍵）與 [`AppState::confirm_edit`]；只有真的推入復原紀錄的變更才
-/// 更新暫存器（無效命令與 no-op 不覆寫）。
+/// 重新求值（位置語意）。記錄點在命令本身（剪下、編輯落格）或按鍵層
+/// （列／欄插入側、`g=` 欄數）；只有真的推入復原紀錄的變更才更新暫存器
+/// （無效命令與 no-op 不覆寫）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Repeat {
     /// 剪下；`rows`/`cols` 為上次選取尺寸，重播以當前格為左上（越界夾取）。
@@ -160,21 +184,15 @@ enum Repeat {
     /// 自動適寬；`cols` 為上次作用的欄數（Normal 為 1）。
     Autofit { cols: usize },
     /// 在游標列前／後插入一列。
-    InsertRow { below: bool },
+    InsertRow { side: Side },
     /// 刪除游標列。
     DeleteRow,
     /// 在游標欄前／後插入一欄。
-    InsertCol { right: bool },
+    InsertCol { side: Side },
     /// 刪除游標欄。
     DeleteCol,
     /// 編輯落格：記最終文字、確認鍵移動與來源位址（公式位移用）。
-    Edit {
-        text: String,
-        drow: isize,
-        dcol: isize,
-        row: usize,
-        col: usize,
-    },
+    Edit(EditRepeat),
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
@@ -1111,10 +1129,18 @@ impl AppState {
         self.mode = Mode::Normal;
     }
 
-    /// `d` 剪下：複製後清空來源，後復位。
+    /// `d` 剪下：複製後清空來源，後復位；成功才更新重複暫存器。
     pub fn cut(&mut self) -> Commit {
         let (t, l, b, r) = self.selected_bounds();
-        self.cut_range(t, l, b, r)
+        let committed = self.cut_range(t, l, b, r);
+        self.remember(
+            Repeat::Cut {
+                rows: b - t + 1,
+                cols: r - l + 1,
+            },
+            committed,
+        );
+        committed
     }
 
     /// 剪下指定範圍（游標不動；Visual 收尾共用）。
@@ -1124,15 +1150,19 @@ impl AppState {
     fn cut_range(&mut self, t: usize, l: usize, b: usize, r: usize) -> Commit {
         let (rows, cols) = (b - t + 1, r - l + 1);
         let sheet = self.sheet;
-        self.commit(format!("剪下 {rows}x{cols}"), move |state| {
-            let clip = state.workbook.sheets[sheet].copy_range(t, l, b, r);
-            state.clipboard = Some(clip);
+        let clip = self.workbook.sheets[sheet].copy_range(t, l, b, r);
+        let committed = self.commit(format!("剪下 {rows}x{cols}"), move |state| {
             state.workbook.sheets[sheet].clear_range(t, l, b, r);
             state.set_status(format!("已剪下 {rows}x{cols}"));
             state.exit_visual();
             state.mode = Mode::Normal;
             Ok(())
-        })
+        });
+        // 空剪下是 no-op：不覆寫剪貼簿（no-op 不應有副作用；#86 review）。
+        if committed.pushed {
+            self.clipboard = Some(clip);
+        }
+        committed
     }
 
     /// `p` 貼上：剪貼簿左上對齊游標；公式先以文法位移（`$` 不動、越界裸
@@ -1321,21 +1351,18 @@ impl AppState {
         })
     }
 
-    /// `g=` 依整欄顯示文字自動適寬（#44、#45）。
+    /// `g=` 的目標欄：Normal 為游標欄；Visual 為正規化選取涵蓋的每一欄。
     ///
-    /// Normal 作用於游標欄；Visual 作用於正規化選取涵蓋的每一欄，列選取
-    /// 不限制量測範圍。量測使用 `ui::cell_text` + `ui::autofit_width`（公式
-    /// 取結果、CJK 佔 2 欄、格內換行取最長硬行），空欄回預設寬、其餘為
-    /// `max(最長顯示寬, MIN_COL_WIDTH)`。所有實際變更合併為一筆 undo，無變更不入棧。
-    /// 游標、檔案內容與換行旗標皆不動，且一律退出 Visual／清除前綴。
-    fn autofit_cols(&mut self) -> Commit {
-        let targets: Vec<usize> = if self.is_visual() {
+    /// 量測使用 `ui::cell_text` + `ui::autofit_width`（公式取結果、CJK 佔 2 欄、
+    /// 格內換行取最長硬行），空欄回預設寬、其餘為 `max(最長顯示寬, MIN_COL_WIDTH)`。
+    /// 實際套用見 [`AppState::autofit_columns`]；重播以 `targets.len()` 記欄數。
+    fn autofit_targets(&self) -> Vec<usize> {
+        if self.is_visual() {
             let (_, left, _, right) = self.selected_bounds();
             (left..=right).collect()
         } else {
             vec![self.cursor_col]
-        };
-        self.autofit_columns(targets)
+        }
     }
 
     /// 對指定欄自動適寬（`g=` 與重播共用；所有變更合併一筆 undo）。
@@ -1669,36 +1696,38 @@ impl AppState {
                 self.shorter_row();
             }
             Repeat::Autofit { cols } => self.repeat_autofit(cols),
-            Repeat::InsertRow { below } => {
-                let at = if below {
-                    self.cursor_row + 1
-                } else {
-                    self.cursor_row
-                };
-                self.insert_row_at(at);
+            Repeat::InsertRow { side } => {
+                self.insert_row_side(side);
             }
             Repeat::DeleteRow => {
                 self.delete_row_at(self.cursor_row);
             }
-            Repeat::InsertCol { right } => {
-                let at = if right {
-                    self.cursor_col + 1
-                } else {
-                    self.cursor_col
-                };
-                self.insert_col_at(at);
+            Repeat::InsertCol { side } => {
+                self.insert_col_side(side);
             }
             Repeat::DeleteCol => {
                 self.delete_col_at(self.cursor_col);
             }
-            Repeat::Edit {
-                text,
-                drow,
-                dcol,
-                row,
-                col,
-            } => self.repeat_edit(&text, drow, dcol, row, col),
+            Repeat::Edit(edit) => self.repeat_edit(&edit),
         }
+    }
+
+    /// 在游標列的指定側插入一列（`ri`/`ro` 與重播共用）。
+    fn insert_row_side(&mut self, side: Side) -> Commit {
+        let at = match side {
+            Side::Before => self.cursor_row,
+            Side::After => self.cursor_row + 1,
+        };
+        self.insert_row_at(at)
+    }
+
+    /// 在游標欄的指定側插入一欄（`ci`/`co` 與重播共用）。
+    fn insert_col_side(&mut self, side: Side) -> Commit {
+        let at = match side {
+            Side::Before => self.cursor_col,
+            Side::After => self.cursor_col + 1,
+        };
+        self.insert_col_at(at)
     }
 
     /// 重播剪下：以當前格為左上套用上次選取尺寸（越界夾取）。
@@ -1724,54 +1753,22 @@ impl AppState {
     /// 重播編輯：以當前格為目標寫入上次最終文字（公式依位址差位移），並
     /// 套用上次確認鍵的移動（Enter 下移／Tab 右移／Esc 停留；ADR-0017）。
     ///
-    /// 目標格已有相同內容時比照 [`AppState::confirm_edit`] 的 no-op 路徑：
+    /// 目標格已有相同內容時比照 [`AppState::commit_cell`] 的 no-op 路徑：
     /// 不推歷史、仍套用移動（連續 `.` 可跳過已填好的格）。
-    fn repeat_edit(&mut self, text: &str, drow: isize, dcol: isize, row: usize, col: usize) {
+    fn repeat_edit(&mut self, edit: &EditRepeat) {
         let target_row = self.cursor_row;
         let target_col = self.cursor_col;
-        let delta_row = target_row as isize - row as isize;
-        let delta_col = target_col as isize - col as isize;
-        let base = ModelCell::from_input(text);
-        let trimmed = text.trim();
+        let delta_row = target_row as isize - edit.row as isize;
+        let delta_col = target_col as isize - edit.col as isize;
+        let base = ModelCell::from_input(&edit.text);
+        let trimmed = edit.text.trim();
         let shifted = if base.formula.is_some() {
-            formula::shift_refs(trimmed, delta_row, delta_col)
-                .unwrap_or_else(|| trimmed.to_string())
+            formula::shift_refs(trimmed, delta_row, delta_col).unwrap_or_else(|| edit.text.clone())
         } else {
-            text.to_string()
+            edit.text.clone()
         };
         let cell = ModelCell::from_input(&shifted);
-        let old = self.workbook.sheets[self.sheet].get(target_row, target_col);
-        let changed = old != cell;
-        let same_formula = old.formula.is_some() && old.formula == cell.formula;
-        if !changed || same_formula {
-            if drow != 0 || dcol != 0 {
-                self.move_cursor(drow, dcol);
-            } else {
-                self.clear_pending();
-            }
-            return;
-        }
-        let addr = Address::new(self.sheet, target_row, target_col);
-        let a1 = addr.to_a1();
-        let sheet = self.sheet;
-        let _ = self.commit(format!("編輯 {a1}"), move |state| {
-            state.workbook.sheets[sheet]
-                .set(target_row, target_col, cell)
-                .map_err(|e| e.to_string())?;
-            state.mode = Mode::Normal;
-            state.editor = None;
-            if drow != 0 || dcol != 0 {
-                state.move_cursor(drow, dcol);
-            } else {
-                state.clear_pending();
-            }
-            Ok(())
-        });
-        // 壞公式可見性：比照 `confirm_edit`，錯誤值一律狀態列一行 + log。
-        let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
-        if let crate::model::Value::Error(e) = &cur.value {
-            self.report_error(format!("公式錯誤 {e}"));
-        }
+        self.commit_cell(cell, edit.drow, edit.dcol);
     }
 
     /// 保證作用中工作表索引有效（刪表後夾取，空簿兜底 0）。
@@ -1938,12 +1935,37 @@ impl AppState {
     ///
     /// 內容真變才經提交入 undo 棧（空格確認與同公式原文確認等 no-op 不擋
     /// `:q`；輸入中途不入棧，#19）；公式求值為錯誤值則狀態列報錯 + 寫 log。
+    /// 落格成功才更新重複暫存器（含終端機貼上的分段落格；ADR-0017）。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) -> Commit {
         self.paste_unconfirmed = false;
         // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
         debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let text = self.editor.as_ref().map(Editor::text).unwrap_or_default();
         let cell = ModelCell::from_input(&text);
+        let row = self.cursor_row;
+        let col = self.cursor_col;
+        let committed = self.commit_cell(cell, drow, dcol);
+        if committed.pushed {
+            self.remember(
+                Repeat::Edit(EditRepeat {
+                    text,
+                    drow,
+                    dcol,
+                    row,
+                    col,
+                }),
+                committed,
+            );
+        }
+        committed
+    }
+
+    /// 落格共用路徑（`confirm_edit` 與重播）：no-op 檢查、提交、確認鍵移動、
+    /// Insert 收尾與公式錯誤回報。
+    ///
+    /// 無變更（同值或同公式原文）不推歷史，但仍清編輯器並套用移動；重播
+    /// 路徑本來就在 Normal，收尾為 no-op。失敗時活頁簿不變、編輯器保留。
+    fn commit_cell(&mut self, cell: ModelCell, drow: isize, dcol: isize) -> Commit {
         let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
         let changed = old != cell;
         // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
@@ -1965,7 +1987,7 @@ impl AppState {
         let sheet = self.sheet;
         let row = self.cursor_row;
         let col = self.cursor_col;
-        let committed = self.commit(format!("編輯 {a1}"), |state| {
+        let committed = self.commit(format!("編輯 {a1}"), move |state| {
             state.workbook.sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
@@ -1983,16 +2005,6 @@ impl AppState {
         let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
             self.report_error(format!("公式錯誤 {e}"));
-        }
-        // 落格成功才更新重複暫存器（含終端機貼上的分段落格；ADR-0017）。
-        if committed.pushed {
-            self.repeat = Some(Repeat::Edit {
-                text,
-                drow,
-                dcol,
-                row,
-                col,
-            });
         }
         committed
     }
@@ -2444,15 +2456,8 @@ impl AppState {
             }
             Some(NormalAction::Cut) => {
                 self.discard_count();
-                let (t, l, b, r) = self.selected_bounds();
-                let commit = self.cut();
-                self.remember(
-                    Repeat::Cut {
-                        rows: b - t + 1,
-                        cols: r - l + 1,
-                    },
-                    commit,
-                );
+                // `cut` 自己記錄選取尺寸（命令本身知道，重播走 `cut_range` 不再記錄）。
+                self.cut();
             }
             Some(NormalAction::Paste) => {
                 self.discard_count();
@@ -2678,13 +2683,9 @@ impl AppState {
                     // `g=` 依顯示文字自動適寬游標欄或選取欄；數字前綴只執行一次。
                     Some(GPrefixAction::AutoFit) => {
                         self.discard_count();
-                        let cols = if self.is_visual() {
-                            let (_, left, _, right) = self.selected_bounds();
-                            right - left + 1
-                        } else {
-                            1
-                        };
-                        let commit = self.autofit_cols();
+                        let targets = self.autofit_targets();
+                        let cols = targets.len();
+                        let commit = self.autofit_columns(targets);
                         self.remember(Repeat::Autofit { cols }, commit);
                         return false;
                     }
@@ -2696,22 +2697,19 @@ impl AppState {
                 match code {
                     KeyCode::Char('i') | KeyCode::Char('I') => {
                         self.discard_count();
-                        let at = self.cursor_row;
-                        let commit = self.insert_row_at(at);
-                        self.remember(Repeat::InsertRow { below: false }, commit);
+                        let commit = self.insert_row_side(Side::Before);
+                        self.remember(Repeat::InsertRow { side: Side::Before }, commit);
                         return false;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
                         self.discard_count();
-                        let at = self.cursor_row + 1;
-                        let commit = self.insert_row_at(at);
-                        self.remember(Repeat::InsertRow { below: true }, commit);
+                        let commit = self.insert_row_side(Side::After);
+                        self.remember(Repeat::InsertRow { side: Side::After }, commit);
                         return false;
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
                         self.discard_count();
-                        let at = self.cursor_row;
-                        let commit = self.delete_row_at(at);
+                        let commit = self.delete_row_at(self.cursor_row);
                         self.remember(Repeat::DeleteRow, commit);
                         return false;
                     }
@@ -2723,22 +2721,19 @@ impl AppState {
                 match code {
                     KeyCode::Char('i') | KeyCode::Char('I') => {
                         self.discard_count();
-                        let at = self.cursor_col;
-                        let commit = self.insert_col_at(at);
-                        self.remember(Repeat::InsertCol { right: false }, commit);
+                        let commit = self.insert_col_side(Side::Before);
+                        self.remember(Repeat::InsertCol { side: Side::Before }, commit);
                         return false;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
                         self.discard_count();
-                        let at = self.cursor_col + 1;
-                        let commit = self.insert_col_at(at);
-                        self.remember(Repeat::InsertCol { right: true }, commit);
+                        let commit = self.insert_col_side(Side::After);
+                        self.remember(Repeat::InsertCol { side: Side::After }, commit);
                         return false;
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
                         self.discard_count();
-                        let at = self.cursor_col;
-                        let commit = self.delete_col_at(at);
+                        let commit = self.delete_col_at(self.cursor_col);
                         self.remember(Repeat::DeleteCol, commit);
                         return false;
                     }
