@@ -227,6 +227,9 @@ pub enum Expr {
     Error(CellError),
     Cell(CellRef),
     Range(RangeRef),
+    /// 裸識別字（非 `TRUE`/`FALSE` 的表外或表內名）：求值 `#NAME?`，保留原文
+    /// 供錯誤原因指名。
+    Name(String),
     Func(String, Vec<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
@@ -584,14 +587,14 @@ fn expr_parser_with<'src>(
             )
             .map(|pair: (&str, Vec<Expr>)| Expr::Func(pair.0.to_string(), pair.1));
 
-        // — 布林 / 裸名（未知識別字 → `#NAME?` 語義）—
+        // — 布林 / 裸名（識別字保留原文；求值時才判定是否為表內函數）—
         let bool_or_name = chumsky::text::ascii::ident().map(|s: &str| {
             if s.eq_ignore_ascii_case("true") {
                 Expr::Bool(true)
             } else if s.eq_ignore_ascii_case("false") {
                 Expr::Bool(false)
             } else {
-                Expr::Error(CellError::Name)
+                Expr::Name(s.to_string())
             }
         });
 
@@ -1042,21 +1045,38 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// 參照語法摘要段：範圍、`$` 絕對與跨表寫法（既有語法事實）。
+/// 參照語法事實表（提示列與公式速查的唯一真相源）：
+/// `(form, short_label, long_label)`。
+///
+/// 提示列併短標籤成一句；速查逐列印 `form` + 長標籤。兩處不得各寫一份。
+const REFERENCE_FORMS: [(&str, &str, &str); 5] = [
+    ("A1", "A1 單格", "單格"),
+    ("A1:B2", "範圍 A1:B2", "範圍（左上:右下）"),
+    ("$A$1", "$ 鎖定欄列（$A$1）", "絕對欄列，複製公式時不位移"),
+    ("Sheet1!A1", "跨表 Sheet1!A1", "跨表參照"),
+    (
+        "'My Sheet'!A1",
+        "表名含空白用 'My Sheet'!A1",
+        "表名含空白或特殊字元時用單引號",
+    ),
+];
+
+/// 參照語法摘要段：事實表的短標籤併成一句。
 fn reference_syntax_hint() -> String {
-    "參照寫法：範圍 A1:B2、$ 鎖定欄列（$A$1）、跨表 Sheet1!A1、表名含空白用 'My Sheet'!A1。"
-        .to_string()
+    let forms: Vec<&str> = REFERENCE_FORMS.iter().map(|(_, short, _)| *short).collect();
+    format!("參照寫法：{}。", forms.join("、"))
 }
 
 /// 一句白話錯誤原因（#82；#85 公式速查的 5 個錯誤代碼對照讀同一份）。
 ///
-/// 不含錯誤代碼前綴：公式列由 [`error_reason`] 加上代碼，速查自己排版。
+/// 不含錯誤代碼前綴，也不含指向 `F1` 的下一步：速查自己也印這一句，而
+/// 速查開著時按 `F1` 會關掉它。公式列才由 [`error_reason`] 補上 `F1` 指路。
 pub fn error_explanation(code: &CellError) -> &'static str {
     match code {
         CellError::Div0 => "除數為 0，不能相除。",
         CellError::Circ => "公式循環參照到自己，請改寫公式。",
-        CellError::Name => "公式裡有不支援的函數名。",
-        CellError::Value => "公式語法或型別錯誤，按 F1 開公式速查看語法。",
+        CellError::Name => "公式裡有不支援的名稱。",
+        CellError::Value => "公式語法或型別錯誤。",
         CellError::Ref => "參照的儲存格或工作表已不存在。",
     }
 }
@@ -1064,14 +1084,18 @@ pub fn error_explanation(code: &CellError) -> &'static str {
 /// 錯誤值的白話原因（公式列用）；不是錯誤值回 `None`。
 ///
 /// 錯誤代碼維持 5 個無酬載 unit variant，原因在渲染時由公式原文推導。
-/// `#NAME?` 會依原文補上表外函數名（去重、保留書寫順序）與支援清單；
-/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。
+/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序）與支援清單；
+/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。`#VALUE!` 只在
+/// 此處（公式列）補上 `按 F1 開公式速查看語法。` 的下一步。
 pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
     let Value::Error(code) = value else {
         return None;
     };
     let reason = match code {
         CellError::Name => name_reason(formula),
+        CellError::Value => {
+            format!("{}按 F1 開公式速查看語法。", error_explanation(code))
+        }
         _ => error_explanation(code).to_string(),
     };
     Some(format!("{code}：{reason}"))
@@ -1080,49 +1104,63 @@ pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
 /// `#NAME?` 的細節：未支援名字 + 支援的函數清單。
 fn name_reason(formula: &str) -> String {
     let supported = supported_function_list();
-    let unknown = unsupported_names(formula);
-    let cause = if unknown.is_empty() {
+    let (unknown, bare_functions) = written_names(formula);
+    let cause = if !unknown.is_empty() {
+        // 表外函數呼叫或裸名：指名並列清單。
+        format!("不支援的名稱 {}。", unknown.join("、"))
+    } else if let Some(name) = bare_functions.first() {
+        // 表內函數少了括號：不是「不支援」，而是教它怎麼接。
+        let signature = function(name)
+            .map(|spec| spec.signature)
+            .unwrap_or_default();
+        format!("{name} 是函數，後面要接括號，例如 {signature}。")
+    } else {
         // 原文沒有名字可報（例如錯誤值由參照透傳）：沿用通用說明。
         error_explanation(&CellError::Name).to_string()
-    } else {
-        format!("不支援的函數 {}。", unknown.join("、"))
     };
     format!("{cause}支援的函數只有 {supported}。")
 }
 
-/// 解析原文並收集表外函數名（書寫順序、大小寫無關去重）。
+/// 解析原文並收集兩類名字（皆書寫順序、大小寫無關去重）。
+///
+/// - 表外名字（函數呼叫或裸名）：`#NAME?` 要指名的對象。
+/// - 表內函數但少了括號的裸名：`=SUM` 這類輸入的專屬說明。
 ///
 /// 語法無法解析時回空集合：`#NAME?` 可能是參照透傳，原文本身沒有名字可報。
-fn unsupported_names(formula: &str) -> Vec<String> {
+fn written_names(formula: &str) -> (Vec<String>, Vec<String>) {
     let Ok(expr) = parse(formula) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut found = Vec::new();
-    collect_unsupported(&expr, &mut found);
-    found
+    let mut unknown = Vec::new();
+    let mut bare_functions = Vec::new();
+    collect_unsupported(&expr, &mut unknown, &mut bare_functions);
+    (unknown, bare_functions)
 }
 
-/// 走訪 AST 收集 [`FunctionSpec`] 表外的函數名。
-fn collect_unsupported(expr: &Expr, out: &mut Vec<String>) {
+/// 走訪 AST 收集表外名字（`Func` 呼叫與 `Name` 裸名），並另收表內裸名。
+fn collect_unsupported(expr: &Expr, unknown: &mut Vec<String>, bare_functions: &mut Vec<String>) {
     match expr {
         Expr::Func(name, args) => {
-            if function(name).is_none()
-                && !out
-                    .iter()
-                    .any(|seen: &String| seen.eq_ignore_ascii_case(name))
-            {
-                out.push(name.clone());
+            if function(name).is_none() {
+                push_name_once(unknown, name);
             }
             for arg in args {
-                collect_unsupported(arg, out);
+                collect_unsupported(arg, unknown, bare_functions);
+            }
+        }
+        Expr::Name(name) => {
+            if function(name).is_none() {
+                push_name_once(unknown, name);
+            } else {
+                push_name_once(bare_functions, name);
             }
         }
         Expr::Binary(_, left, right) => {
-            collect_unsupported(left, out);
-            collect_unsupported(right, out);
+            collect_unsupported(left, unknown, bare_functions);
+            collect_unsupported(right, unknown, bare_functions);
         }
         Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
-            collect_unsupported(inner, out);
+            collect_unsupported(inner, unknown, bare_functions);
         }
         Expr::Number(_)
         | Expr::Text(_)
@@ -1130,6 +1168,13 @@ fn collect_unsupported(expr: &Expr, out: &mut Vec<String>) {
         | Expr::Error(_)
         | Expr::Cell(_)
         | Expr::Range(_) => {}
+    }
+}
+
+/// 依書寫順序收集名字，大小寫無關去重。
+fn push_name_once(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+        out.push(name.to_string());
     }
 }
 
@@ -1159,15 +1204,14 @@ pub fn cheat_sheet_lines() -> Vec<String> {
     for spec in functions() {
         lines.push(format!("  {}　{}", spec.signature, spec.summary));
     }
+    lines.extend(["", "參照語法："].map(str::to_string));
+    lines.extend(
+        REFERENCE_FORMS
+            .iter()
+            .map(|(form, _, long)| format!("  {form}　{long}")),
+    );
     lines.extend(
         [
-            "",
-            "參照語法：",
-            "  A1　單格",
-            "  A1:B2　範圍（左上:右下）",
-            "  $A$1　絕對欄列，複製公式時不位移",
-            "  Sheet1!A1　跨表參照",
-            "  '工作表 1'!A1　表名含空白或特殊字元時用單引號",
             "",
             "運算子優先序（高到低）：",
             "  :　範圍",
@@ -1379,6 +1423,7 @@ fn eval_expr(expr: &Expr, ctx: &Ctx) -> Result<Value, CellError> {
         Expr::Text(s) => Ok(Value::Text(s.clone())),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
         Expr::Error(e) => Err(e.clone()),
+        Expr::Name(_) => Err(CellError::Name),
         Expr::Cell(r) => match resolve_cell(ctx, r) {
             Some(addr) => Ok(cell_value(ctx, addr)),
             None => Err(CellError::Ref),
@@ -1480,7 +1525,7 @@ fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mu
         Expr::Neg(e) | Expr::Pos(e) | Expr::Percent(e) => {
             collect_deps(e, default_sheet, workbook, out);
         }
-        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => {}
+        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Name(_) => {}
     }
 }
 
@@ -2000,6 +2045,26 @@ mod tests {
     }
 
     #[test]
+    fn hint_and_cheat_sheet_render_the_same_reference_forms() {
+        // 單一真相源：提示列併短標籤，速查印 `form` + 長標籤；兩邊不得各寫一份。
+        let hint_text = hint("=A1+", "=A1+").expect("a formula needs a hint");
+        let lines = cheat_sheet_lines();
+        for (form, short, long) in REFERENCE_FORMS {
+            assert!(
+                hint_text.contains(short),
+                "the hint must use the {form} short label {short:?}:\n{hint_text}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(form) && line.contains(long)),
+                "the cheat sheet must print {form} with its long label {long:?}:\n{}",
+                lines.join("\n")
+            );
+        }
+    }
+
+    #[test]
     fn hint_texts_avoid_status_fragments() {
         // 狀態列反面斷言會掃末 3 列的子串；提示文字不得撞上。
         for before_cursor in ["=", "=SUM(", "=A1+"] {
@@ -2170,9 +2235,21 @@ mod tests {
             value.contains("語法") && value.contains("型別"),
             "#VALUE! must say syntax/type error: {value}"
         );
+    }
+
+    #[test]
+    fn value_error_pointer_lives_only_in_the_formula_line_reason() {
+        // 速查內的 `#VALUE!` 是中性說明：在那裡按 F1 會關掉速查，不能指向 F1。
+        let explanation = error_explanation(&CellError::Value);
         assert!(
-            value.contains("F1"),
-            "#VALUE! must point at the formula cheat sheet (F1): {value}"
+            !explanation.contains("按 F1"),
+            "the cheat sheet copy must not point at F1: {explanation}"
+        );
+        let reason = error_reason("=1+", &Value::Error(CellError::Value))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains("按 F1 開公式速查看語法"),
+            "the formula line keeps the F1 pointer: {reason}"
         );
     }
 
@@ -2188,6 +2265,75 @@ mod tests {
             reason.contains(SUPPORTED_LIST),
             "must list all supported functions from the table: {reason}"
         );
+    }
+
+    #[test]
+    fn name_error_reason_names_a_bare_identifier() {
+        // `=FOO` 與 `=SUM(FOO)` 的 `FOO` 是裸名（AST 的 `Expr::Name`），不是
+        // 函數呼叫；原因仍要指出它，並列支援清單。
+        for formula in ["=FOO", "=SUM(FOO)"] {
+            let reason = error_reason(formula, &Value::Error(CellError::Name))
+                .expect("an error value has a reason");
+            assert!(
+                reason.contains("FOO"),
+                "must name the bare identifier: {reason}"
+            );
+            assert!(
+                reason.contains("不支援的名稱"),
+                "an unidentified name is a 名稱, not a 函數: {reason}"
+            );
+            assert!(
+                !reason.contains("不支援的函數"),
+                "an unidentified name is a 名稱, not a 函數: {reason}"
+            );
+            assert!(
+                reason.contains(SUPPORTED_LIST),
+                "must list all supported functions: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn name_error_reason_explains_a_supported_function_without_parens() {
+        // `=SUM` 是表內函數但少了括號：不列為「不支援」，改說要接括號並給簽名。
+        let sum = function("SUM").expect("SUM is supported");
+        let reason = error_reason("=SUM", &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains("SUM 是函數") && reason.contains("後面要接括號"),
+            "must explain the missing parens: {reason}"
+        );
+        assert!(
+            reason.contains(sum.signature),
+            "must show the signature as an example: {reason}"
+        );
+        assert!(
+            !reason.contains("不支援的名稱"),
+            "a supported function is not an unsupported name: {reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_LIST),
+            "must still list all supported functions: {reason}"
+        );
+    }
+
+    #[test]
+    fn bare_identifier_parses_as_name_and_error_literal_stays_error() {
+        // 裸識別字保留原文（供 `#NAME?` 指名），錯誤字面量仍是 `Expr::Error`。
+        assert_eq!(
+            parse("=FOO").expect("bare name parses"),
+            Expr::Name("FOO".into())
+        );
+        assert_eq!(
+            parse("=#NAME?").expect("error literal parses"),
+            Expr::Error(CellError::Name)
+        );
+        assert_eq!(parse("=true").expect("bool parses"), Expr::Bool(true));
+        // 裸名求值為 `#NAME?`。
+        let mut wb = wb_with(&[("A1", "1"), ("B1", "=FOO"), ("B2", "=SUM")]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Error(CellError::Name));
+        assert_eq!(value_at(&wb, "B2"), Value::Error(CellError::Name));
     }
 
     #[test]
@@ -2284,8 +2430,8 @@ mod tests {
                 spec.name
             );
         }
-        // 參照語法：單格、範圍、`$` 絕對、跨表、引號表名。
-        for want in ["A1", "A1:B2", "$A$1", "Sheet1!A1", "'工作表 1'!A1"] {
+        // 參照語法：單格、範圍、`$` 絕對、跨表、引號表名（五式來自事實表）。
+        for want in ["A1", "A1:B2", "$A$1", "Sheet1!A1", "'My Sheet'!A1"] {
             assert!(
                 joined.contains(want),
                 "cheat sheet must show reference form {want}:\n{joined}"
@@ -2330,6 +2476,10 @@ mod tests {
             assert!(
                 line.contains(error_explanation(&code)),
                 "{code_text} must carry its plain-language reason: {line}"
+            );
+            assert!(
+                !line.contains("按 F1"),
+                "the cheat sheet's own F1 key closes it, so {code_text} must not point there: {line}"
             );
         }
     }
@@ -2778,7 +2928,7 @@ mod tests {
             Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
                 reference_coords(inner, out);
             }
-            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => {}
+            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Name(_) => {}
         }
     }
 

@@ -856,7 +856,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "全域",
             key: "F1",
             action: "公式速查",
-            desc: "開啟或關閉唯讀覆蓋",
+            desc: "開關公式速查覆蓋",
             needs_vim: false,
         },
         KeybindingEntry {
