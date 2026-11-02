@@ -5086,6 +5086,47 @@ fn cheat_sheet_open_discards_g_r_c_prefix() {
 }
 
 #[test]
+fn cheat_sheet_only_accepts_the_spec_keys() {
+    // #81 review（spec）：開著時只認小寫 `q`/`j`/`k` 與 Ctrl-小寫 `d`/`u`；
+    // 大寫與 Shift 修飾一律忽略，不關閉也不捲動。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::F(1));
+    h.render();
+    let open = h.buffer_text();
+    for (code, mods) in [
+        (KeyCode::Char('Q'), KeyModifiers::SHIFT),
+        (KeyCode::Char('J'), KeyModifiers::SHIFT),
+        (KeyCode::Char('K'), KeyModifiers::SHIFT),
+        (
+            KeyCode::Char('D'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+    ] {
+        assert!(!h.press_with_mods(code, mods), "{code:?} must not quit");
+    }
+    h.render();
+    assert_eq!(
+        open,
+        h.buffer_text(),
+        "uppercase and shift-modified keys must neither close nor scroll the cheat sheet"
+    );
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("公式速查")),
+        "the cheat sheet must still be open"
+    );
+    // 對照：小寫鍵仍有效（`j` 捲動、`q` 關閉）。
+    h.press(KeyCode::Char('j'));
+    h.render();
+    assert_ne!(open, h.buffer_text(), "lowercase j must still scroll");
+    h.press(KeyCode::Char('q'));
+    h.render();
+    assert!(
+        !compact(&h.buffer_text()).contains(&compact("新手入口")),
+        "lowercase q must still close"
+    );
+}
+
+#[test]
 fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
     // #85：命令列／搜尋輸入時 `F1` 不開（維持既有輸入模式）；`?` 一覽
     // 開著時由一覽優先，`F1` 既不開速查也不關一覽。

@@ -946,24 +946,29 @@ impl AppState {
     /// 公式速查開著時的按鍵（#85）：只認關閉鍵（`Esc`／`q`／`F1`）與捲動鍵
     /// （`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／`PageDown`／`PageUp`）；其餘
     /// （含貼上）一律忽略，不離開、不改模式／游標／錨點／編輯器。
+    ///
+    /// #81 review：spec 只列小寫輸入，`Q`／`J`／`K` 與帶 Shift 的 `Ctrl-D/U`
+    /// 不認（`?` 一覽的大小寫語義是它自己的契約，不套用到速查）。
     fn handle_cheat_sheet_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
+        let shift = mods.contains(KeyModifiers::SHIFT);
         let no_ctrl_alt = !ctrl && !alt;
-        if no_ctrl_alt && matches!(code, KeyCode::Esc | KeyCode::F(1)) {
+        let plain_lower = no_ctrl_alt && !shift;
+        if plain_lower && matches!(code, KeyCode::Esc | KeyCode::F(1)) {
             self.close_cheat_sheet();
             return;
         }
-        if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
+        if plain_lower && matches!(code, KeyCode::Char('q')) {
             self.close_cheat_sheet();
             return;
         }
-        // 逐列捲動（Vim 開關無關；Shift 大小寫皆認）。
-        if no_ctrl_alt && matches!(code, KeyCode::Char('j') | KeyCode::Char('J')) {
+        // 逐列捲動（Vim 開關無關；只認小寫）。
+        if plain_lower && matches!(code, KeyCode::Char('j')) {
             self.scroll_cheat_sheet(1);
             return;
         }
-        if no_ctrl_alt && matches!(code, KeyCode::Char('k') | KeyCode::Char('K')) {
+        if plain_lower && matches!(code, KeyCode::Char('k')) {
             self.scroll_cheat_sheet(-1);
             return;
         }
@@ -975,12 +980,12 @@ impl AppState {
             self.scroll_cheat_sheet(-1);
             return;
         }
-        // 半頁翻頁（`Ctrl-D/U` 與 `PageDown/PageUp`）。
-        if ctrl && !alt && matches!(code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        // 半頁翻頁（`Ctrl-D/U` 與 `PageDown/PageUp`；只認 Ctrl+小寫）。
+        if ctrl && !alt && !shift && matches!(code, KeyCode::Char('d')) {
             self.scroll_cheat_sheet_half(1);
             return;
         }
-        if ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
+        if ctrl && !alt && !shift && matches!(code, KeyCode::Char('u')) {
             self.scroll_cheat_sheet_half(-1);
             return;
         }
