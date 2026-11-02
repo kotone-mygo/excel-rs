@@ -130,6 +130,28 @@ impl Harness {
         out
     }
 
+    /// 狀態區三列各自去尾端空白（#83 公式列斷言用）：列 1 狀態、列 2 公式列、
+    /// 列 3 公式提示列。
+    ///
+    /// 逐格讀 buffer 並跳過寬字元的尾格：TestBackend 的增量 diff 不重寫被寬字
+    /// 蓋住的尾格（正式終端由寬字本身覆蓋），naive 串接會把殘留讀成文字。
+    pub fn status_rows(&self) -> Vec<String> {
+        let buf = self.terminal.backend().buffer();
+        let area = buf.area;
+        let mut rows = Vec::new();
+        for y in area.height.saturating_sub(3)..area.height {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < area.width {
+                let symbol = buf[(x, y)].symbol();
+                row.push_str(symbol);
+                x += crate::text::display_width(symbol).max(1) as u16;
+            }
+            rows.push(row.trim_end().to_string());
+        }
+        rows
+    }
+
     /// 每列 `|` 的顯示欄位置（#26 直欄對齊斷言共用；隱藏 `backend().buffer()` 鏈）。
     pub fn pipe_columns(&self) -> Vec<Vec<u16>> {
         let buf = self.terminal.backend().buffer();
@@ -5279,32 +5301,7 @@ fn spill_blocked_by_value_hides_continuation() {
 
 /// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。
 fn status_text(h: &Harness) -> String {
-    let text = h.buffer_text();
-    let lines: Vec<&str> = text.lines().collect();
-    let n = lines.len();
-    lines[n.saturating_sub(3)..].join("\n")
-}
-
-/// 狀態區三列各自去尾端空白（#83 公式列斷言用）：列 1 狀態、列 2 公式列、
-/// 列 3 公式提示列。
-///
-/// 逐格讀 buffer 並跳過寬字元的尾格：TestBackend 的增量 diff 不重寫被寬字
-/// 蓋住的尾格（正式終端由寬字本身覆蓋），naive 串接會把殘留讀成文字。
-fn status_rows(h: &Harness) -> Vec<String> {
-    let buf = h.terminal.backend().buffer();
-    let area = buf.area;
-    let mut rows = Vec::new();
-    for y in area.height.saturating_sub(3)..area.height {
-        let mut row = String::new();
-        let mut x = 0;
-        while x < area.width {
-            let symbol = buf[(x, y)].symbol();
-            row.push_str(symbol);
-            x += crate::text::display_width(symbol).max(1) as u16;
-        }
-        rows.push(row.trim_end().to_string());
-    }
-    rows
+    h.status_rows().join("\n")
 }
 
 #[test]
@@ -5314,7 +5311,7 @@ fn formula_line_shows_cursor_cell_formula_verbatim() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "= Sheet1!$A$1 + $B$2");
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     assert_eq!(
         rows[1],
         "= Sheet1!$A$1 + $B$2",
@@ -5336,11 +5333,11 @@ fn formula_line_blank_for_non_formula_cell() {
     put_cell(&mut h, 0, 0, "=1+1");
     put_text(&mut h, 0, 1, "hello");
     h.render();
-    assert_eq!(status_rows(&h)[1], "=1+1", "A1 shows A1's formula");
+    assert_eq!(h.status_rows()[1], "=1+1", "A1 shows A1's formula");
     h.press(KeyCode::Char('l'));
     h.render();
     assert_eq!(
-        status_rows(&h)[1],
+        h.status_rows()[1],
         "",
         "non-formula cell must leave the formula line blank:\n{}",
         h.buffer_text()
@@ -5358,14 +5355,14 @@ fn formula_line_blank_in_insert_and_returns_after_cancel() {
     assert_eq!(editing(&h.state).text(), "=SUM($A$1:B2)");
     h.render();
     assert_eq!(
-        status_rows(&h)[1],
+        h.status_rows()[1],
         "",
         "Insert must leave the formula line blank:\n{}",
         h.buffer_text()
     );
     h.press(KeyCode::Esc);
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     assert_eq!(rows[1], "=SUM($A$1:B2)", "cancel restores the formula line");
     assert!(
         rows[0].starts_with("[N]"),
@@ -5387,7 +5384,7 @@ fn formula_line_blank_in_cmdline_and_search_input() {
     h.press(KeyCode::Char(':'));
     h.render();
     assert_eq!(
-        status_rows(&h)[1],
+        h.status_rows()[1],
         "",
         "cmdline input must blank the formula line:\n{}",
         h.buffer_text()
@@ -5396,7 +5393,7 @@ fn formula_line_blank_in_cmdline_and_search_input() {
     h.press(KeyCode::Char('/'));
     h.render();
     assert_eq!(
-        status_rows(&h)[1],
+        h.status_rows()[1],
         "",
         "search input must blank the formula line:\n{}",
         h.buffer_text()
@@ -5412,13 +5409,13 @@ fn formula_line_follows_visual_cursor_cell() {
     h.press(KeyCode::Char('v'));
     h.render();
     assert_eq!(
-        status_rows(&h)[1],
+        h.status_rows()[1],
         "=1+1",
         "Visual at A1 shows A1's formula"
     );
     h.press(KeyCode::Char('l'));
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     assert_eq!(
         rows[1],
         "=2+2",
@@ -5442,7 +5439,7 @@ fn formula_line_truncates_at_80_and_60_columns_without_wrapping() {
         let mut h = Harness::new(width, 20);
         put_cell(&mut h, 0, 0, formula);
         h.render();
-        let rows = status_rows(&h);
+        let rows = h.status_rows();
         assert_eq!(
             rows[1],
             &formula[..width as usize],
@@ -5480,7 +5477,7 @@ fn error_cell_formula_line_shows_plain_reason_for_each_code() {
         let mut h = Harness::new(120, 20);
         edit_commit(&mut h, 0, 0, formula);
         h.render();
-        let rows = status_rows(&h);
+        let rows = h.status_rows();
         // 寬字元在 buffer 佔 2 格（延續格為空白）；CJK 原因壓掉空白再比對。
         let row2 = compact(&rows[1]);
         assert_eq!(
@@ -5538,7 +5535,7 @@ fn error_cell_formula_line_names_a_bare_identifier_and_lists_supported_functions
     let mut h = Harness::new(120, 20);
     edit_commit(&mut h, 0, 0, "=FOO");
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     let row2 = compact(&rows[1]);
     assert!(
         row2.contains("FOO"),
@@ -5562,7 +5559,7 @@ fn value_error_formula_line_keeps_the_f1_pointer() {
     edit_commit(&mut h, 0, 0, "=1+");
     h.render();
     assert!(
-        status_rows(&h)[1].contains("按 F1 開公式速查看語法"),
+        h.status_rows()[1].contains("按 F1 開公式速查看語法"),
         "the formula line keeps the pointer to the cheat sheet:\n{}",
         h.buffer_text()
     );
@@ -5575,14 +5572,14 @@ fn formula_line_returns_to_raw_formula_after_leaving_error_cell() {
     edit_commit(&mut h, 0, 0, "=1/0");
     h.render();
     assert!(
-        status_rows(&h)[1].starts_with("#DIV/0!"),
+        h.status_rows()[1].starts_with("#DIV/0!"),
         "error cell must show its reason on row 2:\n{}",
         h.buffer_text()
     );
     edit_commit(&mut h, 0, 1, "=SUM(1,2)");
     h.render();
     assert_eq!(
-        status_rows(&h)[1],
+        h.status_rows()[1],
         "=SUM(1,2)",
         "normal formula cell must show the raw formula again:\n{}",
         h.buffer_text()
@@ -5590,7 +5587,7 @@ fn formula_line_returns_to_raw_formula_after_leaving_error_cell() {
     h.press(KeyCode::Char('h'));
     h.render();
     assert!(
-        status_rows(&h)[1].starts_with("#DIV/0!"),
+        h.status_rows()[1].starts_with("#DIV/0!"),
         "error reason must come back with the cursor:\n{}",
         h.buffer_text()
     );
@@ -5604,7 +5601,7 @@ fn hint_line_lists_every_table_function_after_equals_in_insert() {
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Char('='));
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     assert_eq!(
         rows[0],
         "[I][vim:on] Sheet1!A1 [1/1]",
@@ -5644,19 +5641,19 @@ fn hint_line_shows_the_open_functions_signature_and_summary() {
     type_str(&mut h, "=SUM(");
     h.render();
     let spec = crate::formula::function("SUM").expect("SUM must be in the table");
-    let hint = compact(&status_rows(&h)[2]);
+    let hint = compact(&h.status_rows()[2]);
     assert!(
         hint.contains(spec.signature),
         "the hint line must show SUM's signature {:?}, got {:?}\n{}",
         spec.signature,
-        status_rows(&h)[2],
+        h.status_rows()[2],
         h.buffer_text()
     );
     assert!(
         hint.contains(spec.summary),
         "the hint line must show SUM's summary {:?}, got {:?}\n{}",
         spec.summary,
-        status_rows(&h)[2],
+        h.status_rows()[2],
         h.buffer_text()
     );
 }
@@ -5672,21 +5669,21 @@ fn hint_line_stops_showing_a_signature_after_the_cursor_leaves_the_call() {
     h.render();
     let sum = crate::formula::function("SUM").expect("SUM must be in the table");
     assert!(
-        !compact(&status_rows(&h)[2]).contains(sum.signature),
+        !compact(&h.status_rows()[2]).contains(sum.signature),
         "the closing `)` is behind the cursor, so this is not an open call:\n{}",
         h.buffer_text()
     );
     h.press(KeyCode::Left);
     h.render();
     assert!(
-        compact(&status_rows(&h)[2]).contains(sum.signature),
+        compact(&h.status_rows()[2]).contains(sum.signature),
         "cursor inside the call must show SUM's signature:\n{}",
         h.buffer_text()
     );
 
     h.press(KeyCode::Home);
     h.render();
-    let before_equals = compact(&status_rows(&h)[2]);
+    let before_equals = compact(&h.status_rows()[2]);
     assert!(
         !before_equals.contains(sum.signature),
         "cursor before `=` must not show SUM's signature:\n{}",
@@ -5703,7 +5700,7 @@ fn hint_line_stops_showing_a_signature_after_the_cursor_leaves_the_call() {
 
     h.press(KeyCode::End);
     h.render();
-    let after_close = status_rows(&h)[2].clone();
+    let after_close = h.status_rows()[2].clone();
     assert!(
         !compact(&after_close).contains(sum.signature),
         "cursor after `)` must not show SUM's signature:\n{}",
@@ -5723,12 +5720,12 @@ fn hint_line_stops_showing_a_signature_after_the_cursor_leaves_the_call() {
     }
     h.render();
     assert!(
-        compact(&status_rows(&h)[2]).contains("SUM"),
+        compact(&h.status_rows()[2]).contains("SUM"),
         "moving the text cursor back into the name must show the function list:\n{}",
         h.buffer_text()
     );
     assert!(
-        !compact(&status_rows(&h)[2]).contains(sum.signature),
+        !compact(&h.status_rows()[2]).contains(sum.signature),
         "a name prefix is not an open call:\n{}",
         h.buffer_text()
     );
@@ -5741,7 +5738,7 @@ fn hint_line_shows_reference_syntax_for_formulas_outside_a_call() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "=A1+");
     h.render();
-    let hint = status_rows(&h)[2].clone();
+    let hint = h.status_rows()[2].clone();
     for fact in [":", "$", "Sheet1!"] {
         assert!(
             hint.contains(fact),
@@ -5764,7 +5761,7 @@ fn hint_line_blanks_outside_formula_editing() {
     put_cell(&mut h, 0, 0, "=SUM(1)");
     h.render();
     assert_eq!(
-        status_rows(&h)[2],
+        h.status_rows()[2],
         "",
         "Normal must leave the hint line blank:\n{}",
         h.buffer_text()
@@ -5773,7 +5770,7 @@ fn hint_line_blanks_outside_formula_editing() {
     h.press(KeyCode::Char('v'));
     h.render();
     assert_eq!(
-        status_rows(&h)[2],
+        h.status_rows()[2],
         "",
         "Visual must leave the hint line blank:\n{}",
         h.buffer_text()
@@ -5784,7 +5781,7 @@ fn hint_line_blanks_outside_formula_editing() {
     type_str(&mut h, "hello");
     h.render();
     assert_eq!(
-        status_rows(&h)[2],
+        h.status_rows()[2],
         "",
         "editing plain text must leave the hint line blank:\n{}",
         h.buffer_text()
@@ -5794,7 +5791,7 @@ fn hint_line_blanks_outside_formula_editing() {
     h.press(KeyCode::Char(':'));
     h.render();
     assert_eq!(
-        status_rows(&h)[2],
+        h.status_rows()[2],
         "",
         "cmdline input must leave the hint line blank:\n{}",
         h.buffer_text()
@@ -5804,7 +5801,7 @@ fn hint_line_blanks_outside_formula_editing() {
     h.press(KeyCode::Char('/'));
     h.render();
     assert_eq!(
-        status_rows(&h)[2],
+        h.status_rows()[2],
         "",
         "search input must leave the hint line blank:\n{}",
         h.buffer_text()
@@ -5820,7 +5817,7 @@ fn hint_line_appears_for_pasted_formula_text() {
     h.render();
     let sum = crate::formula::function("SUM").expect("SUM must be in the table");
     assert!(
-        compact(&status_rows(&h)[2]).contains(sum.signature),
+        compact(&h.status_rows()[2]).contains(sum.signature),
         "pasted `=SUM(` must show SUM's signature:\n{}",
         h.buffer_text()
     );
@@ -5832,7 +5829,7 @@ fn hint_line_appears_for_pasted_formula_text() {
     }
     h.paste("=");
     h.render();
-    let hint = compact(&status_rows(&h)[2]);
+    let hint = compact(&h.status_rows()[2]);
     for spec in crate::formula::functions() {
         assert!(
             hint.contains(spec.name),
@@ -5852,7 +5849,7 @@ fn hint_line_blanks_after_enter_and_esc_end_the_edit() {
         type_str(&mut h, "=SUM(1)");
         h.render();
         assert!(
-            !status_rows(&h)[2].is_empty(),
+            !h.status_rows()[2].is_empty(),
             "{key:?}: the hint line must be visible while editing:\n{}",
             h.buffer_text()
         );
@@ -5860,7 +5857,7 @@ fn hint_line_blanks_after_enter_and_esc_end_the_edit() {
         h.render();
         assert_eq!(h.state.mode(), Mode::Normal, "{key:?} must leave Insert");
         assert_eq!(
-            status_rows(&h)[2],
+            h.status_rows()[2],
             "",
             "{key:?} must blank the hint line:\n{}",
             h.buffer_text()
@@ -5875,7 +5872,7 @@ fn hint_line_updates_live_while_typing_and_moving_the_text_cursor() {
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Char('='));
     h.render();
-    let list = compact(&status_rows(&h)[2]);
+    let list = compact(&h.status_rows()[2]);
     for spec in crate::formula::functions() {
         assert!(
             list.contains(spec.name),
@@ -5888,7 +5885,7 @@ fn hint_line_updates_live_while_typing_and_moving_the_text_cursor() {
     type_str(&mut h, "SU");
     h.render();
     assert_eq!(
-        compact(&status_rows(&h)[2]),
+        compact(&h.status_rows()[2]),
         list,
         "a function-name prefix stays on the function list:\n{}",
         h.buffer_text()
@@ -5898,7 +5895,7 @@ fn hint_line_updates_live_while_typing_and_moving_the_text_cursor() {
     h.render();
     let sum = crate::formula::function("SUM").expect("SUM must be in the table");
     assert!(
-        compact(&status_rows(&h)[2]).contains(sum.signature),
+        compact(&h.status_rows()[2]).contains(sum.signature),
         "typing `SUM(` must switch to SUM's signature:\n{}",
         h.buffer_text()
     );
@@ -5906,7 +5903,7 @@ fn hint_line_updates_live_while_typing_and_moving_the_text_cursor() {
     h.press(KeyCode::Left);
     h.render();
     assert_eq!(
-        compact(&status_rows(&h)[2]),
+        compact(&h.status_rows()[2]),
         list,
         "moving the cursor back onto the name prefix must switch back to the list:\n{}",
         h.buffer_text()
@@ -5921,7 +5918,7 @@ fn hint_line_truncates_at_80_and_60_columns_without_wrapping() {
     full.press(KeyCode::Char('i'));
     full.press(KeyCode::Char('='));
     full.render();
-    let hint = compact(&status_rows(&full)[2]);
+    let hint = compact(&full.status_rows()[2]);
     assert!(!hint.is_empty(), "the function list must not be blank");
 
     for width in [80u16, 60u16] {
@@ -5929,7 +5926,7 @@ fn hint_line_truncates_at_80_and_60_columns_without_wrapping() {
         h.press(KeyCode::Char('i'));
         h.press(KeyCode::Char('='));
         h.render();
-        let rows = status_rows(&h);
+        let rows = h.status_rows();
         let shown = compact(&rows[2]);
         assert!(
             !shown.is_empty(),
@@ -5969,7 +5966,7 @@ fn hint_line_leaves_status_and_formula_rows_unchanged() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "=SUM(1)");
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     assert_eq!(
         rows[0],
         "[I][vim:on] Sheet1!A1 [1/1]",
@@ -5990,7 +5987,7 @@ fn hint_line_leaves_status_and_formula_rows_unchanged() {
 
     h.press(KeyCode::Esc);
     h.render();
-    let rows = status_rows(&h);
+    let rows = h.status_rows();
     assert!(
         rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]"),
         "status row 1 must keep its format:\n{}",
