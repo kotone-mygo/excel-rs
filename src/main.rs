@@ -109,10 +109,10 @@ fn run_loop(
     state: &mut AppState,
 ) -> std_io::Result<()> {
     // #23：一覽為全螢幕 CJK 覆蓋，捲動時增量 diff 易殘留，切換與捲動幀強制全量重繪。
-    // 清除策略、`was_help` 更新與繪製都只在 `AppState::render_frame`（#74）。
-    let mut was_help = false;
+    // 清除策略、`was_overlay` 更新與繪製都只在 `AppState::render_frame`（#74）。
+    let mut was_overlay = false;
     loop {
-        state.render_frame(term, &mut was_help)?;
+        state.render_frame(term, &mut was_overlay)?;
         // #40：貼上為獨立事件（`Event::Paste`），整段交給 `handle_paste`；
         // 按鍵行為不變。
         match event::read()? {

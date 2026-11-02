@@ -108,6 +108,23 @@ fn normalize_paste(text: &str) -> String {
         .collect()
 }
 
+/// 覆蓋捲動偏移一步（`delta` 正下負上）：正值夾取到 `max`，負值飽和到 0。
+///
+/// 兩個全螢幕覆蓋（按鍵綁定一覽與公式速查）共用同一套加減與夾取，
+/// 但各自擁有可見旗標、偏移與鍵位契約（ADR-0016）。
+fn stepped_offset(offset: usize, delta: isize, max: usize) -> usize {
+    if delta >= 0 {
+        offset.saturating_add(delta as usize).min(max)
+    } else {
+        offset.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+/// 覆蓋半頁步長（可見行數的一半，至少 1；兩個覆蓋共用）。
+fn half_page_step(visible: usize) -> isize {
+    (visible.max(1) / 2).max(1) as isize
+}
+
 /// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +207,12 @@ pub struct AppState {
     help_return_cursor: (usize, usize),
     /// 開啟一覽前的選取錨點（`Visual` 保留，關閉後還原）。
     help_return_anchor: Option<(usize, usize)>,
+    /// 公式速查是否可見（`F1` 開關，#85 獨立全螢幕唯讀覆蓋）。
+    cheat_sheet_visible: bool,
+    /// 公式速查捲動偏移（行數，#85）。
+    cheat_sheet_scroll: usize,
+    /// 公式速查上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#85）。
+    cheat_sheet_vis_lines: usize,
 }
 
 impl AppState {
@@ -229,10 +252,13 @@ impl AppState {
             search_query: None,
             help_visible: false,
             help_scroll: 0,
-            help_vis_lines: crate::ui::help_visible_lines(20),
+            help_vis_lines: crate::ui::overlay_visible_lines(20),
             help_return_mode: Mode::Normal,
             help_return_cursor: (0, 0),
             help_return_anchor: None,
+            cheat_sheet_visible: false,
+            cheat_sheet_scroll: 0,
+            cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
         }
     }
 
@@ -860,18 +886,122 @@ impl AppState {
 
     /// 一覽逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取，#23）。
     pub fn scroll_help(&mut self, delta: isize) {
-        if delta >= 0 {
-            let max = self.help_max_scroll();
-            self.help_scroll = (self.help_scroll.saturating_add(delta as usize)).min(max);
-        } else {
-            self.help_scroll = self.help_scroll.saturating_sub((-delta) as usize);
-        }
+        let max = self.help_max_scroll();
+        self.help_scroll = stepped_offset(self.help_scroll, delta, max);
     }
 
     /// 一覽半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上，#23）。
     pub fn scroll_help_half(&mut self, dir: isize) {
-        let step = (self.help_vis_lines.max(1) / 2).max(1) as isize;
-        self.scroll_help(step * dir.signum());
+        self.scroll_help(half_page_step(self.help_vis_lines) * dir.signum());
+    }
+
+    /// 是否可開公式速查：Normal／Visual／Insert 皆可；`?` 一覽開著或
+    /// 命令列／搜尋輸入時不可（#85）。
+    fn can_open_cheat_sheet(&self) -> bool {
+        !self.help_visible && !self.mode.is_cmd_input()
+    }
+
+    /// 開啟公式速查（#85 全螢幕唯讀覆蓋）。
+    ///
+    /// 只動自己的可見旗標與捲動偏移：模式、游標、錨點與編輯器原樣，
+    /// 關閉後結構性返回；捲動由頂開始。與 [`open_help`] 一致，開覆蓋
+    /// 即清待定狀態（`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋）。
+    pub fn open_cheat_sheet(&mut self) {
+        if self.cheat_sheet_visible || !self.can_open_cheat_sheet() {
+            return;
+        }
+        self.clear_pending();
+        self.cheat_sheet_scroll = 0;
+        self.clamp_cheat_sheet_scroll();
+        self.cheat_sheet_visible = true;
+    }
+
+    /// 關閉公式速查（`Esc`／`q`／`F1` 共用）：只清可見旗標；模式、游標、
+    /// 錨點與編輯器不動，Insert 開的仍留在 Insert。
+    pub fn close_cheat_sheet(&mut self) {
+        self.cheat_sheet_visible = false;
+    }
+
+    /// 公式速查最大捲動偏移（總行 - 可見，飽和 0，#85）。
+    fn cheat_sheet_max_scroll(&self) -> usize {
+        crate::ui::overlay_max_scroll(
+            formula::cheat_sheet_lines().len(),
+            self.cheat_sheet_vis_lines.max(1),
+        )
+    }
+
+    /// 公式速查偏移夾取於合法範圍（縮放後重夾取，永不 panic，#85）。
+    fn clamp_cheat_sheet_scroll(&mut self) {
+        let max = self.cheat_sheet_max_scroll();
+        if self.cheat_sheet_scroll > max {
+            self.cheat_sheet_scroll = max;
+        }
+    }
+
+    /// 公式速查逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取）。
+    pub fn scroll_cheat_sheet(&mut self, delta: isize) {
+        let max = self.cheat_sheet_max_scroll();
+        self.cheat_sheet_scroll = stepped_offset(self.cheat_sheet_scroll, delta, max);
+    }
+
+    /// 公式速查半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上）。
+    pub fn scroll_cheat_sheet_half(&mut self, dir: isize) {
+        self.scroll_cheat_sheet(half_page_step(self.cheat_sheet_vis_lines) * dir.signum());
+    }
+
+    /// 公式速查開著時的按鍵（#85）：只認關閉鍵（`Esc`／`q`／`F1`）與捲動鍵
+    /// （`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／`PageDown`／`PageUp`）；其餘
+    /// （含貼上）一律忽略，不離開、不改模式／游標／錨點／編輯器。
+    ///
+    /// #81 review：spec 只列小寫輸入，`Q`／`J`／`K` 與帶 Shift 的 `Ctrl-D/U`
+    /// 不認（`?` 一覽的大小寫語義是它自己的契約，不套用到速查）。
+    fn handle_cheat_sheet_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        let no_ctrl_alt = !ctrl && !alt;
+        let plain = no_ctrl_alt && !shift;
+        if plain && matches!(code, KeyCode::Esc | KeyCode::F(1)) {
+            self.close_cheat_sheet();
+            return;
+        }
+        if plain && matches!(code, KeyCode::Char('q')) {
+            self.close_cheat_sheet();
+            return;
+        }
+        // 逐列捲動（Vim 開關無關；只認小寫）。
+        if plain && matches!(code, KeyCode::Char('j')) {
+            self.scroll_cheat_sheet(1);
+            return;
+        }
+        if plain && matches!(code, KeyCode::Char('k')) {
+            self.scroll_cheat_sheet(-1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Down) {
+            self.scroll_cheat_sheet(1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Up) {
+            self.scroll_cheat_sheet(-1);
+            return;
+        }
+        // 半頁翻頁（`Ctrl-D/U` 與 `PageDown/PageUp`；只認 Ctrl+小寫）。
+        if ctrl && !alt && !shift && matches!(code, KeyCode::Char('d')) {
+            self.scroll_cheat_sheet_half(1);
+            return;
+        }
+        if ctrl && !alt && !shift && matches!(code, KeyCode::Char('u')) {
+            self.scroll_cheat_sheet_half(-1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::PageDown) {
+            self.scroll_cheat_sheet_half(1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::PageUp) {
+            self.scroll_cheat_sheet_half(-1);
+        }
     }
 
     /// 切換 Vim 開關（`Ctrl-Alt-O` / `:set vim on|off` 共用）。
@@ -2164,6 +2294,24 @@ impl AppState {
 
     /// 處理單鍵；回傳 `true` 表示離開主迴圈（`:q`/`:wq`/`Ctrl-C`，裸 `q` 無動作）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let no_ctrl_alt = !ctrl && !alt;
+        // #85 公式速查覆蓋（全螢幕唯讀）：開著時（含 Insert）只認關閉鍵
+        // `Esc`/`q`/`F1` 與捲動鍵，其餘鍵一律忽略且不離開；Insert 開的
+        // `Esc` 只關覆蓋、不取消編輯（模式與編輯器本就不動）。
+        if self.cheat_sheet_visible {
+            self.handle_cheat_sheet_key(code, mods);
+            return false;
+        }
+        // #85 `F1` 開公式速查：Normal／Visual／Insert 皆可；命令列／搜尋
+        // 輸入不開。`?` 一覽開著時 `F1` 刻意忽略：一覽的契約是「只認自己的
+        // 關閉與捲動鍵，其餘鍵一律忽略」（見下方分支），不是漏接 `F1`，也
+        // 不讓 `F1` 在 `?` 上開速查。
+        if no_ctrl_alt && self.can_open_cheat_sheet() && matches!(code, KeyCode::F(1)) {
+            self.open_cheat_sheet();
+            return false;
+        }
         // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
         if self.mode == Mode::Insert {
             self.handle_insert_key(code, mods);
@@ -2173,13 +2321,11 @@ impl AppState {
         if self.mode.is_cmd_input() {
             return self.handle_cmdline_key(code, mods);
         }
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
-        let alt = mods.contains(KeyModifiers::ALT);
-        let no_ctrl_alt = !ctrl && !alt;
         // 按鍵綁定一覽覆蓋（#21 全螢幕唯讀）：開著時 `Esc`/`?`/`q` 關閉
         // 且不離開主迴圈；#23 矮視窗捲動 `j/k/↑/↓` 逐列、`Ctrl-D/U` 與
         // `PageDown/PageUp` 翻半頁（Vim 開關無關），偏移夾取不 panic；
-        // 其餘鍵（含 `Ctrl-C`）一律忽略，不改簿/表/游標/錨點與未存檔旗標。
+        // 其餘鍵（含 `Ctrl-C` 與 `F1`）一律忽略，不改簿/表/游標/錨點與
+        // 未存檔旗標。`F1` 在此被吃掉是刻意維持這份契約（#85）。
         if self.help_visible {
             if code == KeyCode::Esc && !ctrl && !alt {
                 self.close_help();
@@ -2381,13 +2527,13 @@ impl AppState {
     }
 
     /// 處理終端機貼上（單一事件；#40）：一般字元落當前輸入緩衝、控制字元
-    /// 忽略；Normal／Visual／一覽覆蓋忽略整段，永不觸發確認或離開主迴圈。
+    /// 忽略；Normal／Visual／兩個全螢幕覆蓋忽略整段，永不觸發確認或離開主迴圈。
     ///
     /// Insert 內定位點／換行依確認鍵義分段落格（#41）：定位點右移一欄、
     /// 換行下移一列並回到貼上起始欄；空段只移動不寫入，尾端分隔符結束於
     /// Normal；最後一段留在 Insert 待確認。
     pub fn handle_paste(&mut self, text: &str) {
-        if self.help_visible {
+        if self.help_visible || self.cheat_sheet_visible {
             return;
         }
         if self.mode == Mode::Insert {
@@ -2474,13 +2620,48 @@ impl AppState {
         self.start_insert();
     }
 
+    /// 公式列文字（#83）：Normal／Visual 時為游標格的公式原文；該格值是
+    /// 錯誤值時改顯示白話原因（#82）。其餘模式與非公式格為空。唯讀呈現，
+    /// 不經編輯器、不改檔案內容。
+    fn formula_line_text(&self) -> String {
+        if !matches!(self.mode, Mode::Normal | Mode::Visual) {
+            return String::new();
+        }
+        let cell = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
+        let Some(formula) = cell.formula.as_ref() else {
+            return String::new();
+        };
+        let raw = formula.as_str();
+        if matches!(&cell.value, crate::model::Value::Error(_)) {
+            // #82：原因由公式原文與值推導；推不出來時退回原文。
+            return formula::error_reason(raw, &cell.value).unwrap_or_else(|| raw.to_string());
+        }
+        raw.to_string()
+    }
+
+    /// 公式提示列文字（#84）：Insert 且編輯緩衝（trim 後）以 `=` 起頭時，依
+    /// 文字游標前的文字取函數清單／該函數簽名與說明／參照語法摘要；其餘
+    /// 模式與非公式文字空白。每幀推導一次，`ui` 只排版與截斷。
+    fn hint_line_text(&self) -> String {
+        if self.mode != Mode::Insert {
+            return String::new();
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            return String::new();
+        };
+        formula::hint(&editor.text(), &editor.text_before_cursor()).unwrap_or_default()
+    }
+
     /// 繪製到給定 `Frame`：推導一次視窗，存回狀態，再把切片交給 `ui`。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
         let area = frame.area();
         // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
-        self.help_vis_lines = crate::ui::help_visible_lines(area.height).max(1);
+        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
         self.clamp_help_scroll();
+        // #85：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
+        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        self.clamp_cheat_sheet_scroll();
         let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
         let edit_row = self.edit_row();
         let slice = crate::ui::viewport::derive(
@@ -2499,6 +2680,13 @@ impl AppState {
         } else {
             None
         };
+        // #85：速查內容只在可見時由公式模組推導一次（表與錯誤說明的唯一
+        // 真相源）；`ui` 只排版與捲動，不認識公式。
+        let cheat_sheet_lines: Vec<String> = if self.cheat_sheet_visible {
+            formula::cheat_sheet_lines()
+        } else {
+            Vec::new()
+        };
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -2509,6 +2697,8 @@ impl AppState {
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix(),
+            formula_line: self.formula_line_text(),
+            hint_line: self.hint_line_text(),
             slice: &slice,
             editor: self.editor.as_ref(),
             cmd_buffer,
@@ -2516,24 +2706,29 @@ impl AppState {
             unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,
+            cheat_sheet_visible: self.cheat_sheet_visible,
+            cheat_sheet_scroll: self.cheat_sheet_scroll,
+            cheat_sheet_lines: &cheat_sheet_lines,
         };
         crate::ui::draw(frame, &rs);
     }
 
-    /// 畫一幀：清除策略、`was_help` 更新與繪製的唯一入口。
+    /// 畫一幀：清除策略、`was_overlay` 更新與繪製的唯一入口。
     ///
-    /// #23：一覽為全螢幕 CJK 覆蓋，捲動與關閉後首幀的增量 diff 易殘留
-    /// 寬字元尾格；`was_help` 由呼叫端跨幀保存，`*was_help || help_visible`
-    /// 時先全量清除，再更新 `*was_help` 並畫入終端機。
+    /// #23／#85：一覽與公式速查都是全螢幕 CJK 覆蓋，捲動與關閉後首幀的
+    /// 增量 diff 易殘留寬字元尾格；`was_overlay` 由呼叫端跨幀保存，涵蓋兩個
+    /// 覆蓋（上一幀任一可見或本幀任一可見）時先全量清除，再更新
+    /// `*was_overlay` 並畫入終端機。
     pub fn render_frame<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
-        was_help: &mut bool,
+        was_overlay: &mut bool,
     ) -> Result<(), B::Error> {
-        if *was_help || self.help_visible {
+        let overlay_visible = self.help_visible || self.cheat_sheet_visible;
+        if *was_overlay || overlay_visible {
             terminal.clear()?;
         }
-        *was_help = self.help_visible;
+        *was_overlay = overlay_visible;
         terminal.draw(|f| self.draw_to(f))?;
         Ok(())
     }

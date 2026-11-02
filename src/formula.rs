@@ -227,6 +227,9 @@ pub enum Expr {
     Error(CellError),
     Cell(CellRef),
     Range(RangeRef),
+    /// 裸識別字（非 `TRUE`/`FALSE` 的表外或表內名）：求值 `#NAME?`，保留原文
+    /// 供錯誤原因指名。
+    Name(String),
     Func(String, Vec<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
@@ -584,14 +587,14 @@ fn expr_parser_with<'src>(
             )
             .map(|pair: (&str, Vec<Expr>)| Expr::Func(pair.0.to_string(), pair.1));
 
-        // — 布林 / 裸名（未知識別字 → `#NAME?` 語義）—
+        // — 布林 / 裸名（識別字保留原文；求值時才判定是否為表內函數）—
         let bool_or_name = chumsky::text::ascii::ident().map(|s: &str| {
             if s.eq_ignore_ascii_case("true") {
                 Expr::Bool(true)
             } else if s.eq_ignore_ascii_case("false") {
                 Expr::Bool(false)
             } else {
-                Expr::Error(CellError::Name)
+                Expr::Name(s.to_string())
             }
         });
 
@@ -852,10 +855,395 @@ fn numeric_list(values: &[Value]) -> Result<Vec<f64>, CellError> {
     Ok(out)
 }
 
+// ── 函數表（#82 單一真相源） ──────────────────────────
+
+/// 一項支援的函數：名稱、簽名、一句說明與參數個數各只寫一次。
+///
+/// 求值分派（[`eval_func`]）以 [`function`] 查找為閘門；#84 的公式提示列與
+/// #85 的公式速查都讀這張表，不得另抄一份清單。
+pub struct FunctionSpec {
+    /// 函數名（大寫；查找大小寫無關）。
+    pub name: &'static str,
+    /// 語法簽名，例如 `SUM(數值…)`。
+    pub signature: &'static str,
+    /// 一句使用者導向的白話說明。
+    pub summary: &'static str,
+    /// 最少參數個數。
+    pub min_args: usize,
+    /// 最多參數個數；`None` 表不限（可 0 個）。
+    pub max_args: Option<usize>,
+}
+
+/// 支援的 10 項函數（固定順序：SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、
+/// IF、AND、OR、NOT）。
+pub fn functions() -> &'static [FunctionSpec] {
+    static FUNCTIONS: [FunctionSpec; 10] = [
+        FunctionSpec {
+            name: "SUM",
+            signature: "SUM(數值…)",
+            summary: "把參數裡的數值全部加總。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "AVERAGE",
+            signature: "AVERAGE(數值…)",
+            summary: "求參數裡所有數值的平均。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "MIN",
+            signature: "MIN(數值…)",
+            summary: "取參數裡所有數值的最小值。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "MAX",
+            signature: "MAX(數值…)",
+            summary: "取參數裡所有數值的最大值。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "COUNT",
+            signature: "COUNT(值…)",
+            summary: "數出參數裡數值格的個數。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "COUNTA",
+            signature: "COUNTA(值…)",
+            summary: "數出參數裡非空格的個數。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "IF",
+            signature: "IF(條件, 成立值, [不成立值])",
+            summary: "條件成立取第二個參數，否則取第三個。",
+            min_args: 2,
+            max_args: Some(3),
+        },
+        FunctionSpec {
+            name: "AND",
+            signature: "AND(條件…)",
+            summary: "所有條件都成立時回傳 TRUE。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "OR",
+            signature: "OR(條件…)",
+            summary: "任一條件成立時回傳 TRUE。",
+            min_args: 0,
+            max_args: None,
+        },
+        FunctionSpec {
+            name: "NOT",
+            signature: "NOT(條件)",
+            summary: "反轉條件成立與否。",
+            min_args: 1,
+            max_args: Some(1),
+        },
+    ];
+    &FUNCTIONS
+}
+
+/// 函數名 → 表項（大小寫無關）；不支援的名字回 `None`。
+pub fn function(name: &str) -> Option<&'static FunctionSpec> {
+    functions()
+        .iter()
+        .find(|spec| spec.name.eq_ignore_ascii_case(name))
+}
+
+/// 支援的函數清單（取自函數表；`#NAME?` 原因、#84 提示列與 #85 速查共用）。
+fn supported_function_list() -> String {
+    functions()
+        .iter()
+        .map(|spec| spec.name)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// 公式提示列文字（#84）：Insert 中依文字游標前的內容回傳三段之一。
+///
+/// 閘門是整段緩衝 trim 後以 `=` 起頭；三段判定只看 `before_cursor`，游標後
+/// 的文字不參與（ADR-0016）。`None` 代表狀態區第 3 列空白。
+///
+/// - 還沒進函數（游標在 `=` 前、`=` 後為空，或只是函數名前綴）→ 函數清單。
+/// - 最內層未閉合 `(` 的識別字是表內函數 → 該函數簽名與一句說明。
+/// - 其餘（有 `=` 但不在函數內）→ 參照語法摘要。
+pub fn hint(buffer: &str, before_cursor: &str) -> Option<String> {
+    if !is_formula(buffer.trim()) {
+        return None;
+    }
+    let before = before_cursor.trim_start();
+    let Some(body) = before.strip_prefix('=') else {
+        // 游標在 `=` 之前：使用者還沒開始寫函數。
+        return Some(function_list_hint());
+    };
+    let typed = body.trim();
+    if typed.is_empty() || is_function_prefix(typed) {
+        return Some(function_list_hint());
+    }
+    if let Some(spec) = open_call_spec(body) {
+        return Some(format!("{}　{}", spec.signature, spec.summary));
+    }
+    Some(reference_syntax_hint())
+}
+
+/// 函數清單段（取自函數表，附公式速查的 `F1` 指路）。
+fn function_list_hint() -> String {
+    format!("支援的函數：{}　F1 速查", supported_function_list())
+}
+
+/// `typed` 只含字母且是某個表內函數名的前綴（大小寫無關）。
+fn is_function_prefix(typed: &str) -> bool {
+    !typed.is_empty()
+        && typed.chars().all(|ch| ch.is_ascii_alphabetic())
+        && functions()
+            .iter()
+            .any(|spec| spec.name.starts_with(&typed.to_ascii_uppercase()))
+}
+
+/// 最內層未閉合 `(` 的識別字若解析為表內函數，回傳該表項。
+///
+/// 識別字與 `(` 之間允許空白；同名但不在表內的名字回 `None`（走參照摘要）。
+fn open_call_spec(body: &str) -> Option<&'static FunctionSpec> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut unclosed: Vec<usize> = Vec::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '(' => unclosed.push(idx),
+            ')' => {
+                unclosed.pop();
+            }
+            _ => {}
+        }
+    }
+    let open = *unclosed.last()?;
+    let mut name_end = open;
+    while name_end > 0 && chars[name_end - 1].is_whitespace() {
+        name_end -= 1;
+    }
+    let mut name_start = name_end;
+    while name_start > 0 && is_identifier_char(chars[name_start - 1]) {
+        name_start -= 1;
+    }
+    if name_start == name_end {
+        return None;
+    }
+    let name: String = chars[name_start..name_end].iter().collect();
+    function(&name)
+}
+
+/// 識別字字元（函數名由字母組成；數字與底線容錯，交給表查找否決）。
+fn is_identifier_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// 參照語法事實表（提示列與公式速查的唯一真相源）：
+/// `(form, short_label, long_label)`。
+///
+/// 提示列併短標籤成一句；速查逐列印 `form` + 長標籤。兩處不得各寫一份。
+const REFERENCE_FORMS: [(&str, &str, &str); 5] = [
+    ("A1", "A1 單格", "單格"),
+    ("A1:B2", "範圍 A1:B2", "範圍（左上:右下）"),
+    ("$A$1", "$ 鎖定欄列（$A$1）", "絕對欄列，複製公式時不位移"),
+    ("Sheet1!A1", "跨表 Sheet1!A1", "跨表參照"),
+    (
+        "'My Sheet'!A1",
+        "表名含空白用 'My Sheet'!A1",
+        "表名含空白或特殊字元時用單引號",
+    ),
+];
+
+/// 參照語法摘要段：事實表的短標籤併成一句。
+fn reference_syntax_hint() -> String {
+    let forms: Vec<&str> = REFERENCE_FORMS.iter().map(|(_, short, _)| *short).collect();
+    format!("參照寫法：{}。", forms.join("、"))
+}
+
+/// 一句白話錯誤原因（#82；#85 公式速查的 5 個錯誤代碼對照讀同一份）。
+///
+/// 不含錯誤代碼前綴，也不含指向 `F1` 的下一步：速查自己也印這一句，而
+/// 速查開著時按 `F1` 會關掉它。公式列才由 [`error_reason`] 補上 `F1` 指路。
+pub fn error_explanation(code: &CellError) -> &'static str {
+    match code {
+        CellError::Div0 => "除數為 0，不能相除。",
+        CellError::Circ => "公式循環參照到自己，請改寫公式。",
+        CellError::Name => "公式裡有不支援的名稱。",
+        CellError::Value => "公式語法或型別錯誤。",
+        CellError::Ref => "參照的儲存格或工作表已不存在。",
+    }
+}
+
+/// 錯誤值的白話原因（公式列用）；不是錯誤值回 `None`。
+///
+/// 錯誤代碼維持 5 個無酬載 unit variant，原因在渲染時由公式原文推導。
+/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序）與支援清單；
+/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。`#VALUE!` 只在
+/// 此處（公式列）補上 `按 F1 開公式速查看語法。` 的下一步。
+pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
+    let Value::Error(code) = value else {
+        return None;
+    };
+    let reason = match code {
+        CellError::Name => name_reason(formula),
+        CellError::Value => {
+            format!("{}按 F1 開公式速查看語法。", error_explanation(code))
+        }
+        _ => error_explanation(code).to_string(),
+    };
+    Some(format!("{code}：{reason}"))
+}
+
+/// `#NAME?` 的細節：未支援名字 + 支援的函數清單。
+fn name_reason(formula: &str) -> String {
+    let supported = supported_function_list();
+    let (unknown, bare_functions) = written_names(formula);
+    let cause = if !unknown.is_empty() {
+        // 表外函數呼叫或裸名：指名並列清單。
+        format!("不支援的名稱 {}。", unknown.join("、"))
+    } else if let Some(name) = bare_functions.first() {
+        // 表內函數少了括號：不是「不支援」，而是教它怎麼接。
+        let signature = function(name)
+            .map(|spec| spec.signature)
+            .unwrap_or_default();
+        format!("{name} 是函數，後面要接括號，例如 {signature}。")
+    } else {
+        // 原文沒有名字可報（例如錯誤值由參照透傳）：沿用通用說明。
+        error_explanation(&CellError::Name).to_string()
+    };
+    format!("{cause}支援的函數只有 {supported}。")
+}
+
+/// 解析原文並收集兩類名字（皆書寫順序、大小寫無關去重）。
+///
+/// - 表外名字（函數呼叫或裸名）：`#NAME?` 要指名的對象。
+/// - 表內函數但少了括號的裸名：`=SUM` 這類輸入的專屬說明。
+///
+/// 語法無法解析時回空集合：`#NAME?` 可能是參照透傳，原文本身沒有名字可報。
+fn written_names(formula: &str) -> (Vec<String>, Vec<String>) {
+    let Ok(expr) = parse(formula) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut unknown = Vec::new();
+    let mut bare_functions = Vec::new();
+    collect_unsupported(&expr, &mut unknown, &mut bare_functions);
+    (unknown, bare_functions)
+}
+
+/// 走訪 AST 收集表外名字（`Func` 呼叫與 `Name` 裸名），並另收表內裸名。
+fn collect_unsupported(expr: &Expr, unknown: &mut Vec<String>, bare_functions: &mut Vec<String>) {
+    match expr {
+        Expr::Func(name, args) => {
+            if function(name).is_none() {
+                push_name_once(unknown, name);
+            }
+            for arg in args {
+                collect_unsupported(arg, unknown, bare_functions);
+            }
+        }
+        Expr::Name(name) => {
+            if function(name).is_none() {
+                push_name_once(unknown, name);
+            } else {
+                push_name_once(bare_functions, name);
+            }
+        }
+        Expr::Binary(_, left, right) => {
+            collect_unsupported(left, unknown, bare_functions);
+            collect_unsupported(right, unknown, bare_functions);
+        }
+        Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
+            collect_unsupported(inner, unknown, bare_functions);
+        }
+        Expr::Number(_)
+        | Expr::Text(_)
+        | Expr::Bool(_)
+        | Expr::Error(_)
+        | Expr::Cell(_)
+        | Expr::Range(_) => {}
+    }
+}
+
+/// 依書寫順序收集名字，大小寫無關去重。
+fn push_name_once(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+        out.push(name.to_string());
+    }
+}
+
+// ── 公式速查內容（#85） ──────────────────────────────
+
+/// 公式速查列出的 5 個錯誤代碼（與 [`error_explanation`] 一對一）。
+const CHEAT_SHEET_ERRORS: [CellError; 5] = [
+    CellError::Div0,
+    CellError::Circ,
+    CellError::Name,
+    CellError::Value,
+    CellError::Ref,
+];
+
+/// 公式速查（`F1`）的內容行。
+///
+/// 新手入口、[`functions`] 的簽名與說明、參照語法、運算子優先序，以及
+/// [`CHEAT_SHEET_ERRORS`] 的白話原因（來自 [`error_explanation`]）；函數
+/// 清單與錯誤原因都取自單一真相源，不是第二份手寫清單。渲染層只排版與
+/// 捲動（#85）。
+pub fn cheat_sheet_lines() -> Vec<String> {
+    let mut lines = vec![
+        "新手入口：i 進編輯、= 起頭即公式、Enter 確認。".to_string(),
+        String::new(),
+        format!("函數（{} 個，名稱大小寫無關）：", functions().len()),
+    ];
+    for spec in functions() {
+        lines.push(format!("  {}　{}", spec.signature, spec.summary));
+    }
+    lines.extend(["", "參照語法："].map(str::to_string));
+    lines.extend(
+        REFERENCE_FORMS
+            .iter()
+            .map(|(form, _, long)| format!("  {form}　{long}")),
+    );
+    lines.extend(
+        [
+            "",
+            "運算子優先序（高到低）：",
+            "  :　範圍",
+            "  %　百分比",
+            "  一元 - +　正負號",
+            "  ^　次方（右結合）",
+            "  * /　乘除",
+            "  + -　加減",
+            "  &　文字串接",
+            "  = <> < > <= >=　比較",
+            "",
+        ]
+        .map(str::to_string),
+    );
+    lines.push(format!("錯誤代碼（{} 個）：", CHEAT_SHEET_ERRORS.len()));
+    for code in CHEAT_SHEET_ERRORS {
+        lines.push(format!("  {code}　{}", error_explanation(&code)));
+    }
+    lines
+}
+
 /// 求 10 函數（`IF` 惰性短路，其餘 eager；名大小寫無關；未知 `#NAME?`）。
+///
+/// 分派先以 [`function`] 查找為閘門（#82），參數個數只由表項決定；未知名字
+/// 與表外名字一律 `#NAME?`。
 fn eval_func(name: &str, args: &[Expr], ctx: &Ctx) -> Result<Value, CellError> {
-    let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
+    let spec = function(name).ok_or(CellError::Name)?;
+    if args.len() < spec.min_args || spec.max_args.is_some_and(|max| args.len() > max) {
+        // 與既有語義一致：個數不符是型別錯誤（IF 1 或 4 個、NOT 0 或 2 個）。
+        return Err(CellError::Value);
+    }
+    match spec.name {
         "SUM" => {
             let flat = flatten_args(args, ctx)?;
             let nums = numeric_list(&flat)?;
@@ -912,9 +1300,6 @@ fn eval_func(name: &str, args: &[Expr], ctx: &Ctx) -> Result<Value, CellError> {
             Ok(Value::Number(n as f64))
         }
         "IF" => {
-            if args.len() != 2 && args.len() != 3 {
-                return Err(CellError::Value);
-            }
             // 條件若為範圍 → `#VALUE!`（MVP 無 spill）。
             if matches!(args[0], Expr::Range(_)) {
                 return Err(CellError::Value);
@@ -957,15 +1342,14 @@ fn eval_func(name: &str, args: &[Expr], ctx: &Ctx) -> Result<Value, CellError> {
             Ok(Value::Bool(false))
         }
         "NOT" => {
-            if args.len() != 1 {
-                return Err(CellError::Value);
-            }
             if matches!(args[0], Expr::Range(_)) {
                 return Err(CellError::Value);
             }
             let v = eval_expr(&args[0], ctx)?;
             Ok(Value::Bool(!to_bool(&v)?))
         }
+        // 表項沒有分派行為時回 `#NAME?`；由「每個表項以最小合法參數求值不得
+        // 回 `#NAME?`」的測試抓到（表內不得有孤兒）。
         _ => Err(CellError::Name),
     }
 }
@@ -1039,6 +1423,7 @@ fn eval_expr(expr: &Expr, ctx: &Ctx) -> Result<Value, CellError> {
         Expr::Text(s) => Ok(Value::Text(s.clone())),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
         Expr::Error(e) => Err(e.clone()),
+        Expr::Name(_) => Err(CellError::Name),
         Expr::Cell(r) => match resolve_cell(ctx, r) {
             Some(addr) => Ok(cell_value(ctx, addr)),
             None => Err(CellError::Ref),
@@ -1140,7 +1525,7 @@ fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mu
         Expr::Neg(e) | Expr::Pos(e) | Expr::Percent(e) => {
             collect_deps(e, default_sheet, workbook, out);
         }
-        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => {}
+        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Name(_) => {}
     }
 }
 
@@ -1522,6 +1907,594 @@ mod tests {
         assert_eq!(value_at(&wb, "B8"), Value::Bool(true));
         assert_eq!(value_at(&wb, "B9"), Value::Bool(true));
         assert_eq!(value_at(&wb, "B10"), Value::Bool(true));
+    }
+
+    // ── 函數表與錯誤說明（#82） ─────────────────────────
+
+    #[test]
+    fn function_table_has_ten_entries_in_fixed_order() {
+        // 函數表是唯一真相源：名稱、順序固定 10 項；查找大小寫無關。
+        let names: Vec<&str> = functions().iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            names,
+            [
+                "SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "IF", "AND", "OR", "NOT"
+            ],
+            "函數表必須恰好是這 10 項且順序固定"
+        );
+        for spec in functions() {
+            assert_eq!(
+                function(spec.name).map(|found| found.name),
+                Some(spec.name),
+                "{} must be found by its own name",
+                spec.name
+            );
+            assert_eq!(
+                function(&spec.name.to_ascii_lowercase()).map(|found| found.name),
+                Some(spec.name),
+                "{} lookup must ignore case",
+                spec.name
+            );
+            assert!(
+                !spec.signature.is_empty(),
+                "{} needs a signature",
+                spec.name
+            );
+            assert!(!spec.summary.is_empty(), "{} needs a summary", spec.name);
+        }
+        assert!(
+            function("SUMIF").is_none(),
+            "unknown names must not resolve"
+        );
+    }
+
+    // ── 公式提示列（#84） ────────────────────────────────
+
+    #[test]
+    fn hint_lists_the_table_functions_before_any_call() {
+        // 還沒進函數：清單取自函數表（不得手寫第二份），附 `F1` 速查指路。
+        // 判定只看游標前文字：空白、大小寫與函數名前綴都算「還沒進函數」。
+        let list = hint("=", "=").expect("formula input needs a hint");
+        for spec in functions() {
+            assert!(
+                list.contains(spec.name),
+                "the hint must list {} from the function table:\n{list}",
+                spec.name
+            );
+        }
+        assert!(
+            list.contains("F1 速查"),
+            "the function list must point at F1 公式速查:\n{list}"
+        );
+        for (buffer, before_cursor) in [
+            ("=", "="),
+            ("=  ", "=  "),
+            ("=S", "=S"),
+            ("=sum", "=sum"),
+            ("=COUN", "=COUN"),
+            ("=SUM(", ""),
+            ("=SUM(A1)", "  "),
+        ] {
+            assert_eq!(
+                hint(buffer, before_cursor).as_deref(),
+                Some(list.as_str()),
+                "cursor before the call ({before_cursor:?}) must show the function list"
+            );
+        }
+        // 非公式文字（trim 後不以 `=` 起頭）沒有提示。
+        for plain in ["", "hello", "SUM(", "1+1"] {
+            assert_eq!(
+                hint(plain, plain),
+                None,
+                "{plain:?} is not a formula and must have no hint"
+            );
+        }
+    }
+
+    #[test]
+    fn hint_shows_the_open_functions_signature_and_summary() {
+        // 最內層未閉合 `(` 的識別字是表內函數（名稱與括號間允許空白）。
+        for (buffer, before_cursor, name) in [
+            ("=SUM(A1)", "=SUM(", "SUM"),
+            ("=sum(A1)", "=sum(", "SUM"),
+            ("=SUM (A1)", "=SUM (", "SUM"),
+            ("=SUM(A1, B1)", "=SUM(A1,", "SUM"),
+            ("=IF(1,SUM(A1)", "=IF(1,SUM(", "SUM"),
+            ("=IF(SUM(1),2)", "=IF(SUM(1),", "IF"),
+        ] {
+            let text = hint(buffer, before_cursor).expect("inside a call needs a hint");
+            let spec = function(name).expect("table lookup");
+            assert!(
+                text.contains(spec.signature),
+                "{before_cursor:?} must show {name}'s signature:\n{text}"
+            );
+            assert!(
+                text.contains(spec.summary),
+                "{before_cursor:?} must show {name}'s summary:\n{text}"
+            );
+        }
+        // 表外函數名不是簽名段：退到參照語法摘要。
+        let unknown = hint("=SUMIF(A1)", "=SUMIF(").expect("a formula needs a hint");
+        assert!(
+            !unknown.contains(function("SUM").unwrap().signature),
+            "an unknown function must not borrow SUM's signature:\n{unknown}"
+        );
+    }
+
+    #[test]
+    fn hint_falls_back_to_reference_syntax_outside_a_call() {
+        // 有 `=` 但不在函數內：範圍、`$` 與跨表寫法。
+        let reference = hint("=A1+", "=A1+").expect("a formula needs a hint");
+        for fact in [":", "$", "Sheet1!", "'My Sheet'!"] {
+            assert!(
+                reference.contains(fact),
+                "the reference summary must mention {fact:?}:\n{reference}"
+            );
+        }
+        for before_cursor in ["=SUM(A1)", "=SUM(A1) ", "=A1+1", "=(", "=Sheet1!A1"] {
+            assert_eq!(
+                hint(before_cursor, before_cursor).as_deref(),
+                Some(reference.as_str()),
+                "{before_cursor:?} must fall back to the reference syntax summary"
+            );
+        }
+        assert!(
+            !reference.contains(function("SUM").unwrap().signature),
+            "the reference summary must not smuggle in a signature:\n{reference}"
+        );
+    }
+
+    #[test]
+    fn hint_and_cheat_sheet_render_the_same_reference_forms() {
+        // 單一真相源：提示列併短標籤，速查印 `form` + 長標籤；兩邊不得各寫一份。
+        let hint_text = hint("=A1+", "=A1+").expect("a formula needs a hint");
+        let lines = cheat_sheet_lines();
+        for (form, short, long) in REFERENCE_FORMS {
+            assert!(
+                hint_text.contains(short),
+                "the hint must use the {form} short label {short:?}:\n{hint_text}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(form) && line.contains(long)),
+                "the cheat sheet must print {form} with its long label {long:?}:\n{}",
+                lines.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn hint_texts_avoid_status_fragments() {
+        // 狀態列反面斷言會掃末 3 列的子串；提示文字不得撞上。
+        for before_cursor in ["=", "=SUM(", "=A1+"] {
+            let text = hint(before_cursor, before_cursor).expect("formula hint");
+            for forbidden in ["29", "30", "[+]", " 3 "] {
+                assert!(
+                    !text.contains(forbidden),
+                    "hint {before_cursor:?} must not contain {forbidden:?}:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_table_entry_has_a_dispatch_arm() {
+        // 表內不得有孤兒：每個表項以最小合法參數求值都要走到自己的分派，
+        // 不得回 `#NAME?`。期望值人工算好，與分派實作無關。
+        let wb = Workbook::new();
+        for spec in functions() {
+            let (args, want) = match spec.name {
+                "SUM" => ("", Value::Number(0.0)),
+                "AVERAGE" => ("", Value::Error(CellError::Div0)),
+                "MIN" => ("", Value::Number(0.0)),
+                "MAX" => ("", Value::Number(0.0)),
+                "COUNT" => ("", Value::Number(0.0)),
+                "COUNTA" => ("", Value::Number(0.0)),
+                "IF" => ("TRUE,1", Value::Number(1.0)),
+                "AND" => ("", Value::Bool(true)),
+                "OR" => ("", Value::Bool(false)),
+                "NOT" => ("TRUE", Value::Bool(false)),
+                other => panic!("表項 {other} 沒有分派期望；補上分派與此清單"),
+            };
+            let formula = format!("={}({args})", spec.name);
+            let got = evaluate(&formula, &wb, 0);
+            assert_ne!(
+                got,
+                Value::Error(CellError::Name),
+                "{formula} 不得回 #NAME?（表項沒有分派行為）"
+            );
+            assert_eq!(got, want, "{formula} 必須走到自己的分派");
+        }
+    }
+
+    #[test]
+    fn unlisted_function_name_is_name_error() {
+        // 分派以表查找為閘門：表外名字（即使語法可解析）一律 `#NAME?`。
+        let wb = Workbook::new();
+        assert_eq!(
+            evaluate("=SUMIF(A1:A2)", &wb, 0),
+            Value::Error(CellError::Name)
+        );
+        assert_eq!(evaluate("=sumif()", &wb, 0), Value::Error(CellError::Name));
+    }
+
+    #[test]
+    fn function_table_argument_counts_match_dispatch_boundaries() {
+        // 參數個數：IF 2–3、NOT 恰好 1、其餘依既有語義接受 0 個以上。
+        let wb = Workbook::new();
+        let expected = [
+            ("SUM", 0, None),
+            ("AVERAGE", 0, None),
+            ("MIN", 0, None),
+            ("MAX", 0, None),
+            ("COUNT", 0, None),
+            ("COUNTA", 0, None),
+            ("IF", 2, Some(3)),
+            ("AND", 0, None),
+            ("OR", 0, None),
+            ("NOT", 1, Some(1)),
+        ];
+        for (name, min, max) in expected {
+            let spec = function(name).unwrap_or_else(|| panic!("{name} must be in the table"));
+            assert_eq!(spec.min_args, min, "{name} min_args");
+            assert_eq!(spec.max_args, max, "{name} max_args");
+        }
+        // IF 邊界：2–3 個合法，1 或 4 個是型別錯誤。
+        assert_eq!(
+            evaluate("=IF(TRUE)", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        assert_eq!(evaluate("=IF(TRUE,1)", &wb, 0), Value::Number(1.0));
+        assert_eq!(evaluate("=IF(TRUE,1,2)", &wb, 0), Value::Number(1.0));
+        assert_eq!(
+            evaluate("=IF(TRUE,1,2,3)", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        // NOT 邊界：恰好 1 個。
+        assert_eq!(evaluate("=NOT()", &wb, 0), Value::Error(CellError::Value));
+        assert_eq!(evaluate("=NOT(TRUE)", &wb, 0), Value::Bool(false));
+        assert_eq!(
+            evaluate("=NOT(TRUE,FALSE)", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        // 其餘 0 個以上：AVERAGE 空參數是 `#DIV/0!`，不是 `#NAME?`。
+        assert_eq!(
+            evaluate("=AVERAGE()", &wb, 0),
+            Value::Error(CellError::Div0)
+        );
+        assert_eq!(evaluate("=SUM()", &wb, 0), Value::Number(0.0));
+        assert_eq!(evaluate("=SUM(1,2,3)", &wb, 0), Value::Number(6.0));
+    }
+
+    /// 表內 10 個名稱的人工清單（獨立於實作，釘住 `#NAME?` 支援清單）。
+    const SUPPORTED_LIST: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
+
+    #[test]
+    fn error_reason_is_none_for_non_error_values() {
+        for value in [
+            Value::Empty,
+            Value::Number(1.0),
+            Value::Text("x".to_string()),
+            Value::Bool(true),
+            Value::Date("2024-01-02".to_string()),
+        ] {
+            assert_eq!(
+                error_reason("=1+1", &value),
+                None,
+                "{value:?} is not an error value"
+            );
+        }
+    }
+
+    #[test]
+    fn five_error_codes_have_distinct_reasons_naming_the_code() {
+        // 五種錯誤各一句白話原因，彼此不同；公式列看得見錯誤代碼。
+        let mut seen: Vec<String> = Vec::new();
+        for (code, formula) in [
+            (CellError::Div0, "=1/0"),
+            (CellError::Circ, "=A1"),
+            (CellError::Name, "=SUMIF(A1:A2)"),
+            (CellError::Value, "=1+"),
+            (CellError::Ref, "=Missing!A1"),
+        ] {
+            let reason = error_reason(formula, &Value::Error(code.clone()))
+                .unwrap_or_else(|| panic!("{code} needs a reason"));
+            assert!(
+                reason.contains(&code.to_string()),
+                "reason must name {code}: {reason}"
+            );
+            assert!(
+                !seen.contains(&reason),
+                "each code needs its own reason, got duplicate: {reason}"
+            );
+            seen.push(reason);
+        }
+    }
+
+    #[test]
+    fn error_explanation_covers_all_five_codes() {
+        let mut seen: Vec<&str> = Vec::new();
+        for code in [
+            CellError::Div0,
+            CellError::Circ,
+            CellError::Name,
+            CellError::Value,
+            CellError::Ref,
+        ] {
+            let text = error_explanation(&code);
+            assert!(!text.is_empty(), "{code} needs a plain-language reason");
+            assert!(
+                !seen.contains(&text),
+                "{code} reason must be distinct: {text}"
+            );
+            seen.push(text);
+        }
+        let value = error_explanation(&CellError::Value);
+        assert!(
+            value.contains("語法") && value.contains("型別"),
+            "#VALUE! must say syntax/type error: {value}"
+        );
+    }
+
+    #[test]
+    fn value_error_pointer_lives_only_in_the_formula_line_reason() {
+        // 速查內的 `#VALUE!` 是中性說明：在那裡按 F1 會關掉速查，不能指向 F1。
+        let explanation = error_explanation(&CellError::Value);
+        assert!(
+            !explanation.contains("按 F1"),
+            "the cheat sheet copy must not point at F1: {explanation}"
+        );
+        let reason = error_reason("=1+", &Value::Error(CellError::Value))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains("按 F1 開公式速查看語法"),
+            "the formula line keeps the F1 pointer: {reason}"
+        );
+    }
+
+    #[test]
+    fn name_error_reason_lists_unsupported_and_supported_functions() {
+        let reason = error_reason("=SUMIF(A1:A2)", &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains("SUMIF"),
+            "must name the unsupported function: {reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_LIST),
+            "must list all supported functions from the table: {reason}"
+        );
+    }
+
+    #[test]
+    fn name_error_reason_names_a_bare_identifier() {
+        // `=FOO` 與 `=SUM(FOO)` 的 `FOO` 是裸名（AST 的 `Expr::Name`），不是
+        // 函數呼叫；原因仍要指出它，並列支援清單。
+        for formula in ["=FOO", "=SUM(FOO)"] {
+            let reason = error_reason(formula, &Value::Error(CellError::Name))
+                .expect("an error value has a reason");
+            assert!(
+                reason.contains("FOO"),
+                "must name the bare identifier: {reason}"
+            );
+            assert!(
+                reason.contains("不支援的名稱"),
+                "an unidentified name is a 名稱, not a 函數: {reason}"
+            );
+            assert!(
+                !reason.contains("不支援的函數"),
+                "an unidentified name is a 名稱, not a 函數: {reason}"
+            );
+            assert!(
+                reason.contains(SUPPORTED_LIST),
+                "must list all supported functions: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn name_error_reason_explains_a_supported_function_without_parens() {
+        // `=SUM` 是表內函數但少了括號：不列為「不支援」，改說要接括號並給簽名。
+        let sum = function("SUM").expect("SUM is supported");
+        let reason = error_reason("=SUM", &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains("SUM 是函數") && reason.contains("後面要接括號"),
+            "must explain the missing parens: {reason}"
+        );
+        assert!(
+            reason.contains(sum.signature),
+            "must show the signature as an example: {reason}"
+        );
+        assert!(
+            !reason.contains("不支援的名稱"),
+            "a supported function is not an unsupported name: {reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_LIST),
+            "must still list all supported functions: {reason}"
+        );
+    }
+
+    #[test]
+    fn bare_identifier_parses_as_name_and_error_literal_stays_error() {
+        // 裸識別字保留原文（供 `#NAME?` 指名），錯誤字面量仍是 `Expr::Error`。
+        assert_eq!(
+            parse("=FOO").expect("bare name parses"),
+            Expr::Name("FOO".into())
+        );
+        assert_eq!(
+            parse("=#NAME?").expect("error literal parses"),
+            Expr::Error(CellError::Name)
+        );
+        assert_eq!(parse("=true").expect("bool parses"), Expr::Bool(true));
+        // 裸名求值為 `#NAME?`。
+        let mut wb = wb_with(&[("A1", "1"), ("B1", "=FOO"), ("B2", "=SUM")]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Error(CellError::Name));
+        assert_eq!(value_at(&wb, "B2"), Value::Error(CellError::Name));
+    }
+
+    #[test]
+    fn name_error_reason_dedupes_and_keeps_written_order() {
+        // 多個未支援名字：去重（大小寫無關）、保留書寫順序。
+        let formula = "=SUMIF(A1:A2)+FOO(1)+sumif(3)";
+        let reason = error_reason(formula, &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        let first = reason.find("SUMIF").expect("first written name");
+        let second = reason.find("FOO").expect("second written name");
+        assert_eq!(
+            reason.matches("SUMIF").count(),
+            1,
+            "duplicate name must be collapsed: {reason}"
+        );
+        assert!(first < second, "written order must be kept: {reason}");
+        assert!(
+            reason.contains(SUPPORTED_LIST),
+            "must still list all supported functions: {reason}"
+        );
+    }
+
+    #[test]
+    fn name_error_reason_without_a_written_name_still_lists_supported_functions() {
+        // 錯誤值透傳（例如參照到錯誤格）找不到未支援名字，仍給支援清單。
+        let reason = error_reason("=A1", &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains(SUPPORTED_LIST),
+            "generic #NAME? reason must list supported functions: {reason}"
+        );
+        assert!(
+            !reason.contains("SUMIF"),
+            "there is no written unsupported name to report: {reason}"
+        );
+    }
+
+    #[test]
+    fn error_reasons_avoid_status_negative_assertion_fragments() {
+        // 狀態列三列會被 status_text 子串反面斷言；原因字串不得含這些片段。
+        for (code, formula) in [
+            (CellError::Div0, "=1/0"),
+            (CellError::Circ, "=A1"),
+            (CellError::Name, "=SUMIF(A1:A2)"),
+            (CellError::Value, "=1+"),
+            (CellError::Ref, "=Missing!A1"),
+        ] {
+            let reason = error_reason(formula, &Value::Error(code.clone()))
+                .expect("an error value has a reason");
+            for bad in ["29", "30", "[+]", " 3 "] {
+                assert!(!reason.contains(bad), "{reason} must not contain {bad:?}");
+            }
+        }
+        for code in [
+            CellError::Div0,
+            CellError::Circ,
+            CellError::Name,
+            CellError::Value,
+            CellError::Ref,
+        ] {
+            let text = error_explanation(&code);
+            for bad in ["29", "30", "[+]", " 3 "] {
+                assert!(
+                    !text.contains(bad),
+                    "#85 will show this explanation: {text} must not contain {bad:?}"
+                );
+            }
+        }
+    }
+
+    // ── 公式速查內容（#85） ──────────────────────────────
+
+    #[test]
+    fn cheat_sheet_has_entry_line_function_table_references_operators_and_errors() {
+        // 內容全部由函數表與錯誤說明產生，不得手寫第二份函數清單。
+        let lines = cheat_sheet_lines();
+        let joined = lines.join("\n");
+        // 新手入口一行：`i` 進編輯、`=` 起頭即公式、`Enter` 確認。
+        for want in ["i 進編輯", "= 起頭即公式", "Enter 確認"] {
+            assert!(
+                joined.contains(want),
+                "cheat sheet must start beginners at {want}:\n{joined}"
+            );
+        }
+        // 10 個函數：簽名與說明出自同一表項、同一行。
+        for spec in functions() {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(spec.signature))
+                .unwrap_or_else(|| panic!("{} signature must appear:\n{joined}", spec.name));
+            assert!(
+                line.contains(spec.summary),
+                "{} signature and summary must share a line: {line}",
+                spec.name
+            );
+        }
+        // 參照語法：單格、範圍、`$` 絕對、跨表、引號表名（五式來自事實表）。
+        for want in ["A1", "A1:B2", "$A$1", "Sheet1!A1", "'My Sheet'!A1"] {
+            assert!(
+                joined.contains(want),
+                "cheat sheet must show reference form {want}:\n{joined}"
+            );
+        }
+        // 運算子優先序（高到低）：百分比、一元正負、次方、乘除、加減、
+        // 串接、比較。
+        let op_start = lines
+            .iter()
+            .position(|line| line.contains("運算子優先序"))
+            .expect("cheat sheet must have an operator precedence section");
+        let ops = lines[op_start..]
+            .iter()
+            .take_while(|line| !line.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut last = 0;
+        for want in ["%", "一元", "^", "* /", "+ -", "&", "比較"] {
+            let at = ops
+                .find(want)
+                .unwrap_or_else(|| panic!("operator {want} must appear in precedence:\n{ops}"));
+            assert!(
+                at >= last,
+                "operator precedence must read high-to-low at {want}:\n{ops}"
+            );
+            last = at;
+        }
+        // 5 個錯誤代碼與白話原因（來自 `error_explanation`）。
+        for code in [
+            CellError::Div0,
+            CellError::Circ,
+            CellError::Name,
+            CellError::Value,
+            CellError::Ref,
+        ] {
+            let code_text = code.to_string();
+            let line = lines
+                .iter()
+                .find(|line| line.trim_start().starts_with(&code_text))
+                .unwrap_or_else(|| panic!("{code_text} must have a line:\n{joined}"));
+            assert!(
+                line.contains(error_explanation(&code)),
+                "{code_text} must carry its plain-language reason: {line}"
+            );
+            assert!(
+                !line.contains("按 F1"),
+                "the cheat sheet's own F1 key closes it, so {code_text} must not point there: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn cheat_sheet_avoids_status_text_reserved_fragments() {
+        // 速查蓋住狀態區時 `status_text` 也會讀到內容；不得含既有反面斷言
+        // 使用的片段（`29`／`30`／`[+]`）。
+        let joined = cheat_sheet_lines().join("\n");
+        for bad in ["29", "30", "[+]"] {
+            assert!(
+                !joined.contains(bad),
+                "cheat sheet must not contain {bad:?}:\n{joined}"
+            );
+        }
     }
 
     #[test]
@@ -1955,7 +2928,7 @@ mod tests {
             Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
                 reference_coords(inner, out);
             }
-            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => {}
+            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Name(_) => {}
         }
     }
 

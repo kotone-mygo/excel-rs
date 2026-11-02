@@ -854,6 +854,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "全域",
+            key: "F1",
+            action: "公式速查",
+            desc: "開關公式速查覆蓋",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "全域",
             key: "Esc",
             action: "關閉或退出或清除",
             desc: "一覽關閉 選取保留 Visual退出 前綴清除",
