@@ -31,6 +31,23 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `repeat_word_motion`, `go_absolute`. A third copy of a consume/discard
   pattern is the signal to extract, not duplicate.
 
+## Repeat register (`src/app.rs`)
+
+- Only changes that push an undo entry update the register: `remember` records
+  the command with the `Commit` it returned and keeps the old register when
+  `pushed` is false. No-ops, failed commands, motions, yanks, sheet switches,
+  search and undo/redo never touch it.
+- Record at the key layer (`dispatch_normal_action` and the `g`/`r`/`c`
+  second-key block) because that is where `ri` vs `ro` and the selection shape
+  are known; edit commits record in `confirm_edit` so keyboard and terminal
+  paste paths agree.
+- Replay is positional: store the command plus the context needed to re-evaluate
+  it at the current cursor (selection size, column span, edit text/movement/
+  source address), never the absolute range. A new repeatable command adds one
+  `Repeat` variant, one recording site and one replay arm.
+- `.` discards the numeric prefix; `N.` is not implemented until changes take
+  counts.
+
 ## Structural changes (`src/structural.rs`)
 
 - Operations that move rows or columns, or rename a sheet, go through
