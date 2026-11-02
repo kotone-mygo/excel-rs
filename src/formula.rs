@@ -862,12 +862,8 @@ pub struct FunctionSpec {
     /// 函數名（大寫；查找大小寫無關）。
     pub name: &'static str,
     /// 語法簽名，例如 `SUM(數值…)`。
-    // #84/#85 的公式提示列與公式速查會讀取；屆時移除 allow。
-    #[allow(dead_code)]
     pub signature: &'static str,
     /// 一句使用者導向的白話說明。
-    // #84/#85 的公式提示列與公式速查會讀取；屆時移除 allow。
-    #[allow(dead_code)]
     pub summary: &'static str,
     /// 最少參數個數。
     pub min_args: usize,
@@ -960,13 +956,96 @@ pub fn function(name: &str) -> Option<&'static FunctionSpec> {
         .find(|spec| spec.name.eq_ignore_ascii_case(name))
 }
 
-/// 支援的函數清單（取自函數表；`#NAME?` 原因與 #85 速查共用）。
+/// 支援的函數清單（取自函數表；`#NAME?` 原因、#84 提示列與 #85 速查共用）。
 fn supported_function_list() -> String {
     functions()
         .iter()
         .map(|spec| spec.name)
         .collect::<Vec<_>>()
         .join("、")
+}
+
+/// 公式提示列文字（#84）：Insert 中依文字游標前的內容回傳三段之一。
+///
+/// 閘門是整段緩衝 trim 後以 `=` 起頭；三段判定只看 `before_cursor`，游標後
+/// 的文字不參與（ADR-0016）。`None` 代表狀態區第 3 列空白。
+///
+/// - 還沒進函數（游標在 `=` 前、`=` 後為空，或只是函數名前綴）→ 函數清單。
+/// - 最內層未閉合 `(` 的識別字是表內函數 → 該函數簽名與一句說明。
+/// - 其餘（有 `=` 但不在函數內）→ 參照語法摘要。
+pub fn hint(buffer: &str, before_cursor: &str) -> Option<String> {
+    if !is_formula(buffer.trim()) {
+        return None;
+    }
+    let before = before_cursor.trim_start();
+    let Some(body) = before.strip_prefix('=') else {
+        // 游標在 `=` 之前：使用者還沒開始寫函數。
+        return Some(function_list_hint());
+    };
+    let typed = body.trim();
+    if typed.is_empty() || is_function_prefix(typed) {
+        return Some(function_list_hint());
+    }
+    if let Some(spec) = open_call_spec(body) {
+        return Some(format!("{}　{}", spec.signature, spec.summary));
+    }
+    Some(reference_syntax_hint())
+}
+
+/// 函數清單段（取自函數表，附公式速查的 `F1` 指路）。
+fn function_list_hint() -> String {
+    format!("支援的函數：{}　F1 速查", supported_function_list())
+}
+
+/// `typed` 只含字母且是某個表內函數名的前綴（大小寫無關）。
+fn is_function_prefix(typed: &str) -> bool {
+    !typed.is_empty()
+        && typed.chars().all(|ch| ch.is_ascii_alphabetic())
+        && functions()
+            .iter()
+            .any(|spec| spec.name.starts_with(&typed.to_ascii_uppercase()))
+}
+
+/// 最內層未閉合 `(` 的識別字若解析為表內函數，回傳該表項。
+///
+/// 識別字與 `(` 之間允許空白；同名但不在表內的名字回 `None`（走參照摘要）。
+fn open_call_spec(body: &str) -> Option<&'static FunctionSpec> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut unclosed: Vec<usize> = Vec::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '(' => unclosed.push(idx),
+            ')' => {
+                unclosed.pop();
+            }
+            _ => {}
+        }
+    }
+    let open = *unclosed.last()?;
+    let mut name_end = open;
+    while name_end > 0 && chars[name_end - 1].is_whitespace() {
+        name_end -= 1;
+    }
+    let mut name_start = name_end;
+    while name_start > 0 && is_identifier_char(chars[name_start - 1]) {
+        name_start -= 1;
+    }
+    if name_start == name_end {
+        return None;
+    }
+    let name: String = chars[name_start..name_end].iter().collect();
+    function(&name)
+}
+
+/// 識別字字元（函數名由字母組成；數字與底線容錯，交給表查找否決）。
+fn is_identifier_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// 參照語法摘要段：範圍、`$` 絕對與跨表寫法（既有語法事實）。
+fn reference_syntax_hint() -> String {
+    "參照寫法：範圍 A1:B2、$ 鎖定欄列（$A$1）、跨表 Sheet1!A1、表名含空白用 'My Sheet'!A1。"
+        .to_string()
 }
 
 /// 一句白話錯誤原因（#82；#85 公式速查的 5 個錯誤代碼對照讀同一份）。
@@ -1766,6 +1845,116 @@ mod tests {
             function("SUMIF").is_none(),
             "unknown names must not resolve"
         );
+    }
+
+    // ── 公式提示列（#84） ────────────────────────────────
+
+    #[test]
+    fn hint_lists_the_table_functions_before_any_call() {
+        // 還沒進函數：清單取自函數表（不得手寫第二份），附 `F1` 速查指路。
+        // 判定只看游標前文字：空白、大小寫與函數名前綴都算「還沒進函數」。
+        let list = hint("=", "=").expect("formula input needs a hint");
+        for spec in functions() {
+            assert!(
+                list.contains(spec.name),
+                "the hint must list {} from the function table:\n{list}",
+                spec.name
+            );
+        }
+        assert!(
+            list.contains("F1 速查"),
+            "the function list must point at F1 公式速查:\n{list}"
+        );
+        for (buffer, before_cursor) in [
+            ("=", "="),
+            ("=  ", "=  "),
+            ("=S", "=S"),
+            ("=sum", "=sum"),
+            ("=COUN", "=COUN"),
+            ("=SUM(", ""),
+            ("=SUM(A1)", "  "),
+        ] {
+            assert_eq!(
+                hint(buffer, before_cursor).as_deref(),
+                Some(list.as_str()),
+                "cursor before the call ({before_cursor:?}) must show the function list"
+            );
+        }
+        // 非公式文字（trim 後不以 `=` 起頭）沒有提示。
+        for plain in ["", "hello", "SUM(", "1+1"] {
+            assert_eq!(
+                hint(plain, plain),
+                None,
+                "{plain:?} is not a formula and must have no hint"
+            );
+        }
+    }
+
+    #[test]
+    fn hint_shows_the_open_functions_signature_and_summary() {
+        // 最內層未閉合 `(` 的識別字是表內函數（名稱與括號間允許空白）。
+        for (buffer, before_cursor, name) in [
+            ("=SUM(A1)", "=SUM(", "SUM"),
+            ("=sum(A1)", "=sum(", "SUM"),
+            ("=SUM (A1)", "=SUM (", "SUM"),
+            ("=SUM(A1, B1)", "=SUM(A1,", "SUM"),
+            ("=IF(1,SUM(A1)", "=IF(1,SUM(", "SUM"),
+            ("=IF(SUM(1),2)", "=IF(SUM(1),", "IF"),
+        ] {
+            let text = hint(buffer, before_cursor).expect("inside a call needs a hint");
+            let spec = function(name).expect("table lookup");
+            assert!(
+                text.contains(spec.signature),
+                "{before_cursor:?} must show {name}'s signature:\n{text}"
+            );
+            assert!(
+                text.contains(spec.summary),
+                "{before_cursor:?} must show {name}'s summary:\n{text}"
+            );
+        }
+        // 表外函數名不是簽名段：退到參照語法摘要。
+        let unknown = hint("=SUMIF(A1)", "=SUMIF(").expect("a formula needs a hint");
+        assert!(
+            !unknown.contains(function("SUM").unwrap().signature),
+            "an unknown function must not borrow SUM's signature:\n{unknown}"
+        );
+    }
+
+    #[test]
+    fn hint_falls_back_to_reference_syntax_outside_a_call() {
+        // 有 `=` 但不在函數內：範圍、`$` 與跨表寫法。
+        let reference = hint("=A1+", "=A1+").expect("a formula needs a hint");
+        for fact in [":", "$", "Sheet1!", "'My Sheet'!"] {
+            assert!(
+                reference.contains(fact),
+                "the reference summary must mention {fact:?}:\n{reference}"
+            );
+        }
+        for before_cursor in ["=SUM(A1)", "=SUM(A1) ", "=A1+1", "=(", "=Sheet1!A1"] {
+            assert_eq!(
+                hint(before_cursor, before_cursor).as_deref(),
+                Some(reference.as_str()),
+                "{before_cursor:?} must fall back to the reference syntax summary"
+            );
+        }
+        assert!(
+            !reference.contains(function("SUM").unwrap().signature),
+            "the reference summary must not smuggle in a signature:\n{reference}"
+        );
+    }
+
+    #[test]
+    fn hint_texts_avoid_status_fragments() {
+        // 狀態列反面斷言會掃末 3 列的子串；提示文字不得撞上。
+        for before_cursor in ["=", "=SUM(", "=A1+"] {
+            let text = hint(before_cursor, before_cursor).expect("formula hint");
+            for forbidden in ["29", "30", "[+]", " 3 "] {
+                assert!(
+                    !text.contains(forbidden),
+                    "hint {before_cursor:?} must not contain {forbidden:?}:\n{text}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2493,6 +2493,19 @@ impl AppState {
         raw.to_string()
     }
 
+    /// 公式提示列文字（#84）：Insert 且編輯緩衝（trim 後）以 `=` 起頭時，依
+    /// 文字游標前的文字取函數清單／該函數簽名與說明／參照語法摘要；其餘
+    /// 模式與非公式文字空白。每幀推導一次，`ui` 只排版與截斷。
+    fn hint_bar_text(&self) -> String {
+        if self.mode != Mode::Insert {
+            return String::new();
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            return String::new();
+        };
+        formula::hint(&editor.text(), &editor.text_before_cursor()).unwrap_or_default()
+    }
+
     /// 繪製到給定 `Frame`：推導一次視窗，存回狀態，再把切片交給 `ui`。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
@@ -2529,6 +2542,7 @@ impl AppState {
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix(),
             formula_bar: self.formula_bar_text(),
+            hint_bar: self.hint_bar_text(),
             slice: &slice,
             editor: self.editor.as_ref(),
             cmd_buffer,
