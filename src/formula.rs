@@ -1069,13 +1069,14 @@ fn reference_syntax_hint() -> String {
 
 /// 一句白話錯誤原因（#82；#85 公式速查的 5 個錯誤代碼對照讀同一份）。
 ///
-/// 不含錯誤代碼前綴：公式列由 [`error_reason`] 加上代碼，速查自己排版。
+/// 不含錯誤代碼前綴，也不含指向 `F1` 的下一步：速查自己也印這一句，而
+/// 速查開著時按 `F1` 會關掉它。公式列才由 [`error_reason`] 補上 `F1` 指路。
 pub fn error_explanation(code: &CellError) -> &'static str {
     match code {
         CellError::Div0 => "除數為 0，不能相除。",
         CellError::Circ => "公式循環參照到自己，請改寫公式。",
         CellError::Name => "公式裡有不支援的名稱。",
-        CellError::Value => "公式語法或型別錯誤，按 F1 開公式速查看語法。",
+        CellError::Value => "公式語法或型別錯誤。",
         CellError::Ref => "參照的儲存格或工作表已不存在。",
     }
 }
@@ -1083,14 +1084,18 @@ pub fn error_explanation(code: &CellError) -> &'static str {
 /// 錯誤值的白話原因（公式列用）；不是錯誤值回 `None`。
 ///
 /// 錯誤代碼維持 5 個無酬載 unit variant，原因在渲染時由公式原文推導。
-/// `#NAME?` 會依原文補上表外函數名（去重、保留書寫順序）與支援清單；
-/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。
+/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序）與支援清單；
+/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。`#VALUE!` 只在
+/// 此處（公式列）補上 `按 F1 開公式速查看語法。` 的下一步。
 pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
     let Value::Error(code) = value else {
         return None;
     };
     let reason = match code {
         CellError::Name => name_reason(formula),
+        CellError::Value => {
+            format!("{}按 F1 開公式速查看語法。", error_explanation(code))
+        }
         _ => error_explanation(code).to_string(),
     };
     Some(format!("{code}：{reason}"))
@@ -2230,9 +2235,21 @@ mod tests {
             value.contains("語法") && value.contains("型別"),
             "#VALUE! must say syntax/type error: {value}"
         );
+    }
+
+    #[test]
+    fn value_error_pointer_lives_only_in_the_formula_line_reason() {
+        // 速查內的 `#VALUE!` 是中性說明：在那裡按 F1 會關掉速查，不能指向 F1。
+        let explanation = error_explanation(&CellError::Value);
         assert!(
-            value.contains("F1"),
-            "#VALUE! must point at the formula cheat sheet (F1): {value}"
+            !explanation.contains("按 F1"),
+            "the cheat sheet copy must not point at F1: {explanation}"
+        );
+        let reason = error_reason("=1+", &Value::Error(CellError::Value))
+            .expect("an error value has a reason");
+        assert!(
+            reason.contains("按 F1 開公式速查看語法"),
+            "the formula line keeps the F1 pointer: {reason}"
         );
     }
 
@@ -2459,6 +2476,10 @@ mod tests {
             assert!(
                 line.contains(error_explanation(&code)),
                 "{code_text} must carry its plain-language reason: {line}"
+            );
+            assert!(
+                !line.contains("按 F1"),
+                "the cheat sheet's own F1 key closes it, so {code_text} must not point there: {line}"
             );
         }
     }

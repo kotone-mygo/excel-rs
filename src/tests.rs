@@ -4927,6 +4927,10 @@ fn cheat_sheet_screen_shows_functions_references_operators_and_error_codes() {
         !text.contains("[N]"),
         "cheat sheet must cover the status line:\n{text}"
     );
+    assert!(
+        !text.contains("按 F1"),
+        "inside the cheat sheet F1 closes it, so no error copy may point there:\n{text}"
+    );
 }
 
 #[test]
@@ -5505,6 +5509,20 @@ fn error_cell_formula_line_names_a_bare_identifier_and_lists_supported_functions
         row2.contains(SUPPORTED),
         "row 2 must list all supported functions, got {:?}\n{}",
         rows[1],
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn value_error_formula_line_keeps_the_f1_pointer() {
+    // #81 review：`#VALUE!` 的 F1 指路只屬於公式列；速查內的同一句不得有它
+    // （速查開著時按 F1 會關掉速查）。
+    let mut h = Harness::new(120, 20);
+    edit_commit(&mut h, 0, 0, "=1+");
+    h.render();
+    assert!(
+        status_rows(&h)[1].contains("按 F1 開公式速查看語法"),
+        "the formula line keeps the pointer to the cheat sheet:\n{}",
         h.buffer_text()
     );
 }
