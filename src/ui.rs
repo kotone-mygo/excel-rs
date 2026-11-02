@@ -50,6 +50,8 @@ pub struct RenderState<'a> {
     pub status: Option<&'a str>,
     /// 待定數字前綴（#29：狀態列可見，執行或清除後消失）。
     pub pending_prefix: Option<String>,
+    /// 公式列文字（狀態區第 2 列，#83；由 `app` 每幀推導一次，`ui` 只排版）。
+    pub formula_bar: String,
     /// 當幀視窗與列切片（由 `app` 每幀推導一次，ADR-0011）。
     pub slice: &'a Slice,
     /// Insert 編輯器（`mode == Insert` 時 `Some`，否則 `None`）。
@@ -459,7 +461,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         frame.render_widget(Paragraph::new(Line::from(spans)), status_area);
         return;
     }
-    frame.render_widget(Paragraph::new(status), status_area);
+    // 公式列（#83）：狀態區第 2 列顯示游標格公式原文，依終端顯示寬截斷單行、
+    // 不換行；第 3 列留給公式提示列（#84），目前空白。
+    let formula_bar = split_at_display_width(&state.formula_bar, status_area.width as usize).0;
+    let lines = ratatui::text::Text::from(vec![
+        ratatui::text::Line::from(status),
+        ratatui::text::Line::from(formula_bar),
+        ratatui::text::Line::from(""),
+    ]);
+    frame.render_widget(Paragraph::new(lines), status_area);
 }
 
 /// 左對齊右補空格至目標顯示寬（#26 直欄對齊；寬度經共用 `text` 量測）。

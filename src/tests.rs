@@ -4784,6 +4784,174 @@ fn status_text(h: &Harness) -> String {
     lines[n.saturating_sub(3)..].join("\n")
 }
 
+/// 狀態區三列各自去尾端空白（#83 公式列斷言用）：列 1 狀態、列 2 公式列、
+/// 列 3 公式提示列。
+fn status_rows(h: &Harness) -> Vec<String> {
+    let text = h.buffer_text();
+    let lines: Vec<&str> = text.lines().collect();
+    let n = lines.len();
+    lines[n.saturating_sub(3)..]
+        .iter()
+        .map(|line| line.trim_end().to_string())
+        .collect()
+}
+
+#[test]
+fn formula_bar_shows_cursor_cell_formula_verbatim() {
+    // #83：Normal 時狀態區第 2 列是游標格的公式原文（`$`、表前綴、空白照原文）；
+    // 第 1 列格式不變，第 3 列留白給 #84。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "= Sheet1!$A$1 + $B$2");
+    h.render();
+    let rows = status_rows(&h);
+    assert_eq!(
+        rows[1],
+        "= Sheet1!$A$1 + $B$2",
+        "formula bar must show the raw formula:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        rows[0], "[N][vim:on] Sheet1!A1 [1/1]",
+        "status row 1 must stay byte-identical"
+    );
+    assert_eq!(rows[2], "", "hint bar stays blank until #84");
+}
+
+#[test]
+fn formula_bar_blank_for_non_formula_cell() {
+    // #83：非公式格留空——把值畫上公式列會讓值假裝成公式；游標移過去時
+    // 前一個公式格的原文不再留在第 2 列。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "=1+1");
+    put_text(&mut h, 0, 1, "hello");
+    h.render();
+    assert_eq!(status_rows(&h)[1], "=1+1", "A1 shows A1's formula");
+    h.press(KeyCode::Char('l'));
+    h.render();
+    assert_eq!(
+        status_rows(&h)[1],
+        "",
+        "non-formula cell must leave the formula bar blank:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn formula_bar_blank_in_insert_and_returns_after_cancel() {
+    // #83：Insert ⇔ 編輯器 Some；即使游標格有公式，公式列也留空。取消後
+    // 回到 Normal 原位顯示同一份原文，格內容不因唯讀呈現而變動。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "=SUM($A$1:B2)");
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    assert_eq!(editing(&h.state).text(), "=SUM($A$1:B2)");
+    h.render();
+    assert_eq!(
+        status_rows(&h)[1],
+        "",
+        "Insert must leave the formula bar blank:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+    h.render();
+    let rows = status_rows(&h);
+    assert_eq!(rows[1], "=SUM($A$1:B2)", "cancel restores the formula bar");
+    assert!(
+        rows[0].starts_with("[N]"),
+        "cancel returns to Normal:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        h.state.formula_text(0, 0).as_deref(),
+        Some("=SUM($A$1:B2)"),
+        "read-only formula bar must not touch cell content"
+    );
+}
+
+#[test]
+fn formula_bar_blank_in_cmdline_and_search_input() {
+    // #83：命令列／搜尋輸入時公式列空白（輸入列只佔第 1 列）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "=A1+1");
+    h.press(KeyCode::Char(':'));
+    h.render();
+    assert_eq!(
+        status_rows(&h)[1],
+        "",
+        "cmdline input must blank the formula bar:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('/'));
+    h.render();
+    assert_eq!(
+        status_rows(&h)[1],
+        "",
+        "search input must blank the formula bar:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn formula_bar_follows_visual_cursor_cell() {
+    // #83：Visual 下公式列跟著游標格變（錨點不動）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "=1+1");
+    put_cell(&mut h, 0, 1, "=2+2");
+    h.press(KeyCode::Char('v'));
+    h.render();
+    assert_eq!(
+        status_rows(&h)[1],
+        "=1+1",
+        "Visual at A1 shows A1's formula"
+    );
+    h.press(KeyCode::Char('l'));
+    h.render();
+    let rows = status_rows(&h);
+    assert_eq!(
+        rows[1],
+        "=2+2",
+        "formula bar must follow the Visual cursor cell:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        rows[0].contains("A1:B1"),
+        "row 1 still shows the Visual range:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn formula_bar_truncates_at_80_and_60_columns_without_wrapping() {
+    // #83：窄窗只截斷單行、不換行、不 panic；80／60 欄皆取前 N 個顯示欄，
+    // 尾端不得溢到第 3 列。
+    let formula = "=SUM(Sheet1!$A$1:$A$9,Sheet1!$B$2:$B$9,Sheet1!$C$4:$C$9,\
+                   Sheet1!$D$5:$D$9,Sheet1!$E$6:$E$9,ZZTAIL)";
+    for width in [80u16, 60u16] {
+        let mut h = Harness::new(width, 20);
+        put_cell(&mut h, 0, 0, formula);
+        h.render();
+        let rows = status_rows(&h);
+        assert_eq!(
+            rows[1],
+            &formula[..width as usize],
+            "{width}-column formula bar must truncate to the first {width} columns:\n{}",
+            h.buffer_text()
+        );
+        assert_eq!(
+            rows[2],
+            "",
+            "{width}-column formula bar must not wrap into the hint row:\n{}",
+            h.buffer_text()
+        );
+        assert!(
+            !rows[1].contains("ZZTAIL"),
+            "{width}-column formula bar must not spill:\n{}",
+            h.buffer_text()
+        );
+    }
+}
+
 #[test]
 fn six_structural_commands_move_cells_and_keep_status() {
     // 列：A 在第 2 列、B 在第 4 列；游標第 2 列。

@@ -2474,6 +2474,19 @@ impl AppState {
         self.start_insert();
     }
 
+    /// 公式列文字（#83）：Normal／Visual 時為游標格的公式原文；其餘模式與
+    /// 非公式格為空。唯讀呈現，不經編輯器、不改檔案內容。
+    fn formula_bar_text(&self) -> String {
+        if !matches!(self.mode, Mode::Normal | Mode::Visual) {
+            return String::new();
+        }
+        self.workbook.sheets[self.sheet]
+            .get(self.cursor_row, self.cursor_col)
+            .formula
+            .map(|formula| formula.as_str().to_string())
+            .unwrap_or_default()
+    }
+
     /// 繪製到給定 `Frame`：推導一次視窗，存回狀態，再把切片交給 `ui`。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
@@ -2509,6 +2522,7 @@ impl AppState {
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
             pending_prefix: self.pending_prefix(),
+            formula_bar: self.formula_bar_text(),
             slice: &slice,
             editor: self.editor.as_ref(),
             cmd_buffer,
