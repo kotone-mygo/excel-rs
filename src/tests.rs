@@ -4912,7 +4912,7 @@ fn cheat_sheet_screen_shows_functions_references_operators_and_error_codes() {
         "#CIRC!",
         "循環參照到自己",
         "#NAME?",
-        "不支援的函數名",
+        "不支援的名稱",
         "#VALUE!",
         "語法或型別錯誤",
         "#REF!",
@@ -5436,6 +5436,30 @@ fn error_cell_formula_bar_shows_plain_reason_for_each_code() {
         reasons.len(),
         5,
         "each error code needs its own reason, got {reasons:?}"
+    );
+}
+
+#[test]
+fn error_cell_formula_bar_names_a_bare_identifier_and_lists_supported_functions() {
+    // #81 review：`=FOO` 的裸名要出現在第 2 列，並附支援清單；用使用者可達的
+    // Insert 編輯 + Enter，不直接鋪錯誤值。
+    const SUPPORTED: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
+    let mut h = Harness::new(120, 20);
+    edit_commit(&mut h, 0, 0, "=FOO");
+    h.render();
+    let rows = status_rows(&h);
+    let row2 = compact(&rows[1]);
+    assert!(
+        row2.contains("FOO"),
+        "bare identifier must be named on row 2, got {:?}\n{}",
+        rows[1],
+        h.buffer_text()
+    );
+    assert!(
+        row2.contains(SUPPORTED),
+        "row 2 must list all supported functions, got {:?}\n{}",
+        rows[1],
+        h.buffer_text()
     );
 }
 
