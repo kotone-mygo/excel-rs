@@ -103,6 +103,8 @@ pub enum NormalAction {
     Undo,
     /// `Ctrl-R` 重做（#19；vim 開關無關）。
     Redo,
+    /// `.` 重播上次變更（#86；僅 Normal，需 vim 開啟）。
+    Repeat,
 }
 
 /// `g` 前綴第二鍵命令（#43；`gg`/`gt`/`gT`/`g=`）。
@@ -280,8 +282,8 @@ pub fn translate_g_prefix(code: KeyCode, mods: KeyModifiers) -> Option<GPrefixAc
 ///   （關閉後的重開逃生口）。
 /// - `u` 復原與 `Ctrl-R` 重做（#19）：`vim_enabled` 無關，保證永遠可回。
 /// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `v` / `y` / `d` / `p`
-///   / `r` / `c` / `>` / `<` / `+` / `-` / `/` / `n` / `N`：需 `vim_enabled`
-///   且無 `CONTROL`/`ALT`。
+///   / `r` / `c` / `>` / `<` / `+` / `-` / `/` / `n` / `N` / `.`（僅 Normal）：
+///   需 `vim_enabled` 且無 `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
 /// - Visual 裸 `q` 退出選取：`vim_enabled` 無關（逃生口，映射於閘門前）。
 /// - 非 Normal/Visual 模式：一律 `None`。
@@ -382,6 +384,8 @@ pub fn translate_normal(
         KeyCode::Char('/') => Some(NormalAction::EnterSearch),
         KeyCode::Char('n') => Some(NormalAction::SearchNext),
         KeyCode::Char('N') => Some(NormalAction::SearchPrev),
+        // `.` 只在 Normal 重播（Visual 下忽略；#86、ADR-0017）。
+        KeyCode::Char('.') if mode == Mode::Normal => Some(NormalAction::Repeat),
         _ => None,
     }
 }
@@ -654,6 +658,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "W",
             action: "自動換行開關",
             desc: "全域折行顯示開關",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: ".",
+            action: "重複上次變更",
+            desc: "在當前位置重播，移動不更新",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1750,6 +1761,7 @@ mod tests {
                 NormalAction::ToggleVim => has("Ctrl-Alt-O"),
                 NormalAction::Undo => has("u"),
                 NormalAction::Redo => has("Ctrl-R"),
+                NormalAction::Repeat => has("."),
             }
         }
         for a in [
@@ -1783,6 +1795,7 @@ mod tests {
             NormalAction::ToggleVim,
             NormalAction::Undo,
             NormalAction::Redo,
+            NormalAction::Repeat,
         ] {
             assert!(
                 normal_covered(a, entries),
