@@ -2474,17 +2474,23 @@ impl AppState {
         self.start_insert();
     }
 
-    /// 公式列文字（#83）：Normal／Visual 時為游標格的公式原文；其餘模式與
-    /// 非公式格為空。唯讀呈現，不經編輯器、不改檔案內容。
+    /// 公式列文字（#83）：Normal／Visual 時為游標格的公式原文；該格值是
+    /// 錯誤值時改顯示白話原因（#82）。其餘模式與非公式格為空。唯讀呈現，
+    /// 不經編輯器、不改檔案內容。
     fn formula_bar_text(&self) -> String {
         if !matches!(self.mode, Mode::Normal | Mode::Visual) {
             return String::new();
         }
-        self.workbook.sheets[self.sheet]
-            .get(self.cursor_row, self.cursor_col)
-            .formula
-            .map(|formula| formula.as_str().to_string())
-            .unwrap_or_default()
+        let cell = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
+        let Some(formula) = cell.formula.as_ref() else {
+            return String::new();
+        };
+        let raw = formula.as_str();
+        if matches!(&cell.value, crate::model::Value::Error(_)) {
+            // #82：原因由公式原文與值推導；推不出來時退回原文。
+            return formula::error_reason(raw, &cell.value).unwrap_or_else(|| raw.to_string());
+        }
+        raw.to_string()
     }
 
     /// 繪製到給定 `Frame`：推導一次視窗，存回狀態，再把切片交給 `ui`。

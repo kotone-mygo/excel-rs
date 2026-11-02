@@ -4953,6 +4953,101 @@ fn formula_bar_truncates_at_80_and_60_columns_without_wrapping() {
 }
 
 #[test]
+fn error_cell_formula_bar_shows_plain_reason_for_each_code() {
+    // #82：游標在錯誤格上時，狀態區第 2 列以白話原因取代公式原文。五種
+    // 錯誤都由使用者可打出的公式產生（Insert 輸入，不是直接鋪錯誤值）。
+    // 每個代碼各用一個新 harness：首幀從空白渲染，避開寬字元跨幀殘影。
+    const SUPPORTED: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
+    let mut reasons = Vec::new();
+    for (formula, code, detail, lists_supported) in [
+        ("=SUMIF(B1:B2)", "#NAME?", "SUMIF", true),
+        ("=1+", "#VALUE!", "語法", false),
+        ("=1/0", "#DIV/0!", "除數", false),
+        ("=Missing!A1", "#REF!", "參照", false),
+        ("=A1", "#CIRC!", "循環", false),
+    ] {
+        let mut h = Harness::new(120, 20);
+        edit_commit(&mut h, 0, 0, formula);
+        h.render();
+        let rows = status_rows(&h);
+        // 寬字元在 buffer 佔 2 格（延續格為空白）；CJK 原因壓掉空白再比對。
+        let row2 = compact(&rows[1]);
+        assert_eq!(
+            compact(&rows[0]),
+            format!("[N][vim:on]Sheet1!A1[1/1]公式錯誤{code}[+]"),
+            "row 1 must keep the existing status format for {formula}:\n{}",
+            h.buffer_text()
+        );
+        assert!(
+            rows[1].starts_with(code),
+            "row 2 must lead with {code} for {formula}, got {:?}\n{}",
+            rows[1],
+            h.buffer_text()
+        );
+        assert!(
+            row2.contains(detail),
+            "row 2 must explain {code} with {detail:?}, got {:?}\n{}",
+            rows[1],
+            h.buffer_text()
+        );
+        assert_ne!(
+            rows[1], formula,
+            "error cell must not show the raw formula on row 2"
+        );
+        if lists_supported {
+            assert!(
+                row2.contains(SUPPORTED),
+                "row 2 must list all supported functions, got {:?}\n{}",
+                rows[1],
+                h.buffer_text()
+            );
+        }
+        assert_eq!(
+            rows[2],
+            "",
+            "hint row stays blank until #84:\n{}",
+            h.buffer_text()
+        );
+        reasons.push(row2);
+    }
+    reasons.sort();
+    reasons.dedup();
+    assert_eq!(
+        reasons.len(),
+        5,
+        "each error code needs its own reason, got {reasons:?}"
+    );
+}
+
+#[test]
+fn formula_bar_returns_to_raw_formula_after_leaving_error_cell() {
+    // #82：錯誤格第 2 列是原因；移到正常公式格回到原文。
+    let mut h = Harness::new(120, 20);
+    edit_commit(&mut h, 0, 0, "=1/0");
+    h.render();
+    assert!(
+        status_rows(&h)[1].starts_with("#DIV/0!"),
+        "error cell must show its reason on row 2:\n{}",
+        h.buffer_text()
+    );
+    edit_commit(&mut h, 0, 1, "=SUM(1,2)");
+    h.render();
+    assert_eq!(
+        status_rows(&h)[1],
+        "=SUM(1,2)",
+        "normal formula cell must show the raw formula again:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Char('h'));
+    h.render();
+    assert!(
+        status_rows(&h)[1].starts_with("#DIV/0!"),
+        "error reason must come back with the cursor:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
 fn six_structural_commands_move_cells_and_keep_status() {
     // 列：A 在第 2 列、B 在第 4 列；游標第 2 列。
     for (key, status, a_row, b_row, cursor) in [
