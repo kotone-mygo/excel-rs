@@ -1045,10 +1045,26 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// 參照語法摘要段：範圍、`$` 絕對與跨表寫法（既有語法事實）。
+/// 參照語法事實表（提示列與公式速查的唯一真相源）：
+/// `(form, short_label, long_label)`。
+///
+/// 提示列併短標籤成一句；速查逐列印 `form` + 長標籤。兩處不得各寫一份。
+const REFERENCE_FORMS: [(&str, &str, &str); 5] = [
+    ("A1", "A1 單格", "單格"),
+    ("A1:B2", "範圍 A1:B2", "範圍（左上:右下）"),
+    ("$A$1", "$ 鎖定欄列（$A$1）", "絕對欄列，複製公式時不位移"),
+    ("Sheet1!A1", "跨表 Sheet1!A1", "跨表參照"),
+    (
+        "'My Sheet'!A1",
+        "表名含空白用 'My Sheet'!A1",
+        "表名含空白或特殊字元時用單引號",
+    ),
+];
+
+/// 參照語法摘要段：事實表的短標籤併成一句。
 fn reference_syntax_hint() -> String {
-    "參照寫法：範圍 A1:B2、$ 鎖定欄列（$A$1）、跨表 Sheet1!A1、表名含空白用 'My Sheet'!A1。"
-        .to_string()
+    let forms: Vec<&str> = REFERENCE_FORMS.iter().map(|(_, short, _)| *short).collect();
+    format!("參照寫法：{}。", forms.join("、"))
 }
 
 /// 一句白話錯誤原因（#82；#85 公式速查的 5 個錯誤代碼對照讀同一份）。
@@ -1183,15 +1199,14 @@ pub fn cheat_sheet_lines() -> Vec<String> {
     for spec in functions() {
         lines.push(format!("  {}　{}", spec.signature, spec.summary));
     }
+    lines.extend(["", "參照語法："].map(str::to_string));
+    lines.extend(
+        REFERENCE_FORMS
+            .iter()
+            .map(|(form, _, long)| format!("  {form}　{long}")),
+    );
     lines.extend(
         [
-            "",
-            "參照語法：",
-            "  A1　單格",
-            "  A1:B2　範圍（左上:右下）",
-            "  $A$1　絕對欄列，複製公式時不位移",
-            "  Sheet1!A1　跨表參照",
-            "  '工作表 1'!A1　表名含空白或特殊字元時用單引號",
             "",
             "運算子優先序（高到低）：",
             "  :　範圍",
@@ -2025,6 +2040,26 @@ mod tests {
     }
 
     #[test]
+    fn hint_and_cheat_sheet_render_the_same_reference_forms() {
+        // 單一真相源：提示列併短標籤，速查印 `form` + 長標籤；兩邊不得各寫一份。
+        let hint_text = hint("=A1+", "=A1+").expect("a formula needs a hint");
+        let lines = cheat_sheet_lines();
+        for (form, short, long) in REFERENCE_FORMS {
+            assert!(
+                hint_text.contains(short),
+                "the hint must use the {form} short label {short:?}:\n{hint_text}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(form) && line.contains(long)),
+                "the cheat sheet must print {form} with its long label {long:?}:\n{}",
+                lines.join("\n")
+            );
+        }
+    }
+
+    #[test]
     fn hint_texts_avoid_status_fragments() {
         // 狀態列反面斷言會掃末 3 列的子串；提示文字不得撞上。
         for before_cursor in ["=", "=SUM(", "=A1+"] {
@@ -2378,8 +2413,8 @@ mod tests {
                 spec.name
             );
         }
-        // 參照語法：單格、範圍、`$` 絕對、跨表、引號表名。
-        for want in ["A1", "A1:B2", "$A$1", "Sheet1!A1", "'工作表 1'!A1"] {
+        // 參照語法：單格、範圍、`$` 絕對、跨表、引號表名（五式來自事實表）。
+        for want in ["A1", "A1:B2", "$A$1", "Sheet1!A1", "'My Sheet'!A1"] {
             assert!(
                 joined.contains(want),
                 "cheat sheet must show reference form {want}:\n{joined}"

@@ -4900,7 +4900,7 @@ fn cheat_sheet_screen_shows_functions_references_operators_and_error_codes() {
         "A1:B2",
         "$A$1",
         "Sheet1!A1",
-        "'工作表 1'!A1",
+        "'My Sheet'!A1",
         "運算子優先序（高到低）：",
         "%",
         "^",
