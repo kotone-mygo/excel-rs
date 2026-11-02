@@ -116,6 +116,13 @@ impl Editor {
         self.buffer.iter().collect()
     }
 
+    /// 文字游標前的緩衝切片（#84 公式提示列的窄查詢；不含公式語意）。
+    pub fn text_before_cursor(&self) -> String {
+        self.buffer[..self.cursor.min(self.buffer.len())]
+            .iter()
+            .collect()
+    }
+
     /// 緩衝字元（測試專用；生產路徑只讀 [`Editor::text`] 與 [`Editor::paint`]）。
     #[cfg(test)]
     pub fn buffer(&self) -> &[char] {
@@ -698,6 +705,28 @@ mod tests {
         assert_eq!(empty.text(), "");
         assert_eq!(empty.buffer(), &[]);
         assert_eq!(empty.cursor(), 0);
+    }
+
+    #[test]
+    fn text_before_cursor_is_the_char_prefix_up_to_the_text_cursor() {
+        // #84 的窄查詢：只回傳文字游標前的切片，不含公式語意。
+        let empty = Editor::begin("", false);
+        assert_eq!(empty.text_before_cursor(), "");
+
+        let at_head = Editor::begin("abc", false);
+        assert_eq!(at_head.text_before_cursor(), "");
+        let at_tail = Editor::begin("abc", true);
+        assert_eq!(at_tail.text_before_cursor(), "abc");
+
+        // 格內換行原樣保留：游標停在 `\n` 上時前綴不含它，過了才含。
+        let mut multiline = Editor::begin("a\nbc", false);
+        assert_eq!(multiline.text_before_cursor(), "");
+        multiline.apply(InsertAction::MoveRight);
+        assert_eq!(multiline.text_before_cursor(), "a");
+        multiline.apply(InsertAction::MoveRight);
+        assert_eq!(multiline.text_before_cursor(), "a\n");
+        multiline.apply(InsertAction::End);
+        assert_eq!(multiline.text_before_cursor(), "a\nbc");
     }
 
     #[test]
