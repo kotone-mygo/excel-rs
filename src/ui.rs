@@ -66,6 +66,12 @@ pub struct RenderState<'a> {
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
     pub help_scroll: usize,
+    /// 公式速查是否可見（`F1` 開關，#85 全螢幕唯讀覆蓋）。
+    pub cheat_sheet_visible: bool,
+    /// 公式速查捲動偏移（行數，#85）。
+    pub cheat_sheet_scroll: usize,
+    /// 公式速查內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#85）。
+    pub cheat_sheet_lines: &'a [String],
 }
 
 /// 組合「游標前文字、反白游標格、游標後文字」的一行；空的 raw 段不佔 span。
@@ -189,6 +195,11 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
     if state.help_visible {
         draw_help(frame, state.help_scroll);
+        return;
+    }
+    // 公式速查覆蓋（#85）：全螢幕唯讀，不露底層 grid/狀態列。
+    if state.cheat_sheet_visible {
+        draw_cheat_sheet(frame, state.cheat_sheet_lines, state.cheat_sheet_scroll);
         return;
     }
 
@@ -553,7 +564,7 @@ pub fn draw_help(frame: &mut Frame, scroll: usize) {
             lines.push(help_format_row(help_cells_of(e), widths));
         }
     }
-    let visible = help_visible_lines(frame.area().height);
+    let visible = overlay_visible_lines(frame.area().height);
     let max = help_max_scroll(visible);
     let scroll = scroll.min(max);
     // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
@@ -576,8 +587,37 @@ pub fn help_total_lines() -> usize {
     2 + crate::vim::HELP_GROUPS.len() + crate::vim::help_entries().len()
 }
 
-/// 按鍵綁定一覽可見行數（框內高，扣上下邊框；至少 1，#23 自適應）。
-pub fn help_visible_lines(area_height: u16) -> usize {
+/// 公式速查覆蓋框標題（#85）：內容行由公式模組產生，框與標題屬渲染層。
+pub const CHEAT_SHEET_BLOCK_TITLE: &str = "公式速查 (Esc/q/F1 關閉)";
+
+/// 公式速查覆蓋（#85 全螢幕唯讀）：只排版；內容行由 `app` 從公式模組推導
+/// 後經 [`RenderState::cheat_sheet_lines`] 傳入。行偏移夾取於
+/// `0..=overlay_max_scroll(總行, 可見)`，超界不 panic。
+pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
+    use ratatui::text::Line;
+
+    let visible = overlay_visible_lines(frame.area().height);
+    let scroll = scroll.min(overlay_max_scroll(lines.len(), visible));
+    // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
+    // 矮視窗下只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩）。
+    frame.render_widget(Clear, frame.area());
+    let end = (scroll + visible).min(lines.len());
+    let view: Vec<Line> = lines[scroll..end]
+        .iter()
+        .map(|line| Line::from(line.clone()))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(view).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(CHEAT_SHEET_BLOCK_TITLE),
+        ),
+        frame.area(),
+    );
+}
+
+/// 全螢幕覆蓋可見行數（框內高，扣上下邊框；至少 1；#23 一覽與 #85 公式速查共用）。
+pub fn overlay_visible_lines(area_height: u16) -> usize {
     (area_height.saturating_sub(2) as usize).max(1)
 }
 
@@ -644,9 +684,14 @@ pub fn autofit_width(text: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// 按鍵綁定一覽最大捲動偏移（總行 - 可見，飽和 0，#23 夾取）。
+/// 覆蓋最大捲動偏移（總行 - 可見，飽和 0；兩個全螢幕覆蓋共用）。
+pub fn overlay_max_scroll(total_lines: usize, visible: usize) -> usize {
+    total_lines.saturating_sub(visible)
+}
+
+/// 按鍵綁定一覽最大捲動偏移（#23 夾取）。
 pub fn help_max_scroll(visible: usize) -> usize {
-    help_total_lines().saturating_sub(visible)
+    overlay_max_scroll(help_total_lines(), visible)
 }
 
 #[cfg(test)]

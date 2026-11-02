@@ -4692,6 +4692,416 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
 }
 
 #[test]
+fn cheat_sheet_opens_and_closes_in_normal_visual_and_insert() {
+    // #85：`F1` 在 Normal／Visual／Insert 都能開；`Esc`／`q`／`F1` 關閉後
+    // 回到原模式，游標／錨點／編輯緩衝與文字游標原樣（開關只動覆蓋自己的
+    // 可見旗標與捲動偏移）。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(3, 2);
+    h.press(KeyCode::F(1));
+    h.render();
+    let open = h.buffer_text();
+    assert!(
+        compact(&open).contains(&compact("新手入口")),
+        "Normal F1 must open the formula cheat sheet:\n{open}"
+    );
+    assert!(
+        !open.contains("[N]"),
+        "cheat sheet is a full-screen overlay over the status line:\n{open}"
+    );
+    h.press(KeyCode::Esc);
+    h.render();
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (3, 2));
+    assert!(
+        !compact(&h.buffer_text()).contains(&compact("新手入口")),
+        "Esc must close the cheat sheet:\n{}",
+        h.buffer_text()
+    );
+    assert!(h.buffer_text().contains("[N]"));
+    // `q` 與 `F1` 同樣關閉且不離開主迴圈。
+    h.press(KeyCode::F(1));
+    assert!(
+        !h.press(KeyCode::Char('q')),
+        "q closing cheat sheet must not quit"
+    );
+    assert_eq!(h.state.mode(), Mode::Normal);
+    h.press(KeyCode::F(1));
+    assert!(
+        !h.press(KeyCode::F(1)),
+        "F1 closing cheat sheet must not quit"
+    );
+    assert_eq!(h.state.mode(), Mode::Normal);
+    h.render();
+    assert!(!compact(&h.buffer_text()).contains(&compact("新手入口")));
+
+    // Visual：關閉後回到 Visual，游標與錨點保留。
+    let mut v = Harness::new(80, 20);
+    v.press(KeyCode::Char('v'));
+    v.press(KeyCode::Char('l'));
+    v.press(KeyCode::Char('j'));
+    assert_eq!(v.state.mode(), Mode::Visual);
+    let cursor = v.state.cursor();
+    let anchor = v.state.selection().anchor;
+    v.press(KeyCode::F(1));
+    v.render();
+    assert!(compact(&v.buffer_text()).contains(&compact("新手入口")));
+    v.press(KeyCode::Char('q'));
+    assert_eq!(v.state.mode(), Mode::Visual);
+    assert_eq!(v.state.cursor(), cursor);
+    assert_eq!(v.state.selection().anchor, anchor);
+    v.render();
+    assert!(!compact(&v.buffer_text()).contains(&compact("新手入口")));
+    v.press(KeyCode::F(1));
+    v.press(KeyCode::F(1));
+    assert_eq!(v.state.mode(), Mode::Visual);
+    assert_eq!(v.state.cursor(), cursor);
+    assert_eq!(v.state.selection().anchor, anchor);
+
+    // Insert：`F1` 不把按鍵打進緩衝；`Esc` 只關覆蓋、不取消編輯。
+    let mut ins = Harness::new(80, 20);
+    ins.press(KeyCode::Char('i'));
+    type_str(&mut ins, "=SUM(");
+    ins.press(KeyCode::Left);
+    let text_before = editing(&ins.state).text();
+    let cursor_before = editing(&ins.state).cursor();
+    ins.press(KeyCode::F(1));
+    ins.render();
+    assert!(compact(&ins.buffer_text()).contains(&compact("新手入口")));
+    assert_eq!(editing(&ins.state).text(), text_before);
+    assert_eq!(editing(&ins.state).cursor(), cursor_before);
+    ins.press(KeyCode::Esc);
+    assert_eq!(
+        ins.state.mode(),
+        Mode::Insert,
+        "Esc must not cancel the edit"
+    );
+    assert_eq!(editing(&ins.state).text(), text_before);
+    assert_eq!(editing(&ins.state).cursor(), cursor_before);
+    ins.render();
+    assert!(!compact(&ins.buffer_text()).contains(&compact("新手入口")));
+    // `q`／`F1` 關閉同樣不落字。
+    for closer in [KeyCode::Char('q'), KeyCode::F(1)] {
+        ins.press(KeyCode::F(1));
+        assert_eq!(editing(&ins.state).text(), text_before);
+        ins.press(closer);
+        assert_eq!(ins.state.mode(), Mode::Insert);
+        assert_eq!(editing(&ins.state).text(), text_before);
+        assert_eq!(editing(&ins.state).cursor(), cursor_before);
+    }
+    // 覆蓋關閉後編輯照常：`Esc` 取消、回 Normal。
+    ins.press(KeyCode::Esc);
+    assert_eq!(ins.state.mode(), Mode::Normal);
+}
+
+#[test]
+fn cheat_sheet_scrolls_with_keys_and_clamps_at_ends() {
+    // #85：j/k/方向鍵逐列、Ctrl-D/U 與 PageDown/PageUp 半頁；頂底夾取、
+    // 重繪穩定、resize 後重夾取不 panic。
+    let mut h = Harness::new(80, 10);
+    h.press(KeyCode::F(1));
+    h.render();
+    let top = h.buffer_text();
+    h.render();
+    assert_eq!(top, h.buffer_text(), "double render must be stable");
+    assert!(
+        compact(&top).contains(&compact("新手入口")),
+        "top must show the beginner line:\n{top}"
+    );
+    h.press(KeyCode::Char('j'));
+    h.render();
+    assert_ne!(top, h.buffer_text(), "j must scroll one line");
+    h.press(KeyCode::Char('k'));
+    h.render();
+    assert_eq!(top, h.buffer_text(), "k must scroll back");
+    h.press(KeyCode::Down);
+    h.render();
+    assert_ne!(top, h.buffer_text(), "Down must scroll one line");
+    h.press(KeyCode::Up);
+    h.render();
+    assert_eq!(top, h.buffer_text(), "Up must scroll back");
+    h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    h.render();
+    assert_ne!(top, h.buffer_text(), "Ctrl-D must half-page scroll");
+    h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    h.render();
+    assert_eq!(top, h.buffer_text(), "Ctrl-U must scroll back");
+    h.press(KeyCode::PageDown);
+    h.render();
+    assert_ne!(top, h.buffer_text(), "PageDown must half-page scroll");
+    h.press(KeyCode::PageUp);
+    h.render();
+    assert_eq!(top, h.buffer_text(), "PageUp must scroll back");
+    // 頂部夾取：再往上一律停在頂。
+    for _ in 0..50 {
+        h.press(KeyCode::Char('k'));
+        h.press(KeyCode::Up);
+    }
+    h.render();
+    assert_eq!(top, h.buffer_text(), "top clamp must stay");
+    // 底部夾取：捲到最後一行（最後一個錯誤代碼）後再往下仍穩定。
+    for _ in 0..500 {
+        h.press(KeyCode::Char('j'));
+    }
+    h.render();
+    let bottom = h.buffer_text();
+    let bottom_compact = compact(&bottom);
+    assert!(
+        bottom_compact.contains("#REF!")
+            && bottom_compact.contains(&compact("參照的儲存格或工作表已不存在。")),
+        "bottom must show the last error line:\n{bottom}"
+    );
+    h.render();
+    assert_eq!(
+        bottom,
+        h.buffer_text(),
+        "bottom double render must be stable"
+    );
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Down);
+    h.render();
+    assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay");
+    // 放大後重夾取（不 panic），再縮小重夾取。
+    h.resize(80, 30);
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("參照語法")),
+        "enlarged cheat sheet must render:\n{}",
+        h.buffer_text()
+    );
+    h.resize(80, 10);
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("參照語法")),
+        "shrunk cheat sheet must reclamp and render:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Char('k'));
+    h.render();
+    assert_ne!(bottom, h.buffer_text(), "k must still scroll after resize");
+}
+
+#[test]
+fn cheat_sheet_screen_shows_functions_references_operators_and_error_codes() {
+    // 100×40 容納全部內容：函數表、參照語法、運算子優先序、5 個錯誤代碼。
+    // 10 個函數的簽名與說明由公式模組的單元測試逐項釘住。
+    let mut h = Harness::new(100, 40);
+    h.press(KeyCode::F(1));
+    h.render();
+    let text = h.buffer_text();
+    let c = compact(&text);
+    for want in [
+        "新手入口：i 進編輯、= 起頭即公式、Enter 確認。",
+        "函數（10 個，名稱大小寫無關）：",
+        "SUM(數值…)",
+        "AVERAGE(數值…)",
+        "IF(條件, 成立值, [不成立值])",
+        "參照語法：",
+        "A1:B2",
+        "$A$1",
+        "Sheet1!A1",
+        "'工作表 1'!A1",
+        "運算子優先序（高到低）：",
+        "%",
+        "^",
+        "&",
+        "比較",
+        "錯誤代碼（5 個）：",
+        "#DIV/0!",
+        "除數為 0，不能相除。",
+        "#CIRC!",
+        "循環參照到自己",
+        "#NAME?",
+        "不支援的函數名",
+        "#VALUE!",
+        "語法或型別錯誤",
+        "#REF!",
+        "參照的儲存格或工作表已不存在。",
+    ] {
+        assert!(
+            c.contains(&compact(want)),
+            "cheat sheet must show {want:?}:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains("[N]"),
+        "cheat sheet must cover the status line:\n{text}"
+    );
+}
+
+#[test]
+fn cheat_sheet_ignores_other_keys_and_paste() {
+    // #85：開著時只認關閉與捲動鍵；其餘按鍵（含 `?`、`i`、`x`）與貼上
+    // 一律忽略，不改模式／游標／活頁簿，也不離開。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(2, 3);
+    h.press(KeyCode::F(1));
+    h.render();
+    let open = h.buffer_text();
+    for code in [
+        KeyCode::Char('i'),
+        KeyCode::Char('x'),
+        KeyCode::Char('?'),
+        KeyCode::Char('l'),
+        KeyCode::Char('v'),
+        KeyCode::Char('u'),
+        KeyCode::Char('G'),
+        KeyCode::Enter,
+    ] {
+        h.press(code);
+    }
+    h.paste("abc");
+    h.render();
+    assert_eq!(
+        open,
+        h.buffer_text(),
+        "ignored keys and paste must not change the cheat sheet"
+    );
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (2, 3));
+    assert!(
+        !h.state.help_visible(),
+        "? must not open the keybinding directory over the cheat sheet"
+    );
+    assert!(!h.state.is_dirty());
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (2, 3));
+
+    // Insert 開的速查同樣忽略貼上：緩衝與文字游標不動。
+    let mut ins = Harness::new(80, 20);
+    ins.press(KeyCode::Char('i'));
+    type_str(&mut ins, "ab");
+    let text = editing(&ins.state).text();
+    let cursor = editing(&ins.state).cursor();
+    ins.press(KeyCode::F(1));
+    ins.paste("XY");
+    assert_eq!(editing(&ins.state).text(), text);
+    assert_eq!(editing(&ins.state).cursor(), cursor);
+    ins.press(KeyCode::Esc);
+    assert_eq!(ins.state.mode(), Mode::Insert);
+}
+
+#[test]
+fn cheat_sheet_80x10_close_clears_first_frame_without_remnants() {
+    // #85：80×10 矮窗不 panic；關閉覆蓋後首幀全量重繪，不留速查文字與
+    // 寬字元尾格殘影（`render_frame` 的 `was_help` 涵蓋兩個覆蓋）。
+    let mut h = Harness::new(80, 10);
+    put_text(&mut h, 1, 0, "你");
+    h.press(KeyCode::F(1));
+    h.render();
+    let open = h.buffer_text();
+    assert!(
+        compact(&open).contains(&compact("新手入口")),
+        "80x10 must render the cheat sheet:\n{open}"
+    );
+    assert!(
+        compact(&open).contains(&compact("公式速查")),
+        "block title must name 公式速查:\n{open}"
+    );
+    // 矮窗捲到底不 panic。
+    for _ in 0..100 {
+        h.press(KeyCode::Char('j'));
+    }
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("#REF!"),
+        "80x10 scroll must reach the last error code:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+    h.render();
+    let text = h.buffer_text();
+
+    // 獨立基準：同尺寸、同狀態的乾淨 harness 首幀；殘影會使兩者不同。
+    let mut baseline = Harness::new(80, 10);
+    put_text(&mut baseline, 1, 0, "你");
+    baseline.render();
+    assert_eq!(
+        text,
+        baseline.buffer_text(),
+        "first frame after closing the cheat sheet must be fully repainted:\n{text}"
+    );
+    let c = compact(&text);
+    for remnant in ["公式速查", "新手入口", "AVERAGE", "錯誤代碼"] {
+        assert!(
+            !c.contains(&compact(remnant)),
+            "first frame after closing must not keep {remnant:?}:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("[N]"),
+        "restored frame must show the status line:\n{text}"
+    );
+}
+
+#[test]
+fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
+    // #85：命令列／搜尋輸入時 `F1` 不開（維持既有輸入模式）；`?` 一覽
+    // 開著時由一覽優先，`F1` 既不開速查也不關一覽。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char(':'));
+    assert_eq!(h.state.mode(), Mode::CommandLine);
+    h.press(KeyCode::F(1));
+    h.render();
+    assert_eq!(h.state.mode(), Mode::CommandLine);
+    assert!(!compact(&h.buffer_text()).contains(&compact("新手入口")));
+    assert_eq!(h.state.cmdline_text(), "");
+    h.press(KeyCode::Esc);
+
+    h.press(KeyCode::Char('/'));
+    assert_eq!(h.state.mode(), Mode::Search);
+    h.press(KeyCode::F(1));
+    h.render();
+    assert_eq!(h.state.mode(), Mode::Search);
+    assert!(!compact(&h.buffer_text()).contains(&compact("新手入口")));
+    h.press(KeyCode::Esc);
+
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.press(KeyCode::F(1));
+    h.render();
+    assert!(h.state.help_visible(), "F1 must not close the ? overlay");
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains(&compact(crate::vim::HELP_TITLE)),
+        "? overlay must stay on screen:\n{text}"
+    );
+    assert!(!compact(&text).contains(&compact("新手入口")));
+    h.press(KeyCode::Char('?'));
+    assert!(!h.state.help_visible());
+}
+
+#[test]
+fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
+    // #85：按鍵綁定一覽的全域群補上恰好一條 `F1` 公式速查條目（文案不
+    // 撐開欄寬；總行數與對齊由既有測試自動跟著目錄長度走）。
+    let f1: Vec<_> = crate::vim::help_entries()
+        .iter()
+        .filter(|entry| entry.key == "F1")
+        .collect();
+    assert_eq!(f1.len(), 1, "directory must have exactly one F1 entry");
+    assert_eq!(f1[0].group, "全域");
+    assert_eq!(f1[0].action, "公式速查");
+    assert!(!f1[0].desc.is_empty());
+
+    let mut h = Harness::new(120, 90);
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let text = h.buffer_text();
+    let c = compact(&text);
+    assert!(
+        c.contains(&compact("F1 | 公式速查")),
+        "help overlay must list the F1 公式速查 entry:\n{text}"
+    );
+    assert!(
+        c.contains(&compact("開啟或關閉唯讀覆蓋")),
+        "F1 entry must describe the read-only overlay:\n{text}"
+    );
+}
+
+#[test]
 fn widen_col_shrinks_visible_count_by_width_budget() {
     // 加寬→同畫面容納欄數變少（寬度預算制，Q1/Q3）。
     let mut h = Harness::new(80, 20);
