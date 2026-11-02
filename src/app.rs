@@ -108,6 +108,23 @@ fn normalize_paste(text: &str) -> String {
         .collect()
 }
 
+/// 覆蓋捲動偏移一步（`delta` 正下負上）：正值夾取到 `max`，負值飽和到 0。
+///
+/// 兩個全螢幕覆蓋（按鍵綁定一覽與公式速查）共用同一套加減與夾取，
+/// 但各自擁有可見旗標、偏移與鍵位契約（ADR-0016）。
+fn stepped_offset(offset: usize, delta: isize, max: usize) -> usize {
+    if delta >= 0 {
+        offset.saturating_add(delta as usize).min(max)
+    } else {
+        offset.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+/// 覆蓋半頁步長（可見行數的一半，至少 1；兩個覆蓋共用）。
+fn half_page_step(visible: usize) -> isize {
+    (visible.max(1) / 2).max(1) as isize
+}
+
 /// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,18 +886,13 @@ impl AppState {
 
     /// 一覽逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取，#23）。
     pub fn scroll_help(&mut self, delta: isize) {
-        if delta >= 0 {
-            let max = self.help_max_scroll();
-            self.help_scroll = (self.help_scroll.saturating_add(delta as usize)).min(max);
-        } else {
-            self.help_scroll = self.help_scroll.saturating_sub((-delta) as usize);
-        }
+        let max = self.help_max_scroll();
+        self.help_scroll = stepped_offset(self.help_scroll, delta, max);
     }
 
     /// 一覽半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上，#23）。
     pub fn scroll_help_half(&mut self, dir: isize) {
-        let step = (self.help_vis_lines.max(1) / 2).max(1) as isize;
-        self.scroll_help(step * dir.signum());
+        self.scroll_help(half_page_step(self.help_vis_lines) * dir.signum());
     }
 
     /// 是否可開公式速查：Normal／Visual／Insert 皆可；`?` 一覽開著或
@@ -928,19 +940,13 @@ impl AppState {
 
     /// 公式速查逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取）。
     pub fn scroll_cheat_sheet(&mut self, delta: isize) {
-        if delta >= 0 {
-            let max = self.cheat_sheet_max_scroll();
-            self.cheat_sheet_scroll =
-                (self.cheat_sheet_scroll.saturating_add(delta as usize)).min(max);
-        } else {
-            self.cheat_sheet_scroll = self.cheat_sheet_scroll.saturating_sub((-delta) as usize);
-        }
+        let max = self.cheat_sheet_max_scroll();
+        self.cheat_sheet_scroll = stepped_offset(self.cheat_sheet_scroll, delta, max);
     }
 
     /// 公式速查半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上）。
     pub fn scroll_cheat_sheet_half(&mut self, dir: isize) {
-        let step = (self.cheat_sheet_vis_lines.max(1) / 2).max(1) as isize;
-        self.scroll_cheat_sheet(step * dir.signum());
+        self.scroll_cheat_sheet(half_page_step(self.cheat_sheet_vis_lines) * dir.signum());
     }
 
     /// 公式速查開著時的按鍵（#85）：只認關閉鍵（`Esc`／`q`／`F1`）與捲動鍵
