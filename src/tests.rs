@@ -22,8 +22,9 @@ pub struct Harness {
     pub state: AppState,
     /// 記憶體終端。
     pub terminal: Terminal<TestBackend>,
-    /// 上一幀是否顯示說明覆蓋（跨 `render` 保存，清除策略與主迴圈共用）。
-    was_help: bool,
+    /// 上一幀是否顯示全螢幕覆蓋（一覽或公式速查；跨 `render` 保存，
+    /// 清除策略與主迴圈共用）。
+    was_overlay: bool,
 }
 
 #[cfg(test)]
@@ -35,7 +36,7 @@ impl Harness {
         Self {
             state: AppState::with_defaults(),
             terminal,
-            was_help: false,
+            was_overlay: false,
         }
     }
 
@@ -46,7 +47,7 @@ impl Harness {
         Self {
             state: AppState::new(&Config::default(), Some(message.into())),
             terminal,
-            was_help: false,
+            was_overlay: false,
         }
     }
 
@@ -108,7 +109,7 @@ impl Harness {
     /// 重繪到 `TestBackend`（經 `AppState::render_frame` 與主迴圈共用清除策略）。
     pub fn render(&mut self) {
         self.state
-            .render_frame(&mut self.terminal, &mut self.was_help)
+            .render_frame(&mut self.terminal, &mut self.was_overlay)
             .expect("draw to TestBackend");
     }
 
@@ -5011,7 +5012,7 @@ fn cheat_sheet_ignores_other_keys_and_paste() {
 #[test]
 fn cheat_sheet_80x10_close_clears_first_frame_without_remnants() {
     // #85：80×10 矮窗不 panic；關閉覆蓋後首幀全量重繪，不留速查文字與
-    // 寬字元尾格殘影（`render_frame` 的 `was_help` 涵蓋兩個覆蓋）。
+    // 寬字元尾格殘影（`render_frame` 的 `was_overlay` 涵蓋兩個覆蓋）。
     let mut h = Harness::new(80, 10);
     put_text(&mut h, 1, 0, "你");
     h.press(KeyCode::F(1));

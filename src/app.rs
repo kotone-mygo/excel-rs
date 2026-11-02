@@ -2704,22 +2704,22 @@ impl AppState {
         crate::ui::draw(frame, &rs);
     }
 
-    /// 畫一幀：清除策略、`was_help` 更新與繪製的唯一入口。
+    /// 畫一幀：清除策略、`was_overlay` 更新與繪製的唯一入口。
     ///
     /// #23／#85：一覽與公式速查都是全螢幕 CJK 覆蓋，捲動與關閉後首幀的
-    /// 增量 diff 易殘留寬字元尾格；`was_help` 由呼叫端跨幀保存，涵蓋兩個
+    /// 增量 diff 易殘留寬字元尾格；`was_overlay` 由呼叫端跨幀保存，涵蓋兩個
     /// 覆蓋（上一幀任一可見或本幀任一可見）時先全量清除，再更新
-    /// `*was_help` 並畫入終端機。
+    /// `*was_overlay` 並畫入終端機。
     pub fn render_frame<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
-        was_help: &mut bool,
+        was_overlay: &mut bool,
     ) -> Result<(), B::Error> {
         let overlay_visible = self.help_visible || self.cheat_sheet_visible;
-        if *was_help || overlay_visible {
+        if *was_overlay || overlay_visible {
             terminal.clear()?;
         }
-        *was_help = overlay_visible;
+        *was_overlay = overlay_visible;
         terminal.draw(|f| self.draw_to(f))?;
         Ok(())
     }
