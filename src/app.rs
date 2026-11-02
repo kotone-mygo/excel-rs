@@ -960,21 +960,21 @@ impl AppState {
         let alt = mods.contains(KeyModifiers::ALT);
         let shift = mods.contains(KeyModifiers::SHIFT);
         let no_ctrl_alt = !ctrl && !alt;
-        let plain_lower = no_ctrl_alt && !shift;
-        if plain_lower && matches!(code, KeyCode::Esc | KeyCode::F(1)) {
+        let plain = no_ctrl_alt && !shift;
+        if plain && matches!(code, KeyCode::Esc | KeyCode::F(1)) {
             self.close_cheat_sheet();
             return;
         }
-        if plain_lower && matches!(code, KeyCode::Char('q')) {
+        if plain && matches!(code, KeyCode::Char('q')) {
             self.close_cheat_sheet();
             return;
         }
         // 逐列捲動（Vim 開關無關；只認小寫）。
-        if plain_lower && matches!(code, KeyCode::Char('j')) {
+        if plain && matches!(code, KeyCode::Char('j')) {
             self.scroll_cheat_sheet(1);
             return;
         }
-        if plain_lower && matches!(code, KeyCode::Char('k')) {
+        if plain && matches!(code, KeyCode::Char('k')) {
             self.scroll_cheat_sheet(-1);
             return;
         }
