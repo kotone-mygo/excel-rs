@@ -5151,8 +5151,9 @@ fn cheat_sheet_only_accepts_the_spec_keys() {
 
 #[test]
 fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
-    // #85：命令列／搜尋輸入時 `F1` 不開（維持既有輸入模式）；`?` 一覽
-    // 開著時由一覽優先，`F1` 既不開速查也不關一覽。
+    // #85：命令列／搜尋輸入時 `F1` 不開（維持既有輸入模式）。`?` 一覽
+    // 開著時 `F1` 刻意被忽略：一覽的契約是只認自己的關閉與捲動鍵，其餘
+    // 鍵一律忽略；所以 `F1` 既不開速查也不關一覽。這是決策，不是漏接。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char(':'));
     assert_eq!(h.state.mode(), Mode::CommandLine);

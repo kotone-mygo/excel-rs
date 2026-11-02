@@ -2305,7 +2305,9 @@ impl AppState {
             return false;
         }
         // #85 `F1` 開公式速查：Normal／Visual／Insert 皆可；命令列／搜尋
-        // 輸入不開；`?` 一覽開著時由下方一覽分支優先吃掉所有鍵。
+        // 輸入不開。`?` 一覽開著時 `F1` 刻意忽略：一覽的契約是「只認自己的
+        // 關閉與捲動鍵，其餘鍵一律忽略」（見下方分支），不是漏接 `F1`，也
+        // 不讓 `F1` 在 `?` 上開速查。
         if no_ctrl_alt && self.can_open_cheat_sheet() && matches!(code, KeyCode::F(1)) {
             self.open_cheat_sheet();
             return false;
@@ -2322,7 +2324,8 @@ impl AppState {
         // 按鍵綁定一覽覆蓋（#21 全螢幕唯讀）：開著時 `Esc`/`?`/`q` 關閉
         // 且不離開主迴圈；#23 矮視窗捲動 `j/k/↑/↓` 逐列、`Ctrl-D/U` 與
         // `PageDown/PageUp` 翻半頁（Vim 開關無關），偏移夾取不 panic；
-        // 其餘鍵（含 `Ctrl-C`）一律忽略，不改簿/表/游標/錨點與未存檔旗標。
+        // 其餘鍵（含 `Ctrl-C` 與 `F1`）一律忽略，不改簿/表/游標/錨點與
+        // 未存檔旗標。`F1` 在此被吃掉是刻意維持這份契約（#85）。
         if self.help_visible {
             if code == KeyCode::Esc && !ctrl && !alt {
                 self.close_help();
