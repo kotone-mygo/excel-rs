@@ -1133,6 +1133,62 @@ fn collect_unsupported(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+// ── 公式速查內容（#85） ──────────────────────────────
+
+/// 公式速查列出的 5 個錯誤代碼（與 [`error_explanation`] 一對一）。
+const CHEAT_SHEET_ERRORS: [CellError; 5] = [
+    CellError::Div0,
+    CellError::Circ,
+    CellError::Name,
+    CellError::Value,
+    CellError::Ref,
+];
+
+/// 公式速查（`F1`）的內容行。
+///
+/// 新手入口、[`functions`] 的簽名與說明、參照語法、運算子優先序，以及
+/// [`CHEAT_SHEET_ERRORS`] 的白話原因（來自 [`error_explanation`]）；函數
+/// 清單與錯誤原因都取自單一真相源，不是第二份手寫清單。渲染層只排版與
+/// 捲動（#85）。
+pub fn cheat_sheet_lines() -> Vec<String> {
+    let mut lines = vec![
+        "新手入口：i 進編輯、= 起頭即公式、Enter 確認。".to_string(),
+        String::new(),
+        format!("函數（{} 個，名稱大小寫無關）：", functions().len()),
+    ];
+    for spec in functions() {
+        lines.push(format!("  {}　{}", spec.signature, spec.summary));
+    }
+    lines.extend(
+        [
+            "",
+            "參照語法：",
+            "  A1　單格",
+            "  A1:B2　範圍（左上:右下）",
+            "  $A$1　絕對欄列，複製公式時不位移",
+            "  Sheet1!A1　跨表參照",
+            "  '工作表 1'!A1　表名含空白或特殊字元時用單引號",
+            "",
+            "運算子優先序（高到低）：",
+            "  :　範圍",
+            "  %　百分比",
+            "  一元 - +　正負號",
+            "  ^　次方（右結合）",
+            "  * /　乘除",
+            "  + -　加減",
+            "  &　文字串接",
+            "  = <> < > <= >=　比較",
+            "",
+        ]
+        .map(str::to_string),
+    );
+    lines.push(format!("錯誤代碼（{} 個）：", CHEAT_SHEET_ERRORS.len()));
+    for code in CHEAT_SHEET_ERRORS {
+        lines.push(format!("  {code}　{}", error_explanation(&code)));
+    }
+    lines
+}
+
 /// 求 10 函數（`IF` 惰性短路，其餘 eager；名大小寫無關；未知 `#NAME?`）。
 ///
 /// 分派先以 [`function`] 查找為閘門（#82），參數個數只由表項決定；未知名字
@@ -2199,6 +2255,95 @@ mod tests {
                     "#85 will show this explanation: {text} must not contain {bad:?}"
                 );
             }
+        }
+    }
+
+    // ── 公式速查內容（#85） ──────────────────────────────
+
+    #[test]
+    fn cheat_sheet_has_entry_line_function_table_references_operators_and_errors() {
+        // 內容全部由函數表與錯誤說明產生，不得手寫第二份函數清單。
+        let lines = cheat_sheet_lines();
+        let joined = lines.join("\n");
+        // 新手入口一行：`i` 進編輯、`=` 起頭即公式、`Enter` 確認。
+        for want in ["i 進編輯", "= 起頭即公式", "Enter 確認"] {
+            assert!(
+                joined.contains(want),
+                "cheat sheet must start beginners at {want}:\n{joined}"
+            );
+        }
+        // 10 個函數：簽名與說明出自同一表項、同一行。
+        for spec in functions() {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(spec.signature))
+                .unwrap_or_else(|| panic!("{} signature must appear:\n{joined}", spec.name));
+            assert!(
+                line.contains(spec.summary),
+                "{} signature and summary must share a line: {line}",
+                spec.name
+            );
+        }
+        // 參照語法：單格、範圍、`$` 絕對、跨表、引號表名。
+        for want in ["A1", "A1:B2", "$A$1", "Sheet1!A1", "'工作表 1'!A1"] {
+            assert!(
+                joined.contains(want),
+                "cheat sheet must show reference form {want}:\n{joined}"
+            );
+        }
+        // 運算子優先序（高到低）：百分比、一元正負、次方、乘除、加減、
+        // 串接、比較。
+        let op_start = lines
+            .iter()
+            .position(|line| line.contains("運算子優先序"))
+            .expect("cheat sheet must have an operator precedence section");
+        let ops = lines[op_start..]
+            .iter()
+            .take_while(|line| !line.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut last = 0;
+        for want in ["%", "一元", "^", "* /", "+ -", "&", "比較"] {
+            let at = ops
+                .find(want)
+                .unwrap_or_else(|| panic!("operator {want} must appear in precedence:\n{ops}"));
+            assert!(
+                at >= last,
+                "operator precedence must read high-to-low at {want}:\n{ops}"
+            );
+            last = at;
+        }
+        // 5 個錯誤代碼與白話原因（來自 `error_explanation`）。
+        for code in [
+            CellError::Div0,
+            CellError::Circ,
+            CellError::Name,
+            CellError::Value,
+            CellError::Ref,
+        ] {
+            let code_text = code.to_string();
+            let line = lines
+                .iter()
+                .find(|line| line.trim_start().starts_with(&code_text))
+                .unwrap_or_else(|| panic!("{code_text} must have a line:\n{joined}"));
+            assert!(
+                line.contains(error_explanation(&code)),
+                "{code_text} must carry its plain-language reason: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn cheat_sheet_avoids_status_text_reserved_fragments() {
+        // 速查蓋住狀態區時 `status_text` 也會讀到內容；不得含既有反面斷言
+        // 使用的片段（`29`／`30`／`[+]`）。
+        let joined = cheat_sheet_lines().join("\n");
+        for bad in ["29", "30", "[+]"] {
+            assert!(
+                !joined.contains(bad),
+                "cheat sheet must not contain {bad:?}:\n{joined}"
+            );
         }
     }
 
