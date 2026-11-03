@@ -2091,6 +2091,43 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
     let _ = std::fs::remove_file(&corrupt);
 }
 
+#[test]
+fn title_shows_file_basename_or_unnamed() {
+    // #91：標題列 `excel-rs — <檔名 basename>`；沒有存檔目標顯示「未命名」。
+    let mut h = Harness::new(120, 20);
+    h.render();
+    let text = h.buffer_text();
+    let flat = compact(&text);
+    assert!(
+        flat.contains("excel-rs—未命名"),
+        "untitled document must say 未命名:\n{text}"
+    );
+    // 有存檔目標：basename 而非完整路徑。
+    let path = write_open_fixture("title-demo.xlsx");
+    let basename = path
+        .file_name()
+        .expect("fixture has a basename")
+        .to_string_lossy()
+        .into_owned();
+    h.stage_file_path(path.clone());
+    h.render();
+    let text = h.buffer_text();
+    let flat = compact(&text);
+    assert!(
+        flat.contains(&compact(&format!("excel-rs — {basename}"))),
+        "title must show the basename:\n{text}"
+    );
+    assert!(
+        !flat.contains(&compact(&format!("excel-rs — {}", path.display()))),
+        "title must not show the full path:\n{text}"
+    );
+    assert!(
+        !flat.contains("未命名"),
+        "titled document is not 未命名:\n{text}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
 ///
 /// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯

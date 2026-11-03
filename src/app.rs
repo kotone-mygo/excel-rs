@@ -2998,6 +2998,12 @@ impl AppState {
         } else {
             Vec::new()
         };
+        // #91：標題列只看存檔目標的 basename；無目標＝未命名。
+        let file_name = self
+            .file_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -3007,6 +3013,7 @@ impl AppState {
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
+            file_name,
             pending_prefix: self.pending_prefix(),
             formula_line: self.formula_line_text(),
             hint_line: self.hint_line_text(),
