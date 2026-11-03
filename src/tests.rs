@@ -9384,3 +9384,141 @@ fn autofit_measures_escaped_digits_at_full_text_width() {
     assert_eq!(h.state.col_width(0), 20);
     assert_eq!(h.state.status(), Some("自動適寬 A → 20"));
 }
+
+#[test]
+fn text_number_reedit_prefills_quote_and_enter_keeps_text() {
+    // #89：文字型長數字按 Insert 時緩衝自動前置 `'`；直接 Enter 是同值確認，
+    // 不變回數字、也不觸發精度提示。
+    use crate::model::Value;
+    let digits = "12345678901234567890";
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, digits);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    assert_eq!(editing(&h.state).text(), format!("'{digits}"));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.value(0, 0), Value::Text(digits.to_string()));
+    assert_eq!(h.state.cell_text(0, 0), digits);
+    assert_eq!(h.state.status(), None, "same-cell confirm must not warn");
+    assert_eq!(h.state.undo_depth(), 0, "same-cell confirm is a no-op");
+}
+
+#[test]
+fn reedit_prefills_quote_for_text_that_would_reclassify() {
+    // #89：自我一致檢查不列白名單——凡是原樣提交會變型別的文字都補 `'`。
+    use crate::model::Value;
+    let cases = [
+        ("TRUE", "'TRUE"),
+        ("2024-01-01", "'2024-01-01"),
+        ("=A1", "'=A1"),
+        ("00123", "'00123"),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, (text, quoted)) in cases.iter().enumerate() {
+        put_text(&mut h, row, 0, text);
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        assert_eq!(
+            editing(&h.state).text(),
+            *quoted,
+            "{text:?} must prefill quote"
+        );
+        h.press(KeyCode::Enter);
+        assert_eq!(
+            h.state.value(row, 0),
+            Value::Text((*text).to_string()),
+            "{text:?} must stay text"
+        );
+        assert_eq!(h.state.cell_text(row, 0), *text);
+        assert_eq!(
+            h.state.formula_text(row, 0),
+            None,
+            "{text:?} must stay non-formula"
+        );
+    }
+}
+
+#[test]
+fn ordinary_text_numbers_dates_bools_and_formulas_reedit_without_quote() {
+    // #89：只有「原樣提交會變」的文字才補引號；其他型別與公式原文不動。
+    let cases = [
+        ("abc", "abc"),
+        ("42", "42"),
+        ("TRUE", "TRUE"),
+        ("2024-01-02", "2024-01-02"),
+        ("=1+1", "=1+1"),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, (input, want)) in cases.iter().enumerate() {
+        put_cell(&mut h, row, 0, input);
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        assert_eq!(
+            editing(&h.state).text(),
+            *want,
+            "{input:?} must not gain a quote"
+        );
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode(), Mode::Normal);
+    }
+}
+
+#[test]
+fn deleting_prefilled_quote_commits_number_and_warns_precision_loss() {
+    // #89：引號是看得見、可自己拿掉的逃生口；拿掉後如常變回數字。
+    use crate::model::Value;
+    let digits = "12345678901234567890";
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, digits);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::Home);
+    h.press(KeyCode::Delete);
+    assert_eq!(editing(&h.state).text(), digits);
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.value(0, 0),
+        Value::Number(digits.parse::<f64>().expect("20-digit literal"))
+    );
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234567000");
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234567000（原 12345678901234567890）")
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn quote_reedit_composes_with_undo_and_dot_repeat() {
+    // #89：undo 還原成文字；`.` 重播最近一次提交（含 `'` 語意），結果同型別。
+    use crate::model::Value;
+    let digits = "12345678901234567890";
+    let mut h = Harness::new(100, 20);
+    // 以 `'` 鍵入 → 文字；`.` 重播保留引號，目標格同為文字。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.value(0, 0), Value::Text(digits.to_string()));
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.value(1, 0), Value::Text(digits.to_string()));
+    // 重進 A1、拿掉自動補的引號 → 數字，然後 undo 還原成文字。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    assert_eq!(editing(&h.state).text(), format!("'{digits}"));
+    h.press(KeyCode::Home);
+    h.press(KeyCode::Delete);
+    assert_eq!(editing(&h.state).text(), digits);
+    h.press(KeyCode::Enter);
+    assert!(h.state.status().unwrap().contains("精度損失"));
+    h.state.undo();
+    assert_eq!(h.state.value(0, 0), Value::Text(digits.to_string()));
+    assert_eq!(h.state.cell_text(0, 0), digits);
+    // 最近一次提交是把文字改成數字；`.` 在別格重播得到同型別。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.value(2, 0),
+        Value::Number(digits.parse::<f64>().expect("20-digit literal"))
+    );
+}
