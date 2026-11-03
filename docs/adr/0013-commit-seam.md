@@ -52,4 +52,5 @@ Status: accepted
 - **重置集中在一個私有方法**：`AppState::replace_document` 是唯一換文件的地方，`open_path` 與 `new_document` 都經過它。換簿、以新簿重算檔案內容基準、設存檔目標、回 `Normal`、游標回第一張工作表 A1、viewport 回預設，清 undo／redo／編輯器／anchor／repeat／未確認的貼上／pending；剪貼簿、搜尋字串、vim 與自動換行開關保留。開啟與新檔因此不會各自漏掉一項。
 - **換文件不入提交接縫**：換文件不推歷史（undo 快照持有整本簿，跨文件復原沒有意義），只更新 `saved_content` 並重算未存檔；檔案內容的定義與 `is_dirty()` 仍是唯一答案。
 - **何時再評估**：autosave 接線時再抽 `Document`——它需要一個能保存與還原文件生命週期的獨立擁有者；屆時提交接縫的介面不變。
+- **用詞**：上文原始決策的「載入」即現行 glossary 的「開啟」；歷史決策不改寫。
 - 開啟與新檔的完整決策與取捨見 ADR-0019。

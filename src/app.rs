@@ -245,7 +245,7 @@ pub struct AppState {
     paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     file_path: Option<PathBuf>,
-    /// 上次載入或上次 `:w` 的檔案內容（未存檔比對基準）。
+    /// 上次開啟或上次 `:w` 的檔案內容（未存檔比對基準）。
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
     unsaved: bool,
@@ -281,7 +281,8 @@ impl AppState {
         if let Some(ref w) = status_message {
             append_log_line(&format!("WARN {w}"));
         }
-        // 啟動尚無檔案載入器：基準就是這本空白活頁簿的檔案內容。
+        // 啟動先建空白簿；`main` 在進終端機前套用命令列初始文件（#90），
+        // 所以這裡的基準就是這本空白活頁簿的檔案內容。
         let workbook = Workbook::new();
         let saved_content = commit::file_content(&workbook);
         Self {
@@ -329,7 +330,7 @@ impl AppState {
         Self::new(&Config::default(), None)
     }
 
-    /// 目前檔案內容是否與上次存檔（或載入）不同。
+    /// 目前檔案內容是否與上次存檔（或開啟）不同。
     ///
     /// 唯一公開查詢；狀態列 `[+]` 與 `:q` 都讀這個答案。
     pub fn is_dirty(&self) -> bool {
@@ -2192,7 +2193,7 @@ impl AppState {
 
     /// 換文件接縫（私有）：集中重置所有「屬於舊文件」的狀態（#91）。
     ///
-    /// 未存檔基準以載入後的簿重算；換文件本身不入復原棧，故清空 undo／redo
+    /// 未存檔基準以開啟後的簿重算；換文件本身不入復原棧，故清空 undo／redo
     /// 與編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，
     /// 一律保留。
     fn replace_document(&mut self, workbook: Workbook, path: Option<PathBuf>) {
