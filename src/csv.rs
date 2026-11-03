@@ -9,8 +9,8 @@
 //! 檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」（#98），不剖析二進位內容。
 //!
 //! 上限（#97）：逐列讀入，不把整檔放進記憶體；讀到第 10,001 列即停並回報
-//! 列截斷，第 257 欄之後只消耗不儲存並回報欄截斷。剛好 10,000 列／256 欄
-//! 不算截斷（尾端換行不是新列；尾端逗號才是新欄）。
+//! 列截斷，第 257 欄之後仍逐欄位驗證 UTF-8、內容丟棄並回報欄截斷。剛好
+//! 10,000 列／256 欄不算截斷（尾端換行不是新列；尾端逗號才是新欄）。
 
 use std::io::BufRead;
 
@@ -104,15 +104,12 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
                 break 'lines;
             }
             let byte = line[i];
-            // 第 257 欄之後只解析不儲存；引號與換行仍要正確吃掉。
-            let keep_field = fields.len() < MAX_COLS;
+            // 所有欄位都先累積；超過 `MAX_COLS` 的由 `push_field` 驗證後丟棄。
             if in_quotes {
                 match byte {
                     b'"' => {
                         if line.get(i + 1) == Some(&b'"') {
-                            if keep_field {
-                                field.push(b'"');
-                            }
+                            field.push(b'"');
                             i += 2;
                         } else {
                             in_quotes = false;
@@ -120,9 +117,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
                         }
                     }
                     b'\r' => {
-                        if keep_field {
-                            field.push(b'\n');
-                        }
+                        field.push(b'\n');
                         i += if line.get(i + 1) == Some(&b'\n') {
                             2
                         } else {
@@ -130,9 +125,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
                         };
                     }
                     _ => {
-                        if keep_field {
-                            field.push(byte);
-                        }
+                        field.push(byte);
                         i += 1;
                     }
                 }
@@ -165,9 +158,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
                     field_start = offset + i;
                 }
                 _ => {
-                    if keep_field {
-                        field.push(byte);
-                    }
+                    field.push(byte);
                     at_field_start = false;
                     row_started = true;
                     i += 1;
@@ -187,7 +178,8 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
     })
 }
 
-/// 收下一個欄位；已滿 `MAX_COLS` 時丟棄並記下欄截斷（後續欄位仍被消耗）。
+/// 收下一個欄位；已滿 `MAX_COLS` 時仍驗證 UTF-8 後丟棄並記下欄截斷
+/// （後續欄位仍被消耗）。
 fn push_field(
     fields: &mut Vec<String>,
     field: &mut Vec<u8>,
@@ -197,8 +189,10 @@ fn push_field(
     if fields.len() < MAX_COLS {
         fields.push(take_field(field, field_start)?);
     } else {
+        // 超限欄位不進活頁簿，但仍是檔案內容：UTF-8 驗證不能跳過，否則
+        // 只出現在第 257 欄之後的編碼錯誤會靜默開起來。
+        take_field(field, field_start)?;
         *cols_truncated = true;
-        field.clear();
     }
     Ok(())
 }

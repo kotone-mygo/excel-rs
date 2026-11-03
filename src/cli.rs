@@ -128,7 +128,7 @@ fn resolve_file(path: PathBuf) -> Result<Startup, StartupError> {
     if crate::io::is_read_only_format(&path) {
         return Err(StartupError::new(
             path,
-            "CSV 只能開啟，不能當存檔目標".to_string(),
+            crate::io::CSV_SAVE_TARGET_REASON.to_string(),
         ));
     }
     if let Some(parent) = crate::path::missing_parent(&path) {

@@ -2281,7 +2281,8 @@ impl AppState {
             }
             if crate::io::is_read_only_format(target) {
                 return Err(format!(
-                    "CSV 只能開啟，不能當存檔目標：{}",
+                    "{}：{}",
+                    crate::io::CSV_SAVE_TARGET_REASON,
                     target.display()
                 ));
             }

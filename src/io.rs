@@ -182,6 +182,12 @@ pub(crate) fn is_read_only_format(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
 }
 
+/// 唯讀格式不能當存檔目標的使用者原因（ADR-0020）。
+///
+/// `app` 與 `cli` 共用同一句，路徑由呼叫端接上：`app` 接 `<原因>：<路徑>`，
+/// `cli` 只傳原因、由 `StartupError` 的 Display 接一次路徑。
+pub(crate) const CSV_SAVE_TARGET_REASON: &str = "CSV 只能開啟，不能當存檔目標";
+
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
 fn load_csv_workbook(path: &Path) -> Result<(Workbook, CsvTruncation), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
@@ -710,6 +716,40 @@ mod tests {
     }
 
     #[test]
+    fn csv_trailing_comma_adds_an_empty_field() {
+        // #95（Seam 2）：尾端逗號多一個空欄位；256 欄再加尾端逗號即為第 257
+        // 欄（欄截斷），255 欄加尾端逗號剛好 256 欄（不算截斷）。
+        let full: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
+        let overflow = write_csv_fixture(
+            "trailing-257.csv",
+            format!("{},\n", full.join(",")).as_bytes(),
+        );
+        let (_, truncation) = load_workbook_with_truncation(&overflow).expect("csv must load");
+        assert_eq!(
+            truncation,
+            CsvTruncation {
+                rows: false,
+                cols: true
+            },
+            "a trailing comma after 256 fields must add a 257th (empty) field"
+        );
+        cleanup_csv_fixture(&overflow);
+
+        let exact: Vec<String> = (0..MAX_COLS - 1).map(|c| format!("c{c}")).collect();
+        let fits = write_csv_fixture(
+            "trailing-256.csv",
+            format!("{},\n", exact.join(",")).as_bytes(),
+        );
+        let (_, truncation) = load_workbook_with_truncation(&fits).expect("csv must load");
+        assert_eq!(
+            truncation,
+            CsvTruncation::default(),
+            "a trailing comma after 255 fields is exactly 256 fields"
+        );
+        cleanup_csv_fixture(&fits);
+    }
+
+    #[test]
     fn csv_open_maps_rows_and_names_sheet_after_file() {
         // #96（Seam 2）：`.csv` 走 CSV 讀取器；工作表名＝檔名去副檔名；
         // 逗號分欄、LF 分列，第一列是普通資料列。
@@ -984,6 +1024,30 @@ mod tests {
                     "payload must stay raw detail, not the friendly display"
                 );
             }
+            other => panic!("expected csv encoding error, got {other:?}"),
+        }
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_non_utf8_past_column_limit_is_rejected() {
+        // #95 審查（Seam 2）：第 257 欄之後仍逐欄位驗證 UTF-8；超限欄位的
+        // 非 UTF-8 必須讓開檔失敗（友善 Display、offset 留在 payload），
+        // 不是只記欄截斷就開起來。
+        let fields: Vec<&str> = vec!["x"; MAX_COLS];
+        let mut content = fields.join(",").into_bytes();
+        content.extend_from_slice(b",\xff\n");
+        let invalid_at = content.len() - 2; // `\xff` 的位置（前面全是 ASCII）
+        let path = write_csv_fixture("wide-invalid.csv", &content);
+        let err = load_workbook_with_truncation(&path)
+            .expect_err("non-UTF-8 past the column limit must fail");
+        assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
+        match err {
+            IoError::CsvNotUtf8(detail) => assert_eq!(
+                detail,
+                format!("不是 UTF-8 文字（byte {invalid_at}）"),
+                "payload must carry the source byte offset"
+            ),
             other => panic!("expected csv encoding error, got {other:?}"),
         }
         cleanup_csv_fixture(&path);
