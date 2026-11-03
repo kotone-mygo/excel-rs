@@ -9092,6 +9092,19 @@ fn typed_long_number_warns_precision_loss_with_stored_and_original() {
 }
 
 #[test]
+fn precision_hint_uses_raw_editor_buffer_as_original() {
+    // #87：「原」側是編輯器原文，不 trim；前後空白照原樣留在訊息裡。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, " 12345678901234567 ");
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原  12345678901234567 ）")
+    );
+}
+
+#[test]
 fn short_or_reformatted_numbers_do_not_warn_precision_loss() {
     // 有效位數判定不是字串比對：換寫法（前導零、小數尾端零、指數）不提示。
     let literals = [
@@ -9174,7 +9187,7 @@ fn bracketed_paste_of_long_number_warns_like_typing() {
 fn noop_confirm_of_long_number_does_not_warn() {
     // 同值再確認不推歷史，也不該冒出精度提示（提示只屬於造成它的提交）。
     let mut h = Harness::new(80, 20);
-    h.stage_cell(0, 0, ModelCell::from_input("12345678901234567"));
+    put_cell(&mut h, 0, 0, "12345678901234567");
     h.place_cursor(0, 0);
     h.state.enter_insert(true);
     assert_eq!(editing(&h.state).text(), "12345678901234568");
@@ -9466,7 +9479,7 @@ fn ordinary_text_numbers_dates_bools_and_formulas_reedit_without_quote() {
 
 #[test]
 fn deleting_prefilled_quote_commits_number_and_warns_precision_loss() {
-    // #89：引號是看得見、可自己拿掉的逃生口；拿掉後如常變回數字。
+    // #89：引號是看得見、可自己拿掉的文字逃生口；拿掉後如常變回數字。
     use crate::model::Value;
     let digits = "12345678901234567890";
     let mut h = Harness::new(100, 20);
