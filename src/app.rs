@@ -2214,20 +2214,12 @@ impl AppState {
         self.viewport = crate::ui::viewport::Viewport::default();
     }
 
-    /// 路徑是否帶可用的檔名（`/`、`..`、`dir/` 皆無；#91）。
-    fn has_file_name(path: &Path) -> bool {
-        path.file_name().is_some()
-            && !path
-                .as_os_str()
-                .to_string_lossy()
-                .ends_with(std::path::MAIN_SEPARATOR)
-    }
-
     /// 讀取既有 xlsx 換成目前文件（#91）：只讀不寫，失敗不動目前文件。
     ///
     /// 狀態列只放一級訊息；calamine 的解析細節寫 log，不上畫面。
+    /// 路徑級錯誤（無效檔名、缺檔、非普通檔）先擋，不把 OS 原文交給讀取器。
     pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
-        if !Self::has_file_name(path) {
+        if !crate::path::has_file_name(path) {
             return Err(format!("無效的檔名：{}", path.display()));
         }
         if !path.exists() {
@@ -2235,6 +2227,9 @@ impl AppState {
         }
         if path.is_dir() {
             return Err(format!("開啟失敗：{}：是目錄", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
         let workbook = crate::io::load_workbook(path).map_err(|e| {
             if let crate::io::IoError::Parse(detail) = &e {
@@ -2249,17 +2244,17 @@ impl AppState {
 
     /// 建立新檔（#92）：換成空白活頁簿，可選存檔目標；不寫磁碟。
     ///
-    /// 目標已存在或父目錄不存在都拒絕，目前文件不變；裸檔名的空父目錄
-    /// 視為 cwd。成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
+    /// 無效檔名、目標已存在或父目錄不存在都拒絕，目前文件不變；裸檔名的
+    /// 空父目錄視為 cwd。成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
     pub fn new_document(&mut self, path: Option<PathBuf>) -> Result<(), String> {
         if let Some(target) = path.as_deref() {
+            if !crate::path::has_file_name(target) {
+                return Err(format!("無效的檔名：{}", target.display()));
+            }
             if target.exists() {
                 return Err(format!("檔案已存在：{}（用 :e 開啟）", target.display()));
             }
-            if let Some(parent) = target.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.is_dir()
-            {
+            if let Some(parent) = crate::path::missing_parent(target) {
                 return Err(format!("目錄不存在：{}", parent.display()));
             }
         }

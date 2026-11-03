@@ -137,3 +137,64 @@ fn missing_parent_directory_exits_one() {
     assert!(!path.exists(), "startup must not create the target");
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
+
+/// stderr 中 `needle` 出現的次數（釘住啟動訊息不重複路徑）。
+fn occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+#[test]
+fn invalid_startup_paths_exit_one_with_the_path_once() {
+    // #90 review：`..`、`dir/`、空字串都沒有可用檔名；不得被當成
+    // Open／NewAt。exit 1，stderr 有一級訊息，且路徑只出現一次。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let missing_dir = format!("excel-rs-cli-missing-{nanos}/");
+    let cases: [(&str, Option<&str>); 3] = [
+        ("..", Some("..")),
+        (missing_dir.as_str(), Some(missing_dir.as_str())),
+        ("", None),
+    ];
+    for (arg, shown) in cases {
+        let out = run([arg]);
+        assert_eq!(out.code, Some(1), "{arg:?} stderr: {}", out.stderr);
+        assert!(
+            out.stderr.contains("開啟失敗"),
+            "{arg:?} stderr: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("無效的檔名"),
+            "{arg:?} stderr: {}",
+            out.stderr
+        );
+        if let Some(shown) = shown {
+            assert_eq!(
+                occurrences(&out.stderr, shown),
+                1,
+                "{arg:?} path must appear once: {}",
+                out.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn directory_startup_exits_one_with_the_path_once() {
+    // #90 review：目錄由 app 的「開啟失敗：<路徑>：是目錄」回報；啟動
+    // 前綴與 app 前綴共用同一個路徑，不重複。
+    let dir = unique_temp_dir("startup-directory");
+    let out = run([dir.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("開啟失敗"), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("是目錄"), "stderr: {}", out.stderr);
+    assert_eq!(
+        occurrences(&out.stderr, &dir.display().to_string()),
+        1,
+        "path must appear once: {}",
+        out.stderr
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}

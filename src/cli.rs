@@ -1,8 +1,9 @@
 //! 命令列啟動參數（#93）。
 //!
 //! 分兩層： [`parse_args`] 只讀 argv（純函式，不碰檔案系統）；[`resolve_startup`]
-//! 依路徑是否為既有檔決定「開啟」或「新檔＋存檔目標」，是唯一會碰檔案系統的
-//! 啟動解析。`main` 在進入終端機模式前完成兩層與初始文件套用。
+//! 依路徑語義（有效檔名、存在、父目錄）決定「開啟」或「新檔＋存檔目標」，
+//! 是唯一會碰檔案系統的啟動解析。`main` 在進入終端機模式前完成兩層與初始
+//! 文件套用。
 
 use std::ffi::OsString;
 use std::fmt;
@@ -97,8 +98,9 @@ where
 
 /// 依檔案系統把啟動請求解析成可執行的 [`Startup`]（`#93`；會碰檔案系統）。
 ///
-/// 位置參數存在→[`Startup::Open`]；不存在→父目錄存在才
-/// [`Startup::NewAt`]，否則 [`StartupError`]。空父目錄（裸檔名）視為 cwd。
+/// 位置參數有有效檔名且存在→[`Startup::Open`]；不存在→父目錄存在才
+/// [`Startup::NewAt`]，否則 [`StartupError`]。無效檔名一律錯誤；空父目錄
+/// （裸檔名）視為 cwd。
 pub fn resolve_startup(invocation: Invocation) -> Result<Startup, StartupError> {
     match invocation {
         Invocation::New => Ok(Startup::New),
@@ -108,22 +110,22 @@ pub fn resolve_startup(invocation: Invocation) -> Result<Startup, StartupError> 
     }
 }
 
-/// 位置參數的路徑解析：存在→開啟；不存在→父目錄存在才是新檔目標。
+/// 位置參數的路徑解析：有效檔名且存在→開啟；不存在→父目錄存在才是新檔目標。
+///
+/// 路徑級錯誤（無效檔名、缺父目錄）在這裡先擋，不進 app；因此
+/// [`StartupError::from_app_error`] 只會看到 app 的「開啟失敗」。
 fn resolve_file(path: PathBuf) -> Result<Startup, StartupError> {
+    if !crate::path::has_file_name(&path) {
+        return Err(StartupError::new(path, "無效的檔名".to_string()));
+    }
     if path.exists() {
         return Ok(Startup::Open(path));
     }
-    let missing_parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())
-        .map(Path::to_path_buf);
-    match missing_parent {
-        Some(parent) => Err(StartupError::new(
-            path,
-            format!("目錄不存在：{}", parent.display()),
-        )),
-        None => Ok(Startup::NewAt(path)),
+    if let Some(parent) = crate::path::missing_parent(&path) {
+        let reason = format!("目錄不存在：{}", parent.display());
+        return Err(StartupError::new(path, reason));
     }
+    Ok(Startup::NewAt(path))
 }
 
 /// 啟動失敗（`main` 印 stderr 並以 1 結束）。
@@ -140,8 +142,10 @@ impl StartupError {
 
     /// 包裝 app 操作（`open_path`／`new_document`）的狀態列錯誤字串。
     ///
-    /// 錯誤若已帶 `開啟失敗：<路徑>：` 前綴（#91 的文案）就只沿用原因，
-    /// 避免啟動訊息重複同一段路徑；其餘錯誤由 [`Display`] 補上啟動前綴。
+    /// 路徑級錯誤（無效檔名、缺檔、缺父目錄）已由 [`resolve_file`] 先擋，
+    /// 正常啟動只會走到 app 的「開啟失敗：<路徑>：<原因>」；沿用它已帶的
+    /// 路徑、只取原因，讓 [`Display`] 的啟動前綴是訊息裡唯一一次路徑。
+    /// 非此形狀的錯誤（例如 resolve 後的檔案競態）由 [`Display`] 補前綴。
     pub fn from_app_error(path: &Path, error: String) -> Self {
         let prefix = format!("開啟失敗：{}：", path.display());
         let reason = match error.strip_prefix(&prefix) {
@@ -276,6 +280,34 @@ mod tests {
     }
 
     #[test]
+    fn invalid_file_names_are_startup_errors_with_the_path_once() {
+        // #90 review：`/`、`..`、`dir/`、空字串都沒有可用檔名；不得當成
+        // Open／NewAt，且啟動訊息只帶一次路徑。
+        let missing_dir = unique_temp_path("resolve-invalid");
+        let dir_slash = format!("{}/", missing_dir.display());
+        let cases = [
+            PathBuf::from("/"),
+            PathBuf::from(".."),
+            PathBuf::from(dir_slash.as_str()),
+            PathBuf::from(""),
+        ];
+        for path in cases {
+            let err = resolve_startup(Invocation::File(path.clone())).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("開啟失敗"), "got: {message}");
+            assert!(message.contains("無效的檔名"), "got: {message}");
+            let shown = path.display().to_string();
+            if !shown.is_empty() {
+                assert_eq!(
+                    message.matches(&shown).count(),
+                    1,
+                    "path must appear once in {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn existing_file_opens() {
         let dir = unique_temp_path("resolve-open");
         std::fs::create_dir_all(&dir).unwrap();
@@ -299,11 +331,13 @@ mod tests {
 
     #[test]
     fn app_error_without_path_prefix_is_wrapped() {
+        // 路徑級錯誤已由 resolve 先擋；非「開啟失敗：<路徑>：」形狀的
+        // app 錯誤（少見的競態）由啟動前綴包一次。
         let path = PathBuf::from("sub/book.xlsx");
-        let err = StartupError::from_app_error(&path, "目錄不存在".to_string());
+        let err = StartupError::from_app_error(&path, "讀取失敗：權限不足".to_string());
         assert_eq!(
             err.to_string(),
-            format!("excel-rs: 開啟失敗：{}：目錄不存在", path.display())
+            format!("excel-rs: 開啟失敗：{}：讀取失敗：權限不足", path.display())
         );
     }
 

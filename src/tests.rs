@@ -2103,6 +2103,23 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
     let _ = std::fs::remove_file(&corrupt);
 }
 
+#[cfg(unix)]
+#[test]
+fn colon_e_rejects_non_regular_files() {
+    // #90 review：FIFO／裝置檔存在但不是普通檔，不能交給讀取器；
+    // 一級訊息「不是檔案」，目前文件、存檔目標與髒狀態都不動。
+    let device = std::path::Path::new("/dev/null");
+    assert!(device.exists(), "fixture /dev/null must exist");
+    assert!(!device.is_file(), "fixture /dev/null must not be a file");
+    let mut h = Harness::new(120, 20);
+    let before = h.state.workbook_snapshot();
+    assert!(!type_cmd(&mut h, "e /dev/null"));
+    assert_eq!(h.state.status(), Some("開啟失敗：/dev/null：不是檔案"));
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.file_path(), None);
+    assert!(!h.state.is_dirty());
+}
+
 #[test]
 fn title_shows_file_basename_or_unnamed() {
     // #91：標題列 `excel-rs — <檔名 basename>`；沒有存檔目標顯示「未命名」。
@@ -2282,8 +2299,8 @@ fn colon_new_with_bare_filename_targets_cwd_without_creating_file() {
 
 #[test]
 fn colon_new_reports_primary_errors_and_keeps_document() {
-    // #92：目標已存在或父目錄不存在 → 一級訊息，文件、存檔目標與未存檔
-    // 狀態都不動。
+    // #90 review：無效檔名（`/`、`..`、結尾分隔符）、目標已存在或父目錄
+    // 不存在 → 一級訊息，文件、存檔目標與未存檔狀態都不動。
     let fixture = write_open_fixture("new-errors.xlsx");
     let expected = crate::io::load_workbook(&fixture).expect("fixture must load");
     let mut h = Harness::new(120, 20);
@@ -2301,12 +2318,20 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
             .as_nanos()
     ));
     let missing_target = missing_dir.join("book.xlsx");
+    let missing_dir_slash = format!("{}/", missing_dir.display());
     assert!(!missing_dir.exists(), "setup: parent must be missing");
     let cases = [
+        ("new /".to_string(), "無效的檔名：/".to_string()),
+        ("new ..".to_string(), "無效的檔名：..".to_string()),
+        (
+            format!("new {missing_dir_slash}"),
+            format!("無效的檔名：{missing_dir_slash}"),
+        ),
         (
             format!("new {}", existing.display()),
             format!("檔案已存在：{}（用 :e 開啟）", existing.display()),
         ),
+        // 既有目錄（沒有結尾分隔符）仍走「檔案已存在」，不是「無效檔名」。
         (
             format!("new {}", existing.parent().unwrap().display()),
             format!(

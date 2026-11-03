@@ -8,6 +8,7 @@ mod editor;
 mod formula;
 mod io;
 mod model;
+mod path;
 mod structural;
 #[cfg(test)]
 mod tests;
