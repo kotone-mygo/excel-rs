@@ -197,8 +197,21 @@ impl Cell {
             .is_some_and(|s| Formula::is_formula_str(s.as_str()))
     }
 
+    /// double 保證的有效位數；鍵入字面值超過此數才提示精度損失（ADR-0018）。
+    const PRECISION_HINT_DIGITS: usize = 15;
+
+    /// 文字格：公式原文為空，值為原樣字串（不 `trim`、不再分類）。
+    fn text(s: &str) -> Self {
+        Self {
+            formula: None,
+            value: Value::Text(s.to_string()),
+        }
+    }
+
     /// 由使用者輸入字串建儲存格（#13 資料型別）。
     ///
+    /// - `'` 起頭 → 文字逃生口（#88）：去掉前綴，其餘整串不 `trim`、不再分類，
+    ///   存成字串；`'` 之後為空 → 空儲存格。先於以下所有分類判定。
     /// - 空白（`trim` 後空）→ 空儲存格（寫入時刪除）。
     /// - `=` 起頭 → 公式格（原文存 `trim` 後字串，值空，重算由提交接縫負責）。
     /// - 含 LF → 字串（#49 格內換行；不因 `trim` 分類吃掉尾端換行）。
@@ -207,6 +220,12 @@ impl Cell {
     /// - `YYYY-MM-DD` 有效日期 → 日期（無時區）。
     /// - 其餘 → 字串（保留原文，不 `trim`）。
     pub fn from_input(s: &str) -> Self {
+        if let Some(escaped) = s.strip_prefix('\'') {
+            if escaped.is_empty() {
+                return Self::default();
+            }
+            return Self::text(escaped);
+        }
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Self::default();
@@ -218,10 +237,7 @@ impl Cell {
             };
         }
         if s.contains('\n') {
-            return Self {
-                formula: None,
-                value: Value::Text(s.to_string()),
-            };
+            return Self::text(s);
         }
         if trimmed.eq_ignore_ascii_case("true") {
             return Self {
@@ -255,18 +271,76 @@ impl Cell {
                 value: Value::Date(trimmed.to_string()),
             };
         }
-        Self {
-            formula: None,
-            value: Value::Text(s.to_string()),
+        Self::text(s)
+    }
+
+    /// 鍵入字面值是否會失去精度：數字值且有效位數超過 15（ADR-0018）。
+    ///
+    /// 判準是有效位數，不是字串比對——`00123`、`1.50`、`1e5` 只是換寫法，
+    /// 不提示；非數字格（文字逃生口、公式、布林、日期）一律不提示。`typed`
+    /// 是編輯器原文，偵測時自行 `trim`；訊息端保留原文。
+    pub(crate) fn loses_precision(&self, typed: &str) -> bool {
+        matches!(self.value, Value::Number(_))
+            && Self::significant_digits(typed) > Self::PRECISION_HINT_DIGITS
+    }
+
+    /// 字面值的有效位數：trim → 去正負號 → 取指數尾數 → 去小數點 → 去前導零
+    /// → 去小數部分尾端零。整數尾端零仍算位數（`1000000000000000` 是 16 位）。
+    fn significant_digits(input: &str) -> usize {
+        let literal = input.trim();
+        let literal = literal
+            .strip_prefix('+')
+            .or_else(|| literal.strip_prefix('-'))
+            .unwrap_or(literal);
+        let mantissa = match literal.find(['e', 'E']) {
+            Some(exponent) => &literal[..exponent],
+            None => literal,
+        };
+        let mut digits = Vec::new();
+        let mut fraction_len = 0usize;
+        let mut after_point = false;
+        for byte in mantissa.bytes() {
+            match byte {
+                b'.' => after_point = true,
+                b'0'..=b'9' => {
+                    digits.push(byte);
+                    if after_point {
+                        fraction_len += 1;
+                    }
+                }
+                _ => {}
+            }
         }
+        let start = digits
+            .iter()
+            .position(|byte| *byte != b'0')
+            .unwrap_or(digits.len());
+        let mut end = digits.len();
+        // 只把小數部分的尾端零當格式；整數尾端零仍是位數。
+        while end > start && digits[end - 1] == b'0' && digits.len() - end < fraction_len {
+            end -= 1;
+        }
+        end - start
     }
 
     /// 進入 Insert 時的編輯初始文字：公式格用公式原文，其餘用值的顯示形式。
+    ///
+    /// 非公式格若原樣帶入再提交會改變型別或內容（文字型數字、`TRUE`、
+    /// 日期、`=A1` 等），前置 `'` 文字逃生口（#89）。判定是自我一致檢查，不列
+    /// 白名單：原樣重建與原格不同、加引號重建與原格完全相同才補。
     pub fn editable_text(&self) -> String {
         if let Some(f) = &self.formula {
             return f.to_string();
         }
-        self.value.to_string()
+        let plain = self.value.to_string();
+        if Self::from_input(&plain) == *self {
+            return plain;
+        }
+        let quoted = format!("'{plain}");
+        if Self::from_input(&quoted) == *self {
+            return quoted;
+        }
+        plain
     }
 }
 
@@ -1080,6 +1154,35 @@ mod tests {
     }
 
     #[test]
+    fn from_input_quote_prefix_forces_verbatim_text() {
+        // #88：`'` 前綴先於公式/布林/數字/日期分類，去掉後整串原樣存成文字。
+        for (input, want) in [
+            ("'12345678901234567890", "12345678901234567890"),
+            ("'=A1", "=A1"),
+            ("'TRUE", "TRUE"),
+            ("'2024-01-01", "2024-01-01"),
+            ("'00123", "00123"),
+            ("' 123 ", " 123 "),
+            ("'a\nb", "a\nb"),
+        ] {
+            assert_eq!(
+                Cell::from_input(input),
+                Cell {
+                    formula: None,
+                    value: Value::Text(want.to_string()),
+                },
+                "{input:?} must keep the post-quote content as verbatim text"
+            );
+        }
+    }
+
+    #[test]
+    fn from_input_lone_quote_is_empty_cell() {
+        // #88：`'` 之後為空 → 空儲存格（不是空字串文字值）。
+        assert_eq!(Cell::from_input("'"), Cell::default());
+    }
+
+    #[test]
     fn editable_text_prefers_formula_then_display() {
         let mut c = Cell {
             formula: Some(Formula::new("=1+1")),
@@ -1102,6 +1205,33 @@ mod tests {
         };
         assert_eq!(c.editable_text(), "a\nb");
         assert_eq!(Cell::default().editable_text(), "");
+    }
+
+    #[test]
+    fn editable_text_quotes_text_that_would_reclassify() {
+        // #89：自我一致檢查——原樣重建會變、加引號重建與原格相同才補；
+        // 一般文字原樣就重建得回，不補。
+        for (text, want) in [
+            ("12345678901234567890", "'12345678901234567890"),
+            ("00123", "'00123"),
+            ("TRUE", "'TRUE"),
+            ("2024-01-01", "'2024-01-01"),
+            ("=A1", "'=A1"),
+            (" 42 ", "' 42 "),
+        ] {
+            let cell = Cell {
+                formula: None,
+                value: Value::Text(text.to_string()),
+            };
+            assert_eq!(cell.editable_text(), want, "{text:?}");
+        }
+        for text in ["abc", "a\nb", "  abc  "] {
+            let cell = Cell {
+                formula: None,
+                value: Value::Text(text.to_string()),
+            };
+            assert_eq!(cell.editable_text(), text, "{text:?} must not quote");
+        }
     }
 
     #[test]

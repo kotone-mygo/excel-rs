@@ -9077,3 +9077,461 @@ fn dot_repeats_row_insert_below_at_cursor() {
     assert_eq!(h.state.cell_text(3, 0), "b");
     assert_eq!(h.state.undo_depth(), 2);
 }
+
+#[test]
+fn typed_long_number_warns_precision_loss_with_stored_and_original() {
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234568");
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原 12345678901234567）")
+    );
+}
+
+#[test]
+fn precision_hint_uses_raw_editor_buffer_as_original() {
+    // #87：「原」側是編輯器原文，不 trim；前後空白照原樣留在訊息裡。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, " 12345678901234567 ");
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原  12345678901234567 ）")
+    );
+}
+
+#[test]
+fn short_or_reformatted_numbers_do_not_warn_precision_loss() {
+    // 有效位數判定不是字串比對：換寫法（前導零、小數尾端零、指數）不提示。
+    let literals = [
+        "123456789012345",
+        "00123",
+        "1.50",
+        "1e5",
+        "-0.5",
+        "0.000123",
+        "000123",
+        "1.20",
+        "1.5000000000000000",
+        "1.234567890123400",
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, literal) in literals.iter().enumerate() {
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, literal);
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.status(), None, "{literal} must not warn");
+    }
+}
+
+#[test]
+fn sixteen_or_more_effective_digits_warn_with_stored_and_original() {
+    // 15 位是 double 保證的界線；16 位起一律提示，即使值可精確表示。
+    let cases = [
+        ("1000000000000000", "1000000000000000"),
+        ("1230000000000000", "1230000000000000"),
+        ("-12345678901234567", "-12345678901234568"),
+        ("1234567890123456", "1234567890123456"),
+        ("12345678901234567", "12345678901234568"),
+        ("12345678901234567890", "12345678901234567000"),
+        ("99999999999999999", "100000000000000000"),
+        ("9007199254740991", "9007199254740991"),
+        ("9007199254740992", "9007199254740992"),
+        ("9007199254740993", "9007199254740992"),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, (literal, stored)) in cases.iter().enumerate() {
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, literal);
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.cell_text(row, 0), *stored, "{literal} stored text");
+        let expected = format!("精度損失：已存 {stored}（原 {literal}）");
+        assert_eq!(
+            h.state.status(),
+            Some(expected.as_str()),
+            "{literal} must warn"
+        );
+    }
+}
+
+#[test]
+fn bracketed_paste_of_long_number_warns_like_typing() {
+    // 貼上進入編輯緩衝後走同一次提交；貼上當下不提示，落格才提示。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    h.paste("12345678901234567");
+    assert_eq!(h.state.status(), None, "paste alone must not warn");
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原 12345678901234567）")
+    );
+    // 尾端換行的貼上在貼上當下就以確認鍵義落格，同樣提示。
+    let mut pasted = Harness::new(80, 20);
+    pasted.press(KeyCode::Char('i'));
+    pasted.paste("12345678901234567\n");
+    assert_eq!(
+        pasted.state.status(),
+        Some("精度損失：已存 12345678901234568（原 12345678901234567）")
+    );
+    assert_eq!(pasted.state.mode(), Mode::Normal);
+}
+
+#[test]
+fn noop_confirm_of_long_number_does_not_warn() {
+    // 同值再確認不推歷史，也不該冒出精度提示（提示只屬於造成它的提交）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "12345678901234567");
+    h.place_cursor(0, 0);
+    h.state.enter_insert(true);
+    assert_eq!(editing(&h.state).text(), "12345678901234568");
+    let committed = h.state.confirm_edit(0, 0);
+    assert!(!committed.pushed, "unchanged number is a no-op");
+    assert_eq!(h.state.status(), None);
+}
+
+#[test]
+fn formula_recalc_undo_redo_and_repeat_do_not_warn_precision_loss() {
+    let mut h = Harness::new(80, 20);
+    // 公式（含長數字字面值）算出 16 位以上也不提示：輸入是公式不是數字。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=12345678901234567*1");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.status(), None, "formula recalc must not warn");
+
+    // 鍵入長數字（提示）→ undo／redo 只報自己的訊息。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567");
+    h.press(KeyCode::Enter);
+    assert!(h.state.status().unwrap().contains("精度損失"));
+    h.state.undo();
+    assert_eq!(h.state.status(), Some("已復原 編輯 A3"));
+    h.state.redo();
+    assert_eq!(h.state.status(), Some("已重做 編輯 A3"));
+
+    // `.` 重播走 commit_cell，不經確認接縫：狀態停在重播前的訊息。
+    h.state.undo();
+    h.place_cursor(3, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(3, 0), "12345678901234568");
+    assert_eq!(h.state.status(), Some("已復原 編輯 A3"));
+    assert!(!h.state.status().unwrap().contains("精度損失"));
+}
+
+#[test]
+fn precision_hint_leaves_cell_display_width_formula_line_and_spill_unchanged() {
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567890");
+    h.press(KeyCode::Enter);
+    assert!(h.state.status().unwrap().contains("精度損失"));
+    // 格子顯示仍是四捨五入後的字串，欄寬不變。
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234567000");
+    assert_eq!(h.state.col_width(0), crate::model::DEFAULT_COL_WIDTH);
+    h.render();
+    // 資料列（頂列與 header 之後）照常溢出：A 顯示前 12 字，B 接續尾段。
+    let data_row = h
+        .buffer_text()
+        .lines()
+        .nth(2)
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        data_row.contains("123456789012") && data_row.contains("34567000"),
+        "number must still spill at default width:\n{data_row}"
+    );
+    let rows = h.status_rows();
+    assert!(rows[0].contains("精度損失"), "status line shows hint");
+    assert_eq!(rows[1], "", "number cell leaves the formula line empty");
+}
+
+#[test]
+fn lone_single_quote_leaves_empty_cell_and_stays_clean() {
+    // #88：單獨一個 `'` 是空儲存格，不是一次未存檔變更。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "'");
+    assert_eq!(editing(&h.state).text(), "'");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert_eq!(h.state.value(0, 0), crate::model::Value::Empty);
+    assert_eq!(h.state.undo_depth(), 0, "no-op must not enter history");
+    assert!(!h.state.is_dirty(), "lone quote must not mark unsaved");
+}
+
+#[test]
+fn single_quote_prefix_saves_digits_verbatim_as_text() {
+    // #88：`'` + 20 位數字 → 去掉前綴、整串文字，20 位一位不少。
+    let mut h = Harness::new(100, 20);
+    let digits = "12345678901234567890";
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), digits);
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Text(digits.to_string())
+    );
+    assert_eq!(
+        h.state.formula_text(0, 0),
+        None,
+        "escape must not become a formula"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(digits),
+        "escaped digits must render in full:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn single_quote_prefix_forces_text_before_other_classification() {
+    // #88：`'` 先於公式 / 布林 / 日期 / 數字分類；其後內容不 trim、不再分類。
+    for (input, want) in [
+        ("'=A1", "=A1"),
+        ("'TRUE", "TRUE"),
+        ("'2024-01-01", "2024-01-01"),
+        ("'00123", "00123"),
+        ("' 42 ", " 42 "),
+    ] {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, input);
+        h.press(KeyCode::Esc);
+        assert_eq!(
+            h.state.cell_text(0, 0),
+            want,
+            "{input:?} must render verbatim"
+        );
+        assert_eq!(
+            h.state.value(0, 0),
+            crate::model::Value::Text(want.to_string()),
+            "{input:?} must stay text"
+        );
+        assert_eq!(
+            h.state.formula_text(0, 0),
+            None,
+            "{input:?} must not become a formula"
+        );
+    }
+}
+
+#[test]
+fn unescaped_twenty_digit_number_still_rounds_to_double() {
+    // #88：未加 `'` 的 20 位數字行為不變——仍是（四捨五入後的）數字。
+    let mut h = Harness::new(100, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567890");
+    h.press(KeyCode::Esc);
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Number(12345678901234567890_f64)
+    );
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234567000");
+}
+
+#[test]
+fn escaped_number_spills_like_same_length_letters() {
+    // #88：文字型長數字照常借右欄溢出，切片位置與同長度字母一致。
+    let mut h = Harness::new(100, 20);
+    let digits = "12345678901234567890";
+    let letters = "ABCDEFGHIJKLMNOPQRST";
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Esc);
+    put_text(&mut h, 1, 0, letters);
+    h.place_cursor(2, 0);
+    h.render();
+    let text = h.buffer_text();
+    let parts = |row: usize| -> Vec<String> {
+        let marker = format!("│{} ", row + 1);
+        let line = text
+            .lines()
+            .find(|line| line.contains(&marker))
+            .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1));
+        line.trim_end_matches('│')
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect()
+    };
+    let digit_parts = parts(0);
+    assert_eq!(
+        digit_parts.concat(),
+        digits,
+        "all digits must display:\n{text}"
+    );
+    assert_eq!(
+        digit_parts
+            .iter()
+            .map(|part| part.chars().count())
+            .collect::<Vec<_>>(),
+        parts(1)
+            .iter()
+            .map(|part| part.chars().count())
+            .collect::<Vec<_>>(),
+        "digit spill slices must match same-length letters:\n{text}"
+    );
+}
+
+#[test]
+fn autofit_measures_escaped_digits_at_full_text_width() {
+    // #88：自動適寬量到文字型長數字的完整顯示寬度。
+    let mut h = Harness::new(100, 20);
+    let digits = "12345678901234567890";
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Esc);
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(h.state.col_width(0), 20);
+    assert_eq!(h.state.status(), Some("自動適寬 A → 20"));
+}
+
+#[test]
+fn text_number_reedit_prefills_quote_and_enter_keeps_text() {
+    // #89：文字型長數字按 Insert 時緩衝自動前置 `'`；直接 Enter 是同值確認，
+    // 不變回數字、也不觸發精度提示。
+    use crate::model::Value;
+    let digits = "12345678901234567890";
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, digits);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    assert_eq!(editing(&h.state).text(), format!("'{digits}"));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.value(0, 0), Value::Text(digits.to_string()));
+    assert_eq!(h.state.cell_text(0, 0), digits);
+    assert_eq!(h.state.status(), None, "same-cell confirm must not warn");
+    assert_eq!(h.state.undo_depth(), 0, "same-cell confirm is a no-op");
+}
+
+#[test]
+fn reedit_prefills_quote_for_text_that_would_reclassify() {
+    // #89：自我一致檢查不列白名單——凡是原樣提交會變型別的文字都補 `'`。
+    use crate::model::Value;
+    let cases = [
+        ("TRUE", "'TRUE"),
+        ("2024-01-01", "'2024-01-01"),
+        ("=A1", "'=A1"),
+        ("00123", "'00123"),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, (text, quoted)) in cases.iter().enumerate() {
+        put_text(&mut h, row, 0, text);
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        assert_eq!(
+            editing(&h.state).text(),
+            *quoted,
+            "{text:?} must prefill quote"
+        );
+        h.press(KeyCode::Enter);
+        assert_eq!(
+            h.state.value(row, 0),
+            Value::Text((*text).to_string()),
+            "{text:?} must stay text"
+        );
+        assert_eq!(h.state.cell_text(row, 0), *text);
+        assert_eq!(
+            h.state.formula_text(row, 0),
+            None,
+            "{text:?} must stay non-formula"
+        );
+    }
+}
+
+#[test]
+fn ordinary_text_numbers_dates_bools_and_formulas_reedit_without_quote() {
+    // #89：只有「原樣提交會變」的文字才補引號；其他型別與公式原文不動。
+    let cases = [
+        ("abc", "abc"),
+        ("42", "42"),
+        ("TRUE", "TRUE"),
+        ("2024-01-02", "2024-01-02"),
+        ("=1+1", "=1+1"),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, (input, want)) in cases.iter().enumerate() {
+        put_cell(&mut h, row, 0, input);
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        assert_eq!(
+            editing(&h.state).text(),
+            *want,
+            "{input:?} must not gain a quote"
+        );
+        h.press(KeyCode::Esc);
+        assert_eq!(h.state.mode(), Mode::Normal);
+    }
+}
+
+#[test]
+fn deleting_prefilled_quote_commits_number_and_warns_precision_loss() {
+    // #89：引號是看得見、可自己拿掉的文字逃生口；拿掉後如常變回數字。
+    use crate::model::Value;
+    let digits = "12345678901234567890";
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, digits);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::Home);
+    h.press(KeyCode::Delete);
+    assert_eq!(editing(&h.state).text(), digits);
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.value(0, 0),
+        Value::Number(digits.parse::<f64>().expect("20-digit literal"))
+    );
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234567000");
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234567000（原 12345678901234567890）")
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn quote_reedit_composes_with_undo_and_dot_repeat() {
+    // #89：undo 還原成文字；`.` 重播最近一次提交（含 `'` 語意），結果同型別。
+    use crate::model::Value;
+    let digits = "12345678901234567890";
+    let mut h = Harness::new(100, 20);
+    // 以 `'` 鍵入 → 文字；`.` 重播保留引號，目標格同為文字。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.value(0, 0), Value::Text(digits.to_string()));
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.value(1, 0), Value::Text(digits.to_string()));
+    // 重進 A1、拿掉自動補的引號 → 數字，然後 undo 還原成文字。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    assert_eq!(editing(&h.state).text(), format!("'{digits}"));
+    h.press(KeyCode::Home);
+    h.press(KeyCode::Delete);
+    assert_eq!(editing(&h.state).text(), digits);
+    h.press(KeyCode::Enter);
+    assert!(h.state.status().unwrap().contains("精度損失"));
+    h.state.undo();
+    assert_eq!(h.state.value(0, 0), Value::Text(digits.to_string()));
+    assert_eq!(h.state.cell_text(0, 0), digits);
+    // 最近一次提交是把文字改成數字；`.` 在別格重播得到同型別。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.value(2, 0),
+        Value::Number(digits.parse::<f64>().expect("20-digit literal"))
+    );
+}

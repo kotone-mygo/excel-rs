@@ -1942,10 +1942,15 @@ impl AppState {
         debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let text = self.editor.as_ref().map(Editor::text).unwrap_or_default();
         let cell = ModelCell::from_input(&text);
+        let loses_precision = cell.loses_precision(&text);
         let row = self.cursor_row;
         let col = self.cursor_col;
         let committed = self.commit_cell(cell, drow, dcol);
         if committed.pushed {
+            if loses_precision {
+                let stored = self.workbook.sheets[self.sheet].get(row, col).value;
+                self.set_status(format!("精度損失：已存 {stored}（原 {text}）"));
+            }
             self.remember(
                 Repeat::Edit(EditRepeat {
                     text,

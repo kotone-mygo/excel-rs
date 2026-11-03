@@ -527,6 +527,25 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_escaped_numeric_text_stays_text() {
+        // #88：`'` 文字逃生口的長數字寫出後讀回仍是文字值，不被重新解讀成浮點數。
+        use crate::model::Workbook;
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("'12345678901234567890"))
+            .unwrap();
+        let path = tmp_path("text-escape.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let back = load_workbook(&path).expect("load must succeed");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("12345678901234567890".to_string()),
+            "escaped digits must round-trip as text"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn save_newline_text_sets_wrap_text() {
         // #49：只有含格內換行的文字格寫入 wrapText 樣式。
         use crate::model::Workbook;
