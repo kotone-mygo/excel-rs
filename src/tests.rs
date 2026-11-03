@@ -2456,6 +2456,26 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
     let _ = std::fs::remove_file(&target);
 }
 
+#[test]
+fn colon_new_appears_in_help_and_overlay() {
+    // #92：`:help` 字串與 `?` 一覽的命令區都列出 `:new`。
+    let mut h = Harness::new(120, 90);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(msg.contains(":new"), ":help must mention :new, got: {msg}");
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let text = h.buffer_text();
+    let flat = compact(&text);
+    for want in [":new [路徑]", "建立新檔", ":new!"] {
+        assert!(
+            flat.contains(&compact(want)),
+            "help overlay must list {want}:\n{text}"
+        );
+    }
+}
+
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
 ///
 /// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
@@ -4730,7 +4750,7 @@ fn help_overlay_toggle_is_readonly() {
 fn help_overlay_shows_six_groups_combos_and_vim_markers() {
     // #22 主切面：一覽呈現六群全量條目，含組合鍵與 Vim 標註。
     // 高終端機容納全量（捲動為 #23，小高度截斷屬預期）。
-    // 目錄現有 77 條＋6 群＋2 行標頭＝85 行；120×90 是 ADR-0016 的行數預算基準。
+    // 目錄現有 78 條＋6 群＋2 行標頭＝86 行；120×90 是 ADR-0016 的行數預算基準。
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
