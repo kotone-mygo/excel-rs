@@ -2188,6 +2188,165 @@ fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn colon_new_with_path_sets_save_target_and_writes_only_on_w() {
+    // #92：`:new <路徑>` 只設存檔目標、不在磁碟建立檔案；第一次 `:w`
+    // 才落盤。不 `:w` 就 `:q` 不留檔。
+    let path = tmp_xlsx("new-draft.xlsx");
+    let _ = std::fs::remove_file(&path);
+    assert!(!path.exists(), "setup: target must not exist");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("new {}", path.display())));
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(
+        !path.exists(),
+        ":new must not create the save target on disk"
+    );
+    assert_eq!(h.state.workbook_snapshot(), Workbook::new());
+    assert!(!h.state.is_dirty());
+    let want = format!("新檔：{}", path.display());
+    assert_eq!(h.state.status(), Some(want.as_str()));
+    let basename = path
+        .file_name()
+        .expect("target has a basename")
+        .to_string_lossy()
+        .into_owned();
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains(&compact(&format!("excel-rs — {basename}"))),
+        "title must show the new file name:\n{text}"
+    );
+    let status_row = &h.status_rows()[0];
+    assert!(
+        status_row.contains(&want),
+        "status must report the new save target, got: {status_row}"
+    );
+
+    // 第一次 `:w` 才落盤，寫入的是空白簿。
+    assert!(!type_cmd(&mut h, "w"));
+    assert!(path.exists(), ":w must write the new document");
+    assert_eq!(
+        crate::io::load_workbook(&path).expect("load saved new document"),
+        Workbook::new()
+    );
+    let saved = format!("已存檔 {}", path.display());
+    assert_eq!(h.state.status(), Some(saved.as_str()));
+    let _ = std::fs::remove_file(&path);
+
+    // 不 `:w` 就 `:q`：離開且磁碟不留檔。
+    let unwritten = tmp_xlsx("new-quit-without-write.xlsx");
+    let _ = std::fs::remove_file(&unwritten);
+    let mut q = Harness::new(120, 20);
+    assert!(!type_cmd(&mut q, &format!("new {}", unwritten.display())));
+    assert!(type_cmd(&mut q, "q"), ":q on a clean new document must quit");
+    assert!(
+        !unwritten.exists(),
+        ":q without :w must not leave a file behind"
+    );
+}
+
+#[test]
+fn colon_new_with_bare_filename_targets_cwd_without_creating_file() {
+    // #92：裸檔名的空父目錄視為 cwd；路徑原樣使用，不寫磁碟。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("excel-rs-new-{nanos}.xlsx");
+    let relative = PathBuf::from(&name);
+    assert!(!relative.exists(), "setup: relative target must not exist");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("new {name}")));
+    assert_eq!(h.state.file_path(), Some(relative.as_path()));
+    assert!(
+        !relative.exists(),
+        ":new with a bare filename must not create the file"
+    );
+    let want = format!("新檔：{name}");
+    assert_eq!(h.state.status(), Some(want.as_str()));
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains(&compact(&format!("excel-rs — {name}"))),
+        "title must show the relative file name:\n{text}"
+    );
+}
+
+#[test]
+fn colon_new_reports_primary_errors_and_keeps_document() {
+    // #92：目標已存在或父目錄不存在 → 一級訊息，文件、存檔目標與未存檔
+    // 狀態都不動。
+    let fixture = write_open_fixture("new-errors.xlsx");
+    let expected = crate::io::load_workbook(&fixture).expect("fixture must load");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", fixture.display())));
+    assert_eq!(h.state.workbook_snapshot(), expected);
+    h.place_cursor(3, 2);
+    let before = h.state.workbook_snapshot();
+    let existing = tmp_xlsx("new-existing-target.xlsx");
+    std::fs::write(&existing, b"placeholder").expect("write existing fixture");
+    let missing_dir = std::env::temp_dir().join(format!(
+        "excel-rs-new-{}-missing",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let missing_target = missing_dir.join("book.xlsx");
+    assert!(!missing_dir.exists(), "setup: parent must be missing");
+    let cases = [
+        (
+            format!("new {}", existing.display()),
+            format!("檔案已存在：{}（用 :e 開啟）", existing.display()),
+        ),
+        (
+            format!("new {}", existing.parent().unwrap().display()),
+            format!(
+                "檔案已存在：{}（用 :e 開啟）",
+                existing.parent().unwrap().display()
+            ),
+        ),
+        (
+            format!("new {}", missing_target.display()),
+            format!("目錄不存在：{}", missing_dir.display()),
+        ),
+    ];
+    for (cmd, want) in cases {
+        assert!(!type_cmd(&mut h, &cmd), "{cmd} must not quit");
+        assert_eq!(h.state.mode(), Mode::Normal);
+        assert_eq!(
+            h.state.status(),
+            Some(want.as_str()),
+            "primary message for {cmd}"
+        );
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "{cmd} must keep the current document"
+        );
+        assert_eq!(
+            h.state.file_path(),
+            Some(fixture.as_path()),
+            "{cmd} must keep the save target"
+        );
+        assert!(!h.state.is_dirty(), "{cmd} must keep unsaved state");
+        assert_eq!(h.state.cursor(), (3, 2), "{cmd} must keep the cursor");
+        assert_eq!(h.state.undo_depth(), 0, "{cmd} must not record history");
+    }
+    assert!(
+        !missing_dir.exists(),
+        ":new must not create the missing parent directory"
+    );
+    assert_eq!(
+        std::fs::read(&existing).expect("existing target bytes"),
+        b"placeholder",
+        ":new must not overwrite an existing target"
+    );
+    let _ = std::fs::remove_file(&existing);
+    let _ = std::fs::remove_file(&fixture);
+}
+
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
 ///
 /// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯

@@ -2249,8 +2249,20 @@ impl AppState {
 
     /// 建立新檔（#92）：換成空白活頁簿，可選存檔目標；不寫磁碟。
     ///
-    /// 成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
+    /// 目標已存在或父目錄不存在都拒絕，目前文件不變；裸檔名的空父目錄
+    /// 視為 cwd。成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
     pub fn new_document(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        if let Some(target) = path.as_deref() {
+            if target.exists() {
+                return Err(format!("檔案已存在：{}（用 :e 開啟）", target.display()));
+            }
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
+            {
+                return Err(format!("目錄不存在：{}", parent.display()));
+            }
+        }
         let status = match path.as_deref() {
             Some(target) => format!("新檔：{}", target.display()),
             None => "新檔：未命名".to_string(),
