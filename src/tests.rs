@@ -2191,10 +2191,14 @@ fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
 #[test]
 fn colon_new_with_path_sets_save_target_and_writes_only_on_w() {
     // #92：`:new <路徑>` 只設存檔目標、不在磁碟建立檔案；第一次 `:w`
-    // 才落盤。不 `:w` 就 `:q` 不留檔。
-    let path = tmp_xlsx("new-draft.xlsx");
+    // 才落盤。不 `:w` 就 `:q` 不留檔；路徑取整段 rest，可含空格。
+    let path = tmp_xlsx("new draft.xlsx");
     let _ = std::fs::remove_file(&path);
     assert!(!path.exists(), "setup: target must not exist");
+    assert!(
+        path.to_string_lossy().contains(' '),
+        "setup: path must contain a space"
+    );
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("new {}", path.display())));
     assert_eq!(h.state.file_path(), Some(path.as_path()));
