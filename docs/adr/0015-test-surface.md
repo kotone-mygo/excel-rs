@@ -58,3 +58,11 @@ Status: accepted
 ## 後續（#80）
 
 2026-10-30：工作表生命週期命令已接上命令列（`:sheetnew`、`:sheetrename`、`:sheetdelete`、`:sheetmove`，1 基索引、名稱取行尾、無確認提示）。四個 `AppState` 命令、`Workbook::remove_sheet`／`move_sheet`，以及接線路徑上的 `Workbook::sheet_index`／`add_sheet`、`validate_sheet_name` 與 `ModelError` 三個變體，其 `#[allow(dead_code)]` 已一併移除。上方原決策保留為歷史記錄。
+
+## 後續（#90）
+
+2026-11-03：#90 加入 `excel-rs [檔案]`、`:e`／`:new` 後，呼叫面與測試面各擴充一處；上方原決策保留為歷史記錄。
+
+- **呼叫面擴充**：`main` 在 `TerminalModes::enter` 前呼叫 `AppState::new_document`／`open_path` 套用命令列初始文件，仍只透過 `AppState` 的公開方法與公開查詢互動，不碰欄位。這兩個方法是 #90 的產品入口，不是為了測試升成公開 API。
+- **測試面新增第四個接縫**：`tests/cli.rs` 的程序邊界，以 `CARGO_BIN_EXE_excel-rs` 只覆蓋不進 TUI 的 CLI 路徑（結束碼與 stderr／stdout）；`src/cli.rs` 的純解析與啟動解析維持單元測試。成功啟動後的文件狀態、標題列與換文件行為仍由 `Harness` 與 app 查詢覆蓋，程序邊界不重複。
+- 原文「測試只有三個接縫」（`Harness`、既有 `ui`／viewport／editor／model 單元測試、`render_frame` 清除時機）由本段更新為四個：新增的是 CLI 程序邊界，其餘三個不變。

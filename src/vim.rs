@@ -907,6 +907,20 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "命令區",
+            key: ":e [路徑]",
+            action: "開啟檔案",
+            desc: "換文件不寫檔；髒則擋，:e! 強制",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":new [路徑]",
+            action: "建立新檔",
+            desc: "換空白簿不寫檔；髒則擋，:new! 強制",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
             key: ":q",
             action: "離開",
             desc: "髒則擋",

@@ -1,0 +1,200 @@
+//! 程序邊界測試（#93）：以 `CARGO_BIN_EXE_excel-rs` 驗證結束碼與 stderr／stdout。
+//!
+//! 只跑不會進 TUI 的啟動路徑；成功啟動的路徑由 `src/cli.rs` 的純函式單測
+//! 覆蓋。每次 spawn 都有逾時，避免行為退化時卡住整個測試套件。
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// 子程序的一次執行結果。
+struct ProcessOutput {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// 執行 `excel-rs` 並等它結束（逾時視為失敗，避免誤入 TUI 卡死）。
+fn run<I, S>(args: I) -> ProcessOutput
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let dir = unique_temp_dir("run");
+    let stdout_path = dir.join("stdout");
+    let stderr_path = dir.join("stderr");
+    let stdout = std::fs::File::create(&stdout_path).expect("create stdout capture");
+    let stderr = std::fs::File::create(&stderr_path).expect("create stderr capture");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_excel-rs"))
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn excel-rs");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for excel-rs") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("excel-rs {args:?} did not exit within 10s (did it enter the TUI?)");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    ProcessOutput {
+        code: status.code(),
+        stdout,
+        stderr,
+    }
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("excel-rs-cli-{label}-{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn help_flags_exit_zero_and_point_to_help() {
+    for flag in ["--help", "-h"] {
+        let out = run([flag]);
+        assert_eq!(out.code, Some(0), "{flag} stderr: {}", out.stderr);
+        assert!(
+            out.stdout.contains("excel-rs [檔案]"),
+            "{flag} stdout: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(":help"),
+            "{flag} stdout: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn version_flags_exit_zero_with_package_version() {
+    for flag in ["--version", "-V"] {
+        let out = run([flag]);
+        assert_eq!(out.code, Some(0), "{flag} stderr: {}", out.stderr);
+        assert!(
+            out.stdout.contains(env!("CARGO_PKG_VERSION")),
+            "{flag} stdout: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("excel-rs"),
+            "{flag} stdout: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn unknown_flag_is_a_usage_error() {
+    let out = run(["--definitely-not-a-flag"]);
+    assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("用法"), "stderr: {}", out.stderr);
+}
+
+#[test]
+fn second_positional_argument_is_a_usage_error() {
+    let out = run(["one.xlsx", "two.xlsx"]);
+    assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("用法"), "stderr: {}", out.stderr);
+}
+
+#[test]
+fn corrupt_workbook_exits_one_with_open_failure() {
+    let dir = unique_temp_dir("corrupt");
+    let path = dir.join("broken.xlsx");
+    std::fs::write(&path, b"this is not an xlsx").expect("write corrupt fixture");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("開啟失敗"), "stderr: {}", out.stderr);
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn missing_parent_directory_exits_one() {
+    let dir = unique_temp_dir("missing-parent");
+    let path = dir.join("no-such-dir").join("book.xlsx");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("開啟失敗"), "stderr: {}", out.stderr);
+    assert!(!path.exists(), "startup must not create the target");
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+/// stderr 中 `needle` 出現的次數（釘住啟動訊息不重複路徑）。
+fn occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+#[test]
+fn invalid_startup_paths_exit_one_with_the_path_once() {
+    // #90 review：`..`、`dir/`、空字串都沒有可用檔名；不得被當成
+    // Open／NewAt。exit 1，stderr 有一級訊息，且路徑只出現一次。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let missing_dir = format!("excel-rs-cli-missing-{nanos}/");
+    let cases: [(&str, Option<&str>); 3] = [
+        ("..", Some("..")),
+        (missing_dir.as_str(), Some(missing_dir.as_str())),
+        ("", None),
+    ];
+    for (arg, shown) in cases {
+        let out = run([arg]);
+        assert_eq!(out.code, Some(1), "{arg:?} stderr: {}", out.stderr);
+        assert!(
+            out.stderr.contains("開啟失敗"),
+            "{arg:?} stderr: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("無效的檔名"),
+            "{arg:?} stderr: {}",
+            out.stderr
+        );
+        if let Some(shown) = shown {
+            assert_eq!(
+                occurrences(&out.stderr, shown),
+                1,
+                "{arg:?} path must appear once: {}",
+                out.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn directory_startup_exits_one_with_the_path_once() {
+    // #90 review：目錄由 app 的「開啟失敗：<路徑>：是目錄」回報；啟動
+    // 前綴與 app 前綴共用同一個路徑，不重複。
+    let dir = unique_temp_dir("startup-directory");
+    let out = run([dir.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("開啟失敗"), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("是目錄"), "stderr: {}", out.stderr);
+    assert_eq!(
+        occurrences(&out.stderr, &dir.display().to_string()),
+        1,
+        "path must appear once: {}",
+        out.stderr
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}

@@ -64,6 +64,8 @@ pub struct RenderState<'a> {
     pub cmd_cursor: usize,
     /// 未存檔變更（狀態列尾 ` [+]` 標記）。
     pub unsaved: bool,
+    /// 存檔目標的檔名（basename；`None` 表示未命名，標題列用，#91）。
+    pub file_name: Option<String>,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
@@ -416,9 +418,14 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         (left..end_col).map(|c| Constraint::Length(state.workbook.sheets[si].col_width(c))),
     );
     let mut table_state = TableState::default();
+    // #91：標題列顯示檔名 basename；沒有存檔目標顯示「未命名」。
+    let title = match &state.file_name {
+        Some(name) => format!("excel-rs — {name}"),
+        None => "excel-rs — 未命名".to_string(),
+    };
     frame.render_stateful_widget(
         Table::new(table_rows, widths)
-            .block(Block::default().borders(Borders::ALL).title("excel-rs"))
+            .block(Block::default().borders(Borders::ALL).title(title))
             .column_spacing(COLUMN_SPACING),
         grid_area,
         &mut table_state,

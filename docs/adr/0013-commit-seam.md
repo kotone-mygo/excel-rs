@@ -44,3 +44,13 @@ Status: accepted
 - 每次提交都付一次全簿公式解析成本（現況已如此）；undo 仍是快照式、深度 100；xlsx 輸出形狀不變。
 - ADR-0009 的列高持久化由「非範圍」改為「不持久化是決策，只在產品重新定位時才重新考慮」；ADR-0012 的「結構調整自己標陳舊並重算」由本 ADR 取代。
 - autosave 的未接線叢集維持原狀（`autosave_due`、`save_autosave`、`check_recovery`、`RecoveryChoice`、`apply_recovery` 仍掛 `#[allow(dead_code)]` 且無呼叫者）；本 ADR 只記錄它存在，不刪不改。
+
+## 後續（#90）
+
+2026-11-03：#91–#93 加入 `:e`／`:new` 與命令列啟動後，仍不抽 `Document`；本 ADR 的延後條件（未接線的工作表命令或 autosave 真的需要一個獨立擁有者）沒有改變。
+
+- **重置集中在一個私有方法**：`AppState::replace_document` 是唯一換文件的地方，`open_path` 與 `new_document` 都經過它。換簿、以新簿重算檔案內容基準、設存檔目標、回 `Normal`、游標回第一張工作表 A1、viewport 回預設，清 undo／redo／編輯器／anchor／repeat／未確認的貼上／pending；剪貼簿、搜尋字串、vim 與自動換行開關保留。開啟與新檔因此不會各自漏掉一項。
+- **換文件不入提交接縫**：換文件不推歷史（undo 快照持有整本簿，跨文件復原沒有意義），只更新 `saved_content` 並重算未存檔；檔案內容的定義與 `is_dirty()` 仍是唯一答案。
+- **何時再評估**：autosave 接線時再抽 `Document`——它需要一個能保存與還原文件生命週期的獨立擁有者；屆時提交接縫的介面不變。
+- **用詞**：上文原始決策的「載入」即現行 glossary 的「開啟」；歷史決策不改寫。
+- 開啟與新檔的完整決策與取捨見 ADR-0019。

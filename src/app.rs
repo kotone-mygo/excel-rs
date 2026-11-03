@@ -5,7 +5,7 @@
 //! `editor` 位在 `ui` 之下（`app → ui → editor`），不回頭依 `app`／`ui`。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -245,7 +245,7 @@ pub struct AppState {
     paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     file_path: Option<PathBuf>,
-    /// 上次載入或上次 `:w` 的檔案內容（未存檔比對基準）。
+    /// 上次開啟或上次 `:w` 的檔案內容（未存檔比對基準）。
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
     unsaved: bool,
@@ -281,7 +281,8 @@ impl AppState {
         if let Some(ref w) = status_message {
             append_log_line(&format!("WARN {w}"));
         }
-        // 啟動尚無檔案載入器：基準就是這本空白活頁簿的檔案內容。
+        // 啟動先建空白簿；`main` 在進終端機前套用命令列初始文件（#90），
+        // 所以這裡的基準就是這本空白活頁簿的檔案內容。
         let workbook = Workbook::new();
         let saved_content = commit::file_content(&workbook);
         Self {
@@ -329,7 +330,7 @@ impl AppState {
         Self::new(&Config::default(), None)
     }
 
-    /// 目前檔案內容是否與上次存檔（或載入）不同。
+    /// 目前檔案內容是否與上次存檔（或開啟）不同。
     ///
     /// 唯一公開查詢；狀態列 `[+]` 與 `:q` 都讀這個答案。
     pub fn is_dirty(&self) -> bool {
@@ -2190,6 +2191,83 @@ impl AppState {
         Ok(())
     }
 
+    /// 換文件接縫（私有）：集中重置所有「屬於舊文件」的狀態（#91）。
+    ///
+    /// 未存檔基準以開啟後的簿重算；換文件本身不入復原棧，故清空 undo／redo
+    /// 與編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，
+    /// 一律保留。
+    fn replace_document(&mut self, workbook: Workbook, path: Option<PathBuf>) {
+        self.workbook = workbook;
+        self.saved_content = commit::file_content(&self.workbook);
+        self.refresh_unsaved();
+        self.file_path = path;
+        self.sheet = 0;
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.mode = Mode::Normal;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.editor = None;
+        self.anchor = None;
+        self.repeat = None;
+        self.paste_unconfirmed = false;
+        self.clear_pending();
+        self.viewport = crate::ui::viewport::Viewport::default();
+    }
+
+    /// 讀取既有 xlsx 換成目前文件（#91）：只讀不寫，失敗不動目前文件。
+    ///
+    /// 狀態列只放一級訊息；calamine 的解析細節寫 log，不上畫面。
+    /// 路徑級錯誤（無效檔名、缺檔、非普通檔）先擋，不把 OS 原文交給讀取器。
+    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        if !crate::path::has_file_name(path) {
+            return Err(format!("無效的檔名：{}", path.display()));
+        }
+        if !path.exists() {
+            return Err(format!("檔案不存在：{}", path.display()));
+        }
+        if path.is_dir() {
+            return Err(format!("開啟失敗：{}：是目錄", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("開啟失敗：{}：不是檔案", path.display()));
+        }
+        let workbook = crate::io::load_workbook(path).map_err(|e| {
+            if let crate::io::IoError::Parse(detail) = &e {
+                append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+            }
+            format!("開啟失敗：{}：{e}", path.display())
+        })?;
+        self.replace_document(workbook, Some(path.to_path_buf()));
+        self.set_status(format!("已開啟 {}", path.display()));
+        Ok(())
+    }
+
+    /// 建立新檔（#92）：換成空白活頁簿，可選存檔目標；不寫磁碟。
+    ///
+    /// 無效檔名、目標已存在或父目錄不存在都拒絕，目前文件不變；裸檔名的
+    /// 空父目錄視為 cwd。成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
+    pub fn new_document(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        if let Some(target) = path.as_deref() {
+            if !crate::path::has_file_name(target) {
+                return Err(format!("無效的檔名：{}", target.display()));
+            }
+            if target.exists() {
+                return Err(format!("檔案已存在：{}（用 :e 開啟）", target.display()));
+            }
+            if let Some(parent) = crate::path::missing_parent(target) {
+                return Err(format!("目錄不存在：{}", parent.display()));
+            }
+        }
+        let status = match path.as_deref() {
+            Some(target) => format!("新檔：{}", target.display()),
+            None => "新檔：未命名".to_string(),
+        };
+        self.replace_document(Workbook::new(), path);
+        self.set_status(status);
+        Ok(())
+    }
+
     /// `:set` 子命令（MVP 只認 `vim on|off`，空白寬容）。
     fn exec_set(&mut self, rest: &str) {
         match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -2294,6 +2372,30 @@ impl AppState {
             None => (cmd.clone(), String::new()),
         };
         match head.as_str() {
+            "e" | "e!" => {
+                if rest.is_empty() {
+                    self.report_error("用法：:e <路徑>".to_string());
+                } else if head == "e" && self.is_dirty() {
+                    self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
+                } else {
+                    let path = PathBuf::from(&rest);
+                    if let Err(e) = self.open_path(&path) {
+                        self.report_error(e);
+                    }
+                }
+                false
+            }
+            "new" | "new!" => {
+                if head == "new" && self.is_dirty() {
+                    self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
+                } else {
+                    let path = (!rest.is_empty()).then(|| PathBuf::from(&rest));
+                    if let Err(e) = self.new_document(path) {
+                        self.report_error(e);
+                    }
+                }
+                false
+            }
             "w" => {
                 if !rest.is_empty() {
                     self.file_path = Some(PathBuf::from(&rest));
@@ -2329,7 +2431,8 @@ impl AppState {
             }
             "help" => {
                 self.set_status(
-                    ":w [路徑] 存檔 | :q 離開 | :wq [路徑] 存檔離開 | \
+                    ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
+                     :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
                      Ctrl-Alt-O 切換 | :help 說明 | ? 按鍵綁定一覽"
@@ -2928,6 +3031,12 @@ impl AppState {
         } else {
             Vec::new()
         };
+        // #91：標題列只看存檔目標的 basename；無目標＝未命名。
+        let file_name = self
+            .file_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -2937,6 +3046,7 @@ impl AppState {
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
+            file_name,
             pending_prefix: self.pending_prefix(),
             formula_line: self.formula_line_text(),
             hint_line: self.hint_line_text(),
