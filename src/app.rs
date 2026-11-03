@@ -2247,6 +2247,19 @@ impl AppState {
         Ok(())
     }
 
+    /// 建立新檔（#92）：換成空白活頁簿，可選存檔目標；不寫磁碟。
+    ///
+    /// 成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
+    pub fn new_document(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        let status = match path.as_deref() {
+            Some(target) => format!("新檔：{}", target.display()),
+            None => "新檔：未命名".to_string(),
+        };
+        self.replace_document(Workbook::new(), path);
+        self.set_status(status);
+        Ok(())
+    }
+
     /// `:set` 子命令（MVP 只認 `vim on|off`，空白寬容）。
     fn exec_set(&mut self, rest: &str) {
         match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -2361,6 +2374,13 @@ impl AppState {
                     if let Err(e) = self.open_path(&path) {
                         self.report_error(e);
                     }
+                }
+                false
+            }
+            "new" => {
+                let path = (!rest.is_empty()).then(|| PathBuf::from(&rest));
+                if let Err(e) = self.new_document(path) {
+                    self.report_error(e);
                 }
                 false
             }

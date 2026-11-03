@@ -2140,6 +2140,54 @@ fn title_shows_file_basename_or_unnamed() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
+    // #92：`:new` 把目前文件換成空白新簿（一張 Sheet1、沒有存檔目標、
+    // 標題「未命名」）；不寫也不刪磁碟檔案。
+    let path = write_open_fixture("new-before.xlsx");
+    let bytes_before = std::fs::read(&path).expect("read fixture bytes");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    h.place_cursor(2, 1);
+
+    assert!(!type_cmd(&mut h, "new"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        Workbook::new(),
+        ":new must replace the workbook with a blank one"
+    );
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.file_path(), None, ":new must drop the save target");
+    assert!(!h.state.is_dirty());
+    assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
+    assert_eq!(h.state.status(), Some("新檔：未命名"));
+    assert_eq!(
+        std::fs::read(&path).expect("fixture after new"),
+        bytes_before,
+        ":new must not touch the disk"
+    );
+    h.render();
+    let text = h.buffer_text();
+    let flat = compact(&text);
+    assert!(
+        flat.contains("excel-rs—未命名"),
+        "title must be 未命名 after :new:\n{text}"
+    );
+    let status_row = &h.status_rows()[0];
+    assert!(
+        status_row.contains("新檔：未命名"),
+        "status must report the untitled new document, got: {status_row}"
+    );
+    assert!(
+        !status_row.contains("[+]"),
+        "fresh new document has no [+]: {status_row}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
 ///
 /// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
