@@ -2399,7 +2399,7 @@ impl AppState {
             }
             "help" => {
                 self.set_status(
-                    ":w [路徑] 存檔 | :q 離開 | :wq [路徑] 存檔離開 | \
+                    ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
                      Ctrl-Alt-O 切換 | :help 說明 | ? 按鍵綁定一覽"

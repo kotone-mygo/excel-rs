@@ -2247,7 +2247,7 @@ fn colon_help_lists_commands_in_status() {
     assert!(!type_cmd(&mut h, "help"));
     assert_eq!(h.state.mode(), Mode::Normal);
     let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":w", ":q", ":wq", ":help", "set vim", "/"] {
+    for want in [":w", ":e", ":q", ":wq", ":help", "set vim", "/"] {
         assert!(msg.contains(want), "help must mention {want}, got: {msg}");
     }
     h.render();
@@ -2601,7 +2601,8 @@ fn colon_sheetmove_noop_and_bad_arguments_leave_history_unchanged() {
 
 #[test]
 fn colon_sheet_commands_appear_in_help_overlay_and_status() {
-    let mut h = Harness::new(120, 80);
+    // 高終端機容納全量條目（#91 新增 :e 後再高一行，避免捲動裁切）。
+    let mut h = Harness::new(120, 90);
     assert!(!type_cmd(&mut h, "help"));
     let msg = h.state.status().unwrap_or_default().to_string();
     for want in [":sheetnew", ":sheetrename", ":sheetdelete", ":sheetmove"] {
@@ -4385,7 +4386,7 @@ fn help_overlay_toggle_is_readonly() {
 fn help_overlay_shows_six_groups_combos_and_vim_markers() {
     // #22 主切面：一覽呈現六群全量條目，含組合鍵與 Vim 標註。
     // 高終端機容納全量（捲動為 #23，小高度截斷屬預期）。
-    // 目錄現有 76 條＋6 群＋2 行標頭＝84 行；120×90 是 ADR-0016 的行數預算基準。
+    // 目錄現有 77 條＋6 群＋2 行標頭＝85 行；120×90 是 ADR-0016 的行數預算基準。
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
@@ -4753,7 +4754,7 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     assert!(!type_cmd(&mut h, "help"));
     assert_eq!(h.state.mode(), Mode::Normal);
     let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":w", ":q", ":wq", ":help", "set vim", "/"] {
+    for want in [":w", ":e", ":q", ":wq", ":help", "set vim", "/"] {
         assert!(msg.contains(want), "help must mention {want}, got: {msg}");
     }
     assert!(
@@ -4783,12 +4784,18 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     assert!(o.state.help_visible());
     o.render();
     let otext = o.buffer_text();
-    for want in [":w", ":q", ":wq", "set vim", "/"] {
+    for want in [":w", ":e", ":q", ":wq", "set vim", "/"] {
         assert!(
             otext.contains(want),
             "help overlay command zone must list {want}:\n{otext}"
         );
     }
+    // 開檔條目以動作名斷言，避免只靠 `:e` 子字串。
+    let ocompact: String = otext.chars().filter(|c| *c != ' ').collect();
+    assert!(
+        ocompact.contains("開啟檔案"),
+        "help overlay command zone must list :e open action:\n{otext}"
+    );
     // 搜尋走訪 n/N 以動作名斷言（單字母含则太弱，易誤過）。
     let ocompact: String = otext.chars().filter(|c| *c != ' ').collect();
     for want in ["下個命中", "上個命中"] {
