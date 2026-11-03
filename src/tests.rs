@@ -9077,3 +9077,164 @@ fn dot_repeats_row_insert_below_at_cursor() {
     assert_eq!(h.state.cell_text(3, 0), "b");
     assert_eq!(h.state.undo_depth(), 2);
 }
+
+#[test]
+fn typed_long_number_warns_precision_loss_with_stored_and_original() {
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234568");
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原 12345678901234567）")
+    );
+}
+
+#[test]
+fn short_or_reformatted_numbers_do_not_warn_precision_loss() {
+    // 有效位數判定不是字串比對：換寫法（前導零、小數尾端零、指數）不提示。
+    let literals = [
+        "123456789012345",
+        "00123",
+        "1.50",
+        "1e5",
+        "-0.5",
+        "0.000123",
+        "000123",
+        "1.20",
+        "1.5000000000000000",
+        "1.234567890123400",
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, literal) in literals.iter().enumerate() {
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, literal);
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.status(), None, "{literal} must not warn");
+    }
+}
+
+#[test]
+fn sixteen_or_more_effective_digits_warn_with_stored_and_original() {
+    // 15 位是 double 保證的界線；16 位起一律提示，即使值可精確表示。
+    let cases = [
+        ("1000000000000000", "1000000000000000"),
+        ("1230000000000000", "1230000000000000"),
+        ("-12345678901234567", "-12345678901234568"),
+        ("1234567890123456", "1234567890123456"),
+        ("12345678901234567", "12345678901234568"),
+        ("12345678901234567890", "12345678901234567000"),
+        ("99999999999999999", "100000000000000000"),
+        ("9007199254740991", "9007199254740991"),
+        ("9007199254740992", "9007199254740992"),
+        ("9007199254740993", "9007199254740992"),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (row, (literal, stored)) in cases.iter().enumerate() {
+        h.place_cursor(row, 0);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, literal);
+        h.press(KeyCode::Enter);
+        assert_eq!(h.state.cell_text(row, 0), *stored, "{literal} stored text");
+        let expected = format!("精度損失：已存 {stored}（原 {literal}）");
+        assert_eq!(
+            h.state.status(),
+            Some(expected.as_str()),
+            "{literal} must warn"
+        );
+    }
+}
+
+#[test]
+fn bracketed_paste_of_long_number_warns_like_typing() {
+    // 貼上進入編輯緩衝後走同一次提交；貼上當下不提示，落格才提示。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    h.paste("12345678901234567");
+    assert_eq!(h.state.status(), None, "paste alone must not warn");
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原 12345678901234567）")
+    );
+    // 尾端換行的貼上在貼上當下就以確認鍵義落格，同樣提示。
+    let mut pasted = Harness::new(80, 20);
+    pasted.press(KeyCode::Char('i'));
+    pasted.paste("12345678901234567\n");
+    assert_eq!(
+        pasted.state.status(),
+        Some("精度損失：已存 12345678901234568（原 12345678901234567）")
+    );
+    assert_eq!(pasted.state.mode(), Mode::Normal);
+}
+
+#[test]
+fn noop_confirm_of_long_number_does_not_warn() {
+    // 同值再確認不推歷史，也不該冒出精度提示（提示只屬於造成它的提交）。
+    let mut h = Harness::new(80, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("12345678901234567"));
+    h.place_cursor(0, 0);
+    h.state.enter_insert(true);
+    assert_eq!(editing(&h.state).text(), "12345678901234568");
+    let committed = h.state.confirm_edit(0, 0);
+    assert!(!committed.pushed, "unchanged number is a no-op");
+    assert_eq!(h.state.status(), None);
+}
+
+#[test]
+fn formula_recalc_undo_redo_and_repeat_do_not_warn_precision_loss() {
+    let mut h = Harness::new(80, 20);
+    // 公式（含長數字字面值）算出 16 位以上也不提示：輸入是公式不是數字。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=12345678901234567*1");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.status(), None, "formula recalc must not warn");
+
+    // 鍵入長數字（提示）→ undo／redo 只報自己的訊息。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567");
+    h.press(KeyCode::Enter);
+    assert!(h.state.status().unwrap().contains("精度損失"));
+    h.state.undo();
+    assert_eq!(h.state.status(), Some("已復原 編輯 A3"));
+    h.state.redo();
+    assert_eq!(h.state.status(), Some("已重做 編輯 A3"));
+
+    // `.` 重播走 commit_cell，不經確認接縫：狀態停在重播前的訊息。
+    h.state.undo();
+    h.place_cursor(3, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(3, 0), "12345678901234568");
+    assert_eq!(h.state.status(), Some("已復原 編輯 A3"));
+    assert!(!h.state.status().unwrap().contains("精度損失"));
+}
+
+#[test]
+fn precision_hint_leaves_cell_display_width_formula_line_and_spill_unchanged() {
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567890");
+    h.press(KeyCode::Enter);
+    assert!(h.state.status().unwrap().contains("精度損失"));
+    // 格子顯示仍是四捨五入後的字串，欄寬不變。
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234567000");
+    assert_eq!(h.state.col_width(0), crate::model::DEFAULT_COL_WIDTH);
+    h.render();
+    // 資料列（頂列與 header 之後）照常溢出：A 顯示前 12 字，B 接續尾段。
+    let data_row = h
+        .buffer_text()
+        .lines()
+        .nth(2)
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        data_row.contains("123456789012") && data_row.contains("34567000"),
+        "number must still spill at default width:\n{data_row}"
+    );
+    let rows = h.status_rows();
+    assert!(rows[0].contains("精度損失"), "status line shows hint");
+    assert_eq!(rows[1], "", "number cell leaves the formula line empty");
+}
