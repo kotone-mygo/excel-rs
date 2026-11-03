@@ -9238,3 +9238,149 @@ fn precision_hint_leaves_cell_display_width_formula_line_and_spill_unchanged() {
     assert!(rows[0].contains("精度損失"), "status line shows hint");
     assert_eq!(rows[1], "", "number cell leaves the formula line empty");
 }
+
+#[test]
+fn lone_single_quote_leaves_empty_cell_and_stays_clean() {
+    // #88：單獨一個 `'` 是空儲存格，不是一次未存檔變更。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "'");
+    assert_eq!(editing(&h.state).text(), "'");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert_eq!(h.state.value(0, 0), crate::model::Value::Empty);
+    assert_eq!(h.state.undo_depth(), 0, "no-op must not enter history");
+    assert!(!h.state.is_dirty(), "lone quote must not mark unsaved");
+}
+
+#[test]
+fn single_quote_prefix_saves_digits_verbatim_as_text() {
+    // #88：`'` + 20 位數字 → 去掉前綴、整串文字，20 位一位不少。
+    let mut h = Harness::new(100, 20);
+    let digits = "12345678901234567890";
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), digits);
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Text(digits.to_string())
+    );
+    assert_eq!(
+        h.state.formula_text(0, 0),
+        None,
+        "escape must not become a formula"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(digits),
+        "escaped digits must render in full:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn single_quote_prefix_forces_text_before_other_classification() {
+    // #88：`'` 先於公式 / 布林 / 日期 / 數字分類；其後內容不 trim、不再分類。
+    for (input, want) in [
+        ("'=A1", "=A1"),
+        ("'TRUE", "TRUE"),
+        ("'2024-01-01", "2024-01-01"),
+        ("'00123", "00123"),
+        ("' 42 ", " 42 "),
+    ] {
+        let mut h = Harness::new(80, 20);
+        h.press(KeyCode::Char('i'));
+        type_str(&mut h, input);
+        h.press(KeyCode::Esc);
+        assert_eq!(
+            h.state.cell_text(0, 0),
+            want,
+            "{input:?} must render verbatim"
+        );
+        assert_eq!(
+            h.state.value(0, 0),
+            crate::model::Value::Text(want.to_string()),
+            "{input:?} must stay text"
+        );
+        assert_eq!(
+            h.state.formula_text(0, 0),
+            None,
+            "{input:?} must not become a formula"
+        );
+    }
+}
+
+#[test]
+fn unescaped_twenty_digit_number_still_rounds_to_double() {
+    // #88：未加 `'` 的 20 位數字行為不變——仍是（四捨五入後的）數字。
+    let mut h = Harness::new(100, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "12345678901234567890");
+    h.press(KeyCode::Esc);
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Number(12345678901234567890_f64)
+    );
+    assert_eq!(h.state.cell_text(0, 0), "12345678901234567000");
+}
+
+#[test]
+fn escaped_number_spills_like_same_length_letters() {
+    // #88：文字型長數字照常借右欄溢出，切片位置與同長度字母一致。
+    let mut h = Harness::new(100, 20);
+    let digits = "12345678901234567890";
+    let letters = "ABCDEFGHIJKLMNOPQRST";
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Esc);
+    put_text(&mut h, 1, 0, letters);
+    h.place_cursor(2, 0);
+    h.render();
+    let text = h.buffer_text();
+    let parts = |row: usize| -> Vec<String> {
+        let marker = format!("│{} ", row + 1);
+        let line = text
+            .lines()
+            .find(|line| line.contains(&marker))
+            .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1));
+        line.trim_end_matches('│')
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect()
+    };
+    let digit_parts = parts(0);
+    assert_eq!(
+        digit_parts.concat(),
+        digits,
+        "all digits must display:\n{text}"
+    );
+    assert_eq!(
+        digit_parts
+            .iter()
+            .map(|part| part.chars().count())
+            .collect::<Vec<_>>(),
+        parts(1)
+            .iter()
+            .map(|part| part.chars().count())
+            .collect::<Vec<_>>(),
+        "digit spill slices must match same-length letters:\n{text}"
+    );
+}
+
+#[test]
+fn autofit_measures_escaped_digits_at_full_text_width() {
+    // #88：自動適寬量到文字型長數字的完整顯示寬度。
+    let mut h = Harness::new(100, 20);
+    let digits = "12345678901234567890";
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, &format!("'{digits}"));
+    h.press(KeyCode::Esc);
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(h.state.col_width(0), 20);
+    assert_eq!(h.state.status(), Some("自動適寬 A → 20"));
+}

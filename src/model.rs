@@ -199,6 +199,8 @@ impl Cell {
 
     /// 由使用者輸入字串建儲存格（#13 資料型別）。
     ///
+    /// - `'` 起頭 → 文字逃生口（#88）：去掉前綴，其餘整串不 `trim`、不再分類，
+    ///   存成字串；`'` 之後為空 → 空儲存格。先於以下所有分類判定。
     /// - 空白（`trim` 後空）→ 空儲存格（寫入時刪除）。
     /// - `=` 起頭 → 公式格（原文存 `trim` 後字串，值空，重算由提交接縫負責）。
     /// - 含 LF → 字串（#49 格內換行；不因 `trim` 分類吃掉尾端換行）。
@@ -207,6 +209,15 @@ impl Cell {
     /// - `YYYY-MM-DD` 有效日期 → 日期（無時區）。
     /// - 其餘 → 字串（保留原文，不 `trim`）。
     pub fn from_input(s: &str) -> Self {
+        if let Some(escaped) = s.strip_prefix('\'') {
+            if escaped.is_empty() {
+                return Self::default();
+            }
+            return Self {
+                formula: None,
+                value: Value::Text(escaped.to_string()),
+            };
+        }
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Self::default();
@@ -1077,6 +1088,35 @@ mod tests {
         let f = Cell::from_input("  =1+1");
         assert_eq!(f.formula, Some(Formula::new("=1+1")));
         assert_eq!(f.value, Value::Empty);
+    }
+
+    #[test]
+    fn from_input_quote_prefix_forces_verbatim_text() {
+        // #88：`'` 前綴先於公式/布林/數字/日期分類，去掉後整串原樣存成文字。
+        for (input, want) in [
+            ("'12345678901234567890", "12345678901234567890"),
+            ("'=A1", "=A1"),
+            ("'TRUE", "TRUE"),
+            ("'2024-01-01", "2024-01-01"),
+            ("'00123", "00123"),
+            ("' 123 ", " 123 "),
+            ("'a\nb", "a\nb"),
+        ] {
+            assert_eq!(
+                Cell::from_input(input),
+                Cell {
+                    formula: None,
+                    value: Value::Text(want.to_string()),
+                },
+                "{input:?} must keep the post-quote content as verbatim text"
+            );
+        }
+    }
+
+    #[test]
+    fn from_input_lone_quote_is_empty_cell() {
+        // #88：`'` 之後為空 → 空儲存格（不是空字串文字值）。
+        assert_eq!(Cell::from_input("'"), Cell::default());
     }
 
     #[test]
