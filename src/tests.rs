@@ -1908,10 +1908,11 @@ fn colon_e_opens_existing_xlsx_and_resets_document() {
     assert_eq!(h.state.active_sheet(), 0, "must activate the first sheet");
     assert_eq!(h.state.undo_depth(), 0);
     assert_eq!(h.state.redo_depth(), 0);
-    let status = h.state.status().unwrap_or_default();
-    assert!(
-        status.contains(&format!("已開啟 {}", path.display())),
-        "status must report the opened path, got: {status}"
+    let opened_status = format!("已開啟 {}", path.display());
+    assert_eq!(
+        h.state.status(),
+        Some(opened_status.as_str()),
+        "status must report the opened path"
     );
     // 值與公式原文（檔案內容）逐項可見。
     assert_eq!(
@@ -1930,12 +1931,23 @@ fn colon_e_opens_existing_xlsx_and_resets_document() {
         bytes_before,
         ":e must not write to disk"
     );
-    // 畫面：狀態列沒有未存檔標記。
+    // 畫面：標題列顯示檔名 basename，狀態列沒有未存檔標記。
     h.render();
     let status_row = &h.status_rows()[0];
     assert!(
         !status_row.contains("[+]"),
         "clean document must not show [+]:\n{status_row}"
+    );
+    let basename = path
+        .file_name()
+        .expect("fixture has a basename")
+        .to_string_lossy()
+        .into_owned();
+    let title = format!("excel-rs — {basename}");
+    assert!(
+        compact(&h.buffer_text()).contains(&compact(&title)),
+        "title must show the opened file name:\n{}",
+        h.buffer_text()
     );
     let _ = std::fs::remove_file(&path);
 }
@@ -4147,6 +4159,16 @@ fn user_errors_surface_in_status_and_log() {
     h.state.add_sheet("a/b");
     let msg4 = h.state.status().unwrap_or_default().to_string();
     assert!(msg4.contains("非法"), "bad name must surface, got: {msg4}");
+    // 開檔解析失敗：狀態列只給一級訊息，calamine 細節只進 log（#91）。
+    let corrupt = dir.join("corrupt.xlsx");
+    std::fs::write(&corrupt, "this is not an xlsx").unwrap();
+    let mut h_open = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h_open, &format!("e! {}", corrupt.display())));
+    assert_eq!(
+        h_open.state.status(),
+        Some(format!("開啟失敗：{}：不是有效的 xlsx", corrupt.display()).as_str()),
+        "parse failure must surface only the friendly message"
+    );
     // log 檔含三類錯誤各一行以上。
     let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
     assert!(
@@ -4160,6 +4182,12 @@ fn user_errors_surface_in_status_and_log() {
     assert!(
         log_text.contains("非法"),
         "log must contain bad name, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && !line.contains("不是有效的 xlsx")
+            && !line.ends_with('：')),
+        "log must keep the backend detail for parse failures, got:\n{log_text}"
     );
     // 狀態列渲染含錯誤（一行）。
     h.render();
