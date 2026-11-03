@@ -273,11 +273,23 @@ impl Cell {
     }
 
     /// 進入 Insert 時的編輯初始文字：公式格用公式原文，其餘用值的顯示形式。
+    ///
+    /// 非公式格若原樣帶入再提交會改變型別或內容（文字型數字、`TRUE`、
+    /// 日期、`=A1` 等），前置 `'` 逃生口（#89）。判定是自我一致檢查，不列
+    /// 白名單：原樣重建與原格不同、加引號重建與原格完全相同才補。
     pub fn editable_text(&self) -> String {
         if let Some(f) = &self.formula {
             return f.to_string();
         }
-        self.value.to_string()
+        let plain = self.value.to_string();
+        if Self::from_input(&plain) == *self {
+            return plain;
+        }
+        let quoted = format!("'{plain}");
+        if Self::from_input(&quoted) == *self {
+            return quoted;
+        }
+        plain
     }
 }
 
@@ -1142,6 +1154,33 @@ mod tests {
         };
         assert_eq!(c.editable_text(), "a\nb");
         assert_eq!(Cell::default().editable_text(), "");
+    }
+
+    #[test]
+    fn editable_text_quotes_text_that_would_reclassify() {
+        // #89：自我一致檢查——原樣重建會變、加引號重建與原格相同才補；
+        // 一般文字原樣就重建得回，不補。
+        for (text, want) in [
+            ("12345678901234567890", "'12345678901234567890"),
+            ("00123", "'00123"),
+            ("TRUE", "'TRUE"),
+            ("2024-01-01", "'2024-01-01"),
+            ("=A1", "'=A1"),
+            (" 42 ", "' 42 "),
+        ] {
+            let cell = Cell {
+                formula: None,
+                value: Value::Text(text.to_string()),
+            };
+            assert_eq!(cell.editable_text(), want, "{text:?}");
+        }
+        for text in ["abc", "a\nb", "  abc  "] {
+            let cell = Cell {
+                formula: None,
+                value: Value::Text(text.to_string()),
+            };
+            assert_eq!(cell.editable_text(), text, "{text:?} must not quote");
+        }
     }
 
     #[test]
