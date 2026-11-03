@@ -125,13 +125,90 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
     Some((y, m, d))
 }
 
+/// 讀取檔案成工作簿：`.csv`（不分大小寫）走 CSV 讀取器，其餘走 calamine。
+#[allow(dead_code)]
+pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
+    if is_read_only_format(path) {
+        load_csv_workbook(path)
+    } else {
+        load_xlsx_workbook(path)
+    }
+}
+
+/// 存檔目標是否屬唯讀格式（ADR-0020）：目前只有 `.csv`，不分大小寫。
+///
+/// 唯讀判定只有這一處；載入分派、存檔守衛與新檔守衛共用。
+pub(crate) fn is_read_only_format(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+}
+
+/// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
+fn load_csv_workbook(path: &Path) -> Result<Workbook, IoError> {
+    let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
+    let rows = crate::csv::read_rows(BufReader::new(file)).map_err(|e| match e {
+        crate::csv::CsvError::Io(e) => IoError::Read(e.to_string()),
+        // 友善訊息分級由 #98 擁有；現階段先把 offset 留在 payload 供 log。
+        crate::csv::CsvError::Utf8 { offset } => {
+            IoError::Read(format!("不是 UTF-8 文字（byte {offset}）"))
+        }
+    })?;
+    let mut ws = crate::model::Worksheet::new(csv_sheet_name(path));
+    for (row, fields) in rows.iter().enumerate() {
+        for (col, field) in fields.iter().enumerate() {
+            if field.is_empty() {
+                continue;
+            }
+            let _ = ws.set(row, col, csv_cell(field));
+        }
+    }
+    Ok(Workbook { sheets: vec![ws] })
+}
+
+/// CSV 欄位 → 儲存格（ADR-0020「顯示不變」）：先跑鍵入分類，只有重新渲染的
+/// 字串等於未 `trim` 的欄位原文才採用該型別；其餘留文字。CSV 永不產生公式，
+/// 有效位數超過 15 也留文字（沿用既有精度門檻）。
+fn csv_cell(field: &str) -> Cell {
+    let typed = Cell::from_input(field);
+    if typed.formula.is_none() && typed.value.to_string() == field && !typed.loses_precision(field)
+    {
+        typed
+    } else {
+        Cell {
+            formula: None,
+            value: Value::Text(field.to_string()),
+        }
+    }
+}
+
+/// 工作表名＝檔名去副檔名：`[]:*?/\` 換 `_`、截到 31 個字元（Excel 上限，
+/// 以 char 為單位不切半個 CJK 字）；空則 `Sheet1`。
+fn csv_sheet_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let name: String = stem
+        .chars()
+        .map(|c| match c {
+            '[' | ']' | ':' | '*' | '?' | '/' | '\\' => '_',
+            other => other,
+        })
+        .take(31)
+        .collect();
+    if name.is_empty() {
+        "Sheet1".to_string()
+    } else {
+        name
+    }
+}
+
 /// 讀取 xlsx（值 + 公式字串，樣式/圖表丟棄）。
 ///
 /// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式。
 /// - 公式格保留檔案內快取值（重算由提交接縫負責）。
 /// - 超界格（>10k×256）跳過；超 32 表拒絕報錯（不靜默降級）。
-#[allow(dead_code)]
-pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
+fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
         calamine::open_workbook_from_rs(BufReader::new(file))
@@ -445,6 +522,298 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("excel-rs-io-{nanos}-{name}"))
+    }
+
+    /// 在專屬 temp 目錄寫一個 `.csv` fixture：檔名可控（供工作表名斷言）。
+    fn write_csv_fixture(name: &str, content: &[u8]) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("excel-rs-csv-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("create csv fixture dir");
+        let path = dir.join(name);
+        std::fs::write(&path, content).expect("write csv fixture");
+        path
+    }
+
+    /// 清掉 fixture 的專屬目錄。
+    fn cleanup_csv_fixture(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn csv_open_maps_rows_and_names_sheet_after_file() {
+        // #96（Seam 2）：`.csv` 走 CSV 讀取器；工作表名＝檔名去副檔名；
+        // 逗號分欄、LF 分列，第一列是普通資料列。
+        let path = write_csv_fixture("people.csv", b"name,city\nalice,taipei\n");
+        let wb = load_workbook(&path).expect("csv must load");
+        assert_eq!(wb.sheet_count(), 1);
+        assert_eq!(wb.sheets[0].name, "people");
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Text("name".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(0, 1).value,
+            Value::Text("city".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(1, 0).value,
+            Value::Text("alice".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(1, 1).value,
+            Value::Text("taipei".to_string())
+        );
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_quotes_follow_rfc4180_without_rejecting_lenient_files() {
+        // #96（Seam 2）：`"` 只在欄位開頭才是引號；`""` 還原一個 `"`；
+        // 中段 `"` 是字面；未閉合引號吃到 EOF 不報錯；引號內 CRLF → LF。
+        let path = write_csv_fixture(
+            "quotes.csv",
+            b"\"a,b\",x\n\"\"\"\",y\nab\"cd,z\n\"he said \"\"hi\"\"\",w\n\
+              q,\"a\r\nb\"\nlast,\"open\nstill",
+        );
+        let wb = load_workbook(&path).expect("lenient csv must load");
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Text("a,b".to_string()));
+        assert_eq!(wb.sheets[0].get(1, 0).value, Value::Text("\"".to_string()));
+        assert_eq!(
+            wb.sheets[0].get(2, 0).value,
+            Value::Text("ab\"cd".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(3, 0).value,
+            Value::Text("he said \"hi\"".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(4, 1).value,
+            Value::Text("a\nb".to_string()),
+            "quoted CRLF must normalize to LF"
+        );
+        assert_eq!(
+            wb.sheets[0].get(5, 1).value,
+            Value::Text("open\nstill".to_string()),
+            "unclosed quote must consume to EOF and keep the newline"
+        );
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_line_endings_are_equivalent() {
+        // #96（Seam 2）：LF／CRLF／單獨 CR 都是列分隔，結果相同。
+        let lf = write_csv_fixture("data.csv", b"a,b\n1,2\n");
+        let crlf = write_csv_fixture("data.csv", b"a,b\r\n1,2\r\n");
+        let cr = write_csv_fixture("data.csv", b"a,b\r1,2\r");
+        let expected = load_workbook(&lf).expect("LF csv must load");
+        assert_eq!(
+            load_workbook(&crlf).expect("CRLF csv must load"),
+            expected,
+            "CRLF must read the same as LF"
+        );
+        assert_eq!(
+            load_workbook(&cr).expect("lone-CR csv must load"),
+            expected,
+            "lone CR must read the same as LF"
+        );
+        for path in [&lf, &crlf, &cr] {
+            cleanup_csv_fixture(path);
+        }
+    }
+
+    #[test]
+    fn csv_leading_bom_is_stripped() {
+        // #96（Seam 2）：檔首 UTF-8 BOM 不進第一格。
+        let path = write_csv_fixture("bom.csv", b"\xEF\xBB\xBFname,age\nalice,1\n");
+        let wb = load_workbook(&path).expect("BOM csv must load");
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Text("name".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(1, 0).value,
+            Value::Text("alice".to_string())
+        );
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_row_and_field_boundaries_match_the_file() {
+        // #96（Seam 2）：空白行佔列號但不產生儲存格；空欄位不位移後續欄位；
+        // 欄位不 `trim`；最後一列沒有換行照收。
+        let blank = write_csv_fixture("blank.csv", b"a\n\nb\n");
+        let wb = load_workbook(&blank).expect("blank-row csv must load");
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Text("a".to_string()));
+        assert_eq!(
+            wb.sheets[0].get(1, 0).value,
+            Value::Empty,
+            "blank line must stay empty"
+        );
+        assert_eq!(
+            wb.sheets[0].get(2, 0).value,
+            Value::Text("b".to_string()),
+            "blank line must occupy its row number"
+        );
+        assert_eq!(
+            wb.sheets[0].iter_cells().count(),
+            2,
+            "blank line must not create cells"
+        );
+        cleanup_csv_fixture(&blank);
+
+        let no_newline = write_csv_fixture("tail.csv", b"first\nsecond");
+        let with_newline = write_csv_fixture("tail.csv", b"first\nsecond\n");
+        let tail = load_workbook(&no_newline).expect("unterminated last row must load");
+        assert_eq!(
+            tail.sheets[0].get(1, 0).value,
+            Value::Text("second".to_string()),
+            "last row without newline must be kept"
+        );
+        assert_eq!(
+            tail,
+            load_workbook(&with_newline).expect("terminated last row must load"),
+            "final newline must not change the rows"
+        );
+        cleanup_csv_fixture(&no_newline);
+        cleanup_csv_fixture(&with_newline);
+
+        let raw = write_csv_fixture("raw.csv", b"  spaced  ,,x\n");
+        let wb = load_workbook(&raw).expect("raw csv must load");
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Text("  spaced  ".to_string()),
+            "fields must not be trimmed"
+        );
+        assert_eq!(wb.sheets[0].get(0, 1).value, Value::Empty);
+        assert_eq!(
+            wb.sheets[0].get(0, 2).value,
+            Value::Text("x".to_string()),
+            "empty field must not shift later columns"
+        );
+        cleanup_csv_fixture(&raw);
+    }
+
+    #[test]
+    fn csv_fields_adopt_types_only_when_display_unchanged() {
+        // #96（Seam 2）：先跑 `Cell::from_input`，只有重新渲染的字串等於未 `trim`
+        // 原文才採用型別；有效位數 > 15 留文字；CSV 永不產生公式格。
+        let path = write_csv_fixture(
+            "types.csv",
+            b"42,-3.5,2024-01-02,TRUE,00123,1.50\n\
+              1e5,true,=SUM(A1:A3),10000000000000000000,,\"   \"\n\
+              1000000000000000\n",
+        );
+        let wb = load_workbook(&path).expect("typed csv must load");
+        let ws = &wb.sheets[0];
+        assert_eq!(ws.get(0, 0).value, Value::Number(42.0));
+        assert_eq!(ws.get(0, 1).value, Value::Number(-3.5));
+        assert_eq!(ws.get(0, 2).value, Value::Date("2024-01-02".to_string()));
+        assert_eq!(ws.get(0, 3).value, Value::Bool(true));
+        assert_eq!(ws.get(0, 4).value, Value::Text("00123".to_string()));
+        assert_eq!(ws.get(0, 5).value, Value::Text("1.50".to_string()));
+        assert_eq!(ws.get(1, 0).value, Value::Text("1e5".to_string()));
+        assert_eq!(ws.get(1, 1).value, Value::Text("true".to_string()));
+        assert_eq!(ws.get(1, 2).value, Value::Text("=SUM(A1:A3)".to_string()));
+        assert_eq!(
+            ws.get(1, 2).formula,
+            None,
+            "csv must never produce a formula cell"
+        );
+        assert_eq!(
+            ws.get(1, 3).value,
+            Value::Text("10000000000000000000".to_string()),
+            "more than 15 significant digits must stay text"
+        );
+        assert_eq!(ws.get(1, 4).value, Value::Empty);
+        assert_eq!(
+            ws.get(1, 5).value,
+            Value::Text("   ".to_string()),
+            "whitespace-only field must stay text"
+        );
+        assert_eq!(
+            ws.get(2, 0).value,
+            Value::Text("1000000000000000".to_string()),
+            "16 significant digits must stay text"
+        );
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_sheet_name_sanitizes_illegal_chars_and_truncates_to_31_chars() {
+        // #96（Seam 2）：`[]:*?/\` → `_`；超過 31 字截斷以 char 為單位，
+        // 落在 CJK 邊界時不切半個字。
+        let illegal = write_csv_fixture("a[]b:c*d?e\\f.csv", b"x\n");
+        assert_eq!(
+            load_workbook(&illegal)
+                .expect("illegal-name csv must load")
+                .sheets[0]
+                .name,
+            "a__b_c_d_e_f"
+        );
+        cleanup_csv_fixture(&illegal);
+
+        let long_stem = "工作表".repeat(11);
+        let long = write_csv_fixture(&format!("{long_stem}.csv"), b"x\n");
+        let expected = format!("{}工", "工作表".repeat(10));
+        assert_eq!(expected.chars().count(), 31);
+        let name = load_workbook(&long)
+            .expect("long-name csv must load")
+            .sheets[0]
+            .name
+            .clone();
+        assert_eq!(name, expected, "sheet name must truncate at 31 chars");
+        cleanup_csv_fixture(&long);
+    }
+
+    #[test]
+    fn csv_extension_is_case_insensitive() {
+        // #96（Seam 2）：`.CSV` 等價；引號證據證明走的是 CSV 讀取器。
+        let path = write_csv_fixture("DATA.CSV", b"\"a,b\"\n");
+        let wb = load_workbook(&path).expect("uppercase .CSV must load");
+        assert_eq!(wb.sheets[0].name, "DATA");
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Text("a,b".to_string()));
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_validates_utf8_per_field() {
+        // #96（Seam 2）：合法 UTF-8（含 CJK）逐欄位讀入；非 UTF-8 開不起來。
+        // 友善訊息分級屬 #98，這裡只釘住「拒絕」這個檔案邊界行為。
+        let cjk = write_csv_fixture("cjk.csv", "姓名,城市\n小明,台北\n".as_bytes());
+        let wb = load_workbook(&cjk).expect("UTF-8 CJK csv must load");
+        assert_eq!(
+            wb.sheets[0].get(1, 0).value,
+            Value::Text("小明".to_string())
+        );
+        assert_eq!(
+            wb.sheets[0].get(1, 1).value,
+            Value::Text("台北".to_string())
+        );
+        cleanup_csv_fixture(&cjk);
+
+        let invalid = write_csv_fixture("invalid.csv", b"ok,\xff\n");
+        assert!(
+            load_workbook(&invalid).is_err(),
+            "non-UTF-8 csv must not load"
+        );
+        cleanup_csv_fixture(&invalid);
+    }
+
+    #[test]
+    fn csv_empty_file_opens_one_sheet_named_after_file() {
+        // #96（Seam 2）：空檔案不是 `Workbook::new()` 的 Sheet1，而是以檔名
+        // 命名的一張空表；空資料不是錯誤。
+        let path = write_csv_fixture("empty.csv", b"");
+        let wb = load_workbook(&path).expect("empty csv must load");
+        assert_eq!(wb.sheet_count(), 1);
+        assert_eq!(wb.sheets[0].name, "empty");
+        assert_eq!(wb.sheets[0].iter_cells().count(), 0);
+        cleanup_csv_fixture(&path);
     }
 
     #[test]

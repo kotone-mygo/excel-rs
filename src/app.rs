@@ -2176,16 +2176,26 @@ impl AppState {
         self.clear_pending();
     }
 
-    /// 存檔到 `file_path`（`:w` 真存檔；成功後更新未存檔基準）。
+    /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
     pub fn save(&mut self) -> Result<(), String> {
         let path = self
             .file_path
             .clone()
             .ok_or_else(|| "未指定檔名，用 :w <路徑> 存檔".to_string())?;
-        crate::io::save_workbook_and_clear_autosave(&self.workbook, &path)
+        self.save_to(&path)
+    }
+
+    /// 存檔到指定路徑：唯讀格式（`.csv`）不寫檔；只有寫出成功才把存檔目標
+    /// 換過去、才更新未存檔基準（ADR-0020）。
+    fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        if crate::io::is_read_only_format(path) {
+            return Err("CSV 唯讀，請用 :w <檔名>.xlsx 另存".to_string());
+        }
+        crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
             .map_err(|e| e.to_string())?;
         // 先寫檔成功，才把基準換成目前檔案內容；失敗保留舊基準與髒狀態。
         self.saved_content = commit::file_content(&self.workbook);
+        self.file_path = Some(path.to_path_buf());
         self.refresh_unsaved();
         self.set_status(format!("已存檔 {}", path.display()));
         Ok(())
@@ -2251,6 +2261,12 @@ impl AppState {
         if let Some(target) = path.as_deref() {
             if !crate::path::has_file_name(target) {
                 return Err(format!("無效的檔名：{}", target.display()));
+            }
+            if crate::io::is_read_only_format(target) {
+                return Err(format!(
+                    "CSV 只能開啟，不能當存檔目標：{}",
+                    target.display()
+                ));
             }
             if target.exists() {
                 return Err(format!("檔案已存在：{}（用 :e 開啟）", target.display()));
@@ -2396,12 +2412,14 @@ impl AppState {
                 }
                 false
             }
-            "w" => {
-                if !rest.is_empty() {
-                    self.file_path = Some(PathBuf::from(&rest));
-                }
-                match self.save() {
-                    Ok(()) => false,
+            "w" | "wq" => {
+                let result = if rest.is_empty() {
+                    self.save()
+                } else {
+                    self.save_to(Path::new(&rest))
+                };
+                match result {
+                    Ok(()) => head == "wq",
                     Err(e) => {
                         self.report_error(e);
                         false
@@ -2417,25 +2435,14 @@ impl AppState {
                 }
             }
             "q!" => true,
-            "wq" => {
-                if !rest.is_empty() {
-                    self.file_path = Some(PathBuf::from(&rest));
-                }
-                match self.save() {
-                    Ok(()) => true,
-                    Err(e) => {
-                        self.report_error(e);
-                        false
-                    }
-                }
-            }
             "help" => {
                 self.set_status(
                     ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
-                     Ctrl-Alt-O 切換 | :help 說明 | ? 按鍵綁定一覽"
+                     Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
+                     ? 按鍵綁定一覽"
                         .to_string(),
                 );
                 false
