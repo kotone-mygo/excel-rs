@@ -182,6 +182,12 @@ pub(crate) fn is_read_only_format(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
 }
 
+/// 唯讀格式不能當存檔目標的使用者原因（ADR-0020）。
+///
+/// `app` 與 `cli` 共用同一句，路徑由呼叫端接上：`app` 接 `<原因>：<路徑>`，
+/// `cli` 只傳原因、由 `StartupError` 的 Display 接一次路徑。
+pub(crate) const CSV_SAVE_TARGET_REASON: &str = "CSV 只能開啟，不能當存檔目標";
+
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
 fn load_csv_workbook(path: &Path) -> Result<(Workbook, CsvTruncation), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
