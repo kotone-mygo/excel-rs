@@ -990,6 +990,30 @@ mod tests {
     }
 
     #[test]
+    fn csv_non_utf8_past_column_limit_is_rejected() {
+        // #95 審查（Seam 2）：第 257 欄之後仍逐欄位驗證 UTF-8；超限欄位的
+        // 非 UTF-8 必須讓開檔失敗（友善 Display、offset 留在 payload），
+        // 不是只記欄截斷就開起來。
+        let fields: Vec<&str> = vec!["x"; MAX_COLS];
+        let mut content = fields.join(",").into_bytes();
+        content.extend_from_slice(b",\xff\n");
+        let invalid_at = content.len() - 2; // `\xff` 的位置（前面全是 ASCII）
+        let path = write_csv_fixture("wide-invalid.csv", &content);
+        let err = load_workbook_with_truncation(&path)
+            .expect_err("non-UTF-8 past the column limit must fail");
+        assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
+        match err {
+            IoError::CsvNotUtf8(detail) => assert_eq!(
+                detail,
+                format!("不是 UTF-8 文字（byte {invalid_at}）"),
+                "payload must carry the source byte offset"
+            ),
+            other => panic!("expected csv encoding error, got {other:?}"),
+        }
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
     fn csv_zip_or_ole_magic_is_not_csv_and_keeps_magic_in_payload() {
         // #98（Seam 2）：改名成 `.csv` 的 xlsx（ZIP）與 xls（OLE）不進 CSV
         // 讀取器；狀態列只有友善訊息，magic 類型留在 payload 供 log。
