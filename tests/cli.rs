@@ -81,7 +81,39 @@ fn help_flags_exit_zero_and_point_to_help() {
             "{flag} stdout: {}",
             out.stdout
         );
+        assert!(
+            out.stdout.contains(".csv"),
+            "{flag} stdout must mention .csv: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("不能寫回"),
+            "{flag} stdout must explain CSV is read-only: {}",
+            out.stdout
+        );
     }
+}
+
+#[test]
+fn missing_csv_exits_one_before_the_tui_with_the_path_once() {
+    // #99：`.csv` 不能當存檔目標；啟動就拒絕（run 的 10 秒逾時釘住不進 TUI）。
+    let dir = unique_temp_dir("missing-csv");
+    let path = dir.join("missing.csv");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    let expected = format!(
+        "excel-rs: 開啟失敗：{}：CSV 只能開啟，不能當存檔目標",
+        path.display()
+    );
+    assert_eq!(out.stderr.trim_end(), expected);
+    assert_eq!(
+        occurrences(&out.stderr, &path.display().to_string()),
+        1,
+        "path must appear once: {}",
+        out.stderr
+    );
+    assert!(!path.exists(), "startup must not create a CSV target");
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 
 #[test]
@@ -124,6 +156,52 @@ fn corrupt_workbook_exits_one_with_open_failure() {
     let out = run([path.as_os_str()]);
     assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
     assert!(out.stderr.contains("開啟失敗"), "stderr: {}", out.stderr);
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn non_utf8_csv_exits_one_with_friendly_message() {
+    let dir = unique_temp_dir("non-utf8-csv");
+    let path = dir.join("data.csv");
+    std::fs::write(&path, b"ok,\xff\n").expect("write non-UTF-8 csv fixture");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains(&format!(
+            "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
+            path.display()
+        )),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("byte"),
+        "byte offset must stay out of stderr: {}",
+        out.stderr
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn zip_disguised_csv_exits_one_with_not_csv_message() {
+    let dir = unique_temp_dir("zip-disguised-csv");
+    let path = dir.join("disguised.csv");
+    std::fs::write(&path, b"PK\x03\x04rest").expect("write ZIP-disguised csv fixture");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains(&format!(
+            "開啟失敗：{}：內容不是 CSV（副檔名與內容不符？）",
+            path.display()
+        )),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("不是有效的 xlsx"),
+        "stderr: {}",
+        out.stderr
+    );
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 

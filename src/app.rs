@@ -125,6 +125,18 @@ fn half_page_step(visible: usize) -> isize {
     (visible.max(1) / 2).max(1) as isize
 }
 
+/// CSV 截斷提示（#97）：附加在開啟成功訊息後；無截斷時空字串。
+///
+/// 上限文字取自模型常數，避免狀態列與實際載入上限漂移。
+fn csv_truncation_notice(truncation: crate::io::CsvTruncation) -> String {
+    match (truncation.rows, truncation.cols) {
+        (true, true) => format!("（僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄）"),
+        (true, false) => format!("（僅載入前 {MAX_ROWS} 列）"),
+        (false, true) => format!("（僅載入前 {MAX_COLS} 欄）"),
+        (false, false) => String::new(),
+    }
+}
+
 /// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2176,16 +2188,26 @@ impl AppState {
         self.clear_pending();
     }
 
-    /// 存檔到 `file_path`（`:w` 真存檔；成功後更新未存檔基準）。
+    /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
     pub fn save(&mut self) -> Result<(), String> {
         let path = self
             .file_path
             .clone()
             .ok_or_else(|| "未指定檔名，用 :w <路徑> 存檔".to_string())?;
-        crate::io::save_workbook_and_clear_autosave(&self.workbook, &path)
+        self.save_to(&path)
+    }
+
+    /// 存檔到指定路徑：唯讀格式（`.csv`）不寫檔；只有寫出成功才把存檔目標
+    /// 換過去、才更新未存檔基準（ADR-0020）。
+    fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        if crate::io::is_read_only_format(path) {
+            return Err("CSV 唯讀，請用 :w <檔名>.xlsx 另存".to_string());
+        }
+        crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
             .map_err(|e| e.to_string())?;
         // 先寫檔成功，才把基準換成目前檔案內容；失敗保留舊基準與髒狀態。
         self.saved_content = commit::file_content(&self.workbook);
+        self.file_path = Some(path.to_path_buf());
         self.refresh_unsaved();
         self.set_status(format!("已存檔 {}", path.display()));
         Ok(())
@@ -2215,9 +2237,9 @@ impl AppState {
         self.viewport = crate::ui::viewport::Viewport::default();
     }
 
-    /// 讀取既有 xlsx 換成目前文件（#91）：只讀不寫，失敗不動目前文件。
+    /// 讀取既有 xlsx／csv 換成目前文件（#91、#96）：只讀不寫，失敗不動目前文件。
     ///
-    /// 狀態列只放一級訊息；calamine 的解析細節寫 log，不上畫面。
+    /// 狀態列只放一級訊息；讀取器（calamine／CSV）的解析細節寫 log，不上畫面。
     /// 路徑級錯誤（無效檔名、缺檔、非普通檔）先擋，不把 OS 原文交給讀取器。
     pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
         if !crate::path::has_file_name(path) {
@@ -2232,14 +2254,19 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let workbook = crate::io::load_workbook(path).map_err(|e| {
-            if let crate::io::IoError::Parse(detail) = &e {
-                append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
-            }
-            format!("開啟失敗：{}：{e}", path.display())
-        })?;
+        let (workbook, truncation) =
+            crate::io::load_workbook_with_truncation(path).map_err(|e| {
+                if let Some(detail) = e.log_detail() {
+                    append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+                }
+                format!("開啟失敗：{}：{e}", path.display())
+            })?;
         self.replace_document(workbook, Some(path.to_path_buf()));
-        self.set_status(format!("已開啟 {}", path.display()));
+        self.set_status(format!(
+            "已開啟 {}{}",
+            path.display(),
+            csv_truncation_notice(truncation)
+        ));
         Ok(())
     }
 
@@ -2251,6 +2278,13 @@ impl AppState {
         if let Some(target) = path.as_deref() {
             if !crate::path::has_file_name(target) {
                 return Err(format!("無效的檔名：{}", target.display()));
+            }
+            if crate::io::is_read_only_format(target) {
+                return Err(format!(
+                    "{}：{}",
+                    crate::io::CSV_SAVE_TARGET_REASON,
+                    target.display()
+                ));
             }
             if target.exists() {
                 return Err(format!("檔案已存在：{}（用 :e 開啟）", target.display()));
@@ -2396,12 +2430,14 @@ impl AppState {
                 }
                 false
             }
-            "w" => {
-                if !rest.is_empty() {
-                    self.file_path = Some(PathBuf::from(&rest));
-                }
-                match self.save() {
-                    Ok(()) => false,
+            "w" | "wq" => {
+                let result = if rest.is_empty() {
+                    self.save()
+                } else {
+                    self.save_to(Path::new(&rest))
+                };
+                match result {
+                    Ok(()) => head == "wq",
                     Err(e) => {
                         self.report_error(e);
                         false
@@ -2417,25 +2453,14 @@ impl AppState {
                 }
             }
             "q!" => true,
-            "wq" => {
-                if !rest.is_empty() {
-                    self.file_path = Some(PathBuf::from(&rest));
-                }
-                match self.save() {
-                    Ok(()) => true,
-                    Err(e) => {
-                        self.report_error(e);
-                        false
-                    }
-                }
-            }
             "help" => {
                 self.set_status(
                     ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
-                     Ctrl-Alt-O 切換 | :help 說明 | ? 按鍵綁定一覽"
+                     Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
+                     ? 按鍵綁定一覽"
                         .to_string(),
                 );
                 false

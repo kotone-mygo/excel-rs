@@ -4,6 +4,7 @@ mod app;
 mod cli;
 mod commit;
 mod config;
+mod csv;
 mod editor;
 mod formula;
 mod io;
