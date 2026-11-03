@@ -1,6 +1,7 @@
 //! `excel-rs` 單一 binary 入口。
 
 mod app;
+mod cli;
 mod commit;
 mod config;
 mod editor;
@@ -15,6 +16,8 @@ mod ui;
 mod vim;
 
 use std::io as std_io;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -87,15 +90,89 @@ impl Drop for TerminalModes {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+/// 啟動時要套用的初始文件（在進入終端機模式前完成，#93）。
+enum InitialDocument {
+    /// 新檔，路徑即存檔目標（磁碟不建立檔案）。
+    NewAt(PathBuf),
+    /// 開啟既有檔。
+    Open(PathBuf),
+}
+
+fn main() -> ExitCode {
+    let invocation = match cli::parse_args(std::env::args_os().skip(1)) {
+        Ok(invocation) => invocation,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    // Help／Version 在 `run` 內直接返回，不載 config、不碰終端機。
+    let startup = match cli::resolve_startup(invocation) {
+        Ok(startup) => startup,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+    run(startup)
+}
+
+/// 依啟動意圖建立狀態；`NewAt`／`Open` 必須在 [`TerminalModes::enter`] 前完成。
+fn run(startup: cli::Startup) -> ExitCode {
+    let initial = match startup {
+        cli::Startup::Help => {
+            print!("{}", cli::HELP);
+            return ExitCode::SUCCESS;
+        }
+        cli::Startup::Version => {
+            println!("excel-rs {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        cli::Startup::New => None,
+        cli::Startup::NewAt(path) => Some(InitialDocument::NewAt(path)),
+        cli::Startup::Open(path) => Some(InitialDocument::Open(path)),
+    };
+
     let (cfg, warning) = config::load();
     let mut state = AppState::new(&cfg, warning);
+    if let Err(err) = apply_initial_document(&mut state, initial) {
+        eprintln!("{err}");
+        return ExitCode::from(1);
+    }
 
+    match run_terminal(&mut state) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // 沿 `anyhow::Result` 的預設輸出格式（終端機內錯誤）。
+            eprintln!("Error: {err:?}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 套用 #91／#92 的 app 操作；失敗轉成啟動訊息（不進 TUI）。
+fn apply_initial_document(
+    state: &mut AppState,
+    initial: Option<InitialDocument>,
+) -> Result<(), cli::StartupError> {
+    match initial {
+        None => Ok(()),
+        Some(InitialDocument::NewAt(path)) => state
+            .new_document(Some(path.clone()))
+            .map_err(|err| cli::StartupError::from_app_error(&path, err)),
+        Some(InitialDocument::Open(path)) => state
+            .open_path(&path)
+            .map_err(|err| cli::StartupError::from_app_error(&path, err)),
+    }
+}
+
+/// 進入終端機模式、跑主迴圈，並在回傳前顯式還原（錯誤路徑亦同）。
+fn run_terminal(state: &mut AppState) -> anyhow::Result<()> {
     let mut modes = TerminalModes::enter()?;
     let backend = CrosstermBackend::new(std_io::stdout());
     let mut term = Terminal::new(backend)?;
 
-    let res = run_loop(&mut term, &mut state);
+    let res = run_loop(&mut term, state);
 
     // 顯式還原（順序確定、在回傳前）；`Drop` 為啟動失敗與 panic 路徑安全網。
     // 主迴圈錯誤優先於清理錯誤，但清理仍會嘗試每一步。
