@@ -1876,6 +1876,428 @@ fn write_open_fixture(name: &str) -> std::path::PathBuf {
     path
 }
 
+/// 寫一個 `.csv` fixture 到專屬 temp 目錄：檔名可控（供工作表名斷言）。
+fn write_csv_fixture(name: &str, content: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("excel-rs-behavior-csv-{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create csv fixture dir");
+    let path = dir.join(name);
+    std::fs::write(&path, content).expect("write csv fixture");
+    path
+}
+
+/// 清掉 CSV fixture 的專屬目錄。
+fn cleanup_csv_fixture(path: &std::path::Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn colon_e_opens_csv_and_resets_document() {
+    // #96（Seam 1）：`:e data.csv` 換成檔案內容；工作表名＝檔名去副檔名；
+    // 狀態列 `已開啟 <路徑>`、標題列 basename、游標回 A1、歷史清空、乾淨；
+    // 剪貼簿與搜尋字串保留；開檔不只讀不寫。
+    let path = write_csv_fixture("data.csv", "name,qty\napple,42\n");
+    let bytes_before = std::fs::read(&path).expect("read csv fixture bytes");
+    let mut h = Harness::new(200, 20);
+    // 非文件狀態：剪貼簿與搜尋字串換文件後必須保留。
+    put_text(&mut h, 0, 0, "clip me");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('y'));
+    assert!(h.state.clipboard().is_some(), "setup must fill clipboard");
+    put_text(&mut h, 2, 0, "needle");
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "needle");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.search_query(), Some("needle"));
+    let baseline = save_baseline(&mut h);
+    // 留下可觀察的舊歷史：redo 一筆、游標不在 A1、viewport 非預設。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "temp");
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.redo_depth(), 1, "setup must leave one redo entry");
+    h.place_cursor(3, 2);
+    h.stage_viewport_anchor(2, 1);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(!h.state.is_dirty(), ":e must recompute the clean baseline");
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 0);
+    assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.sheet_name(0), Some("data"));
+    let viewport = h.state.viewport();
+    assert_eq!((viewport.top, viewport.left), (0, 0), "viewport must reset");
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Text("name".to_string())
+    );
+    assert_eq!(
+        h.state.value(1, 1),
+        crate::model::Value::Number(42.0),
+        "display-unchanged numeric field must be a number"
+    );
+    let opened_status = format!("已開啟 {}", path.display());
+    assert_eq!(h.state.status(), Some(opened_status.as_str()));
+    assert_eq!(
+        std::fs::read(&path).expect("read csv after open"),
+        bytes_before,
+        ":e must not write to disk"
+    );
+    assert!(h.state.clipboard().is_some(), "clipboard must survive open");
+    assert_eq!(
+        h.state.search_query(),
+        Some("needle"),
+        "search query must survive open"
+    );
+    // 標題列顯示 basename、狀態列沒有未存檔標記。
+    h.render();
+    let title = "excel-rs — data.csv";
+    assert!(
+        compact(&h.buffer_text()).contains(&compact(title)),
+        "title must show the opened file name:\n{}",
+        h.buffer_text()
+    );
+    let status_row = &h.status_rows()[0];
+    assert!(
+        status_row.contains(&opened_status),
+        "status must report the opened path, got: {status_row}"
+    );
+    assert!(
+        !status_row.contains("[+]"),
+        "clean document must not show [+]: {status_row}"
+    );
+    cleanup_csv_fixture(&path);
+    let _ = std::fs::remove_file(&baseline);
+}
+
+#[test]
+fn colon_e_csv_types_and_quoted_newline_render() {
+    // #96（Seam 1）：型別只採「顯示不變」；`=` 不會變公式格；
+    // 引號內 CRLF 正規化成 LF 並在 grid 上顯示為多行。
+    use crate::model::Value;
+    let path = write_csv_fixture(
+        "types.csv",
+        "42,00123,1.50,true,=SUM(A1:A3),2024-01-02,TRUE\n\
+         note,\"line1\r\nline2\"\n",
+    );
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.value(0, 0), Value::Number(42.0));
+    assert_eq!(h.state.value(0, 1), Value::Text("00123".to_string()));
+    assert_eq!(h.state.value(0, 2), Value::Text("1.50".to_string()));
+    assert_eq!(h.state.value(0, 3), Value::Text("true".to_string()));
+    assert_eq!(h.state.value(0, 4), Value::Text("=SUM(A1:A3)".to_string()));
+    assert_eq!(
+        h.state.formula_text(0, 4),
+        None,
+        "CSV must never produce a formula cell"
+    );
+    assert_eq!(h.state.value(0, 5), Value::Date("2024-01-02".to_string()));
+    assert_eq!(h.state.value(0, 6), Value::Bool(true));
+    assert_eq!(h.state.value(1, 1), Value::Text("line1\nline2".to_string()));
+    h.render();
+    let text = h.buffer_text();
+    let line1 = text
+        .lines()
+        .position(|line| line.contains("line1"))
+        .expect("grid must show the first quoted line");
+    let line2 = text
+        .lines()
+        .position(|line| line.contains("line2"))
+        .expect("grid must show the second quoted line");
+    assert_ne!(line1, line2, "in-cell LF must render as multiple lines");
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_opens_empty_single_row_and_uppercase_csv() {
+    // #96（Seam 1）：空檔案與只有一列的 CSV 也能開啟；`.CSV` 大寫等價。
+    use crate::model::Value;
+    let empty = write_csv_fixture("empty.csv", "");
+    let single = write_csv_fixture("single.csv", "only");
+    let upper = write_csv_fixture("UPPER.CSV", "a,b");
+    let mut h = Harness::new(120, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", empty.display())));
+    assert_eq!(h.state.sheet_name(0), Some("empty"));
+    assert_eq!(h.state.cell(0, 0), crate::model::Cell::default());
+    assert!(!h.state.is_dirty());
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已開啟 {}", empty.display()).as_str())
+    );
+
+    assert!(!type_cmd(&mut h, &format!("e {}", single.display())));
+    assert_eq!(h.state.value(0, 0), Value::Text("only".to_string()));
+
+    assert!(!type_cmd(&mut h, &format!("e {}", upper.display())));
+    assert_eq!(h.state.sheet_name(0), Some("UPPER"));
+    assert_eq!(h.state.value(0, 0), Value::Text("a".to_string()));
+    assert_eq!(h.state.value(0, 1), Value::Text("b".to_string()));
+    cleanup_csv_fixture(&empty);
+    cleanup_csv_fixture(&single);
+    cleanup_csv_fixture(&upper);
+}
+
+#[test]
+fn colon_w_refuses_csv_target_and_saves_xlsx_as_new_target() {
+    // #96（Seam 1）：CSV 唯讀。`:w` 在 CSV 文件上不寫檔、提示另存；
+    // 任何文件 `:w out.csv` 被拒且存檔目標不變；`:w out.xlsx` 另存成功。
+    use crate::model::Value;
+    let csv = write_csv_fixture("data.csv", "a,b\n1,2\n");
+    let bytes_before = std::fs::read(&csv).expect("read csv fixture");
+    let dir = csv.parent().expect("fixture has a dir").to_path_buf();
+    let out_csv = dir.join("out.csv");
+    let out_xlsx = dir.join("out.xlsx");
+    let msg = "CSV 唯讀，請用 :w <檔名>.xlsx 另存";
+
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
+    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+
+    // 無參數 `:w`：目標是 CSV → 不寫檔。
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(h.state.status(), Some(msg));
+    assert_eq!(
+        h.state.file_path(),
+        Some(csv.as_path()),
+        "rejected save must keep the CSV save target"
+    );
+    assert_eq!(
+        std::fs::read(&csv).expect("read csv after rejected save"),
+        bytes_before,
+        "rejected save must not write the CSV file"
+    );
+    assert!(!h.state.is_dirty());
+
+    // 任何文件 `:w <x>.csv`：拒絕，且不得先換存檔目標才失敗。
+    assert!(!type_cmd(&mut h, &format!("w {}", out_csv.display())));
+    assert_eq!(h.state.status(), Some(msg));
+    assert_eq!(
+        h.state.file_path(),
+        Some(csv.as_path()),
+        "rejected save-as must not move the save target"
+    );
+    assert!(!out_csv.exists(), "rejected save-as must not create a file");
+
+    // `:wq <x>.csv` 同樣拒絕，不離開。
+    assert!(!type_cmd(&mut h, &format!("wq {}", out_csv.display())));
+    assert_eq!(h.state.status(), Some(msg));
+    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    assert!(!out_csv.exists());
+    // 無參數 `:wq` 在 CSV 文件上也不寫檔、不離開。
+    assert!(!type_cmd(&mut h, "wq"));
+    assert_eq!(h.state.status(), Some(msg));
+    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+
+    // `:w <x>.xlsx`：寫出成功才更新存檔目標與未存檔基準。
+    assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_xlsx.display()).as_str())
+    );
+    assert_eq!(h.state.file_path(), Some(out_xlsx.as_path()));
+    assert!(!h.state.is_dirty());
+    let back = crate::io::load_workbook(&out_xlsx).expect("saved xlsx must load");
+    assert_eq!(back.sheets[0].name, "data");
+    assert_eq!(back.sheets[0].get(0, 0).value, Value::Text("a".to_string()));
+    assert_eq!(back.sheets[0].get(1, 1).value, Value::Number(2.0));
+    // 存檔後 `:w` 走新目標，不再被 CSV 守衛擋。
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_xlsx.display()).as_str())
+    );
+
+    // 存檔目標不是 CSV 的文件，`:w <x>.csv` 同樣被拒且目標不變。
+    let mut fresh = Harness::new(80, 20);
+    let previous = dir.join("previous.xlsx");
+    fresh.stage_file_path(previous.clone());
+    fresh.press(KeyCode::Char('i'));
+    type_str(&mut fresh, "draft");
+    fresh.press(KeyCode::Esc);
+    assert!(fresh.state.is_dirty());
+    assert!(!type_cmd(&mut fresh, &format!("w {}", out_csv.display())));
+    assert_eq!(fresh.state.status(), Some(msg));
+    assert_eq!(
+        fresh.state.file_path(),
+        Some(previous.as_path()),
+        "rejected save-as must not move a non-CSV target either"
+    );
+    assert!(fresh.state.is_dirty(), "rejected save must stay dirty");
+    cleanup_csv_fixture(&csv);
+}
+
+#[test]
+fn colon_w_saves_csv_open_workbook_with_sanitized_sheet_name() {
+    // #96（Seam 1）：工作表名淨化與截斷後，存成 xlsx 不因表名失敗。
+    let long_stem = "工作表".repeat(11);
+    let csv = write_csv_fixture(&format!("{long_stem}.csv"), "x\n");
+    let dir = csv.parent().expect("fixture has a dir").to_path_buf();
+    let out = dir.join("out.xlsx");
+    let expected_name = format!("{}工", "工作表".repeat(10));
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
+    assert_eq!(h.state.sheet_name(0), Some(expected_name.as_str()));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    let back = crate::io::load_workbook(&out).expect("saved xlsx must load");
+    assert_eq!(
+        back.sheets[0].name, expected_name,
+        "sanitized sheet name must survive xlsx save"
+    );
+    cleanup_csv_fixture(&csv);
+}
+
+#[test]
+fn colon_new_rejects_csv_target_and_keeps_document() {
+    // #96（Seam 1）：`.csv` 不能當新檔的存檔目標；文件、存檔目標不變。
+    let existing_csv = write_csv_fixture("taken.csv", "a\n");
+    let dir = existing_csv
+        .parent()
+        .expect("fixture has a dir")
+        .to_path_buf();
+    let new_csv = dir.join("new.csv");
+    let new_xlsx = dir.join("new.xlsx");
+    let mut h = Harness::new(120, 20);
+    put_cell(&mut h, 0, 0, "keep");
+    let before = h.state.workbook_snapshot();
+
+    let msg = format!("CSV 只能開啟，不能當存檔目標：{}", new_csv.display());
+    assert!(!type_cmd(&mut h, &format!("new {}", new_csv.display())));
+    assert_eq!(h.state.status(), Some(msg.as_str()));
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "document must not change"
+    );
+    assert_eq!(h.state.file_path(), None, "save target must not change");
+    assert!(!new_csv.exists(), "rejected :new must not write a file");
+
+    // `:new!` 不能繞過 CSV 守衛。
+    assert!(!type_cmd(&mut h, &format!("new! {}", new_csv.display())));
+    assert_eq!(h.state.status(), Some(msg.as_str()));
+    assert_eq!(h.state.workbook_snapshot(), before);
+
+    // 已存在的 `.csv` 也給 CSV 訊息，不先報「檔案已存在」。
+    let msg_existing = format!("CSV 只能開啟，不能當存檔目標：{}", existing_csv.display());
+    assert!(!type_cmd(
+        &mut h,
+        &format!("new {}", existing_csv.display())
+    ));
+    assert_eq!(h.state.status(), Some(msg_existing.as_str()));
+    assert_eq!(h.state.workbook_snapshot(), before);
+
+    // 非 CSV 新檔不受影響。
+    assert!(!type_cmd(&mut h, &format!("new {}", new_xlsx.display())));
+    assert_eq!(h.state.file_path(), Some(new_xlsx.as_path()));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("新檔：{}", new_xlsx.display()).as_str())
+    );
+    assert!(!new_xlsx.exists(), ":new must not write the file");
+    cleanup_csv_fixture(&existing_csv);
+}
+
+#[test]
+fn colon_e_bang_forces_csv_open_when_dirty() {
+    // #96（Seam 1）：`:e` 在未存檔時仍擋下並保留文件；`:e!` 可強制換成 CSV。
+    let path = write_csv_fixture("force.csv", "v\n1\n");
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "draft");
+    h.press(KeyCode::Esc);
+    assert!(h.state.is_dirty());
+    let before = h.state.workbook_snapshot();
+
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|status| status.contains("未存檔變更")),
+        "dirty guard must fire, got: {:?}",
+        h.state.status()
+    );
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.file_path(), None);
+    assert!(h.state.is_dirty());
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(!h.state.is_dirty());
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 0);
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已開啟 {}", path.display()).as_str())
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_help_explains_csv_is_read_only() {
+    // #96（Seam 1）：`:help` 說清楚 `.csv` 可開啟、不可寫回。
+    let mut h = Harness::new(320, 30);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    for want in [".csv", "可開", "不可寫回"] {
+        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    }
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains(&compact("不可寫回")),
+        ":help must render the CSV read-only note:\n{text}"
+    );
+}
+
+#[test]
+fn colon_w_failed_write_keeps_save_target() {
+    // #96：`:w <路徑>` 只有寫出成功才更新存檔目標（ADR-0020）；失敗時
+    // 目標與未存檔狀態都不動。
+    let previous = save_baseline(&mut Harness::new(80, 20));
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "draft");
+    h.press(KeyCode::Esc);
+    assert!(h.state.is_dirty());
+    h.stage_file_path(previous.clone());
+    let missing = previous
+        .parent()
+        .expect("baseline has a dir")
+        .join("no-such-dir")
+        .join("x.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", missing.display())));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|status| status.contains("寫入失敗")),
+        "failed write must surface, got: {:?}",
+        h.state.status()
+    );
+    assert_eq!(
+        h.state.file_path(),
+        Some(previous.as_path()),
+        "failed write must not move the save target"
+    );
+    assert!(h.state.is_dirty(), "failed write must stay dirty");
+    let _ = std::fs::remove_file(&previous);
+}
+
 #[test]
 fn colon_e_opens_existing_xlsx_and_resets_document() {
     // #91：`:e <路徑>` 換成檔案內容，游標回 A1、歷史清空、乾淨、只讀。
