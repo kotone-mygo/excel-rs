@@ -9187,7 +9187,7 @@ fn bracketed_paste_of_long_number_warns_like_typing() {
 fn noop_confirm_of_long_number_does_not_warn() {
     // 同值再確認不推歷史，也不該冒出精度提示（提示只屬於造成它的提交）。
     let mut h = Harness::new(80, 20);
-    h.stage_cell(0, 0, ModelCell::from_input("12345678901234567"));
+    put_cell(&mut h, 0, 0, "12345678901234567");
     h.place_cursor(0, 0);
     h.state.enter_insert(true);
     assert_eq!(editing(&h.state).text(), "12345678901234568");
