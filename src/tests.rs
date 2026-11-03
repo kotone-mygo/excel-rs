@@ -1855,6 +1855,242 @@ fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
     path
 }
 
+/// 以 `io::save_workbook` 產開檔 fixture：兩張表、文字值與公式原文。
+fn write_open_fixture(name: &str) -> std::path::PathBuf {
+    let mut wb = Workbook::new();
+    wb.sheets[0]
+        .set(0, 0, ModelCell::from_input("hello"))
+        .unwrap();
+    wb.sheets[0].set(1, 0, ModelCell::from_input("21")).unwrap();
+    wb.sheets[0]
+        .set(1, 1, ModelCell::from_input("=A2*2"))
+        .unwrap();
+    wb.add_sheet("Other").unwrap();
+    wb.sheets[1]
+        .set(0, 0, ModelCell::from_input("second"))
+        .unwrap();
+    let mut seed = crate::formula::all_formula_seed(&wb);
+    crate::formula::recalc(&mut wb, &mut seed);
+    let path = tmp_xlsx(name);
+    crate::io::save_workbook(&wb, &path).expect("write open fixture");
+    path
+}
+
+#[test]
+fn colon_e_opens_existing_xlsx_and_resets_document() {
+    // #91：`:e <路徑>` 換成檔案內容，游標回 A1、歷史清空、乾淨、只讀。
+    // 檔名含空格（路徑原樣使用，不切分）。
+    let path = write_open_fixture("open with space.xlsx");
+    let expected = crate::io::load_workbook(&path).expect("fixture must load");
+    let bytes_before = std::fs::read(&path).expect("read fixture bytes");
+    let mut h = Harness::new(80, 20);
+    // 先留下可觀察的舊狀態：redo 一筆、游標不在 A1。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "old");
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 1, "setup must leave one redo entry");
+    assert!(!h.state.is_dirty(), "undo back to baseline must be clean");
+    h.place_cursor(3, 2);
+
+    let arg = format!("e {}", path.display());
+    assert!(!type_cmd(&mut h, &arg));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        expected,
+        ":e must replace the workbook with the file content"
+    );
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(!h.state.is_dirty(), ":e must recompute the clean baseline");
+    assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
+    assert_eq!(h.state.active_sheet(), 0, "must activate the first sheet");
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 0);
+    let status = h.state.status().unwrap_or_default();
+    assert!(
+        status.contains(&format!("已開啟 {}", path.display())),
+        "status must report the opened path, got: {status}"
+    );
+    // 值與公式原文（檔案內容）逐項可見。
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Text("hello".to_string())
+    );
+    assert_eq!(
+        h.state.formula_text(1, 1),
+        Some("=A2*2".to_string()),
+        "formula text must survive the round trip"
+    );
+    assert_eq!(h.state.sheet_name(1), Some("Other"));
+    // 開檔只讀不寫：檔案位元組不變。
+    assert_eq!(
+        std::fs::read(&path).expect("read fixture after open"),
+        bytes_before,
+        ":e must not write to disk"
+    );
+    // 畫面：狀態列沒有未存檔標記。
+    h.render();
+    let status_row = &h.status_rows()[0];
+    assert!(
+        !status_row.contains("[+]"),
+        "clean document must not show [+]:\n{status_row}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_e_guards_dirty_and_bang_forces_keeping_non_document_state() {
+    // #91：髒時 `:e` 擋下不動文件；`:e!` 換檔、變乾淨，且剪貼簿／搜尋／
+    // vim／自動換行等非文件狀態保留。舊編輯階段狀態（repeat）不重播。
+    let path = write_open_fixture("force.xlsx");
+    let expected = crate::io::load_workbook(&path).expect("fixture must load");
+    let mut h = Harness::new(200, 20);
+    // 剪貼簿與搜尋字串：換文件後必須保留。
+    put_text(&mut h, 5, 0, "clip me");
+    h.place_cursor(5, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('y'));
+    assert!(h.state.clipboard().is_some(), "setup must fill clipboard");
+    type_cmd(&mut h, "sheetnew Sheet2");
+    put_text(&mut h, 4, 0, "draft");
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "draft");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.search_query(), Some("draft"));
+    assert_eq!(h.state.cursor(), (4, 0), "setup search must hit the cell");
+    // 自動換行開關保留。
+    h.press(KeyCode::Char('W'));
+    assert!(h.state.wrap_enabled(), "setup must enable wrap");
+    // 髒文件：歷史、非 A1 游標、viewport 錨點都在。
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "draft");
+    h.press(KeyCode::Esc);
+    assert!(h.state.is_dirty());
+    assert!(h.state.undo_depth() > 0);
+    h.place_cursor(2, 1);
+    h.stage_viewport_anchor(3, 2);
+    assert!(!type_cmd(&mut h, "set vim off"));
+    assert!(!h.state.vim_enabled());
+    let before = h.state.workbook_snapshot();
+    let sheet_before = h.state.active_sheet();
+
+    // 髒且無 `!`：擋下並顯示守衛訊息，文件與存檔目標不變。
+    let arg = format!("e {}", path.display());
+    assert!(!type_cmd(&mut h, &arg));
+    let status = h.state.status().unwrap_or_default();
+    assert!(
+        status.contains("未存檔變更，先 :w 存檔或 :e! 強制開啟"),
+        "dirty guard message must match the ticket, got: {status}"
+    );
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert!(h.state.is_dirty());
+    assert_eq!(h.state.active_sheet(), sheet_before);
+    assert_eq!(h.state.cursor(), (2, 1));
+    assert_eq!(
+        h.state.file_path(),
+        None,
+        "guard must not touch save target"
+    );
+
+    // `:e!` 強制換檔。
+    assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+    assert_eq!(h.state.workbook_snapshot(), expected);
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(
+        !h.state.is_dirty(),
+        "forced open must recompute the clean baseline"
+    );
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 0);
+    let viewport = h.state.viewport();
+    assert_eq!((viewport.top, viewport.left), (0, 0), "viewport resets");
+    assert!(h.state.clipboard().is_some(), "clipboard survives open");
+    assert_eq!(
+        h.state.search_query(),
+        Some("draft"),
+        "search survives open"
+    );
+    assert!(h.state.wrap_enabled(), "wrap toggle survives open");
+    assert!(!h.state.vim_enabled(), "vim toggle survives open");
+    h.render();
+    let status_row = &h.status_rows()[0];
+    assert!(
+        status_row.contains(&format!("已開啟 {}", path.display())),
+        "status must report the opened path, got: {status_row}"
+    );
+    assert!(
+        !status_row.contains("[+]"),
+        "clean document has no [+]: {status_row}"
+    );
+    // 舊編輯不可經 `.` 重播到新文件（repeat 已由換文件清空）。
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        expected,
+        "repeat register must be cleared by open"
+    );
+    assert!(!h.state.is_dirty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_e_reports_primary_errors_and_keeps_document() {
+    // #91：四類開檔錯誤都是一級訊息，且不動文件、存檔目標與髒狀態。
+    let missing = tmp_xlsx("missing.xlsx");
+    let _ = std::fs::remove_file(&missing);
+    assert!(!missing.exists(), "setup: missing path must not exist");
+    let corrupt = tmp_xlsx("corrupt.xlsx");
+    std::fs::write(&corrupt, "this is not an xlsx").expect("write corrupt fixture");
+    let dir = std::env::temp_dir();
+    let dir_slash = format!("{}/", dir.display());
+
+    let mut h = Harness::new(120, 20);
+    let before = h.state.workbook_snapshot();
+    let cases = [
+        (
+            format!("e {}", missing.display()),
+            format!("檔案不存在：{}", missing.display()),
+        ),
+        (
+            format!("e {}", dir.display()),
+            format!("開啟失敗：{}：是目錄", dir.display()),
+        ),
+        ("e /".to_string(), "無效的檔名：/".to_string()),
+        ("e ..".to_string(), "無效的檔名：..".to_string()),
+        (format!("e {dir_slash}"), format!("無效的檔名：{dir_slash}")),
+        (
+            format!("e {}", corrupt.display()),
+            format!("開啟失敗：{}：不是有效的 xlsx", corrupt.display()),
+        ),
+    ];
+    for (cmd, want) in cases {
+        assert!(!type_cmd(&mut h, &cmd), "{cmd} must not quit");
+        assert_eq!(h.state.mode(), Mode::Normal);
+        assert_eq!(
+            h.state.status(),
+            Some(want.as_str()),
+            "primary message for {cmd} must not leak backend detail"
+        );
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "{cmd} must keep the current document"
+        );
+        assert_eq!(h.state.file_path(), None, "{cmd} must keep save target");
+        assert!(!h.state.is_dirty(), "{cmd} must keep unsaved state");
+    }
+    // `:e` 不帶路徑＝用法錯誤，同樣不動文件。
+    assert!(!type_cmd(&mut h, "e"));
+    assert_eq!(h.state.status(), Some("用法：:e <路徑>"));
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.file_path(), None);
+    let _ = std::fs::remove_file(&corrupt);
+}
+
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
 ///
 /// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
