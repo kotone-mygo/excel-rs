@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn roundtrip_escaped_numeric_text_stays_text() {
-        // #88：`'` 逃生口的長數字寫出後讀回仍是文字值，不被重新解讀成浮點數。
+        // #88：`'` 文字逃生口的長數字寫出後讀回仍是文字值，不被重新解讀成浮點數。
         use crate::model::Workbook;
         let mut wb = Workbook::new();
         wb.sheets[0]

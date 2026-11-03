@@ -9479,7 +9479,7 @@ fn ordinary_text_numbers_dates_bools_and_formulas_reedit_without_quote() {
 
 #[test]
 fn deleting_prefilled_quote_commits_number_and_warns_precision_loss() {
-    // #89：引號是看得見、可自己拿掉的逃生口；拿掉後如常變回數字。
+    // #89：引號是看得見、可自己拿掉的文字逃生口；拿掉後如常變回數字。
     use crate::model::Value;
     let digits = "12345678901234567890";
     let mut h = Harness::new(100, 20);
