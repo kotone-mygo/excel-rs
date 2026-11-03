@@ -1,4 +1,4 @@
-//! CSV 讀取器（#96、ADR-0020）：吃 `BufRead`、回傳列與欄位文字。
+//! CSV 讀取器（#96、#97、ADR-0020）：吃 `BufRead`、回傳列與欄位文字。
 //!
 //! 只做剖析：不碰磁碟、不做型別判定、不決定工作表名。那些是 `io` 的
 //! 檔案→活頁簿映射。方言政策由 ADR-0020 擁有，這裡是唯一實作。
@@ -7,8 +7,14 @@
 //! 一個 `"`；未閉合引號吃到 EOF 不報錯；引號內 CRLF／CR 正規化成 LF；
 //! LF／CRLF／單獨 CR 都是列分隔。UTF-8 逐欄位驗證，錯誤帶 byte offset。
 //! 檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」（#98），不剖析二進位內容。
+//!
+//! 上限（#97）：逐列讀入，不把整檔放進記憶體；讀到第 10,001 列即停並回報
+//! 列截斷，第 257 欄之後只消耗不儲存並回報欄截斷。剛好 10,000 列／256 欄
+//! 不算截斷（尾端換行不是新列；尾端逗號才是新欄）。
 
 use std::io::BufRead;
+
+use crate::model::{MAX_COLS, MAX_ROWS};
 
 /// 檔首 ZIP magic（xlsx 等）：內容不是 CSV（#98）。
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
@@ -26,89 +32,175 @@ pub(crate) enum CsvError {
     NotCsv { magic: &'static str },
 }
 
-/// 讀取 CSV 全部列；每列是欄位原文（不 `trim`）。
-pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<Vec<Vec<String>>, CsvError> {
-    let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes).map_err(CsvError::Io)?;
-    // 檔首是二進位格式就別當 CSV 剖析（ADR-0020）：先於 BOM 剝除判定。
-    if let Some(magic) = binary_magic(&bytes) {
+/// 剖析結果：已剖析的列與截斷旗標。
+pub(crate) struct CsvRows {
+    /// 已剖析的列；每列是欄位原文（不 `trim`），列數不超過 `MAX_ROWS`、
+    /// 每列欄數不超過 `MAX_COLS`。
+    pub(crate) rows: Vec<Vec<String>>,
+    /// 檔案還有第 10,001 列，資料已被截斷。
+    pub(crate) rows_truncated: bool,
+    /// 某列還有第 257 欄，資料已被截斷。
+    pub(crate) cols_truncated: bool,
+}
+
+/// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標。
+///
+/// 檔首 4 個原始 byte 先驗 ZIP／OLE magic（#98，先於 BOM 剝除），之後才
+/// 逐列讀入；不會把整檔放進記憶體。
+pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
+    // 只看檔首 4 個原始 byte：二進位格式不進 CSV 剖析（ADR-0020）。
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        match input.read(&mut prefix[prefix_len..]) {
+            Ok(0) => break,
+            Ok(n) => prefix_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(CsvError::Io(e)),
+        }
+    }
+    let prefix = &prefix[..prefix_len];
+    if let Some(magic) = binary_magic(prefix) {
         return Err(CsvError::NotCsv { magic });
     }
-    // 檔首 BOM 不是資料（ADR-0020）。
-    let (bytes, base) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
-        Some(rest) => (rest, 3),
-        None => (bytes.as_slice(), 0),
-    };
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut fields: Vec<String> = Vec::new();
     let mut field: Vec<u8> = Vec::new();
-    let mut field_start = base;
+    let mut field_start = 0usize;
+    let mut at_field_start = true;
     let mut row_started = false;
     let mut in_quotes = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if in_quotes {
-            match byte {
-                b'"' => {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        field.push(b'"');
-                        i += 2;
-                    } else {
-                        in_quotes = false;
+    let mut rows_truncated = false;
+    let mut cols_truncated = false;
+
+    // 每次只讀一列（含換行）進 `line`；引號內換行是欄位內容，狀態跨列延續。
+    let mut line: Vec<u8> = Vec::new();
+    let mut offset = 0usize;
+    let mut first_line = true;
+
+    'lines: loop {
+        line.clear();
+        if first_line {
+            // 探測 magic 用的前 4 個 byte 屬於第一列，接回來一起剖析。
+            line.extend_from_slice(prefix);
+        }
+        let n = input.read_until(b'\n', &mut line).map_err(CsvError::Io)?;
+        if n == 0 && line.is_empty() {
+            break;
+        }
+        let mut i = 0usize;
+        if first_line {
+            first_line = false;
+            // 檔首 BOM 不是資料（ADR-0020）。
+            if line.starts_with(b"\xEF\xBB\xBF") {
+                i = 3;
+                field_start = 3;
+            }
+        }
+        while i < line.len() {
+            // 第 10,001 列的第一個 byte 出現即停；尾端換行只收掉第 10,000 列。
+            if !row_started && rows.len() == MAX_ROWS {
+                rows_truncated = true;
+                break 'lines;
+            }
+            let byte = line[i];
+            // 第 257 欄之後只解析不儲存；引號與換行仍要正確吃掉。
+            let keep_field = fields.len() < MAX_COLS;
+            if in_quotes {
+                match byte {
+                    b'"' => {
+                        if line.get(i + 1) == Some(&b'"') {
+                            if keep_field {
+                                field.push(b'"');
+                            }
+                            i += 2;
+                        } else {
+                            in_quotes = false;
+                            i += 1;
+                        }
+                    }
+                    b'\r' => {
+                        if keep_field {
+                            field.push(b'\n');
+                        }
+                        i += if line.get(i + 1) == Some(&b'\n') {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    _ => {
+                        if keep_field {
+                            field.push(byte);
+                        }
                         i += 1;
                     }
                 }
-                b'\r' => {
-                    field.push(b'\n');
-                    i += if bytes.get(i + 1) == Some(&b'\n') {
+                continue;
+            }
+            match byte {
+                b'"' if at_field_start => {
+                    in_quotes = true;
+                    at_field_start = false;
+                    row_started = true;
+                    i += 1;
+                }
+                b',' => {
+                    push_field(&mut fields, &mut field, field_start, &mut cols_truncated)?;
+                    at_field_start = true;
+                    row_started = true;
+                    i += 1;
+                    field_start = offset + i;
+                }
+                b'\r' | b'\n' => {
+                    push_field(&mut fields, &mut field, field_start, &mut cols_truncated)?;
+                    rows.push(std::mem::take(&mut fields));
+                    at_field_start = true;
+                    row_started = false;
+                    i += if byte == b'\r' && line.get(i + 1) == Some(&b'\n') {
                         2
                     } else {
                         1
                     };
+                    field_start = offset + i;
                 }
                 _ => {
-                    field.push(byte);
+                    if keep_field {
+                        field.push(byte);
+                    }
+                    at_field_start = false;
+                    row_started = true;
                     i += 1;
                 }
             }
-            continue;
         }
-        match byte {
-            b'"' if field.is_empty() => {
-                in_quotes = true;
-                row_started = true;
-                i += 1;
-            }
-            b',' => {
-                fields.push(take_field(&mut field, field_start)?);
-                row_started = true;
-                i += 1;
-                field_start = base + i;
-            }
-            b'\r' | b'\n' => {
-                fields.push(take_field(&mut field, field_start)?);
-                rows.push(std::mem::take(&mut fields));
-                row_started = false;
-                i += if byte == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                field_start = base + i;
-            }
-            _ => {
-                field.push(byte);
-                row_started = true;
-                i += 1;
-            }
-        }
+        offset += line.len();
     }
     if row_started {
-        fields.push(take_field(&mut field, field_start)?);
+        push_field(&mut fields, &mut field, field_start, &mut cols_truncated)?;
         rows.push(fields);
     }
-    Ok(rows)
+    Ok(CsvRows {
+        rows,
+        rows_truncated,
+        cols_truncated,
+    })
+}
+
+/// 收下一個欄位；已滿 `MAX_COLS` 時丟棄並記下欄截斷（後續欄位仍被消耗）。
+fn push_field(
+    fields: &mut Vec<String>,
+    field: &mut Vec<u8>,
+    field_start: usize,
+    cols_truncated: &mut bool,
+) -> Result<(), CsvError> {
+    if fields.len() < MAX_COLS {
+        fields.push(take_field(field, field_start)?);
+    } else {
+        *cols_truncated = true;
+        field.clear();
+    }
+    Ok(())
 }
 
 /// 檔首是 ZIP（`PK\x03\x04`）或 OLE（`\xD0\xCF\x11\xE0`）就回傳 log 標籤。

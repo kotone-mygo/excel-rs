@@ -125,6 +125,18 @@ fn half_page_step(visible: usize) -> isize {
     (visible.max(1) / 2).max(1) as isize
 }
 
+/// CSV 截斷提示（#97）：附加在開啟成功訊息後；無截斷時空字串。
+///
+/// 上限文字取自模型常數，避免狀態列與實際載入上限漂移。
+fn csv_truncation_notice(truncation: crate::io::CsvTruncation) -> String {
+    match (truncation.rows, truncation.cols) {
+        (true, true) => format!("（僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄）"),
+        (true, false) => format!("（僅載入前 {MAX_ROWS} 列）"),
+        (false, true) => format!("（僅載入前 {MAX_COLS} 欄）"),
+        (false, false) => String::new(),
+    }
+}
+
 /// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2242,14 +2254,19 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let workbook = crate::io::load_workbook(path).map_err(|e| {
-            if let Some(detail) = e.log_detail() {
-                append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
-            }
-            format!("開啟失敗：{}：{e}", path.display())
-        })?;
+        let (workbook, truncation) =
+            crate::io::load_workbook_with_truncation(path).map_err(|e| {
+                if let Some(detail) = e.log_detail() {
+                    append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+                }
+                format!("開啟失敗：{}：{e}", path.display())
+            })?;
         self.replace_document(workbook, Some(path.to_path_buf()));
-        self.set_status(format!("已開啟 {}", path.display()));
+        self.set_status(format!(
+            "已開啟 {}{}",
+            path.display(),
+            csv_truncation_notice(truncation)
+        ));
         Ok(())
     }
 

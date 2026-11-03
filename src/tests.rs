@@ -2050,6 +2050,132 @@ fn colon_e_opens_empty_single_row_and_uppercase_csv() {
 }
 
 #[test]
+fn colon_e_csv_truncated_rows_report_limit_and_load_10000() {
+    // #97（Seam 1）：10,001 列只載入前 10,000 列；狀態列明示列截斷，
+    // 第 10,001 列的資料不進活頁簿。
+    use crate::model::Value;
+    let content: String = (0..=MAX_ROWS).map(|i| format!("r{i}\n")).collect();
+    let path = write_csv_fixture("rows.csv", &content);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!("已開啟 {}（僅載入前 10000 列）", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(
+        !h.state.status().unwrap().contains("[+]"),
+        "truncation status must not look like an unsaved marker"
+    );
+    assert_eq!(
+        h.state.value(MAX_ROWS - 1, 0),
+        Value::Text(format!("r{}", MAX_ROWS - 1)),
+        "the 10,000th row must be loaded"
+    );
+    assert_eq!(
+        h.state.value(MAX_ROWS, 0),
+        Value::Empty,
+        "the 10,001st row must not be loaded"
+    );
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("僅載入前 10000 列"),
+        "status row must show the row limit, got: {}",
+        h.status_rows()[0]
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_csv_truncated_columns_report_limit_and_load_256() {
+    // #97（Seam 1）：257 欄只載入前 256 欄；狀態列明示欄截斷，第 257 欄
+    // 不進活頁簿，超出上限的內容仍被吃掉、下一列位置正確。
+    use crate::model::Value;
+    let wide: Vec<String> = (0..=MAX_COLS).map(|c| format!("c{c}")).collect();
+    let content = format!("{}\nafter\n", wide.join(","));
+    let path = write_csv_fixture("wide.csv", &content);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!("已開啟 {}（僅載入前 256 欄）", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(!h.state.status().unwrap().contains("[+]"));
+    assert_eq!(
+        h.state.value(0, MAX_COLS - 1),
+        Value::Text(format!("c{}", MAX_COLS - 1))
+    );
+    assert_eq!(
+        h.state.value(0, MAX_COLS),
+        Value::Empty,
+        "the 257th column must not be loaded"
+    );
+    assert_eq!(h.state.value(1, 0), Value::Text("after".to_string()));
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("僅載入前 256 欄"),
+        "status row must show the column limit, got: {}",
+        h.status_rows()[0]
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_csv_truncated_rows_and_columns_report_both_limits() {
+    // #97（Seam 1）：列與欄同時超過上限時訊息同時列出兩者。
+    use crate::model::Value;
+    let wide: Vec<String> = (0..=MAX_COLS).map(|c| format!("c{c}")).collect();
+    let mut content = format!("{}\n", wide.join(","));
+    for i in 0..MAX_ROWS {
+        content.push_str(&format!("r{i}\n"));
+    }
+    let path = write_csv_fixture("both.csv", &content);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!("已開啟 {}（僅載入前 10000 列、256 欄）", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert_eq!(
+        h.state.value(0, MAX_COLS - 1),
+        Value::Text(format!("c{}", MAX_COLS - 1))
+    );
+    assert_eq!(h.state.value(0, MAX_COLS), Value::Empty);
+    assert!(h.state.value(MAX_ROWS - 1, 0) != Value::Empty);
+    assert_eq!(
+        h.state.value(MAX_ROWS, 0),
+        Value::Empty,
+        "the 10,001st row must not be loaded"
+    );
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("僅載入前 10000 列、256 欄"),
+        "status row must show both limits, got: {}",
+        h.status_rows()[0]
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_csv_exact_limits_keep_status_unchanged() {
+    // #97（Seam 1）：剛好 10,000 列／256 欄不算截斷，狀態列與 #96 相同。
+    let rows: String = (0..MAX_ROWS).map(|i| format!("r{i}\n")).collect();
+    let row_path = write_csv_fixture("exact-rows.csv", &rows);
+    let wide: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
+    let col_path = write_csv_fixture("exact-cols.csv", &wide.join(","));
+    let mut h = Harness::new(200, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", row_path.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已開啟 {}", row_path.display()).as_str()),
+        "exactly 10,000 rows must not be reported as truncated"
+    );
+
+    assert!(!type_cmd(&mut h, &format!("e {}", col_path.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已開啟 {}", col_path.display()).as_str()),
+        "exactly 256 columns must not be reported as truncated"
+    );
+    cleanup_csv_fixture(&row_path);
+    cleanup_csv_fixture(&col_path);
+}
+
+#[test]
 fn colon_w_refuses_csv_target_and_saves_xlsx_as_new_target() {
     // #96（Seam 1）：CSV 唯讀。`:w` 在 CSV 文件上不寫檔、提示另存；
     // 任何文件 `:w out.csv` 被拒且存檔目標不變；`:w out.xlsx` 另存成功。
