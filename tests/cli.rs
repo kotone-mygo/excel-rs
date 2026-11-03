@@ -81,7 +81,39 @@ fn help_flags_exit_zero_and_point_to_help() {
             "{flag} stdout: {}",
             out.stdout
         );
+        assert!(
+            out.stdout.contains(".csv"),
+            "{flag} stdout must mention .csv: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("不能寫回"),
+            "{flag} stdout must explain CSV is read-only: {}",
+            out.stdout
+        );
     }
+}
+
+#[test]
+fn missing_csv_exits_one_before_the_tui_with_the_path_once() {
+    // #99：`.csv` 不能當存檔目標；啟動就拒絕（run 的 10 秒逾時釘住不進 TUI）。
+    let dir = unique_temp_dir("missing-csv");
+    let path = dir.join("missing.csv");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    let expected = format!(
+        "excel-rs: 開啟失敗：{}：CSV 只能開啟，不能當存檔目標",
+        path.display()
+    );
+    assert_eq!(out.stderr.trim_end(), expected);
+    assert_eq!(
+        occurrences(&out.stderr, &path.display().to_string()),
+        1,
+        "path must appear once: {}",
+        out.stderr
+    );
+    assert!(!path.exists(), "startup must not create a CSV target");
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 
 #[test]
