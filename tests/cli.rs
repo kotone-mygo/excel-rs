@@ -128,6 +128,52 @@ fn corrupt_workbook_exits_one_with_open_failure() {
 }
 
 #[test]
+fn non_utf8_csv_exits_one_with_friendly_message() {
+    let dir = unique_temp_dir("non-utf8-csv");
+    let path = dir.join("data.csv");
+    std::fs::write(&path, b"ok,\xff\n").expect("write non-UTF-8 csv fixture");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains(&format!(
+            "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
+            path.display()
+        )),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("byte"),
+        "byte offset must stay out of stderr: {}",
+        out.stderr
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn zip_disguised_csv_exits_one_with_not_csv_message() {
+    let dir = unique_temp_dir("zip-disguised-csv");
+    let path = dir.join("disguised.csv");
+    std::fs::write(&path, b"PK\x03\x04rest").expect("write ZIP-disguised csv fixture");
+    let out = run([path.as_os_str()]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains(&format!(
+            "開啟失敗：{}：內容不是 CSV（副檔名與內容不符？）",
+            path.display()
+        )),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("不是有效的 xlsx"),
+        "stderr: {}",
+        out.stderr
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
 fn missing_parent_directory_exits_one() {
     let dir = unique_temp_dir("missing-parent");
     let path = dir.join("no-such-dir").join("book.xlsx");

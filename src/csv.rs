@@ -6,22 +6,34 @@
 //! 寬容規則：`"` 只在欄位開頭才是引號、中段 `"` 是字面、引號內 `""` 還原
 //! 一個 `"`；未閉合引號吃到 EOF 不報錯；引號內 CRLF／CR 正規化成 LF；
 //! LF／CRLF／單獨 CR 都是列分隔。UTF-8 逐欄位驗證，錯誤帶 byte offset。
+//! 檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」（#98），不剖析二進位內容。
 
 use std::io::BufRead;
 
-/// CSV 讀取失敗：底層讀取錯誤，或欄位不是 UTF-8（後者帶 byte offset 供 log）。
+/// 檔首 ZIP magic（xlsx 等）：內容不是 CSV（#98）。
+const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
+/// 檔首 OLE magic（xls 等）：內容不是 CSV（#98）。
+const OLE_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
+
+/// CSV 讀取失敗：底層讀取錯誤、欄位不是 UTF-8，或檔首是二進位 magic。
 #[derive(Debug)]
 pub(crate) enum CsvError {
     /// 底層讀取失敗。
     Io(std::io::Error),
     /// 欄位不是 UTF-8；`offset` 是檔案中的 byte 位置。
     Utf8 { offset: usize },
+    /// 檔首是 ZIP／OLE magic，其實不是 CSV；`magic` 是 log 用的標籤。
+    NotCsv { magic: &'static str },
 }
 
 /// 讀取 CSV 全部列；每列是欄位原文（不 `trim`）。
 pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<Vec<Vec<String>>, CsvError> {
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes).map_err(CsvError::Io)?;
+    // 檔首是二進位格式就別當 CSV 剖析（ADR-0020）：先於 BOM 剝除判定。
+    if let Some(magic) = binary_magic(&bytes) {
+        return Err(CsvError::NotCsv { magic });
+    }
     // 檔首 BOM 不是資料（ADR-0020）。
     let (bytes, base) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
         Some(rest) => (rest, 3),
@@ -97,6 +109,17 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<Vec<Vec<String>>, Cs
         rows.push(fields);
     }
     Ok(rows)
+}
+
+/// 檔首是 ZIP（`PK\x03\x04`）或 OLE（`\xD0\xCF\x11\xE0`）就回傳 log 標籤。
+fn binary_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(ZIP_MAGIC) {
+        Some("ZIP（PK\\x03\\x04）")
+    } else if bytes.starts_with(OLE_MAGIC) {
+        Some("OLE（D0 CF 11 E0）")
+    } else {
+        None
+    }
 }
 
 /// 取出欄位文字並清空緩衝；非 UTF-8 回帶來源 offset 的錯誤。

@@ -39,6 +39,26 @@ pub enum IoError {
     /// calamine 細節留在 payload 供呼叫端寫 log（#91）。
     #[error("不是有效的 xlsx")]
     Parse(String),
+    /// CSV 欄位不是 UTF-8（#98）：Display 只給使用者可見的友善字串，
+    /// byte offset 留在 payload 供呼叫端寫 log。
+    #[error("不是 UTF-8 文字（僅支援 UTF-8 CSV）")]
+    CsvNotUtf8(String),
+    /// CSV 檔首是 ZIP／OLE magic，其實不是 CSV（#98）：Display 只給友善
+    /// 長句，magic 類型留在 payload 供呼叫端寫 log。
+    #[error("內容不是 CSV（副檔名與內容不符？）")]
+    CsvNotCsv(String),
+}
+
+impl IoError {
+    /// 底層細節（供 `app::open_path` 寫 log）；`Display` 只給使用者看。
+    pub(crate) fn log_detail(&self) -> Option<&str> {
+        match self {
+            Self::Parse(detail) | Self::CsvNotUtf8(detail) | Self::CsvNotCsv(detail) => {
+                Some(detail)
+            }
+            Self::Read(_) | Self::Write(_) => None,
+        }
+    }
 }
 
 /// calamine `Data` → 模型 [`Value`]（樣式丟棄，只留值語義）。
@@ -148,9 +168,13 @@ fn load_csv_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let rows = crate::csv::read_rows(BufReader::new(file)).map_err(|e| match e {
         crate::csv::CsvError::Io(e) => IoError::Read(e.to_string()),
-        // 友善訊息分級由 #98 擁有；現階段先把 offset 留在 payload 供 log。
+        // 友善訊息分級（#98）：狀態列只看 Display，offset 留在 payload 進 log。
         crate::csv::CsvError::Utf8 { offset } => {
-            IoError::Read(format!("不是 UTF-8 文字（byte {offset}）"))
+            IoError::CsvNotUtf8(format!("不是 UTF-8 文字（byte {offset}）"))
+        }
+        // 檔首是 ZIP／OLE magic：magic 類型留在 payload 進 log。
+        crate::csv::CsvError::NotCsv { magic } => {
+            IoError::CsvNotCsv(format!("檔首是 {magic}，不是 CSV 文字"))
         }
     })?;
     let mut ws = crate::model::Worksheet::new(csv_sheet_name(path));
@@ -802,6 +826,58 @@ mod tests {
             "non-UTF-8 csv must not load"
         );
         cleanup_csv_fixture(&invalid);
+    }
+
+    #[test]
+    fn csv_non_utf8_error_shows_friendly_message_and_keeps_offset_in_payload() {
+        // #98（Seam 2）：狀態列只給「僅支援 UTF-8 CSV」，byte offset 留在
+        // payload 供 log；兩者是不同字串。
+        let path = write_csv_fixture("invalid.csv", b"ok,\xff\n");
+        let err = load_workbook(&path).expect_err("non-UTF-8 csv must not load");
+        assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
+        match err {
+            IoError::CsvNotUtf8(detail) => {
+                assert_eq!(detail, "不是 UTF-8 文字（byte 3）");
+                assert!(
+                    !detail.contains("僅支援"),
+                    "payload must stay raw detail, not the friendly display"
+                );
+            }
+            other => panic!("expected csv encoding error, got {other:?}"),
+        }
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_zip_or_ole_magic_is_not_csv_and_keeps_magic_in_payload() {
+        // #98（Seam 2）：改名成 `.csv` 的 xlsx（ZIP）與 xls（OLE）不進 CSV
+        // 讀取器；狀態列只有友善訊息，magic 類型留在 payload 供 log。
+        for (name, content, label) in [
+            ("zip-disguised.csv", b"PK\x03\x04rest".as_slice(), "ZIP"),
+            (
+                "ole-disguised.csv",
+                b"\xD0\xCF\x11\xE0rest".as_slice(),
+                "OLE",
+            ),
+        ] {
+            let path = write_csv_fixture(name, content);
+            let err = load_workbook(&path).expect_err("binary csv must not load");
+            assert_eq!(err.to_string(), "內容不是 CSV（副檔名與內容不符？）");
+            match err {
+                IoError::CsvNotCsv(detail) => {
+                    assert!(
+                        detail.contains(label),
+                        "payload must name the {label} magic, got: {detail}"
+                    );
+                    assert!(
+                        !detail.contains("副檔名"),
+                        "payload must stay raw detail, not the friendly display"
+                    );
+                }
+                other => panic!("expected not-csv error, got {other:?}"),
+            }
+            cleanup_csv_fixture(&path);
+        }
     }
 
     #[test]
