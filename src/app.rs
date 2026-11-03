@@ -2389,10 +2389,14 @@ impl AppState {
                 }
                 false
             }
-            "new" => {
-                let path = (!rest.is_empty()).then(|| PathBuf::from(&rest));
-                if let Err(e) = self.new_document(path) {
-                    self.report_error(e);
+            "new" | "new!" => {
+                if head == "new" && self.is_dirty() {
+                    self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
+                } else {
+                    let path = (!rest.is_empty()).then(|| PathBuf::from(&rest));
+                    if let Err(e) = self.new_document(path) {
+                        self.report_error(e);
+                    }
                 }
                 false
             }

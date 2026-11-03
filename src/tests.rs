@@ -2239,7 +2239,10 @@ fn colon_new_with_path_sets_save_target_and_writes_only_on_w() {
     let _ = std::fs::remove_file(&unwritten);
     let mut q = Harness::new(120, 20);
     assert!(!type_cmd(&mut q, &format!("new {}", unwritten.display())));
-    assert!(type_cmd(&mut q, "q"), ":q on a clean new document must quit");
+    assert!(
+        type_cmd(&mut q, "q"),
+        ":q on a clean new document must quit"
+    );
     assert!(
         !unwritten.exists(),
         ":q without :w must not leave a file behind"
@@ -2345,6 +2348,112 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
     );
     let _ = std::fs::remove_file(&existing);
     let _ = std::fs::remove_file(&fixture);
+}
+
+#[test]
+fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
+    // #92：髒且無 `!` 擋下、文件不動；`:new!` 強制換成空白未命名簿，
+    // 清 undo／redo、回 A1，保留剪貼簿與搜尋字串。
+    let mut h = Harness::new(200, 20);
+    // 剪貼簿與搜尋字串：換文件後必須保留。
+    put_text(&mut h, 5, 0, "clip me");
+    h.place_cursor(5, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('y'));
+    assert!(h.state.clipboard().is_some(), "setup must fill clipboard");
+    type_cmd(&mut h, "sheetnew Sheet2");
+    put_text(&mut h, 4, 0, "draft");
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "draft");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.search_query(), Some("draft"));
+    assert_eq!(h.state.cursor(), (4, 0), "setup search must hit the cell");
+    h.press(KeyCode::Char('W'));
+    assert!(h.state.wrap_enabled(), "setup must enable wrap");
+
+    // 兩次提交後存檔，再 undo 一步：undo／redo 都非 0，且未存檔。
+    edit_commit(&mut h, 0, 0, "one");
+    edit_commit(&mut h, 0, 1, "two");
+    save_baseline(&mut h);
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.redo_depth(), 1);
+    assert!(h.state.is_dirty());
+    assert!(!type_cmd(&mut h, "set vim off"));
+    assert!(!h.state.vim_enabled());
+    h.place_cursor(2, 1);
+    h.stage_viewport_anchor(3, 2);
+    let before = h.state.workbook_snapshot();
+    let sheet_before = h.state.active_sheet();
+    let path_before = h.state.file_path().map(|p| p.to_path_buf());
+
+    // 髒且無 `!`：擋下並顯示守衛訊息，文件與存檔目標不變。
+    assert!(!type_cmd(&mut h, "new"));
+    assert_eq!(
+        h.state.status(),
+        Some("未存檔變更，先 :w 存檔或 :new! 強制")
+    );
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert!(h.state.is_dirty());
+    assert_eq!(h.state.active_sheet(), sheet_before);
+    assert_eq!(h.state.cursor(), (2, 1));
+    assert_eq!(h.state.file_path(), path_before.as_deref());
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.redo_depth(), 1);
+
+    // `:new!` 強制換檔。
+    assert!(!type_cmd(&mut h, "new!"));
+    assert_eq!(h.state.workbook_snapshot(), Workbook::new());
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.file_path(), None);
+    assert!(!h.state.is_dirty(), "forced new must be clean");
+    assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
+    assert_eq!(h.state.active_sheet(), 0, "must activate the first sheet");
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 0);
+    let viewport = h.state.viewport();
+    assert_eq!((viewport.top, viewport.left), (0, 0), "viewport resets");
+    assert!(h.state.clipboard().is_some(), "clipboard survives :new!");
+    assert_eq!(
+        h.state.search_query(),
+        Some("draft"),
+        "search survives :new!"
+    );
+    assert!(h.state.wrap_enabled(), "wrap toggle survives :new!");
+    assert!(!h.state.vim_enabled(), "vim toggle survives :new!");
+    h.render();
+    let status_row = &h.status_rows()[0];
+    assert!(
+        status_row.contains("新檔：未命名"),
+        "status must report the new document, got: {status_row}"
+    );
+    assert!(
+        !status_row.contains("[+]"),
+        "forced new document has no [+]: {status_row}"
+    );
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains("excel-rs—未命名"),
+        "title must be 未命名 after :new!:\n{text}"
+    );
+
+    // `:new! <路徑>` 一樣強制換檔並設存檔目標，但不寫磁碟。
+    assert!(!type_cmd(&mut h, "set vim on"));
+    edit_commit(&mut h, 0, 0, "dirty again");
+    assert!(h.state.is_dirty());
+    let target = tmp_xlsx("forced-new-target.xlsx");
+    let _ = std::fs::remove_file(&target);
+    assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
+    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    let want = format!("新檔：{}", target.display());
+    assert_eq!(h.state.status(), Some(want.as_str()));
+    assert!(!h.state.is_dirty());
+    assert!(
+        !target.exists(),
+        ":new! with a path must not write the file"
+    );
+    let _ = std::fs::remove_file(&target);
 }
 
 /// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
