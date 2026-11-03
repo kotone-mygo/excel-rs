@@ -17,7 +17,7 @@ use crate::formula;
 use crate::model::Selection;
 use crate::model::{
     Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROWS,
-    MIN_COL_WIDTH, Value, Workbook, col_name,
+    MIN_COL_WIDTH, Workbook, col_name,
 };
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
@@ -1931,63 +1931,6 @@ impl AppState {
         self.start_insert();
     }
 
-    /// double 保證的有效位數；鍵入字面值超過此數才提示精度損失（ADR-0018）。
-    const PRECISION_HINT_DIGITS: usize = 15;
-
-    /// 精度提示：鍵入字面值是有效位數超過 15 的數字時，回傳狀態列訊息。
-    ///
-    /// 判準是有效位數而不是字串比對——`00123`、`1.50`、`1e5` 只是換寫法，
-    /// 不提示。只在 [`AppState::confirm_edit`] 的提交成功後使用；`.` 重播與
-    /// 公式重算、讀檔、undo／redo 都不經此判斷。
-    fn precision_loss_message(input: &str, cell: &ModelCell) -> Option<String> {
-        if !matches!(cell.value, Value::Number(_))
-            || Self::significant_digits(input) <= Self::PRECISION_HINT_DIGITS
-        {
-            return None;
-        }
-        let original = input.trim();
-        Some(format!("精度損失：已存 {}（原 {original}）", cell.value))
-    }
-
-    /// 字面值的有效位數：trim → 去正負號 → 取指數尾數 → 去小數點 → 去前導零
-    /// → 去小數部分尾端零。整數尾端零仍算位數（`1000000000000000` 是 16 位）。
-    fn significant_digits(input: &str) -> usize {
-        let literal = input.trim();
-        let literal = literal
-            .strip_prefix('+')
-            .or_else(|| literal.strip_prefix('-'))
-            .unwrap_or(literal);
-        let mantissa = match literal.find(['e', 'E']) {
-            Some(exponent) => &literal[..exponent],
-            None => literal,
-        };
-        let mut digits = Vec::new();
-        let mut fraction_len = 0usize;
-        let mut after_point = false;
-        for byte in mantissa.bytes() {
-            match byte {
-                b'.' => after_point = true,
-                b'0'..=b'9' => {
-                    digits.push(byte);
-                    if after_point {
-                        fraction_len += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let start = digits
-            .iter()
-            .position(|byte| *byte != b'0')
-            .unwrap_or(digits.len());
-        let mut end = digits.len();
-        // 只把小數部分的尾端零當格式；整數尾端零仍是位數。
-        while end > start && digits[end - 1] == b'0' && digits.len() - end < fraction_len {
-            end -= 1;
-        }
-        end - start
-    }
-
     /// 確認編輯：提交接縫內落格（陳舊由接縫差分得出），回 Normal 並依參數移格。
     ///
     /// 內容真變才經提交入 undo 棧（空格確認與同公式原文確認等 no-op 不擋
@@ -1999,13 +1942,14 @@ impl AppState {
         debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let text = self.editor.as_ref().map(Editor::text).unwrap_or_default();
         let cell = ModelCell::from_input(&text);
-        let hint = Self::precision_loss_message(&text, &cell);
+        let loses_precision = cell.loses_precision(&text);
         let row = self.cursor_row;
         let col = self.cursor_col;
         let committed = self.commit_cell(cell, drow, dcol);
         if committed.pushed {
-            if let Some(message) = hint {
-                self.set_status(message);
+            if loses_precision {
+                let stored = self.workbook.sheets[self.sheet].get(row, col).value;
+                self.set_status(format!("精度損失：已存 {stored}（原 {text}）"));
             }
             self.remember(
                 Repeat::Edit(EditRepeat {

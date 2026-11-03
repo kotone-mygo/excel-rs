@@ -9092,6 +9092,19 @@ fn typed_long_number_warns_precision_loss_with_stored_and_original() {
 }
 
 #[test]
+fn precision_hint_uses_raw_editor_buffer_as_original() {
+    // #87：「原」側是編輯器原文，不 trim；前後空白照原樣留在訊息裡。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, " 12345678901234567 ");
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.status(),
+        Some("精度損失：已存 12345678901234568（原  12345678901234567 ）")
+    );
+}
+
+#[test]
 fn short_or_reformatted_numbers_do_not_warn_precision_loss() {
     // 有效位數判定不是字串比對：換寫法（前導零、小數尾端零、指數）不提示。
     let literals = [

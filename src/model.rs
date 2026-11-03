@@ -197,6 +197,17 @@ impl Cell {
             .is_some_and(|s| Formula::is_formula_str(s.as_str()))
     }
 
+    /// double 保證的有效位數；鍵入字面值超過此數才提示精度損失（ADR-0018）。
+    const PRECISION_HINT_DIGITS: usize = 15;
+
+    /// 文字格：公式原文為空，值為原樣字串（不 `trim`、不再分類）。
+    fn text(s: &str) -> Self {
+        Self {
+            formula: None,
+            value: Value::Text(s.to_string()),
+        }
+    }
+
     /// 由使用者輸入字串建儲存格（#13 資料型別）。
     ///
     /// - `'` 起頭 → 文字逃生口（#88）：去掉前綴，其餘整串不 `trim`、不再分類，
@@ -213,10 +224,7 @@ impl Cell {
             if escaped.is_empty() {
                 return Self::default();
             }
-            return Self {
-                formula: None,
-                value: Value::Text(escaped.to_string()),
-            };
+            return Self::text(escaped);
         }
         let trimmed = s.trim();
         if trimmed.is_empty() {
@@ -229,10 +237,7 @@ impl Cell {
             };
         }
         if s.contains('\n') {
-            return Self {
-                formula: None,
-                value: Value::Text(s.to_string()),
-            };
+            return Self::text(s);
         }
         if trimmed.eq_ignore_ascii_case("true") {
             return Self {
@@ -266,16 +271,62 @@ impl Cell {
                 value: Value::Date(trimmed.to_string()),
             };
         }
-        Self {
-            formula: None,
-            value: Value::Text(s.to_string()),
+        Self::text(s)
+    }
+
+    /// 鍵入字面值是否會失去精度：數字值且有效位數超過 15（ADR-0018）。
+    ///
+    /// 判準是有效位數，不是字串比對——`00123`、`1.50`、`1e5` 只是換寫法，
+    /// 不提示；非數字格（文字逃生口、公式、布林、日期）一律不提示。`typed`
+    /// 是編輯器原文，偵測時自行 `trim`；訊息端保留原文。
+    pub(crate) fn loses_precision(&self, typed: &str) -> bool {
+        matches!(self.value, Value::Number(_))
+            && Self::significant_digits(typed) > Self::PRECISION_HINT_DIGITS
+    }
+
+    /// 字面值的有效位數：trim → 去正負號 → 取指數尾數 → 去小數點 → 去前導零
+    /// → 去小數部分尾端零。整數尾端零仍算位數（`1000000000000000` 是 16 位）。
+    fn significant_digits(input: &str) -> usize {
+        let literal = input.trim();
+        let literal = literal
+            .strip_prefix('+')
+            .or_else(|| literal.strip_prefix('-'))
+            .unwrap_or(literal);
+        let mantissa = match literal.find(['e', 'E']) {
+            Some(exponent) => &literal[..exponent],
+            None => literal,
+        };
+        let mut digits = Vec::new();
+        let mut fraction_len = 0usize;
+        let mut after_point = false;
+        for byte in mantissa.bytes() {
+            match byte {
+                b'.' => after_point = true,
+                b'0'..=b'9' => {
+                    digits.push(byte);
+                    if after_point {
+                        fraction_len += 1;
+                    }
+                }
+                _ => {}
+            }
         }
+        let start = digits
+            .iter()
+            .position(|byte| *byte != b'0')
+            .unwrap_or(digits.len());
+        let mut end = digits.len();
+        // 只把小數部分的尾端零當格式；整數尾端零仍是位數。
+        while end > start && digits[end - 1] == b'0' && digits.len() - end < fraction_len {
+            end -= 1;
+        }
+        end - start
     }
 
     /// 進入 Insert 時的編輯初始文字：公式格用公式原文，其餘用值的顯示形式。
     ///
     /// 非公式格若原樣帶入再提交會改變型別或內容（文字型數字、`TRUE`、
-    /// 日期、`=A1` 等），前置 `'` 逃生口（#89）。判定是自我一致檢查，不列
+    /// 日期、`=A1` 等），前置 `'` 文字逃生口（#89）。判定是自我一致檢查，不列
     /// 白名單：原樣重建與原格不同、加引號重建與原格完全相同才補。
     pub fn editable_text(&self) -> String {
         if let Some(f) = &self.formula {
