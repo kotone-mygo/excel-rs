@@ -35,6 +35,10 @@ pub enum IoError {
     /// 寫入失敗。
     #[error("寫入失敗：{0}")]
     Write(String),
+    /// 解析失敗（損壞或非 xlsx）：Display 只給使用者可見的友善字串，
+    /// calamine 細節留在 payload 供呼叫端寫 log（#91）。
+    #[error("不是有效的 xlsx")]
+    Parse(String),
 }
 
 /// calamine `Data` → 模型 [`Value`]（樣式丟棄，只留值語義）。
@@ -131,7 +135,7 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
         calamine::open_workbook_from_rs(BufReader::new(file))
-            .map_err(|e| IoError::Read(format!("{e:?}")))?;
+            .map_err(|e| IoError::Parse(format!("{e:?}")))?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok(Workbook::new());
@@ -441,6 +445,27 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("excel-rs-io-{nanos}-{name}"))
+    }
+
+    #[test]
+    fn parse_error_display_is_friendly_without_backend_detail() {
+        // #91：損壞／非 xlsx 的 Display 只給友善字串，calamine 細節留在 payload
+        // 供呼叫端寫 log，不上狀態列。
+        let path = tmp_path("not-xlsx.txt");
+        std::fs::write(&path, "this is not an xlsx").expect("write corrupt fixture");
+        let err = load_workbook(&path).expect_err("garbage must not parse");
+        assert_eq!(err.to_string(), "不是有效的 xlsx");
+        match err {
+            IoError::Parse(detail) => {
+                assert!(!detail.is_empty(), "calamine detail must be kept for log");
+                assert!(
+                    !detail.starts_with("不是有效的 xlsx"),
+                    "payload must be the raw detail, not the friendly text"
+                );
+            }
+            other => panic!("expected parse error, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
