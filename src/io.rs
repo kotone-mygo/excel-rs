@@ -710,6 +710,40 @@ mod tests {
     }
 
     #[test]
+    fn csv_trailing_comma_adds_an_empty_field() {
+        // #95（Seam 2）：尾端逗號多一個空欄位；256 欄再加尾端逗號即為第 257
+        // 欄（欄截斷），255 欄加尾端逗號剛好 256 欄（不算截斷）。
+        let full: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
+        let overflow = write_csv_fixture(
+            "trailing-257.csv",
+            format!("{},\n", full.join(",")).as_bytes(),
+        );
+        let (_, truncation) = load_workbook_with_truncation(&overflow).expect("csv must load");
+        assert_eq!(
+            truncation,
+            CsvTruncation {
+                rows: false,
+                cols: true
+            },
+            "a trailing comma after 256 fields must add a 257th (empty) field"
+        );
+        cleanup_csv_fixture(&overflow);
+
+        let exact: Vec<String> = (0..MAX_COLS - 1).map(|c| format!("c{c}")).collect();
+        let fits = write_csv_fixture(
+            "trailing-256.csv",
+            format!("{},\n", exact.join(",")).as_bytes(),
+        );
+        let (_, truncation) = load_workbook_with_truncation(&fits).expect("csv must load");
+        assert_eq!(
+            truncation,
+            CsvTruncation::default(),
+            "a trailing comma after 255 fields is exactly 256 fields"
+        );
+        cleanup_csv_fixture(&fits);
+    }
+
+    #[test]
     fn csv_open_maps_rows_and_names_sheet_after_file() {
         // #96（Seam 2）：`.csv` 走 CSV 讀取器；工作表名＝檔名去副檔名；
         // 逗號分欄、LF 分列，第一列是普通資料列。
