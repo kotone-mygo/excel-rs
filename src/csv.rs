@@ -6,6 +6,7 @@
 //! 寬容規則：`"` 只在欄位開頭才是引號、中段 `"` 是字面、引號內 `""` 還原
 //! 一個 `"`；未閉合引號吃到 EOF 不報錯；引號內 CRLF／CR 正規化成 LF；
 //! LF／CRLF／單獨 CR 都是列分隔。UTF-8 逐欄位驗證，錯誤帶 byte offset。
+//! 檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」（#98），不剖析二進位內容。
 //!
 //! 上限（#97）：逐列讀入，不把整檔放進記憶體；讀到第 10,001 列即停並回報
 //! 列截斷，第 257 欄之後只消耗不儲存並回報欄截斷。剛好 10,000 列／256 欄
@@ -15,13 +16,20 @@ use std::io::BufRead;
 
 use crate::model::{MAX_COLS, MAX_ROWS};
 
-/// CSV 讀取失敗：底層讀取錯誤，或欄位不是 UTF-8（後者帶 byte offset 供 log）。
+/// 檔首 ZIP magic（xlsx 等）：內容不是 CSV（#98）。
+const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
+/// 檔首 OLE magic（xls 等）：內容不是 CSV（#98）。
+const OLE_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
+
+/// CSV 讀取失敗：底層讀取錯誤、欄位不是 UTF-8，或檔首是二進位 magic。
 #[derive(Debug)]
 pub(crate) enum CsvError {
     /// 底層讀取失敗。
     Io(std::io::Error),
     /// 欄位不是 UTF-8；`offset` 是檔案中的 byte 位置。
     Utf8 { offset: usize },
+    /// 檔首是 ZIP／OLE magic，其實不是 CSV；`magic` 是 log 用的標籤。
+    NotCsv { magic: &'static str },
 }
 
 /// 剖析結果：已剖析的列與截斷旗標。
@@ -36,7 +44,25 @@ pub(crate) struct CsvRows {
 }
 
 /// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標。
+///
+/// 檔首 4 個原始 byte 先驗 ZIP／OLE magic（#98，先於 BOM 剝除），之後才
+/// 逐列讀入；不會把整檔放進記憶體。
 pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
+    // 只看檔首 4 個原始 byte：二進位格式不進 CSV 剖析（ADR-0020）。
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        match input.read(&mut prefix[prefix_len..]) {
+            Ok(0) => break,
+            Ok(n) => prefix_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(CsvError::Io(e)),
+        }
+    }
+    let prefix = &prefix[..prefix_len];
+    if let Some(magic) = binary_magic(prefix) {
+        return Err(CsvError::NotCsv { magic });
+    }
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut fields: Vec<String> = Vec::new();
     let mut field: Vec<u8> = Vec::new();
@@ -54,7 +80,12 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
 
     'lines: loop {
         line.clear();
-        if input.read_until(b'\n', &mut line).map_err(CsvError::Io)? == 0 {
+        if first_line {
+            // 探測 magic 用的前 4 個 byte 屬於第一列，接回來一起剖析。
+            line.extend_from_slice(prefix);
+        }
+        let n = input.read_until(b'\n', &mut line).map_err(CsvError::Io)?;
+        if n == 0 && line.is_empty() {
             break;
         }
         let mut i = 0usize;
@@ -170,6 +201,17 @@ fn push_field(
         field.clear();
     }
     Ok(())
+}
+
+/// 檔首是 ZIP（`PK\x03\x04`）或 OLE（`\xD0\xCF\x11\xE0`）就回傳 log 標籤。
+fn binary_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(ZIP_MAGIC) {
+        Some("ZIP（PK\\x03\\x04）")
+    } else if bytes.starts_with(OLE_MAGIC) {
+        Some("OLE（D0 CF 11 E0）")
+    } else {
+        None
+    }
 }
 
 /// 取出欄位文字並清空緩衝；非 UTF-8 回帶來源 offset 的錯誤。

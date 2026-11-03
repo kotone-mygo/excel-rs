@@ -1877,7 +1877,7 @@ fn write_open_fixture(name: &str) -> std::path::PathBuf {
 }
 
 /// 寫一個 `.csv` fixture 到專屬 temp 目錄：檔名可控（供工作表名斷言）。
-fn write_csv_fixture(name: &str, content: &str) -> std::path::PathBuf {
+fn write_csv_fixture(name: &str, content: impl AsRef<[u8]>) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2372,6 +2372,90 @@ fn colon_e_bang_forces_csv_open_when_dirty() {
         Some(format!("已開啟 {}", path.display()).as_str())
     );
     cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_reports_non_utf8_csv_and_keeps_document() {
+    // #98（Seam 1）：非 UTF-8 的 `.csv` 只給一級訊息，byte offset 不上狀態列；
+    // 目前文件、存檔目標與未存檔狀態都不變。
+    let path = write_csv_fixture("bad-encoding.csv", b"ok,\xff\n");
+    let target = tmp_xlsx("before-non-utf8.xlsx");
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep");
+    h.press(KeyCode::Esc);
+    h.stage_file_path(target.clone());
+    let before = h.state.workbook_snapshot();
+    assert!(h.state.is_dirty(), "setup must leave unsaved changes");
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    let want = format!(
+        "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
+        path.display()
+    );
+    assert_eq!(h.state.status(), Some(want.as_str()));
+    assert!(
+        !h.state.status().unwrap_or_default().contains("byte"),
+        "byte offset must stay out of the status bar"
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "failed open must keep the current document"
+    );
+    assert_eq!(
+        h.state.file_path(),
+        Some(target.as_path()),
+        "failed open must keep the save target"
+    );
+    assert!(
+        h.state.is_dirty(),
+        "failed open must keep the unsaved state"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_reports_binary_csv_and_keeps_document() {
+    // #98（Seam 1）：檔首是 ZIP／OLE magic 的 `.csv` 顯示「內容不是 CSV」；
+    // 目前文件、存檔目標與未存檔狀態都不變。
+    let zip = write_csv_fixture("zip-disguised.csv", b"PK\x03\x04rest");
+    let ole = write_csv_fixture("ole-disguised.csv", b"\xD0\xCF\x11\xE0rest");
+    let target = tmp_xlsx("before-binary.xlsx");
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep");
+    h.press(KeyCode::Esc);
+    h.stage_file_path(target.clone());
+    let before = h.state.workbook_snapshot();
+    assert!(h.state.is_dirty(), "setup must leave unsaved changes");
+
+    for path in [&zip, &ole] {
+        assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+        assert_eq!(h.state.mode(), Mode::Normal);
+        let want = format!(
+            "開啟失敗：{}：內容不是 CSV（副檔名與內容不符？）",
+            path.display()
+        );
+        assert_eq!(h.state.status(), Some(want.as_str()));
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "failed open must keep the current document"
+        );
+        assert_eq!(
+            h.state.file_path(),
+            Some(target.as_path()),
+            "failed open must keep the save target"
+        );
+        assert!(
+            h.state.is_dirty(),
+            "failed open must keep the unsaved state"
+        );
+    }
+    cleanup_csv_fixture(&zip);
+    cleanup_csv_fixture(&ole);
 }
 
 #[test]
@@ -5101,6 +5185,60 @@ fn user_errors_surface_in_status_and_log() {
             && !line.contains("不是有效的 xlsx")
             && !line.ends_with('：')),
         "log must keep the backend detail for parse failures, got:\n{log_text}"
+    );
+    // #98：CSV 讀取失敗的友善訊息只上狀態列；底層細節（byte offset／magic）
+    // 只進 log。
+    let bad_encoding = dir.join("bad-encoding.csv");
+    std::fs::write(&bad_encoding, b"ok,\xff\n").unwrap();
+    let mut h_encoding = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_encoding,
+        &format!("e! {}", bad_encoding.display())
+    ));
+    assert_eq!(
+        h_encoding.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
+                bad_encoding.display()
+            )
+            .as_str()
+        ),
+        "csv encoding failure must surface only the friendly message"
+    );
+    let disguised = dir.join("disguised.csv");
+    std::fs::write(&disguised, b"PK\x03\x04rest").unwrap();
+    let mut h_disguised = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_disguised,
+        &format!("e! {}", disguised.display())
+    ));
+    assert_eq!(
+        h_disguised.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：內容不是 CSV（副檔名與內容不符？）",
+                disguised.display()
+            )
+            .as_str()
+        ),
+        "binary csv failure must surface only the friendly message"
+    );
+    let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+    let bad_encoding_text = bad_encoding.display().to_string();
+    let disguised_text = disguised.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&bad_encoding_text)
+            && line.contains("byte 3")
+            && !line.contains("僅支援")),
+        "log must keep the csv byte offset, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&disguised_text)
+            && line.contains("ZIP")),
+        "log must keep the csv magic detail, got:\n{log_text}"
     );
     // 狀態列渲染含錯誤（一行）。
     h.render();

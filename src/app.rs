@@ -2237,9 +2237,9 @@ impl AppState {
         self.viewport = crate::ui::viewport::Viewport::default();
     }
 
-    /// 讀取既有 xlsx 換成目前文件（#91）：只讀不寫，失敗不動目前文件。
+    /// 讀取既有 xlsx／csv 換成目前文件（#91、#96）：只讀不寫，失敗不動目前文件。
     ///
-    /// 狀態列只放一級訊息；calamine 的解析細節寫 log，不上畫面。
+    /// 狀態列只放一級訊息；讀取器（calamine／CSV）的解析細節寫 log，不上畫面。
     /// 路徑級錯誤（無效檔名、缺檔、非普通檔）先擋，不把 OS 原文交給讀取器。
     pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
         if !crate::path::has_file_name(path) {
@@ -2256,7 +2256,7 @@ impl AppState {
         }
         let (workbook, truncation) =
             crate::io::load_workbook_with_truncation(path).map_err(|e| {
-                if let crate::io::IoError::Parse(detail) = &e {
+                if let Some(detail) = e.log_detail() {
                     append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
                 }
                 format!("開啟失敗：{}：{e}", path.display())
