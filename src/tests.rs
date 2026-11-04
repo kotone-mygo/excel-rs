@@ -281,6 +281,20 @@ fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
     h.terminal.backend().buffer()[(column, row)].bg
 }
 
+/// 畫面某格的前景、背景與修飾（#110：預覽暗色、選取底色保留的斷言）。
+fn cell_style(
+    h: &Harness,
+    column: u16,
+    row: u16,
+) -> (
+    ratatui::style::Color,
+    ratatui::style::Color,
+    ratatui::style::Modifier,
+) {
+    let cell = &h.terminal.backend().buffer()[(column, row)];
+    (cell.fg, cell.bg, cell.modifier)
+}
+
 /// 左鍵按下（#104 點擊的唯一事件形狀）。
 fn left_click(h: &mut Harness, column: u16, row: u16) {
     h.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
@@ -13831,4 +13845,210 @@ fn range_edit_help_descriptions_cover_visual_and_keep_keys() {
             h.buffer_text()
         );
     }
+}
+
+#[test]
+fn range_edit_preview_shows_composed_text() {
+    use ratatui::style::{Color, Modifier};
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "alpha");
+    put_cell(&mut h, 0, 1, "=5*7");
+    put_cell(&mut h, 1, 0, "beta");
+    put_cell(&mut h, 1, 1, "42");
+    put_cell(&mut h, 2, 0, "tail");
+    put_cell(&mut h, 2, 1, "0123456789AB");
+    h.recalc_for_test();
+    select_rect(&mut h, 0, 0, 2, 1);
+
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "x");
+    h.render();
+
+    // 五個非作用格：插入段 + 原內容；公式格是組合後的原文，不是值。
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(row1.contains("xalpha"), "A1 preview must compose:\n{row1}");
+    assert!(
+        row1.contains("x=5*7"),
+        "formula preview must be the raw composed text:\n{row1}"
+    );
+    assert!(
+        !row1.contains("35"),
+        "formula preview must not evaluate:\n{row1}"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(row2.contains("xbeta"), "A2 preview must compose:\n{row2}");
+    assert!(row2.contains("x42"), "B2 preview must compose:\n{row2}");
+    let row3 = screen_row(&h, screen_cell(&h, "A", "3").1);
+    assert!(row3.contains("xtail"), "A3 preview must compose:\n{row3}");
+    // 作用格仍是編輯器的 paint：長原內容格內捲動、游標反白都照舊。
+    assert!(
+        row3.contains("x0123456789A"),
+        "active cell must keep the editor scroll window:\n{row3}"
+    );
+
+    // 預覽格暗色、保留選取底色；作用格不是預覽樣式。
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    let (fg, bg, modifier) = cell_style(&h, ax, ay);
+    assert_eq!(fg, Color::DarkGray, "preview text must be dim");
+    assert!(
+        modifier.contains(Modifier::ITALIC),
+        "preview text must be dim"
+    );
+    assert_eq!(bg, Color::Yellow, "preview must keep the selection bg");
+    let (bx, by) = screen_cell(&h, "B", "3");
+    let (active_fg, active_bg, active_modifier) = cell_style(&h, bx, by);
+    assert_ne!(
+        active_fg,
+        Color::DarkGray,
+        "active cell keeps the editor paint"
+    );
+    assert_eq!(active_bg, Color::Blue, "active cell keeps the cursor bg");
+    assert!(!active_modifier.contains(Modifier::ITALIC));
+    // 游標格（第二個字元）仍是反白。
+    assert_eq!(
+        cell_style(&h, bx + 1, by).1,
+        Color::White,
+        "cursor cell must stay reverse-video"
+    );
+
+    // 刪字：預覽同步回到「插入段為空」的組合文字（公式格仍是原文）。
+    h.press(KeyCode::Backspace);
+    h.render();
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("alpha"),
+        "A1 must return to its content:\n{row1}"
+    );
+    assert!(
+        row1.contains("=5*7"),
+        "empty insert must preview the raw formula:\n{row1}"
+    );
+    assert!(
+        !row1.contains("35"),
+        "preview must stay raw after deleting:\n{row1}"
+    );
+    assert!(!row1.contains("xalpha"), "preview must be gone:\n{row1}");
+
+    // 再打一次，Ctrl-C 取消：畫面回到確實的內容、選取保留。
+    type_str(&mut h, "x");
+    h.render();
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    h.render();
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(row1.contains("alpha"), "cancel must restore A1:\n{row1}");
+    assert!(
+        row1.contains("35"),
+        "cancel must restore the formula value:\n{row1}\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        !row1.contains("xalpha"),
+        "cancel must drop the preview:\n{row1}"
+    );
+    let (fg, bg, modifier) = cell_style(&h, ax, ay);
+    assert_ne!(fg, Color::DarkGray, "cancel must drop the dim style");
+    assert!(!modifier.contains(Modifier::ITALIC));
+    assert_eq!(bg, Color::Yellow, "cancel must keep the selection");
+
+    // `a`：預覽是原內容 + 插入段（方向由編輯器的錨定端決定）。
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "y");
+    h.render();
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("alphay"),
+        "`a` preview must append after the content:\n{row1}"
+    );
+    assert!(
+        row1.contains("=5*7y"),
+        "`a` preview must append to the raw formula:\n{row1}"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(row2.contains("betay"), "`a` must append to A2:\n{row2}");
+    assert!(row2.contains("42y"), "`a` must append to B2:\n{row2}");
+
+    // 作用格的 `⏎` 佔位照一般 Insert；矩形內其他格仍顯示預覽。
+    let mut t = Harness::new(80, 20);
+    put_cell(&mut t, 0, 0, "ab\ncd");
+    put_cell(&mut t, 0, 1, "z");
+    t.place_cursor(0, 0);
+    t.press(KeyCode::Char('v'));
+    t.press(KeyCode::Char('l'));
+    t.press(KeyCode::Char('h'));
+    t.press(KeyCode::Char('i'));
+    t.press(KeyCode::Right);
+    t.press(KeyCode::Right);
+    t.render();
+    let row = screen_row(&t, screen_cell(&t, "A", "1").1);
+    assert!(
+        row.contains("ab⏎"),
+        "active cell must keep the break placeholder:\n{row}"
+    );
+    assert!(
+        row.contains("z"),
+        "non-active cell must stay visible:\n{row}"
+    );
+}
+
+#[test]
+fn range_edit_preview_does_not_change_layout() {
+    // 長插入段：預覽截斷到欄寬，欄寬、列高與右鄰格既有文字都不動。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    put_cell(&mut h, 0, 2, "neighbour");
+    select_rect(&mut h, 0, 0, 0, 1);
+    h.press(KeyCode::Char('i'));
+    h.render();
+    let before_c = screen_cell(&h, "C", "1");
+    let before_d = screen_cell(&h, "D", "1");
+    let before_row2 = screen_cell(&h, "A", "2");
+
+    type_str(&mut h, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    h.render();
+
+    let row = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row.contains("0123456789AB"),
+        "the preview must be truncated to the column width:\n{row}"
+    );
+    assert!(
+        row.contains("neighbour"),
+        "the right neighbour must keep its text:\n{row}"
+    );
+    assert_eq!(
+        screen_cell(&h, "C", "1"),
+        before_c,
+        "preview must not change the column width"
+    );
+    assert_eq!(
+        screen_cell(&h, "D", "1"),
+        before_d,
+        "preview must not change the column width"
+    );
+    assert_eq!(
+        screen_cell(&h, "A", "2"),
+        before_row2,
+        "preview must not change the row height"
+    );
+
+    // W 開啟、矩形內的非作用格比作用格長：預覽再多字也不撐高列高。
+    let mut w = Harness::new(80, 20);
+    let long = "0123456789".repeat(6);
+    put_cell(&mut w, 0, 0, &long);
+    put_cell(&mut w, 0, 1, "b");
+    w.press(KeyCode::Char('W'));
+    select_rect(&mut w, 0, 0, 0, 1);
+    w.press(KeyCode::Char('i'));
+    w.render();
+    let before_next = screen_cell(&w, "A", "2").1;
+    type_str(&mut w, "x");
+    w.render();
+    assert_eq!(
+        screen_cell(&w, "A", "2").1,
+        before_next,
+        "wrapped row height must stay derived from real content:\n{}",
+        w.buffer_text()
+    );
 }
