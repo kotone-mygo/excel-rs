@@ -13951,6 +13951,23 @@ fn range_edit_preview_shows_composed_text() {
     assert!(!modifier.contains(Modifier::ITALIC));
     assert_eq!(bg, Color::Yellow, "cancel must keep the selection");
 
+    // `a`：預覽是原內容 + 插入段（方向由編輯器的錨定端決定）。
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "y");
+    h.render();
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("alphay"),
+        "`a` preview must append after the content:\n{row1}"
+    );
+    assert!(
+        row1.contains("=5*7y"),
+        "`a` preview must append to the raw formula:\n{row1}"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(row2.contains("betay"), "`a` must append to A2:\n{row2}");
+    assert!(row2.contains("42y"), "`a` must append to B2:\n{row2}");
+
     // 作用格的 `⏎` 佔位照一般 Insert；矩形內其他格仍顯示預覽。
     let mut t = Harness::new(80, 20);
     put_cell(&mut t, 0, 0, "ab\ncd");
