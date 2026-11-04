@@ -4082,16 +4082,17 @@ fn visual_paste_single_cell_selection_expands_whole_block() {
 #[test]
 fn visual_paste_size_mismatch_keeps_visual_and_writes_nothing() {
     // #101：選取較大但不成倍數 → 不寫入、不入歷史、不動未存檔，保留 Visual。
+    // #100 review：從乾淨文件起算（未存檔 false、undo 深度 0），才能抓出假的
+    // dirty 標記；活頁簿快照前後相等釘住「什麼都沒寫」。
     let mut h = Harness::new(80, 20);
     clipboard_2x2(&mut h);
-    // 先做一筆真編輯，建立 undo 深度與未存檔的比較基準。
-    h.place_cursor(10, 10);
-    h.press(KeyCode::Char('i'));
-    type_str(&mut h, "keep");
-    h.press(KeyCode::Esc);
-    let undo_before = h.state.undo_depth();
-    assert!(h.state.is_dirty());
+    assert_eq!(h.state.undo_depth(), 0);
+    assert!(
+        !h.state.is_dirty(),
+        "fixture must start on a clean document"
+    );
     select_rect(&mut h, 4, 3, 6, 4);
+    let before = h.state.workbook_snapshot();
 
     h.press(KeyCode::Char('p'));
 
@@ -4100,18 +4101,20 @@ fn visual_paste_size_mismatch_keeps_visual_and_writes_nothing() {
     assert_eq!(h.state.selection().anchor, Some((4, 3)));
     assert_eq!(h.state.selected_bounds(), (4, 3, 6, 4));
     assert_eq!(h.state.cursor(), (6, 4), "cursor must not move");
-    assert_eq!(
-        h.state.undo_depth(),
-        undo_before,
-        "failed paste pushes no history"
-    );
+    assert_eq!(h.state.undo_depth(), 0, "failed paste pushes no history");
+    assert_eq!(h.state.last_undo_label(), None);
     assert!(
-        h.state.is_dirty(),
-        "failed paste leaves unsaved state unchanged"
+        !h.state.is_dirty(),
+        "failed paste must not mark the document dirty"
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "failed paste must leave the whole workbook untouched"
     );
     assert_eq!(h.state.cell_text(4, 3), "", "failed paste writes nothing");
+    assert_eq!(h.state.cell_text(5, 4), "");
     assert_eq!(h.state.cell_text(6, 4), "");
-    assert_eq!(h.state.cell_text(10, 10), "keep");
 }
 
 #[test]
@@ -10834,7 +10837,11 @@ fn dot_replay_size_mismatch_writes_nothing_and_keeps_register() {
     h.place_cursor(8, 7);
     h.press(KeyCode::Char('.'));
 
-    assert_eq!(h.state.status(), Some("選取 3x3 與剪貼簿 2x2 不成倍數"));
+    assert_eq!(
+        h.state.status(),
+        Some("區域 3x3 與剪貼簿 2x2 不成倍數"),
+        "Normal replay has no selection, so the error names the recorded 區域"
+    );
     assert_eq!(h.state.mode(), Mode::Normal, "replay stays in Normal");
     assert_eq!(h.state.undo_depth(), 1, "failed replay pushes no history");
     assert_eq!(
@@ -10917,6 +10924,62 @@ fn dot_replays_recorded_region_with_current_clipboard() {
     }
     assert_eq!(h.state.undo_depth(), 3);
     assert_eq!(h.state.status(), Some("已貼上 4 格"));
+}
+
+#[test]
+fn dot_replay_skips_blocks_whose_origin_is_off_grid() {
+    // #100 review（硬性）：Normal 貼 2x2 → 改 1x1 剪貼簿 → 在最後一列／欄按 `.`。
+    // 記錄區域的後續塊起點落在 grid 外；整塊跳過，不能讓 `paste_clipboard`
+    // 擲回（提交接縫會把整次重播回滾）。狀態 / undo 標籤只算實際落格。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(4, 3);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    put_cell(&mut h, 0, 0, "solo");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "fixture must switch to a 1x1 clipboard"
+    );
+
+    let edge = (MAX_ROWS - 1, MAX_COLS - 1);
+    h.place_cursor(edge.0, edge.1);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(edge.0, edge.1), "solo");
+    assert_eq!(
+        h.state.status(),
+        Some("已貼上 1 格"),
+        "replay must clip at the grid edge instead of failing"
+    );
+    assert_eq!(h.state.last_undo_label(), Some("貼上 1 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), edge);
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "clipped replay must leave the clipboard unchanged"
+    );
+
+    // 重播成功不覆寫暫存器：換到空曠處再 `.` 仍以記錄的 2x2 區域填滿。
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+    for row in 8..=9 {
+        for col in 6..=7 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "solo",
+                "recorded 2x2 region must still replay after the clipped replay"
+            );
+        }
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 3);
 }
 
 #[test]
