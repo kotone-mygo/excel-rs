@@ -3270,38 +3270,20 @@ impl AppState {
         }
     }
 
-    /// 滾輪垂直自由捲動（ADR-0022）：由已存原點沿列累加顯示列高，跨至少
-    /// [`WHEEL_STEP_LINES`] 個顯示行（取整列、至少 1 列），夾在合法列範圍。
-    ///
-    /// 只依已存視窗預算量測，不追逐游標；滾輪在 Insert 與覆蓋層被擋掉，
-    /// 因此量測不需要編輯列。
+    /// 滾輪垂直自由捲動（ADR-0022）：列原點計算在顯示層
+    /// [`crate::ui::viewport::scrolled_top`]，這裡只傳入 [`WHEEL_STEP_LINES`]
+    /// 政策與已存視窗預算。
     fn scroll_viewport_rows(&mut self, down: bool) {
-        let viewport = self.viewport;
-        let (left, cols, lines) = (viewport.left, viewport.cols.max(1), viewport.lines.max(1));
-        let wrap = self.wrap_enabled;
-        let top = {
-            let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
-                return;
-            };
-            let height_at = |row: usize| {
-                crate::ui::viewport::display_height(sheet, row, left, cols, wrap, lines, None)
-            };
-            let mut top = viewport.top.min(MAX_ROWS - 1);
-            let mut covered = 0usize;
-            if down {
-                while covered < WHEEL_STEP_LINES && top + 1 < MAX_ROWS {
-                    covered = covered.saturating_add(height_at(top));
-                    top += 1;
-                }
-            } else {
-                while covered < WHEEL_STEP_LINES && top > 0 {
-                    top -= 1;
-                    covered = covered.saturating_add(height_at(top));
-                }
-            }
-            top
+        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+            return;
         };
-        self.viewport.top = top;
+        self.viewport.top = crate::ui::viewport::scrolled_top(
+            sheet,
+            self.viewport,
+            self.wrap_enabled,
+            WHEEL_STEP_LINES,
+            down,
+        );
     }
 
     /// 滾輪水平自由捲動（ADR-0022）：一次一欄，夾在合法欄範圍。

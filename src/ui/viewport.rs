@@ -422,6 +422,39 @@ pub fn row_display_height(
     measured.content_driven.then_some(measured.height)
 }
 
+/// 滾輪垂直自由捲動後的列原點（ADR-0022）：由 `prev` 沿列累加顯示列高，
+/// 跨越至少 `step_lines` 個顯示行（取整列、至少 1 列），夾在合法列範圍。
+///
+/// `down` 為真往後捲、否則往前捲；只量測 `prev` 已存的視窗預算，不追逐
+/// 游標。與 [`derive`] 共用 [`display_height`]／[`measure_row`]，不重寫列高
+/// 與折行規則。純函數，超界原點與退化預算只夾取、不 panic。
+pub fn scrolled_top(
+    sheet: &Worksheet,
+    prev: Viewport,
+    wrap_enabled: bool,
+    step_lines: usize,
+    down: bool,
+) -> usize {
+    let left = prev.left;
+    let cols = prev.cols.max(1);
+    let lines = prev.lines.max(1);
+    let height_at = |row: usize| display_height(sheet, row, left, cols, wrap_enabled, lines, None);
+    let mut top = prev.top.min(MAX_ROWS - 1);
+    let mut covered = 0usize;
+    if down {
+        while covered < step_lines && top + 1 < MAX_ROWS {
+            covered = covered.saturating_add(height_at(top));
+            top += 1;
+        }
+    } else {
+        while covered < step_lines && top > 0 {
+            top -= 1;
+            covered = covered.saturating_add(height_at(top));
+        }
+    }
+    top
+}
+
 /// 每幀唯一推導：由格游標、跟隨開關、前一個視窗與 grid 尺寸衍生當幀視窗與
 /// 列切片。
 ///
@@ -1043,6 +1076,124 @@ mod tests {
             row_display_height(&ws, 0, 0, 8, true, 10, Some(&edit)),
             Some(6)
         );
+    }
+
+    #[test]
+    fn scrolled_top_steps_three_flat_rows() {
+        let ws = Worksheet::new("S");
+        let prev = Viewport {
+            top: 0,
+            left: 0,
+            lines: 20,
+            cols: 8,
+        };
+        assert_eq!(scrolled_top(&ws, prev, false, 3, true), 3);
+        assert_eq!(scrolled_top(&ws, prev, false, 3, false), 0);
+
+        let lower = Viewport { top: 6, ..prev };
+        assert_eq!(scrolled_top(&ws, lower, false, 3, false), 3);
+    }
+
+    #[test]
+    fn scrolled_top_rounds_tall_rows_up_to_whole_rows() {
+        // 一次 3 顯示行：列高 h 每次前進 ceil(3/h) 列，至少 1 列。
+        for height in 2..=8u16 {
+            let mut ws = Worksheet::new("S");
+            for row in 0..12 {
+                ws.set_row_height(row, height).unwrap();
+            }
+            let prev = Viewport {
+                top: 0,
+                left: 0,
+                lines: 20,
+                cols: 8,
+            };
+            let want = (3usize.div_ceil(height as usize)).max(1);
+            assert_eq!(
+                scrolled_top(&ws, prev, false, 3, true),
+                want,
+                "down at row height {height}"
+            );
+            let lower = Viewport { top: 8, ..prev };
+            assert_eq!(
+                scrolled_top(&ws, lower, false, 3, false),
+                8 - want,
+                "up at row height {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrolled_top_clamps_at_last_row_when_scrolling_down() {
+        let ws = Worksheet::new("S");
+        let prev = Viewport {
+            top: MAX_ROWS - 1,
+            left: 0,
+            lines: 20,
+            cols: 8,
+        };
+        assert_eq!(scrolled_top(&ws, prev, false, 3, true), MAX_ROWS - 1);
+        let near = Viewport {
+            top: MAX_ROWS - 2,
+            ..prev
+        };
+        assert_eq!(scrolled_top(&ws, near, false, 3, true), MAX_ROWS - 1);
+        let out = Viewport {
+            top: MAX_ROWS + 5,
+            ..prev
+        };
+        assert_eq!(
+            scrolled_top(&ws, out, false, 3, true),
+            MAX_ROWS - 1,
+            "out-of-range origin clamps before stepping"
+        );
+    }
+
+    #[test]
+    fn scrolled_top_clamps_at_first_row_when_scrolling_up() {
+        let ws = Worksheet::new("S");
+        for top in [0, 1, 2] {
+            let prev = Viewport {
+                top,
+                left: 0,
+                lines: 20,
+                cols: 8,
+            };
+            assert_eq!(
+                scrolled_top(&ws, prev, false, 3, false),
+                0,
+                "up from row {top}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrolled_top_is_pure_and_never_panics() {
+        // 相同輸入重複呼叫得到同一答案；退化預算與超界原點都不 panic。
+        let ws = Worksheet::new("S");
+        let cases = [
+            Viewport::default(),
+            Viewport {
+                top: MAX_ROWS,
+                left: MAX_COLS,
+                lines: 0,
+                cols: 0,
+            },
+            Viewport {
+                top: MAX_ROWS - 1,
+                left: 0,
+                lines: 1,
+                cols: 1,
+            },
+        ];
+        for prev in cases {
+            for down in [false, true] {
+                let first = scrolled_top(&ws, prev, false, 3, down);
+                let second = scrolled_top(&ws, prev, false, 3, down);
+                assert_eq!(first, second, "scrolled_top must be pure");
+                assert!(first < MAX_ROWS, "origin must stay in range");
+            }
+        }
     }
 
     #[test]
