@@ -65,18 +65,18 @@ pub struct Slice {
 ///
 /// 與繪製同一份事實（ADR-0022）：只留命中需要的資料——grid 區塊（含邊框）、
 /// 視窗原點、各可見列高與各可見欄寬；命中函式不重算排版常數。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HitGeometry {
     /// grid 區塊（含上下左右邊框，與 [`crate::ui::draw`] 同一塊）。
-    pub grid: Rect,
+    grid: Rect,
     /// 視窗列原點（切片第一列的絕對列號）。
-    pub top: usize,
+    top: usize,
     /// 視窗欄原點（切片第一欄的絕對欄號）。
-    pub left: usize,
+    left: usize,
     /// 自 `top` 起的可見列高（顯示列高，含折行與存量列高）。
-    pub row_heights: Vec<u16>,
+    row_heights: Vec<u16>,
     /// 自 `left` 起的可見欄寬（與表格欄寬同一來源）。
-    pub col_widths: Vec<u16>,
+    col_widths: Vec<u16>,
 }
 
 impl HitGeometry {
