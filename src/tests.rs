@@ -5,7 +5,8 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
 use ratatui::{Terminal, backend::TestBackend};
 
 use crate::app::{AppState, PendingKey};
@@ -31,21 +32,29 @@ pub struct Harness {
 impl Harness {
     /// 建立 harness（預設 80×20）。
     pub fn new(width: u16, height: u16) -> Self {
-        let backend = TestBackend::new(width, height);
-        let terminal = Terminal::new(backend).expect("test terminal");
-        Self {
-            state: AppState::with_defaults(),
-            terminal,
-            was_overlay: false,
-        }
+        Self::build(width, height, AppState::with_defaults())
     }
 
     /// 建立 harness，啟動時狀態列帶一則警告（例如 `Config` 解析失敗）。
     pub fn with_status(width: u16, height: u16, message: impl Into<String>) -> Self {
+        Self::build(
+            width,
+            height,
+            AppState::new(&Config::default(), Some(message.into())),
+        )
+    }
+
+    /// 建立 harness，以非預設 [`Config`] 建構 `AppState`（#104 滑鼠設定）。
+    pub fn with_config(width: u16, height: u16, config: &Config) -> Self {
+        Self::build(width, height, AppState::new(config, None))
+    }
+
+    /// 共用建構：只建立測試終端與清除旗標，狀態由呼叫端提供。
+    fn build(width: u16, height: u16, state: AppState) -> Self {
         let backend = TestBackend::new(width, height);
         let terminal = Terminal::new(backend).expect("test terminal");
         Self {
-            state: AppState::new(&Config::default(), Some(message.into())),
+            state,
             terminal,
             was_overlay: false,
         }
@@ -104,6 +113,16 @@ impl Harness {
     /// 貼上文字（單一事件；與 `press` 同接縫，直接走 `handle_paste`）。
     pub fn paste(&mut self, text: &str) {
         self.state.handle_paste(text);
+    }
+
+    /// 送一個滑鼠事件（與 `press`／`paste` 同接縫；主迴圈也是先畫再讀）。
+    pub fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        self.state.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        });
     }
 
     /// 重繪到 `TestBackend`（經 `AppState::render_frame` 與主迴圈共用清除策略）。
@@ -223,6 +242,368 @@ fn movement_clamps_at_grid_edges() {
     h.press(KeyCode::Char('h'));
     h.press(KeyCode::Char('k'));
     assert_eq!(h.state.cursor(), (0, 0));
+}
+
+/// 由畫面推點擊點（#104：不重用命中公式）：欄名在表頭列 `y=1`，列號在
+/// 左側 `x=1..=5`；回傳兩者交叉的格內左上角座標。只用於固定 80×20 版面
+/// 且列號為個位數的斷言（`1`..`9`）。
+fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
+    let buf = h.terminal.backend().buffer();
+    let area = buf.area;
+    // 固定 80×20：grid 佔上 17 列，表格欄名列是第一列內緣（y=1）。
+    let header_y = 1;
+    let col_x = (0..area.width)
+        .find(|&x| buf[(x, header_y)].symbol() == column_name)
+        .unwrap_or_else(|| panic!("column {column_name} must be on screen"));
+    let row_y = (2..area.height)
+        .find(|&y| (1..=5u16).any(|x| buf[(x, y)].symbol() == row_label))
+        .unwrap_or_else(|| panic!("row {row_label} must be on screen"));
+    (col_x, row_y)
+}
+
+/// 左鍵按下（#104 點擊的唯一事件形狀）。
+fn left_click(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+}
+
+#[test]
+fn mouse_click_moves_cell_cursor_and_status_to_hit_cell() {
+    // #104：點擊可見格 → 格游標與狀態列位址都落在該格；座標由畫面推導。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (x, y) = screen_cell(&h, "C", "5");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (4, 2));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert!(!h.state.is_dirty(), "click must not change file content");
+
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("C5"), "status must show C5:\n{text}");
+
+    // 同一份畫面再推 A1，點回左上。
+    let (x, y) = screen_cell(&h, "A", "1");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (0, 0));
+    h.render();
+    assert!(h.buffer_text().contains("A1"), "status must show A1");
+}
+
+#[test]
+fn mouse_click_reaches_blank_cell_outside_used_range() {
+    // #104／US12：已用範圍外的空白格也可點，座標由畫面列號／欄名交叉推導。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (x, y) = screen_cell(&h, "D", "9");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (8, 3));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(8, 3), "");
+}
+
+#[test]
+fn mouse_click_ignores_header_border_status_and_blank_right_area() {
+    // #104：欄名列、列號欄、邊框、狀態列與最後一欄右側空白都不改變狀態。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    h.render();
+    // 固定 80×20 版面硬編的忽略區（表頭 y=1、資料 y=2..15、下邊框 y=16、
+    // 狀態列 y=17..；最後一欄右側空白 x=71..=78）。
+    for (x, y) in [
+        (8, 1),  // 欄名列
+        (3, 4),  // 列號欄
+        (0, 4),  // 左邊框
+        (79, 4), // 右邊框
+        (8, 0),  // 上邊框
+        (8, 16), // 下邊框
+        (8, 18), // 狀態列
+        (75, 4), // 最後一欄右側空白
+    ] {
+        left_click(&mut h, x, y);
+        assert_eq!(h.state.cursor(), (1, 1), "({x},{y}) must not move");
+        assert_eq!(h.state.mode(), Mode::Normal);
+    }
+    assert_eq!(h.state.undo_depth(), 0, "ignored clicks must not record");
+}
+
+#[test]
+fn mouse_moved_buttons_release_and_wheel_change_nothing() {
+    // #104：`Moved`、右／中鍵與滾輪（#106 前）一律不改變可觀察狀態。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('j'));
+    h.render();
+    let status = h.state.status().map(str::to_string);
+    for kind in [
+        MouseEventKind::Moved,
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::Down(MouseButton::Middle),
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::ScrollDown,
+        MouseEventKind::ScrollUp,
+        MouseEventKind::ScrollLeft,
+        MouseEventKind::ScrollRight,
+    ] {
+        h.mouse(kind, 33, 6); // C5
+        assert_eq!(h.state.cursor(), (1, 0), "{kind:?} must not move");
+        assert_eq!(
+            h.state.mode(),
+            Mode::Normal,
+            "{kind:?} must not change mode"
+        );
+        assert_eq!(
+            h.state.status().map(str::to_string),
+            status,
+            "{kind:?} must not change status"
+        );
+        assert_eq!(h.state.selection().anchor, None, "{kind:?} must not select");
+    }
+}
+
+#[test]
+fn mouse_click_in_insert_commits_value_then_moves() {
+    // #104／US21：Insert 中點別格先走一般提交保留已輸入內容，再絕對移格。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "hello");
+    assert_eq!(h.state.mode(), Mode::Insert);
+    h.render();
+
+    let (x, y) = screen_cell(&h, "B", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.mode(), Mode::Normal, "click must finish editing");
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert_eq!(h.state.cell_text(0, 0), "hello", "typed value must survive");
+    assert!(h.state.is_dirty());
+
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains("hello"),
+        "committed value must render:\n{text}"
+    );
+    assert!(text.contains("B2"), "status must show B2:\n{text}");
+}
+
+#[test]
+fn mouse_click_on_same_cell_in_insert_keeps_editing() {
+    // #104／US22：Insert 中點同一格是 no-op，不提交、不結束編輯。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "x");
+    h.render();
+    let (x, y) = screen_cell(&h, "A", "1");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.mode(), Mode::Insert);
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(editing(&h.state).text(), "x");
+    assert!(!h.state.is_dirty(), "same-cell click must not commit");
+}
+
+#[test]
+fn mouse_click_in_visual_collapses_selection_and_moves() {
+    // #104／US7：Visual 中點擊收合選取回 Normal，並把游標移到命中格。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('j'));
+    assert!(h.state.is_visual());
+    h.render();
+
+    let (x, y) = screen_cell(&h, "C", "3");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (2, 2));
+    assert_eq!(h.state.selection().anchor, None);
+    h.render();
+    assert!(h.buffer_text().contains("C3"));
+}
+
+#[test]
+fn mouse_click_is_ignored_by_overlays_and_command_input() {
+    // #104：覆蓋層與命令列中的點擊依既有優先序被忽略（不移動、不關閉）。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    left_click(&mut h, 33, 6);
+    assert!(h.state.help_visible(), "help must stay open");
+    assert_eq!(h.state.cursor(), (0, 0));
+    h.press(KeyCode::Esc);
+
+    h.press(KeyCode::F(1));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("公式"),
+        "cheat sheet must be open"
+    );
+    left_click(&mut h, 33, 6);
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert!(
+        compact(&h.buffer_text()).contains("公式"),
+        "cheat sheet click must be ignored, not close it"
+    );
+    h.press(KeyCode::Esc);
+
+    h.press(KeyCode::Char(':'));
+    assert_eq!(h.state.mode(), Mode::CommandLine);
+    h.render();
+    left_click(&mut h, 33, 6);
+    assert_eq!(h.state.mode(), Mode::CommandLine);
+    assert_eq!(h.state.cursor(), (0, 0));
+    h.press(KeyCode::Esc);
+
+    h.press(KeyCode::Char('/'));
+    assert_eq!(h.state.mode(), Mode::Search);
+    h.render();
+    left_click(&mut h, 33, 6);
+    assert_eq!(h.state.mode(), Mode::Search);
+    assert_eq!(h.state.cursor(), (0, 0));
+}
+
+#[test]
+fn mouse_click_on_spilled_text_selects_column_under_pointer() {
+    // #104／US31：溢出顯示的文字以指標所在欄為準，不追回來源格。
+    let mut h = Harness::new(80, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("abcdefghijklmnopqrstuvwxyz"));
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains("abcdefghijklmnopqrstuvwxyz"),
+        "long value must spill across columns:\n{text}"
+    );
+    // x=22 落在 B 欄（x=20..31）的溢出文字上。
+    left_click(&mut h, 22, 2);
+    assert_eq!(h.state.cursor(), (0, 1), "must select B1, not source A1");
+}
+
+#[test]
+fn mouse_click_discards_pending_numeric_prefix() {
+    // #104：點擊是絕對移動，與既有移動命令一致丟棄數字前綴。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('3'));
+    assert_eq!(h.state.pending_count(), Some(3));
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert_eq!(h.state.pending_count(), None);
+    // 後續 `j` 走一步，不吞先前的 3。
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor(), (2, 1));
+}
+
+#[test]
+fn mouse_events_are_ignored_when_mouse_disabled() {
+    // #104：`:set mouse off` 與 `[mouse] enabled = false` 都讓事件被忽略。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    assert!(!type_cmd(&mut h, "set mouse off"));
+    left_click(&mut h, 33, 6);
+    assert_eq!(h.state.cursor(), (0, 0));
+
+    let config = Config {
+        mouse: crate::config::MouseConfig { enabled: false },
+        ..Config::default()
+    };
+    let mut c = Harness::with_config(80, 20, &config);
+    c.render();
+    left_click(&mut c, 33, 6);
+    assert_eq!(c.state.cursor(), (0, 0));
+    // `:set mouse on` 交回後同一個事件形狀立即生效（下一輪主迴圈對帳）。
+    assert!(!type_cmd(&mut c, "set mouse on"));
+    c.render();
+    left_click(&mut c, 33, 6);
+    assert_eq!(c.state.cursor(), (4, 2));
+}
+
+#[test]
+fn mouse_events_do_not_enter_dot_replay_or_overwrite_repeat() {
+    // #104：滑鼠不進 `.` 重播、不寫 `Repeat`；先前的編輯仍可重播。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "hi");
+    h.press(KeyCode::Enter); // 提交 A1 並下移到 A2；Repeat 記住這次編輯
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), "hi");
+
+    h.render();
+    h.mouse(MouseEventKind::Moved, 33, 6);
+    let (x, y) = screen_cell(&h, "B", "3");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (2, 1));
+
+    // `.` 仍重播剛才的編輯（若點擊污染 Repeat 就不會落到 B3）。
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(2, 1), "hi", "dot must replay the edit");
+    assert_eq!(h.state.cursor(), (3, 1), "edit's confirm move must apply");
+}
+
+#[test]
+fn mouse_capture_failure_warns_once_in_status() {
+    // #104：擷取失敗不中止啟動；狀態列留一則警告。終端機序列沒有注入點
+    // （見 spec Testing Decisions），此處直接走 `main` 的 production 通報接縫。
+    let mut h = Harness::new(80, 20);
+    h.state.warn_mouse_capture_failed("unsupported");
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains("滑鼠擷取失敗") && msg.contains("unsupported"),
+        "status must warn about capture failure, got: {msg}"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("滑鼠擷取失敗"),
+        "warning must render in the status bar"
+    );
+}
+
+#[test]
+fn mouse_click_works_with_vim_disabled() {
+    // #104／US29：滑鼠不依賴 Vim 開關，關閉時點擊行為相同。
+    let mut h = Harness::new(80, 20);
+    h.state.set_vim(false);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "3");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (2, 1));
+    assert_eq!(h.state.mode(), Mode::Normal);
+}
+
+#[test]
+fn mouse_click_lands_correctly_with_tall_rows_and_wrapped_text() {
+    // #104：命中 y 累加顯示列高，不假設一邏輯列一顯示行。
+    let mut h = Harness::new(80, 20);
+    for _ in 0..6 {
+        h.press(KeyCode::Char('+'));
+    }
+    assert_eq!(h.state.row_height(0), 7);
+    h.render();
+    // 列 0 佔 y=2..=8，列 1 自 y=9 起；座標由畫面列號推導。
+    let (x, y) = screen_cell(&h, "B", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (1, 1));
+
+    // 折行：W 開啟後長文把列 0 撐成兩行，列 1 自 y=4 起。
+    let mut w = Harness::new(80, 20);
+    w.stage_cell(0, 0, ModelCell::from_input("hello world long text"));
+    w.press(KeyCode::Char('W'));
+    w.render();
+    let (x, y) = screen_cell(&w, "B", "2");
+    left_click(&mut w, x, y);
+    assert_eq!(w.state.cursor(), (1, 1));
+}
+
+#[test]
+fn mouse_click_lands_correctly_in_clipped_last_column() {
+    // #104：最後一欄被右邊框裁切時，欄內 x 仍命中該欄；邊框本身忽略。
+    let mut h = Harness::new(80, 20);
+    h.stage_col_width(0, 75);
+    h.render();
+    left_click(&mut h, 60, 3);
+    assert_eq!(h.state.cursor(), (1, 0));
+    left_click(&mut h, 79, 3);
+    assert_eq!(h.state.cursor(), (1, 0), "right border must be ignored");
 }
 
 #[test]
@@ -3177,6 +3558,73 @@ fn colon_set_vim_switches_with_status_and_rejects_bad_arg() {
     assert!(!type_cmd(&mut h, "zzz"));
     assert!(h.state.status().is_some_and(|s| s.contains("未知")));
     assert_eq!(h.state.mode(), Mode::Normal);
+}
+
+#[test]
+fn mouse_defaults_on_and_colon_set_toggles_named_query() {
+    // #104：滑鼠預設開啟；`:set mouse on|off` 改具名查詢並在狀態列明示。
+    let mut h = Harness::new(80, 20);
+    assert!(h.state.mouse_enabled(), "mouse must default on");
+    assert!(!type_cmd(&mut h, "set mouse off"));
+    assert!(!h.state.mouse_enabled());
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert!(
+        h.state.status().is_some_and(|s| s.contains('關')),
+        "status must show mouse off, got: {:?}",
+        h.state.status()
+    );
+    assert!(!type_cmd(&mut h, "set mouse on"));
+    assert!(h.state.mouse_enabled());
+    assert!(
+        h.state.status().is_some_and(|s| s.contains('開')),
+        "status must show mouse on, got: {:?}",
+        h.state.status()
+    );
+}
+
+#[test]
+fn colon_set_usage_error_names_vim_and_mouse() {
+    // #104：`:set` 用法錯誤同時列出兩種設定，不靜默接受未知子命令。
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "set mouse foo"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains("vim") && msg.contains("mouse"),
+        ":set usage must name vim and mouse, got: {msg}"
+    );
+    assert_eq!(h.state.mode(), Mode::Normal);
+    // 壞參數不改狀態。
+    assert!(h.state.mouse_enabled());
+    assert!(h.state.vim_enabled());
+}
+
+#[test]
+fn colon_help_mentions_mouse_setting() {
+    // #104：`:help` 文字補上 `:set mouse`，且既有 `:set vim` 不消失。
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    for want in [":set mouse", ":set vim", ":set"] {
+        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    }
+}
+
+#[test]
+fn appstate_new_respects_disabled_mouse_config() {
+    // #104：`[mouse] enabled = false` 讓啟動就沒有擷取（具名查詢可觀察）。
+    let config = Config {
+        mouse: crate::config::MouseConfig { enabled: false },
+        ..Config::default()
+    };
+    let mut h = Harness::with_config(80, 20, &config);
+    assert!(
+        !h.state.mouse_enabled(),
+        "config disabled mouse must start off"
+    );
+    // 其餘設定不受影響，執行中仍可 `:set mouse on` 交回來。
+    assert!(h.state.vim_enabled());
+    assert!(!type_cmd(&mut h, "set mouse on"));
+    assert!(h.state.mouse_enabled());
 }
 
 #[test]

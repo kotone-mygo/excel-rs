@@ -7,11 +7,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use ratatui::layout::Rect;
+
 use crate::editor::EditRow;
 use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
 use crate::text::split_at_display_width;
 
-use super::{GRID_OVERHEAD_W, cell_text, hard_line_slices};
+use super::{GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
@@ -57,6 +59,108 @@ pub struct Slice {
     pub viewport: Viewport,
     /// 自 `viewport.top` 起、長度為 `min(lines, MAX_ROWS - top)` 的列。
     pub rows: Vec<RowLayout>,
+}
+
+/// 每幀命中幾何：由當幀 [`Slice`] 與 grid 區塊產出，供下一個事件使用。
+///
+/// 與繪製同一份事實（ADR-0022）：只留命中需要的資料——grid 區塊（含邊框）、
+/// 視窗原點、各可見列高與各可見欄寬；命中函式不重算排版常數。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HitGeometry {
+    /// grid 區塊（含上下左右邊框，與 [`crate::ui::draw`] 同一塊）。
+    pub grid: Rect,
+    /// 視窗列原點（切片第一列的絕對列號）。
+    pub top: usize,
+    /// 視窗欄原點（切片第一欄的絕對欄號）。
+    pub left: usize,
+    /// 自 `top` 起的可見列高（顯示列高，含折行與存量列高）。
+    pub row_heights: Vec<u16>,
+    /// 自 `left` 起的可見欄寬（與表格欄寬同一來源）。
+    pub col_widths: Vec<u16>,
+}
+
+impl HitGeometry {
+    /// 由當幀切片與 grid 區塊建幾何：同一次推導的切片，不另算排版。
+    pub fn from_slice(grid: Rect, slice: &Slice, sheet: &Worksheet) -> Self {
+        let left = slice.viewport.left;
+        let end = painted_end(left, slice.viewport.cols);
+        let col_widths = (left..end).map(|c| sheet.col_width(c)).collect();
+        let row_heights = slice
+            .rows
+            .iter()
+            .map(|row| u16::try_from(row.height).unwrap_or(u16::MAX))
+            .collect();
+        Self {
+            grid,
+            top: slice.viewport.top,
+            left,
+            row_heights,
+            col_widths,
+        }
+    }
+}
+
+/// 螢幕座標 → 格位址 `(列, 欄)`；標頭、邊框、欄距與空白區回 `None`。
+///
+/// 純函式（ADR-0022）：y 由欄名列之下累加顯示列高、止於下邊框；x 由列號欄與
+/// 欄距之後累加欄寬、止於右邊框。最後一列／欄可被裁切，最後一欄右側空白忽略。
+/// 溢出顯示的文字以指標所在欄為準，不追來源格。
+pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
+    let grid = geometry.grid;
+    if grid.width == 0 || grid.height == 0 {
+        return None;
+    }
+    // 內緣不含四邊邊框：`Borders::ALL` 每邊 `TABLE_BORDER_W / 2`（左右合計
+    // 即 [`TABLE_BORDER_W`]）；右／下邊框本身不命中。
+    let border = TABLE_BORDER_W / 2;
+    let inner_left = grid.x.checked_add(border)?;
+    let inner_top = grid.y.checked_add(border)?;
+    let inner_right = grid.x.checked_add(grid.width)?.checked_sub(border)?;
+    let inner_bottom = grid.y.checked_add(grid.height)?.checked_sub(border)?;
+    // 內緣第一列是欄名列；資料列自下一列起。
+    let data_top = inner_top.checked_add(1)?;
+    if row < data_top || row >= inner_bottom {
+        return None;
+    }
+    // 列號欄 + 欄距之後才是第一欄資料；右側空白與邊框不命中。
+    let data_left = inner_left
+        .checked_add(ROW_HEADER_W)?
+        .checked_add(COLUMN_SPACING)?;
+    if column < data_left || column >= inner_right {
+        return None;
+    }
+    let mut y = data_top;
+    let mut hit_row = None;
+    for (offset, height) in geometry.row_heights.iter().enumerate() {
+        let height = (*height).max(1);
+        if row < y {
+            break;
+        }
+        if row < y.saturating_add(height) {
+            hit_row = Some(geometry.top.saturating_add(offset));
+            break;
+        }
+        y = y.saturating_add(height);
+        if y >= inner_bottom {
+            break;
+        }
+    }
+    let hit_row = hit_row?;
+    let mut x = data_left;
+    for (offset, width) in geometry.col_widths.iter().enumerate() {
+        let width = (*width).max(1);
+        if column < x {
+            break;
+        }
+        if column < x.saturating_add(width) {
+            return Some((hit_row, geometry.left.saturating_add(offset)));
+        }
+        x = x.saturating_add(width).saturating_add(COLUMN_SPACING);
+        if x >= inner_right {
+            break;
+        }
+    }
+    None
 }
 
 /// 單列量測結果；一幀內同一列只量一次（[`derive`] 記憶化）。
@@ -431,6 +535,103 @@ pub fn wrap_display_height(needed: usize, vis_lines: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 合成命中幾何：grid 區塊、視窗原點、各列高與各欄寬直接給定（不經推導）。
+    fn synthetic(
+        grid: Rect,
+        top: usize,
+        left: usize,
+        row_heights: &[u16],
+        col_widths: &[u16],
+    ) -> HitGeometry {
+        HitGeometry {
+            grid,
+            top,
+            left,
+            row_heights: row_heights.to_vec(),
+            col_widths: col_widths.to_vec(),
+        }
+    }
+
+    #[test]
+    fn hit_test_ignores_headers_borders_and_status_area() {
+        // 固定版面：grid 80x17（表頭 y=1、資料 y=2..15、下邊框 y=16），欄名列 x=1..5。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)), "first data cell");
+        // 上緣、欄名列、左緣、列號欄、下邊框、狀態列、超界座標一律忽略。
+        for (x, y) in [
+            (8, 0),     // 上緣
+            (8, 1),     // 欄名列
+            (0, 4),     // 左緣
+            (3, 4),     // 列號欄
+            (8, 16),    // 下邊框
+            (8, 17),    // 狀態列
+            (8, 65535), // release 環繞的超界列
+            (65535, 4), // 超界欄
+        ] {
+            assert_eq!(hit_test(&g, x, y), None, "({x},{y}) must be ignored");
+        }
+    }
+
+    #[test]
+    fn hit_test_accumulates_display_row_heights() {
+        // 列高 2/3/1：同一邏輯列的不同顯示行都映到同一列。
+        let g = synthetic(Rect::new(0, 0, 80, 20), 5, 0, &[2, 3, 1], &[12; 5]);
+        for y in [2, 3] {
+            assert_eq!(hit_test(&g, 7, y), Some((5, 0)), "row 5 at y={y}");
+        }
+        for y in [4, 5, 6] {
+            assert_eq!(hit_test(&g, 7, y), Some((6, 0)), "row 6 at y={y}");
+        }
+        assert_eq!(hit_test(&g, 7, 7), Some((7, 0)));
+    }
+
+    #[test]
+    fn hit_test_ignores_one_cell_column_gap() {
+        // 欄距 1：欄 0 佔 x=7..18，x=19 是欄距，欄 1 自 x=20 起。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12, 12]);
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)));
+        assert_eq!(hit_test(&g, 18, 2), Some((0, 0)));
+        assert_eq!(hit_test(&g, 19, 2), None, "spacing column must be ignored");
+        assert_eq!(hit_test(&g, 20, 2), Some((0, 1)));
+        assert_eq!(hit_test(&g, 31, 2), Some((0, 1)));
+        assert_eq!(hit_test(&g, 32, 2), None, "gap after the last column");
+    }
+
+    #[test]
+    fn hit_test_stops_clipped_last_row_at_bottom_border() {
+        // grid 高 6：內緣 y=1..5；第三列名義高 3，但只露出第一行就被下邊框裁切。
+        let g = synthetic(Rect::new(0, 0, 20, 6), 0, 0, &[1, 1, 3], &[12]);
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)));
+        assert_eq!(hit_test(&g, 7, 3), Some((1, 0)));
+        assert_eq!(hit_test(&g, 7, 4), Some((2, 0)), "clipped row still maps");
+        assert_eq!(hit_test(&g, 7, 5), None, "bottom border");
+        assert_eq!(hit_test(&g, 7, 6), None);
+    }
+
+    #[test]
+    fn hit_test_clips_last_column_and_ignores_blank_right_of_it() {
+        // 最後一欄名義寬 75 被右邊框裁切：欄內 x 仍選該欄，邊框本身忽略。
+        let clipped = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[75]);
+        assert_eq!(hit_test(&clipped, 7, 2), Some((0, 0)));
+        assert_eq!(hit_test(&clipped, 78, 2), Some((0, 0)));
+        assert_eq!(hit_test(&clipped, 79, 2), None, "right border");
+
+        // 最後一欄右側的空白（欄寬總和小於內寬）忽略。
+        let blank = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12]);
+        assert_eq!(hit_test(&blank, 18, 2), Some((0, 0)));
+        for x in [20, 40, 78] {
+            assert_eq!(hit_test(&blank, x, 2), None, "blank right of column");
+        }
+    }
+
+    #[test]
+    fn hit_test_maps_viewport_origin_to_absolute_addresses() {
+        // 視窗原點 (3, 2)：螢幕左上資料格是 C4（0-based 列 3、欄 2）。
+        let g = synthetic(Rect::new(0, 0, 80, 20), 3, 2, &[1; 14], &[12; 3]);
+        assert_eq!(hit_test(&g, 7, 2), Some((3, 2)));
+        assert_eq!(hit_test(&g, 20, 5), Some((6, 3)));
+    }
 
     #[test]
     fn wrap_short_exact_ascii_and_empty() {
