@@ -13,7 +13,7 @@ use crate::editor::EditRow;
 use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
 use crate::text::split_at_display_width;
 
-use super::{GRID_OVERHEAD_W, ROW_HEADER_W, cell_text, hard_line_slices};
+use super::{GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
@@ -110,11 +110,13 @@ pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize,
     if grid.width == 0 || grid.height == 0 {
         return None;
     }
-    // 內緣不含四邊邊框；右／下邊框本身不命中。
-    let inner_left = grid.x.checked_add(1)?;
-    let inner_top = grid.y.checked_add(1)?;
-    let inner_right = grid.x.checked_add(grid.width)?.checked_sub(1)?;
-    let inner_bottom = grid.y.checked_add(grid.height)?.checked_sub(1)?;
+    // 內緣不含四邊邊框：`Borders::ALL` 每邊 `TABLE_BORDER_W / 2`（左右合計
+    // 即 [`TABLE_BORDER_W`]）；右／下邊框本身不命中。
+    let border = TABLE_BORDER_W / 2;
+    let inner_left = grid.x.checked_add(border)?;
+    let inner_top = grid.y.checked_add(border)?;
+    let inner_right = grid.x.checked_add(grid.width)?.checked_sub(border)?;
+    let inner_bottom = grid.y.checked_add(grid.height)?.checked_sub(border)?;
     // 內緣第一列是欄名列；資料列自下一列起。
     let data_top = inner_top.checked_add(1)?;
     if row < data_top || row >= inner_bottom {
