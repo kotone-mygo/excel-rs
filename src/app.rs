@@ -720,15 +720,14 @@ impl AppState {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
-    /// 移動游標（含夾取；視窗由下一幀推導跟隨）。
+    /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
+    /// [`AppState::move_cursor_to`]，夾取與清除待定前綴只有一份實作。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
         let rows = self.row_count() as isize;
         let cols = self.col_count() as isize;
         let r = (self.cursor_row as isize + drow).clamp(0, rows - 1) as usize;
         let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
-        self.cursor_row = r;
-        self.cursor_col = c;
-        self.clear_pending();
+        self.move_cursor_to(r, c);
     }
 
     /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限並清除待定前綴。
