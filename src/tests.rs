@@ -10779,6 +10779,147 @@ fn dot_repeats_paste_at_current_cursor() {
 }
 
 #[test]
+fn dot_replays_visual_fill_size_at_current_cell() {
+    // #102：Visual 填 2x2 記錄選取尺寸；移動後 `.` 在新位置重播同尺寸，
+    // 公式依新位置重新位移，狀態只有命令自己的訊息。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    select_rect(&mut h, 4, 3, 5, 4);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(8, 6), "1");
+    assert_eq!(h.state.cell_text(8, 7), "1");
+    assert_eq!(h.state.cell_text(9, 6), "2");
+    assert_eq!(h.state.cell_text(9, 7), "2");
+    assert_eq!(
+        h.state.formula_text(8, 7).unwrap(),
+        "=G9",
+        "replay must shift the block formula to the new position"
+    );
+    assert_eq!(h.state.formula_text(9, 7).unwrap(), "=G10");
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (8, 6), "replay must not move the cursor");
+    assert!(
+        !h.state.status().unwrap_or_default().contains("重複"),
+        "replay must not add a repeat message"
+    );
+}
+
+#[test]
+fn dot_replay_size_mismatch_writes_nothing_and_keeps_register() {
+    // #102：Visual 填 3x3 記選取尺寸；改 2x2 剪貼簿後 `.` 套用同一尺寸規則 →
+    // 不寫入、既有尺寸錯誤、留在 Normal，且失敗不覆寫暫存器。
+    let mut h = Harness::new(80, 20);
+    for row in 0..3 {
+        for col in 0..3 {
+            put_cell(&mut h, row, col, &format!("v{row}{col}"));
+        }
+    }
+    select_rect(&mut h, 0, 0, 2, 2);
+    h.press(KeyCode::Char('y'));
+    select_rect(&mut h, 4, 3, 6, 5);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.status(), Some("已貼上 9 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    clipboard_2x2(&mut h);
+    h.place_cursor(8, 7);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.status(), Some("選取 3x3 與剪貼簿 2x2 不成倍數"));
+    assert_eq!(h.state.mode(), Mode::Normal, "replay stays in Normal");
+    assert_eq!(h.state.undo_depth(), 1, "failed replay pushes no history");
+    assert_eq!(
+        h.state.cursor(),
+        (8, 7),
+        "failed replay must not move the cursor"
+    );
+    assert_eq!(h.state.cell_text(8, 7), "", "failed replay writes nothing");
+    assert_eq!(h.state.cell_text(9, 8), "");
+    assert!(
+        !h.state.status().unwrap_or_default().contains("重複"),
+        "replay must not add a repeat message"
+    );
+
+    // 失敗不覆寫暫存器：換回 3x3 剪貼簿後 `.` 仍以記錄的 3x3 重播。
+    for row in 0..3 {
+        for col in 0..3 {
+            put_cell(&mut h, row, 10 + col, &format!("w{row}{col}"));
+        }
+    }
+    select_rect(&mut h, 0, 10, 2, 12);
+    h.press(KeyCode::Char('y'));
+    h.place_cursor(12, 6);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("已貼上 9 格"));
+    assert_eq!(h.state.cell_text(12, 6), "w00");
+    assert_eq!(h.state.cell_text(14, 8), "w22");
+    assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn dot_replays_recorded_region_with_current_clipboard() {
+    // #102：Normal 的 p 記剪貼簿尺寸；改 1x1 剪貼簿後 `.` 仍以記錄的 2x2 區域
+    // 填滿，且重播不覆寫暫存器（再按一次 `.` 仍是 2x2）。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(4, 3);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    put_cell(&mut h, 0, 0, "solo");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "fixture must switch to a 1x1 clipboard"
+    );
+
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+
+    for row in 8..=9 {
+        for col in 6..=7 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "solo",
+                "recorded 2x2 region must be filled by the 1x1 clipboard ({row},{col})"
+            );
+        }
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (8, 6));
+    assert!(
+        !h.state.status().unwrap_or_default().contains("重複"),
+        "replay must not add a repeat message"
+    );
+
+    // 重播路徑不重新記錄：第二次 `.` 仍用記錄的 2x2，不會退化成 1x1。
+    h.place_cursor(12, 10);
+    h.press(KeyCode::Char('.'));
+    for row in 12..=13 {
+        for col in 10..=11 {
+            assert_eq!(h.state.cell_text(row, col), "solo");
+        }
+    }
+    assert_eq!(h.state.undo_depth(), 3);
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+}
+
+#[test]
 fn empty_cut_keeps_clipboard_for_paste() {
     // #86 review：空剪下是 no-op，不覆寫剪貼簿；之後 `p` 仍貼得出先前複製的內容。
     let mut h = Harness::new(80, 20);
