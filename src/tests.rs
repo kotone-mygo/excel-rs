@@ -245,8 +245,7 @@ fn movement_clamps_at_grid_edges() {
 }
 
 /// 由畫面推點擊點（#104：不重用命中公式）：欄名在表頭列 `y=1`，列號在
-/// 左側 `x=1..=5`；回傳兩者交叉的格內左上角座標。只用於固定 80×20 版面
-/// 且列號為個位數的斷言（`1`..`9`）。
+/// 左側 `x=1..=5`；回傳兩者交叉的格內左上角座標。列號可取多位數（`14`）。
 fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
     let buf = h.terminal.backend().buffer();
     let area = buf.area;
@@ -256,14 +255,32 @@ fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
         .find(|&x| buf[(x, header_y)].symbol() == column_name)
         .unwrap_or_else(|| panic!("column {column_name} must be on screen"));
     let row_y = (2..area.height)
-        .find(|&y| (1..=5u16).any(|x| buf[(x, y)].symbol() == row_label))
+        .find(|&y| {
+            let label: String = (1..=5u16).map(|x| buf[(x, y)].symbol()).collect();
+            label.trim() == row_label
+        })
         .unwrap_or_else(|| panic!("row {row_label} must be on screen"));
     (col_x, row_y)
+}
+
+/// 畫面某格的背景色（#105：選取矩形與狀態列範圍一致的緩衝區斷言）。
+fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
+    h.terminal.backend().buffer()[(column, row)].bg
 }
 
 /// 左鍵按下（#104 點擊的唯一事件形狀）。
 fn left_click(h: &mut Harness, column: u16, row: u16) {
     h.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+}
+
+/// 左鍵按住拖曳（#105：按下後的第一個 Drag 才進 Visual）。
+fn left_drag(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Drag(MouseButton::Left), column, row);
+}
+
+/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）。
+fn left_up(h: &mut Harness) {
+    h.mouse(MouseEventKind::Up(MouseButton::Left), 0, 0);
 }
 
 #[test]
@@ -329,7 +346,8 @@ fn mouse_click_ignores_header_border_status_and_blank_right_area() {
 
 #[test]
 fn mouse_moved_buttons_release_and_wheel_change_nothing() {
-    // #104：`Moved`、右／中鍵與滾輪（#106 前）一律不改變可觀察狀態。
+    // #104：`Moved`、右／中鍵、放開（非 Visual）與滾輪（#106 前）不改變可
+    // 觀察狀態；左鍵 Drag 的選取行為由 #105 的測試釘住。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('j'));
     h.render();
@@ -339,7 +357,6 @@ fn mouse_moved_buttons_release_and_wheel_change_nothing() {
         MouseEventKind::Down(MouseButton::Right),
         MouseEventKind::Down(MouseButton::Middle),
         MouseEventKind::Up(MouseButton::Left),
-        MouseEventKind::Drag(MouseButton::Left),
         MouseEventKind::ScrollDown,
         MouseEventKind::ScrollUp,
         MouseEventKind::ScrollLeft,
@@ -496,12 +513,16 @@ fn mouse_click_discards_pending_numeric_prefix() {
 
 #[test]
 fn mouse_events_are_ignored_when_mouse_disabled() {
-    // #104：`:set mouse off` 與 `[mouse] enabled = false` 都讓事件被忽略。
+    // #104／#105：`:set mouse off` 與 `[mouse] enabled = false` 都讓事件被忽略。
     let mut h = Harness::new(80, 20);
     h.render();
     assert!(!type_cmd(&mut h, "set mouse off"));
     left_click(&mut h, 33, 6);
+    left_drag(&mut h, 33, 6);
+    left_up(&mut h);
     assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 
     let config = Config {
         mouse: crate::config::MouseConfig { enabled: false },
@@ -510,7 +531,9 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
     let mut c = Harness::with_config(80, 20, &config);
     c.render();
     left_click(&mut c, 33, 6);
+    left_drag(&mut c, 33, 6);
     assert_eq!(c.state.cursor(), (0, 0));
+    assert_eq!(c.state.mode(), Mode::Normal);
     // `:set mouse on` 交回後同一個事件形狀立即生效（下一輪主迴圈對帳）。
     assert!(!type_cmd(&mut c, "set mouse on"));
     c.render();
@@ -604,6 +627,337 @@ fn mouse_click_lands_correctly_in_clipped_last_column() {
     assert_eq!(h.state.cursor(), (1, 0));
     left_click(&mut h, 79, 3);
     assert_eq!(h.state.cursor(), (1, 0), "right border must be ignored");
+}
+
+#[test]
+fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
+    // #105／US3：按住拖曳即時更新 Visual 選取，放開後仍留在 Visual，
+    // `y` 以該選取為目標；拖曳不影響未存檔狀態、不進復原棧。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    left_click(&mut h, ax, ay);
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.mode(), Mode::Normal);
+
+    // 每次跨格都即時更新：A1→B1→B2→C3。
+    let (bx, by) = screen_cell(&h, "B", "1");
+    left_drag(&mut h, bx, by);
+    assert_eq!(h.state.mode(), Mode::Visual, "first drag enters Visual");
+    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 1));
+    assert_eq!(
+        h.state.selection().anchor,
+        Some((0, 0)),
+        "press cell anchors"
+    );
+
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_drag(&mut h, bx, by);
+    h.render();
+    assert!(
+        h.buffer_text().contains("A1:B2"),
+        "drag must update live:\n{}",
+        h.buffer_text()
+    );
+
+    let (cx, cy) = screen_cell(&h, "C", "3");
+    left_drag(&mut h, cx, cy);
+    assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("[V]"), "drag must stay Visual:\n{text}");
+    assert!(text.contains("A1:C3"), "status must show range:\n{text}");
+    assert!(!h.state.is_dirty(), "drag must not change file content");
+    assert_eq!(h.state.undo_depth(), 0, "drag must not record undo");
+
+    // 放開後仍在 Visual，選取不變；`y` 以該選取為目標。
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
+    assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
+    h.press(KeyCode::Char('y'));
+    let clip = h.state.clipboard().expect("y must copy the dragged range");
+    assert_eq!((clip.rows, clip.cols), (3, 3));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.undo_depth(), 0, "yank must not record undo");
+}
+
+#[test]
+fn mouse_drag_reverse_produces_same_normalized_rectangle() {
+    // #105／US4：右下往左上拖與左上往右下拖得到同一個矩形；畫面選取與
+    // 狀態列範圍一致（選取格黃底、游標格藍底、範圍外無底色）。
+    let mut forward = Harness::new(80, 20);
+    forward.render();
+    let (ax, ay) = screen_cell(&forward, "A", "1");
+    let (cx, cy) = screen_cell(&forward, "C", "3");
+    let (bx, by) = screen_cell(&forward, "B", "2");
+    let (ex, ey) = screen_cell(&forward, "E", "5");
+    left_click(&mut forward, ax, ay);
+    left_drag(&mut forward, cx, cy);
+    left_up(&mut forward);
+
+    let mut reverse = Harness::new(80, 20);
+    reverse.render();
+    let (rax, ray) = screen_cell(&reverse, "A", "1");
+    let (rcx, rcy) = screen_cell(&reverse, "C", "3");
+    left_click(&mut reverse, rcx, rcy);
+    left_drag(&mut reverse, rax, ray);
+    left_up(&mut reverse);
+
+    assert_eq!(reverse.state.mode(), Mode::Visual);
+    assert_eq!(reverse.state.cursor(), (0, 0), "drag cell is the cursor");
+    assert_eq!(
+        reverse.state.selection().anchor,
+        Some((2, 2)),
+        "press cell is the anchor"
+    );
+    assert_eq!(reverse.state.selected_bounds(), (0, 0, 2, 2));
+    assert_eq!(
+        forward.state.selected_bounds(),
+        reverse.state.selected_bounds()
+    );
+
+    forward.render();
+    reverse.render();
+    for h in [&forward, &reverse] {
+        let text = h.buffer_text();
+        assert!(text.contains("A1:C3"), "status must show A1:C3:\n{text}");
+        // 畫面選取與狀態列一致：矩形內 B2 是選取底色，矩形外 E5 無底色。
+        assert_eq!(
+            cell_bg(h, bx, by),
+            ratatui::style::Color::Yellow,
+            "selected cell must be highlighted"
+        );
+        assert_ne!(
+            cell_bg(h, ex, ey),
+            ratatui::style::Color::Yellow,
+            "cell outside the range must stay unselected"
+        );
+    }
+}
+
+#[test]
+fn mouse_drag_outside_grid_clamps_to_nearest_visible_cell() {
+    // #105／US9：拖出 grid 邊界夾到最近合法可見格，不 panic。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_click(&mut h, bx, by);
+    // 固定 80×20：14 列資料（最後一列 y=15）、5 欄可見（最後一欄 E），
+    // 狀態列 y=17..19 與超界值都夾到 E14。
+    left_drag(&mut h, 79, 18);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selected_bounds(), (1, 1, 13, 4));
+    left_drag(&mut h, 65535, 65535);
+    assert_eq!(
+        h.state.selected_bounds(),
+        (1, 1, 13, 4),
+        "out-of-range coordinates clamp, not panic"
+    );
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual, "range > 1 cell stays Visual");
+    h.render();
+    assert!(
+        h.buffer_text().contains("B2:E14"),
+        "status must show clamped range:\n{}",
+        h.buffer_text()
+    );
+
+    // 另一側：拖到左上角外夾到 A1。
+    let mut up = Harness::new(80, 20);
+    up.render();
+    let (bx, by) = screen_cell(&up, "B", "2");
+    left_click(&mut up, bx, by);
+    left_drag(&mut up, 0, 0);
+    assert_eq!(up.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(up.state.mode(), Mode::Visual);
+}
+
+#[test]
+fn mouse_drag_back_to_pressed_cell_exits_visual_on_release() {
+    // #105：拖出去再拖回按下格，正規化選取只有一格；放開回 Normal，
+    // 不留下單格選取。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_click(&mut h, ax, ay);
+    left_drag(&mut h, bx, by);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    left_drag(&mut h, ax, ay);
+    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Normal, "one-cell release collapses");
+    assert_eq!(h.state.selection().anchor, None);
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("[N]"), "must be back to Normal:\n{text}");
+    assert!(!text.contains("A1:A1"), "no single-cell range:\n{text}");
+}
+
+#[test]
+fn mouse_click_without_drag_ends_normal_without_selection() {
+    // #105／US6：只有按下與放開（同格、沒有 Drag）留在 Normal，選取不存在。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "3");
+    left_click(&mut h, x, y);
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (2, 1));
+    assert_eq!(h.state.selection().anchor, None);
+    let (t, l, b, r) = h.state.selected_bounds();
+    assert_eq!((t, l, b, r), (2, 1, 2, 1));
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("[N]"), "click must stay Normal:\n{text}");
+    assert!(!text.contains("B3:B3"), "no single-cell range:\n{text}");
+    assert_eq!(h.state.undo_depth(), 0);
+}
+
+#[test]
+fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
+    // #105／US8：#104 的按下先收合舊選取，Drag 再以新的按下格為錨點，
+    // 所以 Visual 中重新拖一段會換成新選取。
+    let mut h = Harness::new(80, 20);
+    h.render();
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_click(&mut h, ax, ay);
+    left_drag(&mut h, bx, by);
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+
+    let (cx, cy) = screen_cell(&h, "C", "3");
+    let (dx, dy) = screen_cell(&h, "D", "4");
+    left_click(&mut h, cx, cy);
+    assert_eq!(
+        h.state.mode(),
+        Mode::Normal,
+        "new press collapses the range"
+    );
+    assert_eq!(h.state.selection().anchor, None);
+    left_drag(&mut h, dx, dy);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(
+        h.state.selection().anchor,
+        Some((2, 2)),
+        "new press cell anchors"
+    );
+    assert_eq!(h.state.selected_bounds(), (2, 2, 3, 3));
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("C3:D4"), "new range:\n{text}");
+    assert!(!text.contains("A1:B2"), "old range must be gone:\n{text}");
+}
+
+#[test]
+fn mouse_drag_does_not_touch_undo_dot_replay_or_dirty() {
+    // #105：拖曳與放開不進復原棧、不改 `.` 重播內容、不影響未存檔變更。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "hi");
+    h.press(KeyCode::Enter); // 提交 A1 並下移；Repeat 記住這次編輯
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), "hi");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert!(h.state.is_dirty());
+
+    h.render();
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    let (cx, cy) = screen_cell(&h, "C", "3");
+    left_click(&mut h, ax, ay);
+    left_drag(&mut h, cx, cy);
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.undo_depth(), 1, "drag must not push undo");
+    assert!(h.state.is_dirty(), "drag must not change unsaved state");
+
+    // `.` 仍重播剛才的編輯：Esc 離開 Visual 後在拖曳終點 C3 重播。
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(2, 2), "hi", "dot must replay the edit");
+    assert_eq!(h.state.cursor(), (3, 2), "edit's confirm move must apply");
+}
+
+#[test]
+fn mouse_drag_release_lets_d_cut_the_selected_range() {
+    // #105／US5：放開後仍在 Visual，`d` 以拖曳出的範圍為目標。
+    let mut h = Harness::new(80, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("x"));
+    h.render();
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    let (cx, cy) = screen_cell(&h, "C", "3");
+    left_click(&mut h, ax, ay);
+    left_drag(&mut h, cx, cy);
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual);
+
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), "", "cut must clear the range");
+    assert_eq!(h.state.undo_depth(), 1, "cut is the only undo push");
+    let clip = h.state.clipboard().expect("cut must fill clipboard");
+    assert_eq!((clip.rows, clip.cols), (3, 3));
+}
+
+#[test]
+fn mouse_drag_discards_pending_numeric_prefix() {
+    // #105：Drag 走既有相對移動路徑，數字前綴照既有規則丟棄、不套用。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('3'));
+    assert_eq!(h.state.pending_count(), Some(3));
+    h.render();
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_drag(&mut h, bx, by);
+    assert_eq!(h.state.pending_count(), None, "drag must discard the count");
+    assert_eq!(h.state.cursor(), (1, 1), "drag moves one cell, not three");
+    assert_eq!(h.state.mode(), Mode::Visual);
+}
+
+#[test]
+fn mouse_drag_in_insert_keeps_editing() {
+    // #105：Insert 的滑鼠語意只有點擊；拖曳／放開不切換模式（ADR-0014）。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "x");
+    h.render();
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_drag(&mut h, bx, by);
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Insert);
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(editing(&h.state).text(), "x");
+    assert!(!h.state.is_dirty(), "drag must not commit");
+}
+
+#[test]
+fn mouse_drag_works_with_vim_disabled() {
+    // #105／US29：關閉 Vim 時拖曳建立相同的選取；沒拖的點擊仍回 Normal。
+    let mut h = Harness::new(80, 20);
+    h.state.set_vim(false);
+    h.render();
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    let (cx, cy) = screen_cell(&h, "C", "3");
+    left_click(&mut h, ax, ay);
+    left_drag(&mut h, cx, cy);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
+    h.render();
+    assert!(h.buffer_text().contains("A1:C3"));
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
+
+    let (bx, by) = screen_cell(&h, "B", "2");
+    left_click(&mut h, bx, by);
+    left_up(&mut h);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
 }
 
 #[test]
