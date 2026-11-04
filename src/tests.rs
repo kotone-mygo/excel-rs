@@ -561,8 +561,9 @@ fn native_horizontal_wheel_scrolls_one_column() {
 }
 
 #[test]
-fn wheel_is_a_noop_in_insert_cmdline_search_and_overlays() {
-    // #106／US17、US18：模態輸入與覆蓋層中滾輪不改變任何可觀察狀態。
+fn wheel_is_a_noop_in_insert_and_cmdline_but_scrolls_overlays() {
+    // #106／US17、US18：模態輸入中滾輪不改變任何可觀察狀態；#107：兩個
+    // 覆蓋層開啟時滾輪改捲覆蓋內容，不動底下的 grid，也不關閉覆蓋。
     let mut h = Harness::new(80, 20);
     for row in 0..20 {
         put_text(&mut h, row, 0, &format!("R{row:02}"));
@@ -594,17 +595,17 @@ fn wheel_is_a_noop_in_insert_cmdline_search_and_overlays() {
         h.press(KeyCode::Esc);
     }
 
-    // 說明覆蓋：滾輪不捲動覆蓋（#107），也不捲動底下的 grid。
+    // 說明覆蓋：垂直滾輪捲動覆蓋內容（#107），底下的 grid 不動。
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
     assert!(h.state.help_visible());
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.help_scroll(), 3);
     assert_eq!(h.state.viewport().top, 0);
     h.press(KeyCode::Esc);
 
-    // 公式速查覆蓋同樣被忽略。
+    // 公式速查覆蓋同樣捲自己的內容。
     h.press(KeyCode::F(1));
     h.render();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
@@ -612,7 +613,220 @@ fn wheel_is_a_noop_in_insert_cmdline_search_and_overlays() {
         compact(&h.buffer_text()).contains("公式"),
         "cheat sheet must stay open"
     );
+    assert_eq!(h.state.cheat_sheet_scroll(), 3);
     assert_eq!(h.state.viewport().top, 0);
+}
+
+#[test]
+fn help_overlay_wheel_scrolls_three_lines_and_clamps() {
+    // #107／US19：一覽開啟時滾輪一次 3 行，沿用既有捲動的上下限夾取；
+    // 底層 grid 視窗不動。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let top = h.buffer_text();
+
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.help_scroll(), 3, "wheel down must scroll 3 lines");
+    h.render();
+    assert_ne!(top, h.buffer_text(), "wheel down must change the overlay");
+    assert_eq!(
+        h.state.viewport().top,
+        0,
+        "overlay wheel must not scroll the grid"
+    );
+
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(
+        h.state.help_scroll(),
+        0,
+        "wheel up must scroll 3 lines back"
+    );
+    h.render();
+    assert_eq!(
+        top,
+        h.buffer_text(),
+        "wheel back to the top must restore the screen"
+    );
+    assert!(!h.state.is_dirty(), "wheel over help must stay read-only");
+    assert_eq!(h.state.undo_depth(), 0, "wheel must not push undo");
+
+    // 頂端夾取：再往上仍停在 0。
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(h.state.help_scroll(), 0);
+    // 底端夾取：一路往下停在最大偏移，重繪穩定。
+    for _ in 0..300 {
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    }
+    assert_eq!(h.state.help_scroll(), h.state.help_scroll_limit());
+    h.render();
+    let bottom = h.buffer_text();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.help_scroll(), h.state.help_scroll_limit());
+    h.render();
+    assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay stable");
+    assert!(h.state.help_visible(), "wheel must not close the overlay");
+}
+
+#[test]
+fn cheat_sheet_wheel_scrolls_three_lines_and_clamps() {
+    // #107：公式速查的滾輪語義與一覽相同（一次 3 行、上下限夾取），
+    // 底層 grid 視窗不動。
+    let mut h = Harness::new(80, 10);
+    h.press(KeyCode::F(1));
+    h.render();
+    let top = h.buffer_text();
+
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(
+        h.state.cheat_sheet_scroll(),
+        3,
+        "wheel down must scroll 3 lines"
+    );
+    h.render();
+    assert_ne!(top, h.buffer_text(), "wheel down must change the overlay");
+    assert_eq!(
+        h.state.viewport().top,
+        0,
+        "overlay wheel must not scroll the grid"
+    );
+
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(h.state.cheat_sheet_scroll(), 0);
+    h.render();
+    assert_eq!(
+        top,
+        h.buffer_text(),
+        "wheel back to the top must restore the screen"
+    );
+
+    // 頂端與底端夾取：多滾不越界，重繪穩定。
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(h.state.cheat_sheet_scroll(), 0);
+    for _ in 0..300 {
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    }
+    let bottom_scroll = h.state.cheat_sheet_scroll();
+    assert!(bottom_scroll > 0, "cheat sheet must have scrolled");
+    h.render();
+    let bottom = h.buffer_text();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.cheat_sheet_scroll(), bottom_scroll);
+    h.render();
+    assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay stable");
+    assert!(
+        compact(&bottom).contains("#REF!"),
+        "bottom must show the last error line:\n{bottom}"
+    );
+}
+
+#[test]
+fn overlay_jk_and_wheel_share_one_offset() {
+    // #107：j/k 與滾輪改同一個偏移，交錯使用後位置一致，畫面也一致。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.help_scroll(), 1, "j scrolls one line");
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.help_scroll(), 4, "wheel adds three lines");
+    h.press(KeyCode::Char('k'));
+    assert_eq!(h.state.help_scroll(), 3, "k scrolls one line back");
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(h.state.help_scroll(), 0, "wheel subtracts three lines");
+    // 相同偏移（3 行）由鍵盤與滾輪各自到達，畫面必須一致。
+    for _ in 0..3 {
+        h.press(KeyCode::Char('j'));
+    }
+    h.render();
+    let keyboard_screen = h.buffer_text();
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(h.state.help_scroll(), 0);
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.help_scroll(), 3);
+    h.render();
+    assert_eq!(
+        keyboard_screen,
+        h.buffer_text(),
+        "same offset must render the same help screen"
+    );
+    h.press(KeyCode::Esc);
+
+    // 公式速查共用同一套偏移。
+    let mut c = Harness::new(80, 12);
+    c.press(KeyCode::F(1));
+    c.render();
+    c.mouse(MouseEventKind::ScrollDown, 10, 5);
+    c.press(KeyCode::Char('j'));
+    assert_eq!(c.state.cheat_sheet_scroll(), 4);
+    c.mouse(MouseEventKind::ScrollUp, 10, 5);
+    c.press(KeyCode::Char('k'));
+    assert_eq!(c.state.cheat_sheet_scroll(), 0);
+    assert!(
+        compact(&c.buffer_text()).contains("新手入口"),
+        "top offset must restore the first cheat sheet line"
+    );
+}
+
+#[test]
+fn overlay_clicks_change_nothing() {
+    // #107／US20：覆蓋層中的點擊、拖曳與其他滑鼠事件都不改變可見性、
+    // 捲動位置、游標或模式。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    let cursor = h.state.cursor();
+    let anchor = h.state.selection().anchor;
+    h.press(KeyCode::Char('?'));
+    h.render();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.render();
+    let before = h.buffer_text();
+    let scroll = h.state.help_scroll();
+
+    left_click(&mut h, 10, 5);
+    left_drag(&mut h, 15, 6);
+    left_up(&mut h);
+    h.mouse(MouseEventKind::Down(MouseButton::Right), 10, 5);
+    h.mouse(MouseEventKind::Down(MouseButton::Middle), 10, 5);
+    h.mouse(MouseEventKind::Moved, 20, 8);
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert!(h.state.help_visible(), "click must not close help");
+    assert_eq!(h.state.help_scroll(), scroll, "click must not scroll");
+    assert_eq!(h.state.cursor(), cursor, "click must not move the cursor");
+    assert_eq!(h.state.mode(), Mode::Visual, "click must not change mode");
+    assert_eq!(h.state.selection().anchor, anchor);
+    h.render();
+    assert_eq!(before, h.buffer_text(), "screen must not change");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Visual, "Esc returns to Visual");
+
+    // 公式速查在 Insert 中：點擊不提交、不移動、不關閉也不捲動；滾輪
+    // 依優先序捲動覆蓋內容（覆蓋優先於 Insert）。
+    let mut c = Harness::new(80, 20);
+    c.press(KeyCode::Char('i'));
+    type_str(&mut c, "=SUM(");
+    let text = editing(&c.state).text();
+    let cursor = c.state.cursor();
+    c.press(KeyCode::F(1));
+    c.render();
+    c.mouse(MouseEventKind::ScrollDown, 10, 5);
+    let scroll = c.state.cheat_sheet_scroll();
+    assert_eq!(scroll, 3, "wheel must scroll the cheat sheet over Insert");
+    c.render();
+    let before = c.buffer_text();
+    left_click(&mut c, 10, 5);
+    left_drag(&mut c, 15, 6);
+    left_up(&mut c);
+    assert_eq!(c.state.mode(), Mode::Insert);
+    assert_eq!(editing(&c.state).text(), text);
+    assert_eq!(c.state.cursor(), cursor);
+    assert_eq!(c.state.cheat_sheet_scroll(), scroll);
+    c.render();
+    assert_eq!(before, c.buffer_text(), "screen must not change");
 }
 
 #[test]
