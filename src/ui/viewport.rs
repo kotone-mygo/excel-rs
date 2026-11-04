@@ -310,6 +310,21 @@ fn measure_row(
     }
 }
 
+/// 單列顯示列高（滾輪步長用）：與 [`derive`] 共用同一支 [`measure_row`]。
+///
+/// 內容驅動時為折行後高度（含 `lines` 上限），否則為存量列高。
+pub fn display_height(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    cols: usize,
+    wrap_enabled: bool,
+    lines: usize,
+    edit: Option<&EditRow>,
+) -> usize {
+    measure_row(sheet, row, left, cols, wrap_enabled, lines, edit).height
+}
+
 /// 單列顯示列高查詢（狀態列用）：內容驅動時回 `Some(顯示列高)`，否則 `None`。
 ///
 /// 與 [`derive`] 共用同一支 [`measure_row`]，不重複量測折行規則。
@@ -335,6 +350,7 @@ pub fn derive(
     sheet: &Worksheet,
     cursor_row: usize,
     cursor_col: usize,
+    follow: bool,
     prev: Viewport,
     grid_width: u16,
     grid_height: u16,
@@ -342,13 +358,18 @@ pub fn derive(
     edit: Option<&EditRow>,
 ) -> Slice {
     let lines = visible_lines(grid_height).max(1);
-    let left = left_for_sheet(grid_width, cursor_col, prev.left, sheet);
+    // 跟隨時追逐游標；自由捲動時沿用上一個原點，只夾回合法範圍（ADR-0022）。
+    let left = if follow {
+        left_for_sheet(grid_width, cursor_col, prev.left, sheet)
+    } else {
+        prev.left.min(MAX_COLS - 1)
+    };
     let cols = visible_cols_for_sheet(grid_width, left, sheet).max(1);
     let painted_cols = painted_end(left, cols).saturating_sub(left);
     // 記憶化：高度感知原點可能先量上方列，切片再取用同一份結果。
     let measured = RefCell::new(HashMap::<usize, MeasuredRow>::new());
     let edit_for_row = |row: usize| if row == cursor_row { edit } else { None };
-    let top = {
+    let top = if follow {
         let height_at = |row: usize| -> usize {
             let mut cache = measured.borrow_mut();
             if let Some(entry) = cache.get(&row) {
@@ -369,6 +390,8 @@ pub fn derive(
             height
         };
         origin_height_aware(cursor_row, prev.top, lines, height_at)
+    } else {
+        prev.top.min(MAX_ROWS - 1)
     };
     let end_row = (top + lines).min(MAX_ROWS);
     let rows: Vec<RowLayout> = (top..end_row)
@@ -398,17 +421,21 @@ pub fn derive(
         lines,
         cols,
     };
-    debug_assert!(
-        left <= cursor_col && cursor_col < left + cols,
-        "格游標欄必須在可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
-    );
-    debug_assert!(
-        {
-            let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
-            cursor_row_visible(top, cursor_row, &heights, lines)
-        },
-        "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
-    );
+    // ADR-0005／ADR-0011 的可見性不變式只在跟隨時成立：自由捲動（含水平）
+    // 刻意讓游標離開畫面，不可以斷言游標可見。
+    if follow {
+        debug_assert!(
+            left <= cursor_col && cursor_col < left + cols,
+            "格游標欄必須在可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
+        );
+        debug_assert!(
+            {
+                let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
+                cursor_row_visible(top, cursor_row, &heights, lines)
+            },
+            "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
+        );
+    }
     Slice { viewport, rows }
 }
 
@@ -875,11 +902,11 @@ mod tests {
     }
 
     #[test]
-    fn derive_keeps_cursor_visible_contained_idempotent_and_sliced() {
+    fn derive_follows_cursor_or_preserves_free_scroll_origin() {
         use crate::model::Cell;
 
         // 取樣維度：grid 寬高、欄寬、存量列高（含超過行預算者）、W、格內換行、
-        // 編輯範圍與前一個視窗（滯後）。
+        // 編輯範圍、前一個視窗（滯後）與跟隨開關。
         let grid_sizes = [(0u16, 0u16), (20, 3), (40, 4), (80, 8), (80, 20), (120, 30)];
         let widths = [4u16, 20];
         let cursor_rows = [0usize, 2, 7, MAX_ROWS - 1];
@@ -901,6 +928,13 @@ mod tests {
             Viewport {
                 top: MAX_ROWS - 2,
                 left: 0,
+                lines: 20,
+                cols: 8,
+            },
+            // 超界原點：自由捲動只夾回合法範圍。
+            Viewport {
+                top: MAX_ROWS,
+                left: MAX_COLS,
                 lines: 20,
                 cols: 8,
             },
@@ -949,76 +983,113 @@ mod tests {
                                     lines: lines.clone(),
                                 });
                                 for &prev in &prev_views {
-                                    let ctx = || {
-                                        format!(
-                                            "content={content:?} width={width} grid={grid_width}x{grid_height} \
-                                             wrap={wrap} cursor=({cursor_row},{cursor_col}) edit={edit_idx} prev={prev:?}"
-                                        )
-                                    };
-                                    let slice = derive(
-                                        ws,
-                                        cursor_row,
-                                        cursor_col,
-                                        prev,
-                                        grid_width,
-                                        grid_height,
-                                        wrap,
-                                        edit.as_ref(),
-                                    );
-                                    // (a) 列原點在格游標列之上或同列。
-                                    assert!(slice.viewport.top <= cursor_row, "{}", ctx());
-                                    assert_eq!(slice.viewport.lines, lines, "{}", ctx());
-                                    // (c) 格游標欄落在 [left, left + cols)。
-                                    assert!(slice.viewport.left <= cursor_col, "{}", ctx());
-                                    assert!(
-                                        cursor_col < slice.viewport.left + slice.viewport.cols,
-                                        "{}",
-                                        ctx()
-                                    );
-                                    // (e) 切片長度 = min(lines, MAX_ROWS - top)。
-                                    assert_eq!(
-                                        slice.rows.len(),
-                                        lines.min(MAX_ROWS - slice.viewport.top),
-                                        "{}",
-                                        ctx()
-                                    );
-                                    // (b) 游標列整列可見；存量列高超過行預算時置頂（ADR-0005）。
-                                    let offset = cursor_row - slice.viewport.top;
-                                    assert!(offset < slice.rows.len(), "{}", ctx());
-                                    let height = slice.rows[offset].height;
-                                    if height > lines {
-                                        assert_eq!(slice.viewport.top, cursor_row, "{}", ctx());
-                                    } else {
-                                        let above: usize =
-                                            slice.rows[..offset].iter().map(|r| r.height).sum();
-                                        assert!(above + height <= lines, "{}", ctx());
-                                    }
-                                    // (f) 前一個原點在游標列之上卻被推到更上緣時，必是它
-                                    // 原本就塞不下（最小捲動）；用回傳切片的高度檢查。
-                                    if prev.top <= cursor_row && slice.viewport.top < prev.top {
-                                        let start = prev.top - slice.viewport.top;
-                                        let end = cursor_row - slice.viewport.top;
-                                        assert!(end < slice.rows.len(), "{}", ctx());
-                                        let sum: usize =
-                                            slice.rows[start..=end].iter().map(|r| r.height).sum();
-                                        assert!(
-                                            sum > lines,
-                                            "previous origin still fits: sum={sum} {}",
+                                    for &follow in &[true, false] {
+                                        let ctx = || {
+                                            format!(
+                                                "content={content:?} width={width} grid={grid_width}x{grid_height} \
+                                                 wrap={wrap} cursor=({cursor_row},{cursor_col}) edit={edit_idx} \
+                                                 prev={prev:?} follow={follow}"
+                                            )
+                                        };
+                                        let slice = derive(
+                                            ws,
+                                            cursor_row,
+                                            cursor_col,
+                                            follow,
+                                            prev,
+                                            grid_width,
+                                            grid_height,
+                                            wrap,
+                                            edit.as_ref(),
+                                        );
+                                        // (e) 行預算與切片長度 = min(lines, MAX_ROWS - top)：
+                                        // 跟隨與自由捲動同一契約。
+                                        assert_eq!(slice.viewport.lines, lines, "{}", ctx());
+                                        assert_eq!(
+                                            slice.rows.len(),
+                                            lines.min(MAX_ROWS - slice.viewport.top),
+                                            "{}",
                                             ctx()
                                         );
+                                        if follow {
+                                            // (a) 列原點在格游標列之上或同列。
+                                            assert!(slice.viewport.top <= cursor_row, "{}", ctx());
+                                            // (c) 格游標欄落在 [left, left + cols)。
+                                            assert!(slice.viewport.left <= cursor_col, "{}", ctx());
+                                            assert!(
+                                                cursor_col
+                                                    < slice.viewport.left + slice.viewport.cols,
+                                                "{}",
+                                                ctx()
+                                            );
+                                            // (b) 游標列整列可見；存量列高超過行預算時置頂
+                                            // （ADR-0005）。
+                                            let offset = cursor_row - slice.viewport.top;
+                                            assert!(offset < slice.rows.len(), "{}", ctx());
+                                            let height = slice.rows[offset].height;
+                                            if height > lines {
+                                                assert_eq!(
+                                                    slice.viewport.top,
+                                                    cursor_row,
+                                                    "{}",
+                                                    ctx()
+                                                );
+                                            } else {
+                                                let above: usize = slice.rows[..offset]
+                                                    .iter()
+                                                    .map(|r| r.height)
+                                                    .sum();
+                                                assert!(above + height <= lines, "{}", ctx());
+                                            }
+                                            // (f) 前一個原點在游標列之上卻被推到更上緣時，
+                                            // 必是它原本就塞不下（最小捲動）；用回傳切片的高度
+                                            // 檢查。
+                                            if prev.top <= cursor_row
+                                                && slice.viewport.top < prev.top
+                                            {
+                                                let start = prev.top - slice.viewport.top;
+                                                let end = cursor_row - slice.viewport.top;
+                                                assert!(end < slice.rows.len(), "{}", ctx());
+                                                let sum: usize = slice.rows[start..=end]
+                                                    .iter()
+                                                    .map(|r| r.height)
+                                                    .sum();
+                                                assert!(
+                                                    sum > lines,
+                                                    "previous origin still fits: sum={sum} {}",
+                                                    ctx()
+                                                );
+                                            }
+                                        } else {
+                                            // 自由捲動：兩個原點都沿用前值（只夾回合法範圍），
+                                            // 不追逐游標；游標列／欄可見性刻意不成立。
+                                            assert_eq!(
+                                                slice.viewport.top,
+                                                prev.top.min(MAX_ROWS - 1),
+                                                "{}",
+                                                ctx()
+                                            );
+                                            assert_eq!(
+                                                slice.viewport.left,
+                                                prev.left.min(MAX_COLS - 1),
+                                                "{}",
+                                                ctx()
+                                            );
+                                        }
+                                        // (d) 同一 follow 下以結果自身為前一個視窗再推導不震盪。
+                                        let again = derive(
+                                            ws,
+                                            cursor_row,
+                                            cursor_col,
+                                            follow,
+                                            slice.viewport,
+                                            grid_width,
+                                            grid_height,
+                                            wrap,
+                                            edit.as_ref(),
+                                        );
+                                        assert_eq!(again.viewport, slice.viewport, "{}", ctx());
                                     }
-                                    // (d) 以結果自身為前一個視窗再推導不震盪。
-                                    let again = derive(
-                                        ws,
-                                        cursor_row,
-                                        cursor_col,
-                                        slice.viewport,
-                                        grid_width,
-                                        grid_height,
-                                        wrap,
-                                        edit.as_ref(),
-                                    );
-                                    assert_eq!(again.viewport, slice.viewport, "{}", ctx());
                                 }
                             }
                         }

@@ -328,8 +328,9 @@ fn mouse_click_ignores_header_border_status_and_blank_right_area() {
 }
 
 #[test]
-fn mouse_moved_buttons_release_and_wheel_change_nothing() {
-    // #104：`Moved`、右／中鍵與滾輪（#106 前）一律不改變可觀察狀態。
+fn mouse_moved_buttons_release_and_drag_change_nothing() {
+    // #104：`Moved`、右／中鍵、放開與拖曳（#105 前）一律不改變可觀察狀態。
+    // 滾輪自 #106 起改動視窗，另由滾輪測試釘住。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('j'));
     h.render();
@@ -340,10 +341,6 @@ fn mouse_moved_buttons_release_and_wheel_change_nothing() {
         MouseEventKind::Down(MouseButton::Middle),
         MouseEventKind::Up(MouseButton::Left),
         MouseEventKind::Drag(MouseButton::Left),
-        MouseEventKind::ScrollDown,
-        MouseEventKind::ScrollUp,
-        MouseEventKind::ScrollLeft,
-        MouseEventKind::ScrollRight,
     ] {
         h.mouse(kind, 33, 6); // C5
         assert_eq!(h.state.cursor(), (1, 0), "{kind:?} must not move");
@@ -359,6 +356,330 @@ fn mouse_moved_buttons_release_and_wheel_change_nothing() {
         );
         assert_eq!(h.state.selection().anchor, None, "{kind:?} must not select");
     }
+}
+
+#[test]
+fn mouse_wheel_scrolls_view_without_moving_cursor_or_status() {
+    // #106／US13、US14：滾輪動視窗、不動格游標；狀態列與公式列仍顯示游標格。
+    let mut h = Harness::new(80, 20);
+    for row in 0..20 {
+        put_text(&mut h, row, 0, &format!("R{row:02}"));
+    }
+    put_cell(&mut h, 1, 0, "=2+2");
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    let dirty = h.state.is_dirty();
+    h.render();
+    let before = h.buffer_text();
+    let status_before = h.status_rows();
+    assert!(
+        before.contains("R00") && before.contains("R13"),
+        "first frame must paint rows 1-14:\n{before}"
+    );
+    assert_eq!(status_before[1], "=2+2", "A2 formula on the formula line");
+
+    // 預設列高 1：3 顯示行 = 3 列。
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.cursor(), (1, 0), "wheel must not move the cursor");
+    assert_eq!(h.state.viewport().top, 3, "default row height steps 3 rows");
+    assert_eq!(h.state.viewport().left, 0);
+    assert_eq!(h.state.undo_depth(), 0, "wheel must not record history");
+    assert_eq!(
+        h.state.is_dirty(),
+        dirty,
+        "wheel must not change unsaved state"
+    );
+    h.render();
+    let after = h.buffer_text();
+    assert!(
+        !after.contains("R00"),
+        "row 1 must scroll off the screen:\n{after}"
+    );
+    assert!(
+        after.contains("R03") && after.contains("R14"),
+        "scrolled frame must paint rows 4-17:\n{after}"
+    );
+    let status_after = h.status_rows();
+    assert_eq!(
+        status_after[0], status_before[0],
+        "status address must not change with the view"
+    );
+    assert!(
+        status_after[0].contains("A2"),
+        "status still shows the off-screen cursor cell:\n{}",
+        status_after[0]
+    );
+    assert_eq!(
+        status_after[1], "=2+2",
+        "formula line still shows the off-screen cursor cell"
+    );
+
+    // 向上捲回同一批列。
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.viewport().top, 0);
+    h.render();
+    assert!(
+        h.buffer_text().contains("R00"),
+        "scrolling back must paint row 1 again"
+    );
+    assert_eq!(h.status_rows(), status_before);
+}
+
+#[test]
+fn mouse_wheel_step_rounds_up_to_whole_rows() {
+    // #106：3 顯示行向上取整到整列；列高 2..=8 都至少前進 1 列，
+    // 高度 3 以上的單列吃掉整個步長，高度 2 需要第二列補滿。
+    for height in 2..=8u16 {
+        let mut h = Harness::new(80, 20);
+        for _ in 1..height {
+            h.press(KeyCode::Char('+'));
+        }
+        assert_eq!(h.state.row_height(0), height);
+        h.render();
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+        let step = if height >= 3 { 1 } else { 2 };
+        assert_eq!(
+            h.state.viewport().top,
+            step,
+            "3 display lines with row height {height}"
+        );
+        h.render();
+        h.mouse(MouseEventKind::ScrollUp, 10, 5);
+        assert_eq!(
+            h.state.viewport().top,
+            0,
+            "the up step mirrors the down step at row height {height}"
+        );
+    }
+
+    // 兩列各高 2：3 顯示行跨兩列（2+2），取整到兩列之後。
+    let mut w = Harness::new(80, 20);
+    w.press(KeyCode::Char('+'));
+    w.press(KeyCode::Char('j'));
+    w.press(KeyCode::Char('+'));
+    w.press(KeyCode::Char('g'));
+    w.press(KeyCode::Char('g'));
+    assert_eq!((w.state.row_height(0), w.state.row_height(1)), (2, 2));
+    w.render();
+    w.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(w.state.viewport().top, 2, "2+2 display lines take two rows");
+    w.render();
+    w.mouse(MouseEventKind::ScrollUp, 10, 5);
+    assert_eq!(
+        w.state.viewport().top,
+        0,
+        "the up step mirrors the down step"
+    );
+}
+
+#[test]
+fn any_key_restores_follow_and_cursor_row_visibility() {
+    // #106／US15：捲動後按任何鍵（含不移動游標的鍵）把視窗拉回游標。
+    let mut h = Harness::new(80, 20);
+    for row in 0..20 {
+        put_text(&mut h, row, 0, &format!("R{row:02}"));
+    }
+    h.render();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.viewport().top, 6);
+    h.render();
+    assert!(
+        !h.buffer_text().contains("R00"),
+        "cursor row must be off screen after free scrolling"
+    );
+    // `q` 在 Normal 是 no-op（#18）；仍屬任何鍵盤輸入。
+    h.press(KeyCode::Char('q'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "no-op key must not move the cursor"
+    );
+    h.render();
+    assert_eq!(
+        h.state.viewport().top,
+        0,
+        "follow must pull the view back to the cursor"
+    );
+    let text = h.buffer_text();
+    assert!(
+        text.contains("R00"),
+        "cursor row must be visible again:\n{text}"
+    );
+    assert!(h.status_rows()[0].contains("A1"));
+}
+
+#[test]
+fn native_horizontal_wheel_scrolls_one_column() {
+    // #106／US30：原生水平滾輪一次一欄，游標與狀態列不動；不做 Shift 映射。
+    let mut h = Harness::new(80, 20);
+    for col in 0..10 {
+        put_text(&mut h, 0, col, &format!("C{col:02}"));
+    }
+    h.render();
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(h.state.viewport().left, 1);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "horizontal wheel must not move the cursor"
+    );
+    h.render();
+    let text = h.buffer_text();
+    assert!(!text.contains("C00"), "column A must scroll off:\n{text}");
+    assert!(
+        text.contains("C01"),
+        "column B must be the first painted data column:\n{text}"
+    );
+    assert!(
+        h.status_rows()[0].contains("A1"),
+        "status still shows the cursor cell"
+    );
+
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    assert_eq!(h.state.viewport().left, 0);
+    // 左緣夾取：再往左仍停在欄 A。
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    assert_eq!(h.state.viewport().left, 0);
+}
+
+#[test]
+fn wheel_is_a_noop_in_insert_cmdline_search_and_overlays() {
+    // #106／US17、US18：模態輸入與覆蓋層中滾輪不改變任何可觀察狀態。
+    let mut h = Harness::new(80, 20);
+    for row in 0..20 {
+        put_text(&mut h, row, 0, &format!("R{row:02}"));
+    }
+
+    h.press(KeyCode::Char('i'));
+    h.render();
+    for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollRight] {
+        h.mouse(kind, 10, 5);
+    }
+    assert_eq!(
+        (h.state.viewport().top, h.state.viewport().left),
+        (0, 0),
+        "Insert: wheel must not scroll"
+    );
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    h.press(KeyCode::Esc);
+
+    for open in [KeyCode::Char(':'), KeyCode::Char('/')] {
+        h.press(open);
+        h.render();
+        let mode = h.state.mode();
+        assert!(mode.is_cmd_input(), "{mode:?} must be an input mode");
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+        assert_eq!(h.state.viewport().top, 0, "{mode:?}: wheel must be a no-op");
+        assert_eq!(h.state.mode(), mode);
+        assert_eq!(h.state.cmdline_text(), "");
+        h.press(KeyCode::Esc);
+    }
+
+    // 說明覆蓋：滾輪不捲動覆蓋（#107），也不捲動底下的 grid。
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert!(h.state.help_visible());
+    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.viewport().top, 0);
+    h.press(KeyCode::Esc);
+
+    // 公式速查覆蓋同樣被忽略。
+    h.press(KeyCode::F(1));
+    h.render();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert!(
+        compact(&h.buffer_text()).contains("公式"),
+        "cheat sheet must stay open"
+    );
+    assert_eq!(h.state.viewport().top, 0);
+}
+
+#[test]
+fn click_after_free_scroll_lands_on_pointer_cell() {
+    // #106／US16：捲動後的點擊以捲動幀的幾何命中，游標落在指標下的格。
+    let mut h = Harness::new(80, 20);
+    for row in 0..20 {
+        put_text(&mut h, row, 0, &format!("R{row:02}"));
+    }
+    h.render();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.render();
+    assert_eq!(h.state.viewport().top, 6);
+    // 固定 80×20 版面：資料列 y=2、欄 B 的資料 x=20；列 9 在捲動後仍可見。
+    let (x, y) = screen_cell(&h, "B", "9");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (8, 1), "click must land on B9");
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        h.status_rows()[0].contains("B9"),
+        "status must show the clicked cell:\n{text}"
+    );
+}
+
+#[test]
+fn click_on_ignored_area_after_free_scroll_restores_follow() {
+    // #106：任何左鍵按下都恢復跟隨，即使它落在欄名列上而被忽略、不移動游標。
+    let mut h = Harness::new(80, 20);
+    for row in 0..20 {
+        put_text(&mut h, row, 0, &format!("R{row:02}"));
+    }
+    h.render();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.render();
+    assert_eq!(h.state.viewport().top, 3);
+    left_click(&mut h, 33, 1); // 欄名列：不命中任何格
+    assert_eq!(h.state.cursor(), (0, 0), "header click must not move");
+    h.render();
+    assert_eq!(
+        h.state.viewport().top,
+        0,
+        "down on an ignored area must still restore follow"
+    );
+    assert!(h.buffer_text().contains("R00"));
+}
+
+#[test]
+fn click_after_free_scroll_restores_follow_for_tall_rows() {
+    // #106：點擊先恢復跟隨，下一幀把只露出一部分的高游標列整列拉進畫面。
+    let mut h = Harness::new(80, 20);
+    for _ in 0..7 {
+        h.press(KeyCode::Char('+'));
+    }
+    h.press(KeyCode::Char('j'));
+    for _ in 0..7 {
+        h.press(KeyCode::Char('+'));
+    }
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('g'));
+    h.render();
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.viewport().top, 0);
+    // 頂端滾輪把跟隨關掉（原點已夾在 0）。
+    h.mouse(MouseEventKind::ScrollUp, 10, 5);
+    h.render();
+    assert_eq!(h.state.viewport().top, 0);
+    // 80×20：可用 14 顯示行；列 1 高 8、列 2 高 8，row 2 只露出 6 行。
+    // 點它露出的最後一行 y=15（資料自 y=2 起算），x=7 是第一資料欄。
+    left_click(&mut h, 7, 15);
+    assert_eq!(
+        h.state.cursor(),
+        (1, 0),
+        "click must map to the partially visible row"
+    );
+    h.render();
+    assert_eq!(
+        h.state.viewport().top,
+        1,
+        "follow must pull the tall cursor row fully into view"
+    );
+    assert!(h.status_rows()[0].contains("A2"));
 }
 
 #[test]
@@ -502,6 +823,13 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
     assert!(!type_cmd(&mut h, "set mouse off"));
     left_click(&mut h, 33, 6);
     assert_eq!(h.state.cursor(), (0, 0));
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(
+        (h.state.viewport().top, h.state.viewport().left),
+        (0, 0),
+        "wheel must be ignored while capture is off"
+    );
 
     let config = Config {
         mouse: crate::config::MouseConfig { enabled: false },
@@ -511,6 +839,12 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
     c.render();
     left_click(&mut c, 33, 6);
     assert_eq!(c.state.cursor(), (0, 0));
+    c.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(
+        (c.state.viewport().top, c.state.viewport().left),
+        (0, 0),
+        "config-disabled capture must ignore the wheel too"
+    );
     // `:set mouse on` 交回後同一個事件形狀立即生效（下一輪主迴圈對帳）。
     assert!(!type_cmd(&mut c, "set mouse on"));
     c.render();
