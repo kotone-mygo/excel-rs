@@ -199,6 +199,19 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| *c != ' ').collect()
 }
 
+/// 畫面第 `y` 列的顯示文字（跳過寬字元尾格，沿 `status_rows` 手法）。
+fn screen_row(h: &Harness, y: u16) -> String {
+    let buf = h.terminal.backend().buffer();
+    let mut row = String::new();
+    let mut x = 0;
+    while x < buf.area.width {
+        let symbol = buf[(x, y)].symbol();
+        row.push_str(symbol);
+        x += crate::text::display_width(symbol).max(1) as u16;
+    }
+    row.trim_end().to_string()
+}
+
 /// 情境 hook：只改視窗左錨點，保留 `top` 與 `lines`/`cols`（同直接寫 `viewport.left`）。
 fn stage_viewport_left(h: &mut Harness, left: usize) {
     let top = h.state.viewport().top;
@@ -827,6 +840,180 @@ fn overlay_clicks_change_nothing() {
     assert_eq!(c.state.cheat_sheet_scroll(), scroll);
     c.render();
     assert_eq!(before, c.buffer_text(), "screen must not change");
+}
+
+#[test]
+fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
+    // #107：footer 固定在框內最後一列、兩覆蓋共用同一行文字、不隨內容捲動，
+    // 也不會重複出現在內容列。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    let footer_y = 18; // 80×20：最後一列內緣（上下邊框各佔 1 列）。
+    let top_footer = screen_row(&h, footer_y);
+    assert!(
+        compact(&top_footer).contains(&compact(crate::ui::OVERLAY_FOOTER)),
+        "help footer must sit on the last inner row:\n{top_footer}"
+    );
+    let top = h.buffer_text();
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    h.render();
+    assert_ne!(top, h.buffer_text(), "help content must scroll");
+    assert_eq!(
+        screen_row(&h, footer_y),
+        top_footer,
+        "footer must not scroll with the content"
+    );
+    for y in 1..footer_y {
+        assert!(
+            !compact(&screen_row(&h, y)).contains(&compact(crate::ui::OVERLAY_FOOTER)),
+            "footer text must not repeat in content row {y}"
+        );
+    }
+    h.press(KeyCode::Esc);
+
+    let mut c = Harness::new(80, 20);
+    c.press(KeyCode::F(1));
+    c.render();
+    assert_eq!(
+        screen_row(&c, footer_y),
+        top_footer,
+        "both overlays must share the same footer line"
+    );
+    c.mouse(MouseEventKind::ScrollDown, 10, 5);
+    c.render();
+    assert_eq!(
+        screen_row(&c, footer_y),
+        top_footer,
+        "cheat sheet footer must not scroll either"
+    );
+}
+
+#[test]
+fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
+    // #107：可見內容列 = 高 - 3（上下邊框 + footer），捲動上限同步扣掉
+    // footer；預算以畫面量到的內容列為獨立基準，不重算實作公式。
+    for height in [8u16, 10, 20, 40] {
+        let mut h = Harness::new(80, height);
+        h.press(KeyCode::Char('?'));
+        h.render();
+        let footer_y = (0..height)
+            .find(|&y| compact(&screen_row(&h, y)).contains(&compact(crate::ui::OVERLAY_FOOTER)))
+            .unwrap_or_else(|| panic!("footer must render at height {height}"));
+        assert_eq!(
+            footer_y,
+            height - 2,
+            "footer must occupy the last inner row at height {height}"
+        );
+        let content_rows = usize::from(footer_y - 1);
+        assert_eq!(
+            content_rows,
+            usize::from(height) - 3,
+            "content rows must subtract both borders and the footer"
+        );
+        assert_eq!(
+            h.state.help_scroll_limit(),
+            crate::ui::help_total_lines() - content_rows,
+            "scroll limit must use the footer-reduced budget at height {height}"
+        );
+    }
+
+    // 公式速查共用同一預算：高 8 只有 5 列內容，滾到底時最後一行可見且
+    // 再多滾不再改變；上限即「內容總行 - 5」。
+    let mut c = Harness::new(80, 8);
+    c.press(KeyCode::F(1));
+    c.render();
+    let content_rows = 5usize; // 畫面上 footer 之上、上邊框之下的列數。
+    for _ in 0..300 {
+        c.mouse(MouseEventKind::ScrollDown, 10, 3);
+    }
+    assert_eq!(
+        c.state.cheat_sheet_scroll(),
+        crate::formula::cheat_sheet_lines().len() - content_rows,
+        "cheat sheet limit must subtract the footer row"
+    );
+    c.render();
+    assert!(
+        compact(&c.buffer_text()).contains("#REF!"),
+        "bottom must show the last error line with only five content rows:\n{}",
+        c.buffer_text()
+    );
+    let bottom = c.buffer_text();
+    c.mouse(MouseEventKind::ScrollDown, 10, 3);
+    assert_eq!(
+        c.state.cheat_sheet_scroll(),
+        crate::formula::cheat_sheet_lines().len() - content_rows
+    );
+    c.render();
+    assert_eq!(bottom, c.buffer_text(), "bottom clamp must stay stable");
+
+    // 半頁步長也吃同一份預算：80×10 內容 7 列 → Ctrl-D 捲 3 列（不是舊的
+    // 8/2＝4）。兩個覆蓋共用 `draw_to` 更新的可見行數。
+    let mut half = Harness::new(80, 10);
+    half.press(KeyCode::Char('?'));
+    half.render();
+    half.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert_eq!(
+        half.state.help_scroll(),
+        3,
+        "help half-page step must use footer-reduced content rows"
+    );
+    let mut cheat_half = Harness::new(80, 10);
+    cheat_half.press(KeyCode::F(1));
+    cheat_half.render();
+    cheat_half.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert_eq!(
+        cheat_half.state.cheat_sheet_scroll(),
+        3,
+        "cheat sheet half-page step must use footer-reduced content rows"
+    );
+}
+
+#[test]
+fn overlay_short_windows_keep_border_content_and_footer() {
+    // #107：80×8／120×8 這類矮視窗仍畫出邊框、至少一列內容與 footer，
+    // 內容捲動後也不破版；80×20 對照。
+    fn assert_chrome(h: &Harness, width: u16, height: u16, overlay: &str) {
+        let top = screen_row(h, 0);
+        let bottom = screen_row(h, height - 1);
+        assert!(
+            top.starts_with('┌') && top.contains('┐'),
+            "{overlay} {width}×{height}: top border missing:\n{top}"
+        );
+        assert!(
+            bottom.starts_with('└') && bottom.contains('┘'),
+            "{overlay} {width}×{height}: bottom border missing:\n{bottom}"
+        );
+        assert!(
+            compact(&screen_row(h, height - 2)).contains(&compact(crate::ui::OVERLAY_FOOTER)),
+            "{overlay} {width}×{height}: footer missing on last inner row"
+        );
+        if height > 3 {
+            assert!(
+                !screen_row(h, 1).trim().is_empty(),
+                "{overlay} {width}×{height}: at least one content row must render"
+            );
+        }
+    }
+
+    for (width, height) in [(80u16, 8u16), (120, 8), (80, 20)] {
+        let mut help = Harness::new(width, height);
+        help.press(KeyCode::Char('?'));
+        help.render();
+        assert_chrome(&help, width, height, "help");
+        help.press(KeyCode::Char('j'));
+        help.render();
+        assert_chrome(&help, width, height, "helped");
+        help.press(KeyCode::Esc);
+
+        let mut cheat = Harness::new(width, height);
+        cheat.press(KeyCode::F(1));
+        cheat.render();
+        assert_chrome(&cheat, width, height, "cheat");
+        cheat.mouse(MouseEventKind::ScrollDown, 10, 3);
+        cheat.render();
+        assert_chrome(&cheat, width, height, "cheat scrolled");
+    }
 }
 
 #[test]

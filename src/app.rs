@@ -322,7 +322,8 @@ pub struct AppState {
     help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
     help_scroll: usize,
-    /// 一覽上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#23）。
+    /// 一覽上次已知的內容可見行數（半頁步長與夾取依據，`draw_to` 更新；
+    /// 已扣上下邊框與固定 footer，#23／#107）。
     help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     help_return_mode: Mode,
@@ -334,7 +335,8 @@ pub struct AppState {
     cheat_sheet_visible: bool,
     /// 公式速查捲動偏移（行數，#85）。
     cheat_sheet_scroll: usize,
-    /// 公式速查上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#85）。
+    /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
+    /// 更新；已扣上下邊框與固定 footer，#85／#107）。
     cheat_sheet_vis_lines: usize,
 }
 
@@ -3421,11 +3423,12 @@ impl AppState {
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
         let area = frame.area();
-        // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
-        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        // #23／#107：一覽內容可見行數跟著終端高自適應（扣邊框與 footer），
+        // 偏移重夾取不 panic。
+        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_help_scroll();
-        // #85：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
-        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
+        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_cheat_sheet_scroll();
         let grid_area = crate::ui::grid_area(area);
         let (grid_width, grid_height) = (grid_area.width, grid_area.height);
