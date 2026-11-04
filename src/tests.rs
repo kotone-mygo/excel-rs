@@ -75,6 +75,11 @@ impl Harness {
         self.state.place_cursor(row, col);
     }
 
+    /// 情境 hook：模擬啟動時滑鼠擷取失敗的通報（`main` 的 production 路徑）。
+    pub fn warn_mouse_capture_failed(&mut self, detail: &str) {
+        self.state.warn_mouse_capture_failed(detail);
+    }
+
     /// 情境 hook：把原始格寫到作用中工作表（保留白空格、空字串與型別）。
     pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
         self.state.stage_cell(row, col, cell);
@@ -1298,20 +1303,31 @@ fn mouse_events_do_not_enter_dot_replay_or_overwrite_repeat() {
 }
 
 #[test]
-fn mouse_capture_failure_warns_once_in_status() {
-    // #104：擷取失敗不中止啟動；狀態列留一則警告。終端機序列沒有注入點
-    // （見 spec Testing Decisions），此處直接走 `main` 的 production 通報接縫。
+fn mouse_capture_failure_warns_and_keeps_keyboard_usable() {
+    // #104：擷取失敗不中止啟動；狀態列留一則警告，鍵盤照常可用。終端機
+    // 序列沒有注入點（見 spec Testing Decisions），此處走 `main` 的
+    // production 通報接縫，經 `Harness` 的一行委派。
     let mut h = Harness::new(80, 20);
-    h.state.warn_mouse_capture_failed("unsupported");
+    h.warn_mouse_capture_failed("unsupported");
     let msg = h.state.status().unwrap_or_default().to_string();
     assert!(
         msg.contains("滑鼠擷取失敗") && msg.contains("unsupported"),
         "status must warn about capture failure, got: {msg}"
     );
+    assert_eq!(
+        msg.matches("滑鼠擷取失敗").count(),
+        1,
+        "exactly one warning status must exist"
+    );
+    // 警告後 app 仍可用：按 `l` 把格游標移到 B1。
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (0, 1), "keyboard must stay usable");
     h.render();
-    assert!(
-        compact(&h.buffer_text()).contains("滑鼠擷取失敗"),
-        "warning must render in the status bar"
+    let status = h.status_rows()[0].clone();
+    assert_eq!(
+        status.matches("滑鼠擷取失敗").count(),
+        1,
+        "warning must render exactly once in the status bar:\n{status}"
     );
 }
 
