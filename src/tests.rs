@@ -163,18 +163,9 @@ impl Harness {
     pub fn status_rows(&self) -> Vec<String> {
         let buf = self.terminal.backend().buffer();
         let area = buf.area;
-        let mut rows = Vec::new();
-        for y in area.height.saturating_sub(3)..area.height {
-            let mut row = String::new();
-            let mut x = 0;
-            while x < area.width {
-                let symbol = buf[(x, y)].symbol();
-                row.push_str(symbol);
-                x += crate::text::display_width(symbol).max(1) as u16;
-            }
-            rows.push(row.trim_end().to_string());
-        }
-        rows
+        (area.height.saturating_sub(3)..area.height)
+            .map(|y| row_text(buf, y))
+            .collect()
     }
 
     /// 每列 `|` 的顯示欄位置（#26 直欄對齊斷言共用；隱藏 `backend().buffer()` 鏈）。
@@ -204,9 +195,8 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| *c != ' ').collect()
 }
 
-/// 畫面第 `y` 列的顯示文字（跳過寬字元尾格，沿 `status_rows` 手法）。
-fn screen_row(h: &Harness, y: u16) -> String {
-    let buf = h.terminal.backend().buffer();
+/// 畫面第 `y` 列的顯示文字（跳過寬字元尾格；`status_rows` 與 `screen_row` 共用）。
+fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
     let mut row = String::new();
     let mut x = 0;
     while x < buf.area.width {
@@ -215,6 +205,11 @@ fn screen_row(h: &Harness, y: u16) -> String {
         x += crate::text::display_width(symbol).max(1) as u16;
     }
     row.trim_end().to_string()
+}
+
+/// 畫面第 `y` 列的顯示文字（`row_text` 的 harness 便利入口）。
+fn screen_row(h: &Harness, y: u16) -> String {
+    row_text(h.terminal.backend().buffer(), y)
 }
 
 /// 情境 hook：只改視窗左錨點，保留 `top` 與 `lines`/`cols`（同直接寫 `viewport.left`）。
