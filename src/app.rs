@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::commit::{self, Commit};
 use crate::config::Config;
@@ -257,12 +257,17 @@ pub struct AppState {
     mode: Mode,
     /// Vim 開關。
     vim_enabled: bool,
+    /// 滑鼠擷取期望狀態（config 初始、`:set mouse on|off` 改；`main` 每次
+    /// 讀事件前與終端機現況對帳，#104）。
+    mouse_enabled: bool,
     /// 全域自動換行旗標（#34 純檢視：預設關，不寫檔不入復原棧）。
     wrap_enabled: bool,
     /// 狀態列訊息（含 config 警告）。
     status_message: Option<String>,
     /// 跨幀保留的視窗（每幀由 [`crate::ui::viewport::derive`] 推導一次，ADR-0011）。
     viewport: crate::ui::viewport::Viewport,
+    /// 上一幀的命中幾何（每幀由同一份切片產出，供下一個滑鼠事件使用，#104）。
+    mouse_geometry: crate::ui::viewport::HitGeometry,
     /// Undo 棧（前後快照，至多 [`UNDO_DEPTH`] 步，環形丟棄最早）。
     undo_stack: Vec<UndoEntry>,
     /// Redo 棧（undo 後可重做；新操作清空）。
@@ -340,9 +345,11 @@ impl AppState {
             cursor_col: 0,
             mode: Mode::Normal,
             vim_enabled: config.vim.enabled,
+            mouse_enabled: config.mouse.enabled,
             wrap_enabled: false,
             status_message,
             viewport: crate::ui::viewport::Viewport::default(),
+            mouse_geometry: crate::ui::viewport::HitGeometry::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_g: false,
@@ -569,6 +576,11 @@ impl AppState {
         self.vim_enabled
     }
 
+    /// 滑鼠擷取期望狀態（`main` 每次讀事件前的對帳依據，也是具名查詢）。
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse_enabled
+    }
+
     /// 全域自動換行旗標（測試查詢）。
     #[cfg(test)]
     pub fn wrap_enabled(&self) -> bool {
@@ -697,6 +709,15 @@ impl AppState {
         let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
         self.cursor_row = r;
         self.cursor_col = c;
+        self.clear_pending();
+    }
+
+    /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限並清除待定前綴。
+    ///
+    /// 與相對移動同語意（丟棄數字前綴、不進歷史）；視窗由下一幀推導跟隨。
+    pub fn move_cursor_to(&mut self, row: usize, col: usize) {
+        self.cursor_row = row.min(self.row_count().saturating_sub(1));
+        self.cursor_col = col.min(self.col_count().saturating_sub(1));
         self.clear_pending();
     }
 
@@ -1144,6 +1165,21 @@ impl AppState {
                 "Vim 已開啟"
             } else {
                 "Vim 已關閉"
+            }
+            .to_string(),
+        );
+    }
+
+    /// 設定滑鼠擷取期望狀態（冪等；狀態列明示開／關）。
+    ///
+    /// 只改期望值，終端機實際擷取由 `main` 在下一輪讀事件前對帳（#104）。
+    pub fn set_mouse(&mut self, enabled: bool) {
+        self.mouse_enabled = enabled;
+        self.set_status(
+            if enabled {
+                "滑鼠已開啟"
+            } else {
+                "滑鼠已關閉"
             }
             .to_string(),
         );
@@ -2380,6 +2416,7 @@ impl AppState {
         self.paste_unconfirmed = false;
         self.clear_pending();
         self.viewport = crate::ui::viewport::Viewport::default();
+        self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
     }
 
     /// 讀取既有 xlsx／csv 換成目前文件（#91、#96）：只讀不寫，失敗不動目前文件。
@@ -2447,13 +2484,15 @@ impl AppState {
         Ok(())
     }
 
-    /// `:set` 子命令（MVP 只認 `vim on|off`，空白寬容）。
+    /// `:set` 子命令（`vim on|off`、`mouse on|off`，空白寬容）。
     fn exec_set(&mut self, rest: &str) {
         match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["vim", "on"] => self.set_vim(true),
             ["vim", "off"] => self.set_vim(false),
+            ["mouse", "on"] => self.set_mouse(true),
+            ["mouse", "off"] => self.set_mouse(false),
             _ => {
-                self.report_error("用法：:set vim on|off".to_string());
+                self.report_error("用法：:set vim on|off | :set mouse on|off".to_string());
             }
         }
     }
@@ -2603,7 +2642,7 @@ impl AppState {
                     ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
-                     :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
+                     :set vim on|off、:set mouse on|off 切換 | / 搜尋 n/N 走訪 | \
                      Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
                      ? 按鍵綁定一覽"
                         .to_string(),
@@ -3061,6 +3100,51 @@ impl AppState {
         }
     }
 
+    /// 處理滑鼠事件（單一輸入接縫；`main` 只負責轉發與終端機擷取對帳，#104）。
+    ///
+    /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 按鍵
+    /// 一覽 → Insert → grid；覆蓋層與模態輸入開啟時點擊一律忽略。本票只實作
+    /// 左鍵按下（點擊移動）與忽略：`Moved`、右／中鍵、滾輪與拖曳屬後續票
+    /// （#106／#107），不改變任何狀態，也不進 `.` 重播或 `Repeat`。
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        // `:set mouse off` 後即使終端機仍送事件也一律忽略（US24 的降級）。
+        if !self.mouse_enabled() {
+            return;
+        }
+        // 覆蓋層與命令列／搜尋輸入的優先序與 `handle_key` 相同。
+        if self.cheat_sheet_visible || self.mode.is_cmd_input() || self.help_visible {
+            return;
+        }
+        // 只有左鍵按下是點擊；移動、右／中鍵、放開、拖曳與滾輪都不作用。
+        if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return;
+        }
+        // 命中幾何來自上一幀（主迴圈先畫再讀）；標頭、邊框、空白與超界不命中。
+        let Some((row, col)) =
+            crate::ui::viewport::hit_test(&self.mouse_geometry, event.column, event.row)
+        else {
+            return;
+        };
+        if self.mode == Mode::Insert {
+            // 點同一格維持編輯（不提交、不移動）。
+            if (row, col) == (self.cursor_row, self.cursor_col) {
+                return;
+            }
+            // 先走一般提交路徑保留已輸入內容；提交失敗留在 Insert 不移格。
+            self.confirm_edit(0, 0);
+            if self.mode == Mode::Insert {
+                return;
+            }
+            self.move_cursor_to(row, col);
+            return;
+        }
+        // Visual 中點擊收合選取回 Normal（錨點復位），再絕對移格。
+        if self.is_visual() {
+            self.exit_visual();
+        }
+        self.move_cursor_to(row, col);
+    }
+
     /// Insert 貼上的分段鍵義（#41）：一般字元累積進編輯器緩衝，遇 `\t`／
     /// `\n` 依確認鍵義落格；`\n` 的欄位移回貼上起始欄（Excel 式表格貼上）。
     fn paste_into_insert(&mut self, text: &str) {
@@ -3176,7 +3260,8 @@ impl AppState {
         // #85：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
         self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
         self.clamp_cheat_sheet_scroll();
-        let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
+        let grid_area = crate::ui::grid_area(area);
+        let (grid_width, grid_height) = (grid_area.width, grid_area.height);
         let edit_row = self.edit_row();
         let slice = crate::ui::viewport::derive(
             &self.workbook.sheets[self.sheet],
@@ -3189,6 +3274,12 @@ impl AppState {
             edit_row.as_ref(),
         );
         self.viewport = slice.viewport;
+        // #104：命中幾何與繪製同源（同一份切片 + 同一塊 grid 區），存給下一個事件。
+        self.mouse_geometry = crate::ui::viewport::HitGeometry::from_slice(
+            grid_area,
+            &slice,
+            &self.workbook.sheets[self.sheet],
+        );
         let cmd_buffer = if self.mode.is_cmd_input() {
             Some(self.cmd_buffer.as_slice())
         } else {

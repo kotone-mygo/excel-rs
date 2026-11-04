@@ -193,7 +193,7 @@ fn run_loop(
     loop {
         state.render_frame(term, &mut was_overlay)?;
         // #40：貼上為獨立事件（`Event::Paste`），整段交給 `handle_paste`；
-        // 按鍵行為不變。
+        // 按鍵行為不變。#104：滑鼠事件同樣只轉發，語意由 `AppState` 擁有。
         match event::read()? {
             Event::Key(k) => {
                 if state.handle_key(k.code, k.modifiers) {
@@ -201,6 +201,7 @@ fn run_loop(
                 }
             }
             Event::Paste(text) => state.handle_paste(&text),
+            Event::Mouse(m) => state.handle_mouse(m),
             _ => {}
         }
     }

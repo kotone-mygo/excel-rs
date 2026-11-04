@@ -186,10 +186,10 @@ pub(crate) fn split_areas(
     (rows[0], rows[1])
 }
 
-/// 整幅面積的 grid 區尺寸（供 `app` 每幀推導視窗；與 [`draw`] 內切分一致）。
-pub fn grid_dimensions(area: ratatui::layout::Rect) -> (u16, u16) {
+/// 整幅面積的 grid 區（供 `app` 每幀推導視窗與命中幾何；與 [`draw`] 內切分一致）。
+pub(crate) fn grid_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     let (grid, _) = split_areas(area);
-    (grid.width, grid.height)
+    grid
 }
 
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
