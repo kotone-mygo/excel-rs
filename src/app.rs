@@ -183,8 +183,13 @@ struct EditRepeat {
 enum Repeat {
     /// 剪下；`rows`/`cols` 為上次選取尺寸，重播以當前格為左上（越界夾取）。
     Cut { rows: usize, cols: usize },
-    /// 貼上；重播用當前剪貼簿。
-    Paste,
+    /// 貼上；`region_rows`/`region_cols` 為上次的貼上區域尺寸（Normal 記
+    /// 剪貼簿尺寸、Visual 記選取尺寸），重播時重新解讀成當前格起算的目標
+    /// 區域，並以當前剪貼簿與同一條逐軸規則重新求值。
+    Paste {
+        region_rows: usize,
+        region_cols: usize,
+    },
     /// 加寬游標欄。
     WidenCol,
     /// 收窄游標欄。
@@ -205,6 +210,37 @@ enum Repeat {
     DeleteCol,
     /// 編輯落格：記最終文字、確認鍵移動與來源位址（公式位移用）。
     Edit(EditRepeat),
+}
+
+/// 一次貼上的目標區域（#101、ADR-0021）：左上、區域尺寸與逐軸塊數。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PasteRegion {
+    /// 區域左上列（Visual 為選取左上、Normal 為格游標）。
+    top: usize,
+    /// 區域左上欄。
+    left: usize,
+    /// 區域列數（Visual 為選取列數、Normal 為剪貼簿列數）；重播記這組。
+    rows: usize,
+    /// 區域欄數。
+    cols: usize,
+    /// 沿列軸重複的塊數（每塊即剪貼簿尺寸）。
+    blocks_down: usize,
+    /// 沿欄軸重複的塊數。
+    blocks_across: usize,
+}
+
+/// 單軸塊數：區域 >= 剪貼簿時須整除，較小時只貼一塊、擴張到剪貼簿尺寸。
+///
+/// 零長剪貼簿不可貼（呼叫端已擋掉空剪貼簿），回 `None` 避免除以零。
+fn axis_blocks(region: usize, clip: usize) -> Option<usize> {
+    if clip == 0 {
+        return None;
+    }
+    if region >= clip {
+        region.is_multiple_of(clip).then_some(region / clip)
+    } else {
+        Some(1)
+    }
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
@@ -1178,54 +1214,148 @@ impl AppState {
         committed
     }
 
-    /// `p` 貼上：剪貼簿左上對齊游標；公式先以文法位移（`$` 不動、越界裸
-    /// `#REF!`），語法外者原文保留並計入 skipped 警示；空剪貼簿則提示。
-    pub fn paste(&mut self) -> Commit {
-        let clip = match &self.clipboard {
-            Some(c) if !c.is_empty() => c.clone(),
-            _ => {
-                self.report_error("剪貼簿為空".to_string());
-                self.exit_visual();
-                self.mode = Mode::Normal;
-                return Commit::default();
-            }
+    /// 規劃一次貼上（`p`／`P` 與 `.` 共用；ADR-0021）：取一次剪貼簿、依
+    /// 逐軸尺寸規則算出目標區域。
+    ///
+    /// `size` 為目標區域的 `(rows, cols)`：Visual 是正規化選取、`.` 是記錄
+    /// 的區域尺寸；`None` 表示 Normal `p`，區域就是剪貼簿本身。該軸區域
+    /// `>=` 剪貼簿時必須整除、沿軸重複 `軸長 / 剪貼簿軸長` 塊；較小時只貼
+    /// 一塊並擴張到剪貼簿尺寸。兩軸獨立，所以 2x2 剪貼簿貼進 1x4 選取會
+    /// 寫出 2x4。回傳區域與唯一的剪貼簿 clone，交給
+    /// [`AppState::paste_area`] 執行。
+    ///
+    /// 空剪貼簿在此提示並退選取；不成倍數在此報錯（保留 Visual）：兩者都在
+    /// 提交接縫之前返回，不寫入、不入歷史。
+    fn paste_region(
+        &mut self,
+        top: usize,
+        left: usize,
+        size: Option<(usize, usize)>,
+    ) -> Option<(PasteRegion, Clipboard)> {
+        let Some(clip) = self.clipboard.clone().filter(|clip| !clip.is_empty()) else {
+            self.report_error("剪貼簿為空".to_string());
+            self.exit_visual();
+            self.mode = Mode::Normal;
+            return None;
         };
-        let (dr, dc) = (self.cursor_row, self.cursor_col);
-        // 預先算標籤：貼上格數即實際落格數（超界格由 model 跳過）。
-        let rows = clip.rows.min(MAX_ROWS.saturating_sub(dr));
-        let cols = clip.cols.min(MAX_COLS.saturating_sub(dc));
-        let label = format!("貼上 {} 格", rows * cols);
+        let (rows, cols) = size.unwrap_or((clip.rows, clip.cols));
+        let (Some(blocks_down), Some(blocks_across)) =
+            (axis_blocks(rows, clip.rows), axis_blocks(cols, clip.cols))
+        else {
+            // 不整除：提交接縫之前返回，不寫入、不入歷史、不動未存檔；
+            // 保留 Visual 讓使用者調整選取（ADR-0021）。
+            //
+            // 措辭跟著有沒有選取：Visual `p` 有選取矩形，說「選取」；Normal
+            // `p` 與 `.` 重播都沒有選取，說「區域」（重播不重新框選）。
+            let target = if self.mode == Mode::Visual {
+                "選取"
+            } else {
+                "區域"
+            };
+            self.report_error(format!(
+                "{target} {rows}x{cols} 與剪貼簿 {}x{} 不成倍數",
+                clip.rows, clip.cols
+            ));
+            return None;
+        };
+        Some((
+            PasteRegion {
+                top,
+                left,
+                rows,
+                cols,
+                blocks_down,
+                blocks_across,
+            },
+            clip,
+        ))
+    }
+
+    /// `p` 貼上：Normal 以格游標為左上貼整塊剪貼簿；Visual 以正規化選取
+    /// 為貼上區域，依逐軸尺寸規則重複或擴張（ADR-0021）。
+    ///
+    /// 成功推入復原紀錄時，把貼上區域尺寸記進重複暫存器（Normal 記剪貼簿、
+    /// Visual 記選取），供 `.` 在當前格重播同一尺寸（ADR-0017）。
+    pub fn paste(&mut self) -> Commit {
+        // 目標區域：Visual 是正規化選取；Normal 的區域尺寸就是剪貼簿本身。
+        let (top, left, size) = match self.mode {
+            Mode::Visual => {
+                let (t, l, b, r) = self.selected_bounds();
+                (t, l, Some((b - t + 1, r - l + 1)))
+            }
+            _ => (self.cursor_row, self.cursor_col, None),
+        };
+        let Some((region, clip)) = self.paste_region(top, left, size) else {
+            return Commit::default();
+        };
+        let committed = self.paste_area(region, clip);
+        self.remember(
+            Repeat::Paste {
+                region_rows: region.rows,
+                region_cols: region.cols,
+            },
+            committed,
+        );
+        committed
+    }
+
+    /// 執行一次貼上（`p`／`P` 與 `.` 共用；ADR-0021）：呼叫端先用
+    /// [`AppState::paste_region`] 規劃區域並取好剪貼簿。
+    ///
+    /// 公式逐塊依「塊左上 − 剪貼簿來源左上」以文法位移（`$` 不動、越界裸
+    /// `#REF!`），語法外者原文保留並計入 skipped 警示；整次貼上一筆提交，
+    /// 成功才退選取回 Normal。
+    fn paste_area(&mut self, region: PasteRegion, clip: Clipboard) -> Commit {
+        let clip_rows = clip.rows;
+        let clip_cols = clip.cols;
+        // 預先算標籤：貼上格數即目標區域夾到 grid 的格數（超界格由 model 跳過）。
+        let label_rows = (region.blocks_down * clip_rows).min(MAX_ROWS.saturating_sub(region.top));
+        let label_cols =
+            (region.blocks_across * clip_cols).min(MAX_COLS.saturating_sub(region.left));
+        let label = format!("貼上 {} 格", label_rows * label_cols);
         let sheet = self.sheet;
         self.commit(label, move |state| {
-            let drow = dr as isize - clip.src_row as isize;
-            let dcol = dc as isize - clip.src_col as isize;
-            // model 只落格：公式位移在 app 以同一套文法做，語法外者原樣並計數。
-            let mut clip = clip;
             let mut skipped = 0usize;
-            for row in &mut clip.cells {
-                for cell in row {
-                    let Some(cell_formula) = &mut cell.formula else {
+            let mut pasted = 0usize;
+            for block_row in 0..region.blocks_down {
+                for block_col in 0..region.blocks_across {
+                    let dr = region.top + block_row * clip_rows;
+                    let dc = region.left + block_col * clip_cols;
+                    // 起點已在 grid 外的塊整塊跳過：`paste_clipboard` 對越界左上
+                    // 回 `Err`，若讓它擲回，提交接縫會把整次貼上（含已貼好的
+                    // 前幾塊）回滾（#100 review）。
+                    if dr >= MAX_ROWS || dc >= MAX_COLS {
                         continue;
-                    };
-                    // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
-                    let Some(shifted) = formula::shift_refs(cell_formula.as_str(), drow, dcol)
-                    else {
-                        skipped += 1;
-                        continue;
-                    };
-                    *cell_formula = Formula::new(shifted);
+                    }
+                    let drow = dr as isize - clip.src_row as isize;
+                    let dcol = dc as isize - clip.src_col as isize;
+                    // 每塊各自位移：塊內維持與來源相同的相對位移，塊間不可共用。
+                    let mut block = clip.clone();
+                    for row in &mut block.cells {
+                        for cell in row {
+                            let Some(cell_formula) = &mut cell.formula else {
+                                continue;
+                            };
+                            // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
+                            let Some(shifted) =
+                                formula::shift_refs(cell_formula.as_str(), drow, dcol)
+                            else {
+                                skipped += 1;
+                                continue;
+                            };
+                            *cell_formula = Formula::new(shifted);
+                        }
+                    }
+                    match state.workbook.sheets[sheet].paste_clipboard(dr, dc, &block) {
+                        Ok(landed) => pasted += landed.len(),
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
             }
-            let outcome = match state.workbook.sheets[sheet].paste_clipboard(dr, dc, &clip) {
-                Ok(pasted) => {
-                    state.set_skipped_status(&format!("已貼上 {} 格", pasted.len()), skipped);
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            };
+            state.set_skipped_status(&format!("已貼上 {pasted} 格"), skipped);
+            // 成功才退選取回 Normal、格游標不動（與 `y`／`d`／`g=` 一致）。
             state.exit_visual();
-            state.mode = Mode::Normal;
-            outcome
+            Ok(())
         })
     }
 
@@ -1693,9 +1823,10 @@ impl AppState {
         };
         match repeat {
             Repeat::Cut { rows, cols } => self.repeat_cut(rows, cols),
-            Repeat::Paste => {
-                self.paste();
-            }
+            Repeat::Paste {
+                region_rows,
+                region_cols,
+            } => self.repeat_paste(region_rows, region_cols),
             Repeat::WidenCol => {
                 self.widen_col();
             }
@@ -1752,6 +1883,20 @@ impl AppState {
             .saturating_add(cols.saturating_sub(1))
             .min(MAX_COLS - 1);
         self.cut_range(top, left, bottom, right);
+    }
+
+    /// 重播貼上：以當前格為左上、記錄的區域尺寸（`region_rows`／
+    /// `region_cols`）與當前剪貼簿，套用同一條逐軸尺寸規則
+    /// （[`AppState::paste_region`]）；重播路徑不重新記錄（ADR-0017）。
+    fn repeat_paste(&mut self, region_rows: usize, region_cols: usize) {
+        let Some((region, clip)) = self.paste_region(
+            self.cursor_row,
+            self.cursor_col,
+            Some((region_rows, region_cols)),
+        ) else {
+            return;
+        };
+        self.paste_area(region, clip);
     }
 
     /// 重播自動適寬：以當前欄起算上次作用的欄數（越界夾取）。
@@ -2594,8 +2739,8 @@ impl AppState {
             }
             Some(NormalAction::Paste) => {
                 self.discard_count();
-                let commit = self.paste();
-                self.remember(Repeat::Paste, commit);
+                // `paste` 自己記錄貼上區域尺寸（命令本身知道；重播不再記錄）。
+                self.paste();
             }
             Some(NormalAction::FirstR) => self.pending_r = true,
             Some(NormalAction::FirstC) => self.pending_c = true,

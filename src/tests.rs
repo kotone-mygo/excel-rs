@@ -3640,6 +3640,31 @@ fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
     h.stage_cell(row, col, Cell::from_input(s));
 }
 
+/// 情境腳本：游標放到 `top,left`，`v` 後以 `hjkl` 擴張到 `bottom,right`。
+///
+/// 作用格停在選取右下角（`bottom,right`），用來釘住「貼上以正規化選取左上
+/// 起算，而不是作用格」。
+fn select_rect(h: &mut Harness, top: usize, left: usize, bottom: usize, right: usize) {
+    h.place_cursor(top, left);
+    h.press(KeyCode::Char('v'));
+    for _ in left..right {
+        h.press(KeyCode::Char('l'));
+    }
+    for _ in top..bottom {
+        h.press(KeyCode::Char('j'));
+    }
+}
+
+/// 2x2 剪貼簿 fixture：A1:B2 放值與相對公式，`v l j y` 複製後回 Normal。
+fn clipboard_2x2(h: &mut Harness) {
+    put_cell(h, 0, 0, "1");
+    put_cell(h, 0, 1, "=A1");
+    put_cell(h, 1, 0, "2");
+    put_cell(h, 1, 1, "=A2");
+    select_rect(h, 0, 0, 1, 1);
+    h.press(KeyCode::Char('y'));
+}
+
 #[test]
 fn visual_enter_expand_and_esc_resets() {
     use crate::vim::Mode;
@@ -3856,6 +3881,364 @@ fn single_cell_yank_cut_paste_without_visual() {
     h.place_cursor(h.state.cursor().0, 3);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_text(0, 3), "solo");
+}
+
+#[test]
+fn visual_paste_fills_selection_from_single_cell_clipboard() {
+    // #101：Visual 的 `p` 以正規化選取為貼上區域。1x1 剪貼簿填滿 3x2 選取，
+    // 游標刻意停在右下角；貼上從選取左上開始，整次填滿一筆提交後退選取。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "x");
+    h.press(KeyCode::Char('y'));
+    h.place_cursor(2, 3);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.selected_bounds(), (2, 3, 4, 4));
+    assert_eq!(
+        h.state.cursor(),
+        (4, 4),
+        "action cell is the bottom-right corner"
+    );
+
+    h.press(KeyCode::Char('p'));
+
+    for row in 2..=4 {
+        for col in 3..=4 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "x",
+                "cell ({row},{col}) must be filled"
+            );
+        }
+    }
+    assert_eq!(
+        h.state.mode(),
+        Mode::Normal,
+        "successful paste leaves Visual"
+    );
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(
+        h.state.cursor(),
+        (4, 4),
+        "paste must not move the cell cursor"
+    );
+    assert_eq!(h.state.status(), Some("已貼上 6 格"));
+    assert_eq!(h.state.undo_depth(), 1, "the whole fill is one commit");
+    assert_eq!(h.state.last_undo_label(), Some("貼上 6 格"));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("已貼上 6 格")),
+        "status line must show the fill count:\n{}",
+        h.buffer_text()
+    );
+
+    // 一次 `u` 還原整次填滿（不是六筆）。
+    h.press(KeyCode::Char('u'));
+    for row in 2..=4 {
+        for col in 3..=4 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "",
+                "one undo must revert the whole fill at ({row},{col})"
+            );
+        }
+    }
+}
+
+#[test]
+fn visual_paste_same_size_stays_inside_selection() {
+    // #101 尺寸表：同尺寸 2x2 貼進 2x2 選取只寫那四格，選取外的格不動。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    put_cell(&mut h, 5, 5, "keep");
+    put_cell(&mut h, 6, 4, "keep");
+    put_cell(&mut h, 6, 5, "keep");
+    select_rect(&mut h, 4, 3, 5, 4);
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(4, 3), "1");
+    assert_eq!(h.state.cell_text(4, 4), "1");
+    assert_eq!(h.state.cell_text(5, 3), "2");
+    assert_eq!(h.state.cell_text(5, 4), "2");
+    assert_eq!(h.state.formula_text(4, 4).unwrap(), "=D5");
+    assert_eq!(h.state.formula_text(5, 4).unwrap(), "=D6");
+    for (row, col) in [(4, 2), (4, 5), (3, 3), (6, 3)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "",
+            "selection outside ({row},{col}) must stay untouched"
+        );
+    }
+    for (row, col) in [(5, 5), (6, 4), (6, 5)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "keep",
+            "pre-existing cell outside the selection ({row},{col}) must not change"
+        );
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 4 格"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.cursor(),
+        (5, 4),
+        "cell cursor stays on the action cell"
+    );
+}
+
+#[test]
+fn visual_paste_repeats_blocks_with_per_block_formula_shift() {
+    // #101：2x2 剪貼簿貼進 4x4 選取＝四塊；每塊公式依「塊左上 − 來源左上」
+    // 各自位移，不是共用同一個位移量。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    select_rect(&mut h, 4, 3, 7, 6);
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.formula_text(4, 4).unwrap(), "=D5", "block (4,3)");
+    assert_eq!(h.state.formula_text(4, 6).unwrap(), "=F5", "block (4,5)");
+    assert_eq!(h.state.formula_text(6, 4).unwrap(), "=D7", "block (6,3)");
+    assert_eq!(h.state.formula_text(6, 6).unwrap(), "=F7", "block (6,5)");
+    for (row, col) in [(4, 4), (4, 6), (6, 4), (6, 6)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "1",
+            "relative formula ({row},{col}) must evaluate against its own block"
+        );
+    }
+    for (row, col) in [(4, 3), (4, 5), (6, 3), (6, 5)] {
+        assert_eq!(h.state.cell_text(row, col), "1", "each block starts with 1");
+    }
+    assert_eq!(h.state.status(), Some("已貼上 16 格"));
+    assert_eq!(h.state.undo_depth(), 1, "four blocks are one commit");
+    assert_eq!(h.state.last_undo_label(), Some("貼上 16 格"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (7, 6));
+}
+
+#[test]
+fn visual_paste_expands_smaller_axis_and_repeats_other() {
+    // #101：2x2 剪貼簿貼進 1x4 選取＝列擴張、欄重複，寫出 2x4（兩軸獨立）。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    select_rect(&mut h, 4, 3, 4, 6);
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(4, 3), "1");
+    assert_eq!(h.state.cell_text(4, 4), "1");
+    assert_eq!(h.state.cell_text(4, 5), "1");
+    assert_eq!(h.state.cell_text(4, 6), "1");
+    assert_eq!(h.state.cell_text(5, 3), "2");
+    assert_eq!(h.state.cell_text(5, 4), "2");
+    assert_eq!(h.state.cell_text(5, 5), "2");
+    assert_eq!(h.state.cell_text(5, 6), "2");
+    assert_eq!(
+        h.state.formula_text(4, 4).unwrap(),
+        "=D5",
+        "expanded row block"
+    );
+    assert_eq!(
+        h.state.formula_text(4, 6).unwrap(),
+        "=F5",
+        "repeated column block"
+    );
+    assert_eq!(
+        h.state.cell_text(6, 3),
+        "",
+        "expansion stops at the clip height"
+    );
+    assert_eq!(h.state.status(), Some("已貼上 8 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 8 格"));
+    assert_eq!(h.state.cursor(), (4, 6));
+}
+
+#[test]
+fn visual_paste_single_cell_selection_expands_whole_block() {
+    // #101：1x1 選取貼 2x2 → 整塊貼出（今天的「點一格再貼」不變）。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    select_rect(&mut h, 4, 3, 4, 3);
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(4, 3), "1");
+    assert_eq!(h.state.cell_text(4, 4), "1");
+    assert_eq!(h.state.cell_text(5, 3), "2");
+    assert_eq!(h.state.cell_text(5, 4), "2");
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.cursor(),
+        (4, 3),
+        "single-cell selection keeps the cursor"
+    );
+}
+
+#[test]
+fn visual_paste_size_mismatch_keeps_visual_and_writes_nothing() {
+    // #101：選取較大但不成倍數 → 不寫入、不入歷史、不動未存檔，保留 Visual。
+    // #100 review：從乾淨文件起算（未存檔 false、undo 深度 0），才能抓出假的
+    // dirty 標記；活頁簿快照前後相等釘住「什麼都沒寫」。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert!(
+        !h.state.is_dirty(),
+        "fixture must start on a clean document"
+    );
+    select_rect(&mut h, 4, 3, 6, 4);
+    let before = h.state.workbook_snapshot();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("選取 3x2 與剪貼簿 2x2 不成倍數"));
+    assert_eq!(h.state.mode(), Mode::Visual, "size error must keep Visual");
+    assert_eq!(h.state.selection().anchor, Some((4, 3)));
+    assert_eq!(h.state.selected_bounds(), (4, 3, 6, 4));
+    assert_eq!(h.state.cursor(), (6, 4), "cursor must not move");
+    assert_eq!(h.state.undo_depth(), 0, "failed paste pushes no history");
+    assert_eq!(h.state.last_undo_label(), None);
+    assert!(
+        !h.state.is_dirty(),
+        "failed paste must not mark the document dirty"
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "failed paste must leave the whole workbook untouched"
+    );
+    assert_eq!(h.state.cell_text(4, 3), "", "failed paste writes nothing");
+    assert_eq!(h.state.cell_text(5, 4), "");
+    assert_eq!(h.state.cell_text(6, 4), "");
+}
+
+#[test]
+fn visual_paste_empty_clipboard_cells_overwrite_targets() {
+    // #101：剪貼簿的空格照樣覆蓋目標並計入 N（沒有 Skip Blanks）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "x");
+    select_rect(&mut h, 0, 0, 0, 1);
+    h.press(KeyCode::Char('y'));
+    put_cell(&mut h, 4, 3, "old1");
+    put_cell(&mut h, 4, 4, "old2");
+    select_rect(&mut h, 4, 3, 4, 4);
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(4, 3), "x");
+    assert_eq!(
+        h.state.cell_text(4, 4),
+        "",
+        "empty clipboard cell must clear the target"
+    );
+    assert_eq!(h.state.status(), Some("已貼上 2 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 2 格"));
+}
+
+#[test]
+fn visual_paste_at_grid_edge_counts_only_landed_cells() {
+    // #101：貼到 grid 邊界時超界格跳過，狀態 N 只算實際落格。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(MAX_ROWS - 1, 0);
+    h.press(KeyCode::Char('v')); // 1x1 selection at the last row
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(MAX_ROWS - 1, 0), "1");
+    assert_eq!(h.state.cell_text(MAX_ROWS - 1, 1), "1");
+    assert_eq!(
+        h.state.status(),
+        Some("已貼上 2 格"),
+        "only the clipped-in cells count"
+    );
+    assert_eq!(h.state.last_undo_label(), Some("貼上 2 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.mode(), Mode::Normal);
+}
+
+#[test]
+fn visual_paste_identical_target_is_not_history() {
+    // #101：目標內容已是同樣內容時填滿不進歷史（no-op 不污染 undo）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "same");
+    h.press(KeyCode::Char('y'));
+    h.press(KeyCode::Char('v'));
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(0, 0), "same");
+    assert_eq!(
+        h.state.undo_depth(),
+        0,
+        "identical content must not push history"
+    );
+    assert_eq!(h.state.last_undo_label(), None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.status(), Some("已貼上 1 格"));
+    assert!(!h.state.is_dirty());
+}
+
+#[test]
+fn visual_fill_from_single_formula_shifts_each_cell() {
+    // #101：1x1 剪貼簿的公式填滿選取時逐格位移；`$` 分量不動。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 1, 1, "=A1");
+    h.place_cursor(1, 1);
+    h.press(KeyCode::Char('y'));
+    select_rect(&mut h, 2, 3, 4, 4);
+
+    h.press(KeyCode::Char('p'));
+
+    for (row, col, want) in [
+        (2, 3, "=C2"),
+        (2, 4, "=D2"),
+        (3, 3, "=C3"),
+        (3, 4, "=D3"),
+        (4, 3, "=C4"),
+        (4, 4, "=D4"),
+    ] {
+        assert_eq!(
+            h.state.formula_text(row, col).unwrap(),
+            want,
+            "formula at ({row},{col}) must shift by its own block offset"
+        );
+    }
+    assert_eq!(h.state.status(), Some("已貼上 6 格"));
+
+    // 絕對公式：填滿時每格原文維持 =$A$1。
+    put_cell(&mut h, 1, 1, "=$A$1");
+    h.place_cursor(1, 1);
+    h.press(KeyCode::Char('y'));
+    select_rect(&mut h, 2, 3, 3, 4);
+    h.press(KeyCode::Char('p'));
+    for row in 2..=3 {
+        for col in 3..=4 {
+            assert_eq!(h.state.formula_text(row, col).unwrap(), "=$A$1");
+        }
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+}
+
+#[test]
+fn visual_paste_with_empty_clipboard_exits_visual() {
+    // #101：空剪貼簿維持既有提示，成功收尾之外的例外是退選取回 Normal。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("剪貼簿為空"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.cursor(), (0, 1));
+    assert_eq!(h.state.undo_depth(), 0);
 }
 
 #[test]
@@ -6577,6 +6960,29 @@ fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
     assert!(
         c.contains(&compact("開關公式速查覆蓋")),
         "F1 entry must describe the formula cheat sheet:\n{text}"
+    );
+}
+
+#[test]
+fn help_overlay_describes_visual_paste_target() {
+    // #101：按鍵一覽 `p` 的 desc 與實作同批更新（key 不變）。
+    let p: Vec<_> = crate::vim::help_entries()
+        .iter()
+        .filter(|entry| entry.key == "p")
+        .collect();
+    assert_eq!(p.len(), 1, "directory must have exactly one p entry");
+    assert_eq!(p[0].group, "Visual 與剪貼結構");
+    assert_eq!(p[0].action, "貼上");
+    assert_eq!(p[0].desc, "Visual 貼滿選取，Normal 對齊游標");
+
+    let mut h = Harness::new(120, 90);
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains(&compact("Visual 貼滿選取，Normal 對齊游標")),
+        "help overlay must describe the new paste target:\n{text}"
     );
 }
 
@@ -10373,6 +10779,207 @@ fn dot_repeats_paste_at_current_cursor() {
     h.press(KeyCode::Char('.'));
     assert_eq!(h.state.cell_text(2, 0), "a");
     assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn dot_replays_visual_fill_size_at_current_cell() {
+    // #102：Visual 填 2x2 記錄選取尺寸；移動後 `.` 在新位置重播同尺寸，
+    // 公式依新位置重新位移，狀態只有命令自己的訊息。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    select_rect(&mut h, 4, 3, 5, 4);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(8, 6), "1");
+    assert_eq!(h.state.cell_text(8, 7), "1");
+    assert_eq!(h.state.cell_text(9, 6), "2");
+    assert_eq!(h.state.cell_text(9, 7), "2");
+    assert_eq!(
+        h.state.formula_text(8, 7).unwrap(),
+        "=G9",
+        "replay must shift the block formula to the new position"
+    );
+    assert_eq!(h.state.formula_text(9, 7).unwrap(), "=G10");
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (8, 6), "replay must not move the cursor");
+    assert!(
+        !h.state.status().unwrap_or_default().contains("重複"),
+        "replay must not add a repeat message"
+    );
+}
+
+#[test]
+fn dot_replay_size_mismatch_writes_nothing_and_keeps_register() {
+    // #102：Visual 填 3x3 記選取尺寸；改 2x2 剪貼簿後 `.` 套用同一尺寸規則 →
+    // 不寫入、既有尺寸錯誤、留在 Normal，且失敗不覆寫暫存器。
+    let mut h = Harness::new(80, 20);
+    for row in 0..3 {
+        for col in 0..3 {
+            put_cell(&mut h, row, col, &format!("v{row}{col}"));
+        }
+    }
+    select_rect(&mut h, 0, 0, 2, 2);
+    h.press(KeyCode::Char('y'));
+    select_rect(&mut h, 4, 3, 6, 5);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.status(), Some("已貼上 9 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    clipboard_2x2(&mut h);
+    h.place_cursor(8, 7);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(
+        h.state.status(),
+        Some("區域 3x3 與剪貼簿 2x2 不成倍數"),
+        "Normal replay has no selection, so the error names the recorded 區域"
+    );
+    assert_eq!(h.state.mode(), Mode::Normal, "replay stays in Normal");
+    assert_eq!(h.state.undo_depth(), 1, "failed replay pushes no history");
+    assert_eq!(
+        h.state.cursor(),
+        (8, 7),
+        "failed replay must not move the cursor"
+    );
+    assert_eq!(h.state.cell_text(8, 7), "", "failed replay writes nothing");
+    assert_eq!(h.state.cell_text(9, 8), "");
+    assert!(
+        !h.state.status().unwrap_or_default().contains("重複"),
+        "replay must not add a repeat message"
+    );
+
+    // 失敗不覆寫暫存器：換回 3x3 剪貼簿後 `.` 仍以記錄的 3x3 重播。
+    for row in 0..3 {
+        for col in 0..3 {
+            put_cell(&mut h, row, 10 + col, &format!("w{row}{col}"));
+        }
+    }
+    select_rect(&mut h, 0, 10, 2, 12);
+    h.press(KeyCode::Char('y'));
+    h.place_cursor(12, 6);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("已貼上 9 格"));
+    assert_eq!(h.state.cell_text(12, 6), "w00");
+    assert_eq!(h.state.cell_text(14, 8), "w22");
+    assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn dot_replays_recorded_region_with_current_clipboard() {
+    // #102：Normal 的 p 記剪貼簿尺寸；改 1x1 剪貼簿後 `.` 仍以記錄的 2x2 區域
+    // 填滿，且重播不覆寫暫存器（再按一次 `.` 仍是 2x2）。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(4, 3);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    put_cell(&mut h, 0, 0, "solo");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "fixture must switch to a 1x1 clipboard"
+    );
+
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+
+    for row in 8..=9 {
+        for col in 6..=7 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "solo",
+                "recorded 2x2 region must be filled by the 1x1 clipboard ({row},{col})"
+            );
+        }
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.last_undo_label(), Some("貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (8, 6));
+    assert!(
+        !h.state.status().unwrap_or_default().contains("重複"),
+        "replay must not add a repeat message"
+    );
+
+    // 重播路徑不重新記錄：第二次 `.` 仍用記錄的 2x2，不會退化成 1x1。
+    h.place_cursor(12, 10);
+    h.press(KeyCode::Char('.'));
+    for row in 12..=13 {
+        for col in 10..=11 {
+            assert_eq!(h.state.cell_text(row, col), "solo");
+        }
+    }
+    assert_eq!(h.state.undo_depth(), 3);
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+}
+
+#[test]
+fn dot_replay_skips_blocks_whose_origin_is_off_grid() {
+    // #100 review（硬性）：Normal 貼 2x2 → 改 1x1 剪貼簿 → 在最後一列／欄按 `.`。
+    // 記錄區域的後續塊起點落在 grid 外；整塊跳過，不能讓 `paste_clipboard`
+    // 擲回（提交接縫會把整次重播回滾）。狀態 / undo 標籤只算實際落格。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(4, 3);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    put_cell(&mut h, 0, 0, "solo");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "fixture must switch to a 1x1 clipboard"
+    );
+
+    let edge = (MAX_ROWS - 1, MAX_COLS - 1);
+    h.place_cursor(edge.0, edge.1);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(edge.0, edge.1), "solo");
+    assert_eq!(
+        h.state.status(),
+        Some("已貼上 1 格"),
+        "replay must clip at the grid edge instead of failing"
+    );
+    assert_eq!(h.state.last_undo_label(), Some("貼上 1 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), edge);
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "clipped replay must leave the clipboard unchanged"
+    );
+
+    // 重播成功不覆寫暫存器：換到空曠處再 `.` 仍以記錄的 2x2 區域填滿。
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+    for row in 8..=9 {
+        for col in 6..=7 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "solo",
+                "recorded 2x2 region must still replay after the clipped replay"
+            );
+        }
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 3);
 }
 
 #[test]
