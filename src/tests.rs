@@ -10285,19 +10285,19 @@ fn pending_cleared_on_help_toggle_insert_cmdline() {
 }
 
 #[test]
-fn unmapped_and_visual_insert_discard_pending_without_pollution() {
-    // #32：無綁定鍵與 Visual 下 i/a 亦丟棄待定，不污染後續。
+fn unmapped_and_visual_range_insert_discard_pending_without_pollution() {
+    // #32：無綁定鍵丟棄待定，不污染後續。
     let mut h = Harness::new(80, 20);
     press_digits(&mut h, "3");
     h.press(KeyCode::Char('q'));
     assert_eq!(h.state.cursor_a1(), "A1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
-    // Visual 下 3i 忽略本鍵但丟棄數字，後續 j 只走一格且選取為單步。
+    // Visual 下 3z（無綁定鍵）忽略本鍵但丟棄數字，後續 j 只走一格且選取為單步。
     let mut vv = Harness::new(80, 20);
     vv.press(KeyCode::Char('v'));
     press_digits(&mut vv, "3");
-    vv.press(KeyCode::Char('i'));
+    vv.press(KeyCode::Char('z'));
     assert_eq!(vv.state.cursor_a1(), "A1");
     vv.press(KeyCode::Char('j'));
     assert_eq!(vv.state.cursor_a1(), "A2");
@@ -10308,6 +10308,21 @@ fn unmapped_and_visual_insert_discard_pending_without_pollution() {
         "visual residue must be single step:\n{}",
         vv.buffer_text()
     );
+    // #109 改寫：Visual 的 3i 走範圍編輯（單格退化為一般 Insert），
+    // 數字前綴同樣丟棄；取消後 j 只走一格。
+    let mut vi = Harness::new(80, 20);
+    vi.press(KeyCode::Char('v'));
+    press_digits(&mut vi, "3");
+    vi.press(KeyCode::Char('i'));
+    assert_eq!(vi.state.mode(), Mode::Insert);
+    assert_eq!(
+        vi.state.pending_count(),
+        None,
+        "range insert discards count"
+    );
+    vi.press(KeyCode::Esc);
+    vi.press(KeyCode::Char('j'));
+    assert_eq!(vi.state.cursor_a1(), "A2");
 }
 
 #[test]
