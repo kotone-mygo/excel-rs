@@ -3119,9 +3119,10 @@ impl AppState {
     /// 處理滑鼠事件（單一輸入接縫；`main` 只負責轉發與終端機擷取對帳，#104）。
     ///
     /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 按鍵
-    /// 一覽 → Insert → grid；覆蓋層與模態輸入開啟時事件一律忽略。左鍵按下是
-    /// 點擊移動（#104），滾輪是自由捲動（#106，旁及橫向原生事件）；`Moved`、
-    /// 右／中鍵與放開不作用（拖曳屬 #105），也不進 `.` 重播或 `Repeat`。
+    /// 一覽 → Insert → grid；覆蓋層與模態輸入開啟時一律忽略。左鍵按下移動
+    /// 格游標（#104）、拖曳建立 Visual 選取（#105）、放開收合單格選取；滾輪
+    /// 自由捲動視窗（#106，含終端機原生水平事件）。滑鼠事件永不進 `.` 重播、
+    /// 不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
         // `:set mouse off` 後即使終端機仍送事件也一律忽略（US24 的降級）。
         if !self.mouse_enabled() {
@@ -3142,40 +3143,42 @@ impl AppState {
         if wheel && self.mode == Mode::Insert {
             return;
         }
-        // 滾輪自由捲動視窗（ADR-0022）：游標不動、不進歷史，跟隨關閉。
         match event.kind {
+            // 滾輪自由捲動視窗（ADR-0022）：游標不動、不進歷史，跟隨關閉。
             MouseEventKind::ScrollDown => {
                 self.follow = false;
                 self.scroll_viewport_rows(true);
-                return;
             }
             MouseEventKind::ScrollUp => {
                 self.follow = false;
                 self.scroll_viewport_rows(false);
-                return;
             }
             MouseEventKind::ScrollRight => {
                 self.follow = false;
                 self.scroll_viewport_cols(true);
-                return;
             }
             MouseEventKind::ScrollLeft => {
                 self.follow = false;
                 self.scroll_viewport_cols(false);
-                return;
             }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // 任何左鍵按下都恢復跟隨（ADR-0022），即使它落在標頭或邊框
+                // 而被忽略：下一幀推導會把視窗拉回游標；命中仍用上一幀的
+                // 自由捲動幾何。
+                self.follow = true;
+                self.mouse_down(event.column, event.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(event.column, event.row),
+            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(),
+            // 移動、右／中鍵與其他放開都不作用。
             _ => {}
         }
-        // 只有左鍵按下是點擊；移動、右／中鍵、放開與拖曳都不作用。
-        if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-            return;
-        }
-        // 任何左鍵按下都恢復跟隨（ADR-0022），即使它落在標頭或邊框而被忽略：
-        // 下一幀推導會把視窗拉回游標；命中仍用上一幀的自由捲動幾何。
-        self.follow = true;
+    }
+
+    /// 左鍵按下：Insert 中先提交再移格；其餘模式收合舊選取後絕對移格。
+    fn mouse_down(&mut self, column: u16, row: u16) {
         // 命中幾何來自上一幀（主迴圈先畫再讀）；標頭、邊框、空白與超界不命中。
-        let Some((row, col)) =
-            crate::ui::viewport::hit_test(&self.mouse_geometry, event.column, event.row)
+        let Some((row, col)) = crate::ui::viewport::hit_test(&self.mouse_geometry, column, row)
         else {
             return;
         };
@@ -3197,6 +3200,42 @@ impl AppState {
             self.exit_visual();
         }
         self.move_cursor_to(row, col);
+    }
+
+    /// 左鍵拖曳（#105）：第一筆 Drag 以按下格（`Down` 已把游標移到那裡）為
+    /// 錨點進入 Visual，之後只移動；移動走相對路徑，數字前綴照既有規則丟棄、
+    /// 不進歷史。出界座標夾到最近的合法可見格（#105／US9）。
+    fn mouse_drag(&mut self, column: u16, row: u16) {
+        // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
+        if self.mode == Mode::Insert {
+            return;
+        }
+        let Some((row, col)) =
+            crate::ui::viewport::hit_test_clamped(&self.mouse_geometry, column, row)
+        else {
+            return;
+        };
+        if !self.is_visual() {
+            // 按下格已是游標位置，錨點即按下格；已在 Visual 則保留原錨點。
+            self.enter_visual();
+        }
+        self.move_cursor(
+            row as isize - self.cursor_row as isize,
+            col as isize - self.cursor_col as isize,
+        );
+    }
+
+    /// 左鍵放開（#105）：Visual 中正規化選取只有一格（按下後沒有真的拖曳）
+    /// 才收合回 Normal；真的拖過範圍則留在 Visual，可以接著 `y`／`d`／`p`。
+    /// 非 Visual 不作用；仍不進 `.` 重播、不寫 `Repeat`、不進復原棧。
+    fn mouse_up(&mut self) {
+        if !self.is_visual() {
+            return;
+        }
+        let (top, left, bottom, right) = self.selected_bounds();
+        if top == bottom && left == right {
+            self.exit_visual();
+        }
     }
 
     /// 滾輪垂直自由捲動（ADR-0022）：由已存原點沿列累加顯示列高，跨至少

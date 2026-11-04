@@ -100,12 +100,20 @@ impl HitGeometry {
     }
 }
 
-/// 螢幕座標 → 格位址 `(列, 欄)`；標頭、邊框、欄距與空白區回 `None`。
-///
-/// 純函式（ADR-0022）：y 由欄名列之下累加顯示列高、止於下邊框；x 由列號欄與
-/// 欄距之後累加欄寬、止於右邊框。最後一列／欄可被裁切，最後一欄右側空白忽略。
-/// 溢出顯示的文字以指標所在欄為準，不追來源格。
-pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
+/// grid 命中邊界（不含邊框的內緣與資料區起點）。
+struct GridBounds {
+    /// 第一可見資料列（欄名列之下）。
+    data_top: u16,
+    /// 第一可見資料欄（列號欄與欄距之後）。
+    data_left: u16,
+    /// 內緣右界（不含右邊框）。
+    inner_right: u16,
+    /// 內緣下界（不含下邊框）。
+    inner_bottom: u16,
+}
+
+/// 由 grid 區塊推命中邊界；空區塊回 `None`（不 panic）。
+fn grid_bounds(geometry: &HitGeometry) -> Option<GridBounds> {
     let grid = geometry.grid;
     if grid.width == 0 || grid.height == 0 {
         return None;
@@ -119,17 +127,32 @@ pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize,
     let inner_bottom = grid.y.checked_add(grid.height)?.checked_sub(border)?;
     // 內緣第一列是欄名列；資料列自下一列起。
     let data_top = inner_top.checked_add(1)?;
-    if row < data_top || row >= inner_bottom {
-        return None;
-    }
     // 列號欄 + 欄距之後才是第一欄資料；右側空白與邊框不命中。
     let data_left = inner_left
         .checked_add(ROW_HEADER_W)?
         .checked_add(COLUMN_SPACING)?;
-    if column < data_left || column >= inner_right {
+    Some(GridBounds {
+        data_top,
+        data_left,
+        inner_right,
+        inner_bottom,
+    })
+}
+
+/// 螢幕座標 → 格位址 `(列, 欄)`；標頭、邊框、欄距與空白區回 `None`。
+///
+/// 純函式（ADR-0022）：y 由欄名列之下累加顯示列高、止於下邊框；x 由列號欄與
+/// 欄距之後累加欄寬、止於右邊框。最後一列／欄可被裁切，最後一欄右側空白忽略。
+/// 溢出顯示的文字以指標所在欄為準，不追來源格。
+pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
+    let bounds = grid_bounds(geometry)?;
+    if row < bounds.data_top || row >= bounds.inner_bottom {
         return None;
     }
-    let mut y = data_top;
+    if column < bounds.data_left || column >= bounds.inner_right {
+        return None;
+    }
+    let mut y = bounds.data_top;
     let mut hit_row = None;
     for (offset, height) in geometry.row_heights.iter().enumerate() {
         let height = (*height).max(1);
@@ -141,12 +164,12 @@ pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize,
             break;
         }
         y = y.saturating_add(height);
-        if y >= inner_bottom {
+        if y >= bounds.inner_bottom {
             break;
         }
     }
     let hit_row = hit_row?;
-    let mut x = data_left;
+    let mut x = bounds.data_left;
     for (offset, width) in geometry.col_widths.iter().enumerate() {
         let width = (*width).max(1);
         if column < x {
@@ -156,11 +179,69 @@ pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize,
             return Some((hit_row, geometry.left.saturating_add(offset)));
         }
         x = x.saturating_add(width).saturating_add(COLUMN_SPACING);
-        if x >= inner_right {
+        if x >= bounds.inner_right {
             break;
         }
     }
     None
+}
+
+/// 螢幕座標 → 最近的合法可見格；命中時與 [`hit_test`] 相同。
+///
+/// 供拖曳夾取（ADR-0022）：指標在資料區外（標頭、邊框、狀態列、最後一欄
+/// 右側空白、超界值）時投影到最近的可見資料格，正規化矩形因此永遠落在畫得
+/// 出的格上。沒有可見資料列／欄時回 `None`，不 panic。
+pub fn hit_test_clamped(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
+    if let Some(hit) = hit_test(geometry, column, row) {
+        return Some(hit);
+    }
+    let bounds = grid_bounds(geometry)?;
+    if bounds.data_top >= bounds.inner_bottom
+        || bounds.data_left >= bounds.inner_right
+        || geometry.row_heights.is_empty()
+        || geometry.col_widths.is_empty()
+    {
+        return None;
+    }
+    let row_offset = nearest_visible_row(geometry, row, &bounds)?;
+    let col_offset = nearest_visible_col(geometry, column, &bounds)?;
+    Some((
+        geometry.top.saturating_add(row_offset),
+        geometry.left.saturating_add(col_offset),
+    ))
+}
+
+/// 指標列 → 最近可見列位移：資料區之上夾到第一列、之下夾到最後可見列。
+fn nearest_visible_row(geometry: &HitGeometry, row: u16, bounds: &GridBounds) -> Option<usize> {
+    let mut y = bounds.data_top;
+    for (offset, height) in geometry.row_heights.iter().enumerate() {
+        if y >= bounds.inner_bottom {
+            return offset.checked_sub(1);
+        }
+        let end = y.saturating_add((*height).max(1));
+        if row < end {
+            return Some(offset);
+        }
+        y = end;
+    }
+    geometry.row_heights.len().checked_sub(1)
+}
+
+/// 指標欄 → 最近可見欄位移：左側夾到第一欄、右側空白與邊框夾到最後可見欄；
+/// 指標落在欄距時取右鄰欄（下一個間隔的最近可見格）。
+fn nearest_visible_col(geometry: &HitGeometry, column: u16, bounds: &GridBounds) -> Option<usize> {
+    let mut x = bounds.data_left;
+    for (offset, width) in geometry.col_widths.iter().enumerate() {
+        if x >= bounds.inner_right {
+            return offset.checked_sub(1);
+        }
+        let end = x.saturating_add((*width).max(1));
+        if column < end {
+            return Some(offset);
+        }
+        x = end.saturating_add(COLUMN_SPACING);
+    }
+    geometry.col_widths.len().checked_sub(1)
 }
 
 /// 單列量測結果；一幀內同一列只量一次（[`derive`] 記憶化）。
@@ -658,6 +739,64 @@ mod tests {
         let g = synthetic(Rect::new(0, 0, 80, 20), 3, 2, &[1; 14], &[12; 3]);
         assert_eq!(hit_test(&g, 7, 2), Some((3, 2)));
         assert_eq!(hit_test(&g, 20, 5), Some((6, 3)));
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_above_data_area_to_first_visible_cell() {
+        // 拖曳到上邊框、欄名列或螢幕外：夾到第一可見列與指標所在／最近欄。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 3, 2, &[1; 14], &[12; 5]);
+        for (x, y) in [(8, 0), (8, 1), (7, 0)] {
+            assert_eq!(hit_test_clamped(&g, x, y), Some((3, 2)), "({x},{y})");
+        }
+        // 欄已命中時只夾列：x=20 是第二可見欄（絕對欄 3）。
+        assert_eq!(hit_test_clamped(&g, 20, 0), Some((3, 3)));
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_below_bottom_border_to_last_visible_row() {
+        // 下邊框、狀態列與超界列都夾到最後可見列（14 列資料的最後一列）。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        for (x, y) in [(8, 16), (8, 17), (8, 65535)] {
+            assert_eq!(hit_test_clamped(&g, x, y), Some((13, 0)), "({x},{y})");
+        }
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_left_of_data_columns_to_first_visible_column() {
+        // 左邊框與列號欄都夾到第一可見欄；列仍由 y 決定。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        for x in [0, 3, 6] {
+            assert_eq!(hit_test_clamped(&g, x, 4), Some((2, 0)), "x={x}");
+        }
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_right_of_last_painted_column_to_last_column() {
+        // 最後一欄右側空白、右邊框與超界欄都夾到最後可見欄。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        for x in [72, 75, 78, 79, 65535] {
+            assert_eq!(hit_test_clamped(&g, x, 4), Some((2, 4)), "x={x}");
+        }
+    }
+
+    #[test]
+    fn hit_test_clamped_keeps_clipped_last_row_and_column() {
+        // grid 高 6：第三列只露第一行就被下邊框裁切；最後一欄寬 75 被右邊框裁切。
+        let g = synthetic(Rect::new(0, 0, 20, 6), 0, 0, &[1, 1, 3], &[75]);
+        assert_eq!(hit_test_clamped(&g, 7, 5), Some((2, 0)), "bottom border");
+        assert_eq!(hit_test_clamped(&g, 7, 6), Some((2, 0)), "outside grid");
+        assert_eq!(hit_test_clamped(&g, 19, 2), Some((0, 0)), "right border");
+    }
+
+    #[test]
+    fn hit_test_clamped_returns_none_without_visible_cells() {
+        // 空幾何與無資料列的 grid 不可夾取：回 None 不 panic。
+        let empty = synthetic(Rect::new(0, 0, 0, 0), 0, 0, &[], &[]);
+        assert_eq!(hit_test_clamped(&empty, 3, 3), None);
+        let no_rows = synthetic(Rect::new(0, 0, 80, 3), 0, 0, &[], &[12]);
+        assert_eq!(hit_test_clamped(&no_rows, 3, 3), None);
+        let no_cols = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[]);
+        assert_eq!(hit_test_clamped(&no_cols, 3, 3), None);
     }
 
     #[test]
