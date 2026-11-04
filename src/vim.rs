@@ -73,7 +73,7 @@ pub enum NormalAction {
     Yank,
     /// `d` 剪下（#14；來源清空，Normal 為單格）。
     Cut,
-    /// `p` 貼上（#14；左上對齊游標，公式偏移）。
+    /// `p` 貼上（#14；Normal 對齊游標、Visual 貼滿選取；公式逐塊偏移，#101）。
     Paste,
     /// 首個 `r`（等 `i`/`o`/`d` 成列插入/刪除，#14）。
     FirstR,
@@ -573,7 +573,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Visual 與剪貼結構",
             key: "p",
             action: "貼上",
-            desc: "左上對齊游標",
+            desc: "Visual 貼滿選取，Normal 對齊游標",
             needs_vim: true,
         },
         KeybindingEntry {
