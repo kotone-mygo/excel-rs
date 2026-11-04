@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 
 use crate::commit::{self, Commit};
 use crate::config::Config;
-use crate::editor::{ApplyOutcome, ConfirmMove, Editor, Side as EditorSide};
+use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor};
 use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
@@ -249,7 +249,7 @@ enum Repeat {
         cols: usize,
         /// 上次的插入段（整區共用）。
         text: String,
-        /// 插入段落在每格既有內容的哪一側。
+        /// 插入段落在每格錨定內容的哪一側。
         side: Side,
     },
 }
@@ -2260,27 +2260,24 @@ impl AppState {
         let text = self.workbook.sheets[self.sheet]
             .get(self.cursor_row, self.cursor_col)
             .editable_text();
-        // `i`：插入段在前、錨定內容在後（After）；`a`：錨定內容在前（Before）。
-        let locked_at = if at_end {
-            EditorSide::Before
-        } else {
-            EditorSide::After
-        };
-        let locked_len = text.chars().count();
-        self.editor = Some(Editor::begin_locked(&text, locked_at, locked_len));
-        self.range_edit = Some(RangeBlock {
+        let block = RangeBlock {
             top,
             left,
             bottom,
             right,
-        });
+        };
+        // `i`：插入段在前、錨定內容在後（After）；`a`：錨定內容在前（Before）。
+        let anchor_at = if at_end {
+            AnchorSide::Before
+        } else {
+            AnchorSide::After
+        };
+        let anchor_len = text.chars().count();
+        self.editor = Some(Editor::begin_anchored(&text, anchor_at, anchor_len));
+        self.range_edit = Some(block);
         self.paste_unconfirmed = false;
         self.start_insert();
-        self.set_status(format!(
-            "範圍編輯 {}x{}",
-            bottom - top + 1,
-            right - left + 1
-        ));
+        self.set_status(format!("範圍編輯 {}x{}", block.rows(), block.cols()));
     }
 
     /// 確認編輯：提交接縫內落格（陳舊由接縫差分得出），回 Normal 並依參數移格。
@@ -2476,8 +2473,8 @@ impl AppState {
 
     /// 確認範圍編輯：先在提交前算完整區，再一次提交、一筆 undo（#109）。
     ///
-    /// `i`／`a` 的差別只在插入段接在該格可編輯文字的哪一側；整區結果都與
-    /// 原內容相同時不提交、不記錄重播，但仍正常退場並套用確認鍵移動。
+    /// `i`／`a` 的差別只在插入段接在該格錨定內容的哪一側；整區結果都與
+    /// 錨定內容相同時不提交、不記錄重播，但仍正常退場並套用確認鍵移動。
     /// 落格失敗時活頁簿由接縫回滾，編輯器與矩形保留（與單格一致）。
     fn confirm_range_edit(&mut self, drow: isize, dcol: isize) -> Commit {
         let Some(block) = self.range_edit else {
@@ -2488,8 +2485,8 @@ impl AppState {
             return Commit::default();
         };
         let inserted = editor.inserted_text();
-        // 編輯器的錨定端 → 插入側：`After`（錨定在插入段之後）＝ `i`。
-        let insert_before = matches!(editor.locked_side(), Some(EditorSide::After));
+        // 編輯器的錨定端 → 插入側：錨定在插入段之後＝ `i`。
+        let insert_before = editor.insert_before().unwrap_or(false);
         let committed = self.apply_range_edit(block, &inserted, insert_before, |state| {
             state.mode = Mode::Normal;
             state.editor = None;

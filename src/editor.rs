@@ -13,10 +13,10 @@ use crate::vim::InsertAction;
 
 /// 錨定內容相對可編輯區的位置（編輯器自己的方向型別，不依賴 `app`）。
 ///
-/// 語意是「不可編輯的既有內容在哪一側」：`After` 是 `i`（插入段在前、
-/// 既有內容在後），`Before` 是 `a`（既有內容在前、插入段在後）。
+/// 語意是「不可編輯的錨定內容在哪一側」：`After` 是 `i`（插入段在前、
+/// 錨定內容在後），`Before` 是 `a`（錨定內容在前、插入段在後）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
+pub enum AnchorSide {
     /// 錨定內容在可編輯區之前（`a`）。
     Before,
     /// 錨定內容在可編輯區之後（`i`）。
@@ -25,9 +25,9 @@ pub enum Side {
 
 /// 錨定內容：所在端與字元數（`len` 已夾進緩衝長度）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Locked {
+struct Anchor {
     /// 錨定內容相對可編輯區的位置。
-    at: Side,
+    at: AnchorSide,
     /// 錨定內容的字元數。
     len: usize,
 }
@@ -112,7 +112,7 @@ pub enum CursorCell {
 
 /// Insert 模式編輯器：緩衝字元、文字游標、黏性目標欄與格內幾何的唯一擁有者。
 ///
-/// 建構子有兩個：[`Editor::begin`] 供單格 Insert，[`Editor::begin_locked`]
+/// 建構子有兩個：[`Editor::begin`] 供單格 Insert，[`Editor::begin_anchored`]
 /// 供範圍編輯（緩衝仍是合成整串，另記一段不可編輯的錨定內容）。確認由 app
 /// 讀取 [`Editor::text`]／[`Editor::inserted_text`] 後經提交接縫落格再丟棄，
 /// 取消直接丟棄——刻意沒有消耗式的收尾方法（ADR-0014）。
@@ -124,7 +124,7 @@ pub struct Editor {
     /// 垂直移動的黏性目標顯示欄（水平移動／輸入後清除）。
     pub(crate) goal_col: Option<usize>,
     /// 錨定內容（範圍編輯；單格 Insert 為 `None`）。
-    locked: Option<Locked>,
+    anchor: Option<Anchor>,
 }
 
 impl Editor {
@@ -135,29 +135,29 @@ impl Editor {
             cursor: if at_end { buffer.len() } else { 0 },
             buffer,
             goal_col: None,
-            locked: None,
+            anchor: None,
         }
     }
 
     /// 由合成後的整串建立範圍編輯器：`text` 是該格當下的文字，
-    /// `locked_at`／`locked_len` 描述不可編輯的既有內容。
+    /// `anchor_at`／`anchor_len` 描述不可編輯的錨定內容。
     ///
     /// 游標在可編輯區起點：錨定在 `After`（`i`）→ 0；在 `Before`（`a`）→
-    /// 尾端。`locked_len` 防禦性夾進緩衝長度，呼叫端不必先自行驗證。
-    pub fn begin_locked(text: &str, locked_at: Side, locked_len: usize) -> Editor {
+    /// 尾端。`anchor_len` 防禦性夾進緩衝長度，呼叫端不必先自行驗證。
+    pub fn begin_anchored(text: &str, anchor_at: AnchorSide, anchor_len: usize) -> Editor {
         let buffer: Vec<char> = text.chars().collect();
         let len = buffer.len();
-        let cursor = match locked_at {
-            Side::Before => len,
-            Side::After => 0,
+        let cursor = match anchor_at {
+            AnchorSide::Before => len,
+            AnchorSide::After => 0,
         };
         Editor {
             buffer,
             cursor,
             goal_col: None,
-            locked: Some(Locked {
-                at: locked_at,
-                len: locked_len.min(len),
+            anchor: Some(Anchor {
+                at: anchor_at,
+                len: anchor_len.min(len),
             }),
         }
     }
@@ -169,35 +169,36 @@ impl Editor {
 
     /// 可編輯區（插入段）的內容；無錨定時即整個緩衝。
     pub fn inserted_text(&self) -> String {
-        let range = self.unlocked();
+        let range = self.editable_span();
         self.buffer[range].iter().collect()
     }
 
-    /// 錨定內容所在端；單格 Insert 回 `None`（供 app 落格與重播記錄）。
-    pub fn locked_side(&self) -> Option<Side> {
-        self.locked.map(|locked| locked.at)
+    /// 插入段是否落在錨定內容之前；`Some(true)` 即 `i`，`Some(false)` 即 `a`，
+    /// 單格 Insert 回 `None`（供 app 落格與渲染預覽）。
+    pub fn insert_before(&self) -> Option<bool> {
+        self.anchor.map(|anchor| anchor.at == AnchorSide::After)
     }
 
     /// 可編輯區的字元索引範圍：無錨定＝整串；`Before`＝錨定之後；
     /// `After`＝錨定之前。
-    fn unlocked(&self) -> Range<usize> {
+    fn editable_span(&self) -> Range<usize> {
         let len = self.buffer.len();
-        match self.locked {
+        match self.anchor {
             None => 0..len,
-            Some(Locked {
-                at: Side::Before,
-                len: locked,
-            }) => locked..len,
-            Some(Locked {
-                at: Side::After,
-                len: locked,
-            }) => 0..len - locked,
+            Some(Anchor {
+                at: AnchorSide::Before,
+                len: anchor,
+            }) => anchor..len,
+            Some(Anchor {
+                at: AnchorSide::After,
+                len: anchor,
+            }) => 0..len - anchor,
         }
     }
 
     /// 把文字游標夾進可編輯區（導覽與刪除後的唯一收斂點）。
     fn clamp_cursor(&mut self) {
-        let range = self.unlocked();
+        let range = self.editable_span();
         self.cursor = self.cursor.clamp(range.start, range.end);
     }
 
@@ -339,7 +340,7 @@ impl Editor {
             }
             InsertAction::Backspace => {
                 self.goal_col = None;
-                if self.cursor > self.unlocked().start {
+                if self.cursor > self.editable_span().start {
                     self.cursor -= 1;
                     self.buffer.remove(self.cursor);
                 }
@@ -347,7 +348,7 @@ impl Editor {
             }
             InsertAction::Delete => {
                 self.goal_col = None;
-                if self.cursor < self.unlocked().end {
+                if self.cursor < self.editable_span().end {
                     self.buffer.remove(self.cursor);
                 }
                 ApplyOutcome::Edited
@@ -1086,58 +1087,58 @@ mod tests {
         }
     }
 
-    // ---- 錨定內容（#109）：既有內容唯讀，插入段是唯一可編輯區。 ----
+    // ---- 錨定內容（#109）：錨定內容唯讀，插入段是唯一可編輯區。 ----
 
     #[test]
-    fn begin_locked_puts_the_cursor_at_the_editable_start() {
+    fn begin_anchored_puts_the_cursor_at_the_editable_start() {
         // `i`：錨定內容在插入段之後（After），游標在 0。
-        let head = Editor::begin_locked("abc", Side::After, 3);
+        let head = Editor::begin_anchored("abc", AnchorSide::After, 3);
         assert_eq!(head.text(), "abc");
         assert_eq!(head.buffer(), &['a', 'b', 'c']);
         assert_eq!(head.cursor(), 0);
-        assert_eq!(head.locked_side(), Some(Side::After));
+        assert_eq!(head.insert_before(), Some(true));
         assert_eq!(head.inserted_text(), "");
 
         // `a`：錨定內容在插入段之前（Before），游標在文尾。
-        let tail = Editor::begin_locked("abc", Side::Before, 3);
+        let tail = Editor::begin_anchored("abc", AnchorSide::Before, 3);
         assert_eq!(tail.text(), "abc");
         assert_eq!(tail.cursor(), 3);
-        assert_eq!(tail.locked_side(), Some(Side::Before));
+        assert_eq!(tail.insert_before(), Some(false));
         assert_eq!(tail.inserted_text(), "");
 
         // 單格 Insert 沒有錨定區間。
-        assert_eq!(Editor::begin("abc", false).locked_side(), None);
+        assert_eq!(Editor::begin("abc", false).insert_before(), None);
         assert_eq!(
             Editor::begin("abc", true).inserted_text(),
             "abc",
-            "without a locked span the whole buffer is editable"
+            "without an anchored span the whole buffer is editable"
         );
     }
 
     #[test]
     fn inserted_text_is_only_the_editable_span() {
-        // `i`：打的字在前，原內容完整保留。
-        let mut head = Editor::begin_locked("abc", Side::After, 3);
+        // `i`：打的字在前，錨定內容完整保留。
+        let mut head = Editor::begin_anchored("abc", AnchorSide::After, 3);
         head.insert('X').expect("plain char");
         head.insert('Y').expect("plain char");
         assert_eq!(head.text(), "XYabc");
         assert_eq!(head.inserted_text(), "XY");
 
-        // `a`：打的字在後，原內容完整保留。
-        let mut tail = Editor::begin_locked("abc", Side::Before, 3);
+        // `a`：打的字在後，錨定內容完整保留。
+        let mut tail = Editor::begin_anchored("abc", AnchorSide::Before, 3);
         tail.insert('X').expect("plain char");
         assert_eq!(tail.text(), "abcX");
         assert_eq!(tail.inserted_text(), "X");
 
         // 空錨定長度＝與 begin 相同的可編輯整串。
-        let empty = Editor::begin_locked("abc", Side::Before, 0);
+        let empty = Editor::begin_anchored("abc", AnchorSide::Before, 0);
         assert_eq!(empty.inserted_text(), "abc");
     }
 
     #[test]
-    fn locked_navigation_clamps_to_the_editable_span() {
+    fn anchored_navigation_clamps_to_the_editable_span() {
         // `i`：游標不能往左跨進錨定內容，Backspace/Delete 也不吃它。
-        let mut head = Editor::begin_locked("abc", Side::After, 3);
+        let mut head = Editor::begin_anchored("abc", AnchorSide::After, 3);
         assert_eq!(head.apply(InsertAction::MoveLeft), ApplyOutcome::Edited);
         assert_eq!(head.cursor(), 0, "MoveLeft stops at the editable start");
         assert_eq!(head.apply(InsertAction::Backspace), ApplyOutcome::Edited);
@@ -1161,7 +1162,7 @@ mod tests {
         assert_eq!(head.text(), "Yabc", "Delete removes only the editable span");
 
         // `a`：游標不能往右跨進錨定內容；Home/End 夾在可編輯區。
-        let mut tail = Editor::begin_locked("abc", Side::Before, 3);
+        let mut tail = Editor::begin_anchored("abc", AnchorSide::Before, 3);
         assert_eq!(tail.apply(InsertAction::MoveRight), ApplyOutcome::Edited);
         assert_eq!(tail.cursor(), 3, "MoveRight stops at the editable end");
         assert_eq!(tail.apply(InsertAction::Backspace), ApplyOutcome::Edited);
@@ -1181,13 +1182,13 @@ mod tests {
         assert_eq!(tail.cursor(), 3, "MoveLeft stops at the editable start");
 
         // 垂直移動同樣夾在可編輯區（錨定內容跨硬行也一樣）。
-        let mut multi = Editor::begin_locked("ab\ncd", Side::Before, 5);
+        let mut multi = Editor::begin_anchored("ab\ncd", AnchorSide::Before, 5);
         assert_eq!(multi.cursor(), 5);
         assert_eq!(multi.apply(InsertAction::MoveUp), ApplyOutcome::Edited);
         assert_eq!(multi.cursor(), 5, "MoveUp must not enter anchored text");
         assert_eq!(multi.apply(InsertAction::MoveDown), ApplyOutcome::Edited);
         assert_eq!(multi.cursor(), 5, "MoveDown must not enter anchored text");
-        let mut head_multi = Editor::begin_locked("ab\ncd", Side::After, 5);
+        let mut head_multi = Editor::begin_anchored("ab\ncd", AnchorSide::After, 5);
         assert_eq!(
             head_multi.apply(InsertAction::MoveDown),
             ApplyOutcome::Edited
@@ -1201,8 +1202,8 @@ mod tests {
 
     #[test]
     fn paint_and_edit_row_include_the_anchored_content() {
-        // `i`：畫面是「插入段＋原內容」，截斷頭與硬行都照合成的整串。
-        let mut head = Editor::begin_locked("abc", Side::After, 3);
+        // `i`：畫面是「插入段＋錨定內容」，截斷頭與硬行都照合成的整串。
+        let mut head = Editor::begin_anchored("abc", AnchorSide::After, 3);
         head.insert('X').expect("plain char");
         let paint = head.paint(10, 1);
         assert_eq!(paint.head, "Xabc");
@@ -1215,15 +1216,15 @@ mod tests {
         );
         assert_eq!(head.edit_row(2).lines, vec!["Xabc".to_string()]);
 
-        // `a`：原內容在前，插入段在後。
-        let mut tail = Editor::begin_locked("abc", Side::Before, 3);
+        // `a`：錨定內容在前，插入段在後。
+        let mut tail = Editor::begin_anchored("abc", AnchorSide::Before, 3);
         tail.insert('X').expect("plain char");
         assert_eq!(tail.paint(10, 1).head, "abcX");
         assert_eq!(tail.paint(10, 1).lines[0].text, "abcX");
         assert_eq!(tail.edit_row(0).lines, vec!["abcX".to_string()]);
 
         // 錨定內容含硬換行：硬行推導仍以整串為準。
-        let mut multiline = Editor::begin_locked("a\nb", Side::After, 3);
+        let mut multiline = Editor::begin_anchored("a\nb", AnchorSide::After, 3);
         multiline.insert('X').expect("plain char");
         assert_eq!(
             multiline.edit_row(0).lines,
@@ -1236,9 +1237,9 @@ mod tests {
     }
 
     #[test]
-    fn locked_formula_cell_rejects_newline_on_the_tail() {
+    fn anchored_formula_cell_rejects_newline_on_the_tail() {
         // `a` 在公式格：緩衝仍是合成整串，換行拒絕規則與單格逐位元相同。
-        let mut editor = Editor::begin_locked("=A1+1", Side::Before, 5);
+        let mut editor = Editor::begin_anchored("=A1+1", AnchorSide::Before, 5);
         editor.insert('x').expect("plain char");
         assert_eq!(editor.text(), "=A1+1x");
         assert_eq!(
@@ -1248,7 +1249,7 @@ mod tests {
         assert_eq!(editor.text(), "=A1+1x");
         assert_eq!(editor.cursor(), 6);
         // `i` 也一樣：合成的整串以 `=` 起頭。
-        let mut head = Editor::begin_locked("=1", Side::After, 2);
+        let mut head = Editor::begin_anchored("=1", AnchorSide::After, 2);
         assert_eq!(
             head.apply(InsertAction::Newline),
             ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)

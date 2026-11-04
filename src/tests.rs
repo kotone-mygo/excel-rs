@@ -13258,7 +13258,7 @@ fn range_edit_i_prefixes_every_cell_and_commits_once() {
     type_str(&mut h, "x");
     h.press(KeyCode::Enter);
 
-    // 六格都是插入段＋原內容；公式格變成文字（同一套輸入分類規則）。
+    // 六格都是插入段＋錨定內容；公式格變成文字（同一套輸入分類規則）。
     assert_eq!(h.state.cell_text(0, 0), "xalpha");
     assert_eq!(h.state.cell_text(0, 1), "x=1+1");
     assert_eq!(h.state.cell(0, 1).formula, None);
@@ -13486,7 +13486,7 @@ fn visual_single_cell_i_matches_normal_insert() {
 }
 
 #[test]
-fn range_edit_locked_content_survives_navigation() {
+fn range_edit_anchored_content_survives_navigation() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "B");
     put_cell(&mut h, 0, 1, "C");
@@ -13556,7 +13556,7 @@ fn range_edit_terminal_paste_stays_in_the_session() {
     assert_eq!(h.state.undo_depth(), 0, "paste must not commit a cell");
     assert_eq!(h.state.cell_text(0, 0), "a", "no cell was written by paste");
     assert_eq!(h.state.cell_text(0, 1), "b");
-    // 整段只進插入段（既有內容仍在緩衝尾端），不分段落格。
+    // 整段只進插入段（錨定內容仍在緩衝尾端），不分段落格。
     assert_eq!(editing(&h.state).text(), "a\nbb");
     assert_eq!(editing(&h.state).inserted_text(), "a\nb");
     h.render();
@@ -13749,7 +13749,7 @@ fn range_edit_repeat_clamps_to_grid_edge() {
 #[test]
 fn range_edit_repeat_noop_keeps_history_and_register() {
     // 插入段是空白：文字格會多出空白（原命令因此被記錄），但數字格與公式格
-    // 重新分類後與原內容相同；重播到只有數字／公式的區域即 no-op。
+    // 重新分類後與原字串相同；重播到只有數字／公式的區域即 no-op。
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "abc");
     put_cell(&mut h, 1, 0, "42");
@@ -13864,7 +13864,7 @@ fn range_edit_preview_shows_composed_text() {
     type_str(&mut h, "x");
     h.render();
 
-    // 五個非作用格：插入段 + 原內容；公式格是組合後的原文，不是值。
+    // 五個非作用格：插入段 + 錨定內容；公式格是組合後的原文，不是值。
     let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
     assert!(row1.contains("xalpha"), "A1 preview must compose:\n{row1}");
     assert!(
@@ -13880,7 +13880,7 @@ fn range_edit_preview_shows_composed_text() {
     assert!(row2.contains("x42"), "B2 preview must compose:\n{row2}");
     let row3 = screen_row(&h, screen_cell(&h, "A", "3").1);
     assert!(row3.contains("xtail"), "A3 preview must compose:\n{row3}");
-    // 作用格仍是編輯器的 paint：長原內容格內捲動、游標反白都照舊。
+    // 作用格仍是編輯器的 paint：長錨定內容格內捲動、游標反白都照舊。
     assert!(
         row3.contains("x0123456789A"),
         "active cell must keep the editor scroll window:\n{row3}"
@@ -13951,7 +13951,7 @@ fn range_edit_preview_shows_composed_text() {
     assert!(!modifier.contains(Modifier::ITALIC));
     assert_eq!(bg, Color::Yellow, "cancel must keep the selection");
 
-    // `a`：預覽是原內容 + 插入段（方向由編輯器的錨定端決定）。
+    // `a`：預覽是錨定內容 + 插入段（方向由編輯器的錨定端決定）。
     h.press(KeyCode::Char('a'));
     type_str(&mut h, "y");
     h.render();

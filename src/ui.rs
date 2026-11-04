@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{CursorCell, Editor, Paint, Side};
+use crate::editor::{CursorCell, Editor, Paint};
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -202,7 +202,7 @@ struct RangePreview {
     right: usize,
     /// 本次工作階段的插入段。
     inserted: String,
-    /// 插入段是否落在每格既有內容之前（`i`）。
+    /// 插入段是否落在每格錨定內容之前（`i`）。
     insert_before: bool,
 }
 
@@ -281,14 +281,14 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 插入側未知（非範圍編輯）時沒有預覽；預覽不求值、不參與版面（ADR-0023）。
     let range_preview = state.range_edit.and_then(|(top, left, bottom, right)| {
         let editor = state.editor?;
-        let side = editor.locked_side()?;
+        let insert_before = editor.insert_before()?;
         Some(RangePreview {
             top,
             left,
             bottom,
             right,
             inserted: editor.inserted_text(),
-            insert_before: matches!(side, Side::After),
+            insert_before,
         })
     });
 
