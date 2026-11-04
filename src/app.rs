@@ -3738,6 +3738,9 @@ impl AppState {
             hint_line: self.hint_line_text(),
             slice: &slice,
             editor: self.editor.as_ref(),
+            range_edit: self
+                .range_edit
+                .map(|block| (block.top, block.left, block.bottom, block.right)),
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             unsaved: self.is_dirty(),
