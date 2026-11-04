@@ -10285,19 +10285,19 @@ fn pending_cleared_on_help_toggle_insert_cmdline() {
 }
 
 #[test]
-fn unmapped_and_visual_insert_discard_pending_without_pollution() {
-    // #32：無綁定鍵與 Visual 下 i/a 亦丟棄待定，不污染後續。
+fn unmapped_and_visual_range_insert_discard_pending_without_pollution() {
+    // #32：無綁定鍵丟棄待定，不污染後續。
     let mut h = Harness::new(80, 20);
     press_digits(&mut h, "3");
     h.press(KeyCode::Char('q'));
     assert_eq!(h.state.cursor_a1(), "A1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
-    // Visual 下 3i 忽略本鍵但丟棄數字，後續 j 只走一格且選取為單步。
+    // Visual 下 3z（無綁定鍵）忽略本鍵但丟棄數字，後續 j 只走一格且選取為單步。
     let mut vv = Harness::new(80, 20);
     vv.press(KeyCode::Char('v'));
     press_digits(&mut vv, "3");
-    vv.press(KeyCode::Char('i'));
+    vv.press(KeyCode::Char('z'));
     assert_eq!(vv.state.cursor_a1(), "A1");
     vv.press(KeyCode::Char('j'));
     assert_eq!(vv.state.cursor_a1(), "A2");
@@ -10308,6 +10308,21 @@ fn unmapped_and_visual_insert_discard_pending_without_pollution() {
         "visual residue must be single step:\n{}",
         vv.buffer_text()
     );
+    // #109 改寫：Visual 的 3i 走範圍編輯（單格退化為一般 Insert），
+    // 數字前綴同樣丟棄；取消後 j 只走一格。
+    let mut vi = Harness::new(80, 20);
+    vi.press(KeyCode::Char('v'));
+    press_digits(&mut vi, "3");
+    vi.press(KeyCode::Char('i'));
+    assert_eq!(vi.state.mode(), Mode::Insert);
+    assert_eq!(
+        vi.state.pending_count(),
+        None,
+        "range insert discards count"
+    );
+    vi.press(KeyCode::Esc);
+    vi.press(KeyCode::Char('j'));
+    assert_eq!(vi.state.cursor_a1(), "A2");
 }
 
 #[test]
@@ -13185,4 +13200,457 @@ fn quote_reedit_composes_with_undo_and_dot_repeat() {
         h.state.value(2, 0),
         Value::Number(digits.parse::<f64>().expect("20-digit literal"))
     );
+}
+
+// ---- 範圍編輯（#109）：Visual `i`／`a` 逐格插入、整區一筆提交。 ----
+
+/// 3x2 混合內容 fixture：文字／公式／空格／數字各一，另兩格空白。
+///
+/// 選取左上 `(0,0)` 到右下 `(2,1)`，作用格停在右下角。
+fn stage_range_edit_mixed(h: &mut Harness) {
+    put_cell(h, 0, 0, "alpha");
+    put_cell(h, 0, 1, "=1+1");
+    put_cell(h, 1, 1, "42");
+    put_cell(h, 2, 0, "tail");
+    select_rect(h, 0, 0, 2, 1);
+}
+
+#[test]
+fn range_edit_i_prefixes_every_cell_and_commits_once() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    stage_range_edit_mixed(&mut h);
+
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    assert_eq!(h.state.status(), Some("範圍編輯 3x2"));
+    assert_eq!(
+        h.state.selected_bounds(),
+        (0, 0, 2, 1),
+        "the Visual rectangle must survive into the edit session"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("範圍編輯 3x2")),
+        "entry status must show the region size:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        h.buffer_text().contains("Sheet1!A1:B3"),
+        "range edit must keep the Visual rectangle highlighted:\n{}",
+        h.buffer_text()
+    );
+
+    type_str(&mut h, "x");
+    h.press(KeyCode::Enter);
+
+    // 六格都是插入段＋原內容；公式格變成文字（同一套輸入分類規則）。
+    assert_eq!(h.state.cell_text(0, 0), "xalpha");
+    assert_eq!(h.state.cell_text(0, 1), "x=1+1");
+    assert_eq!(h.state.cell(0, 1).formula, None);
+    assert_eq!(h.state.value(0, 1), Value::Text("x=1+1".to_string()));
+    assert_eq!(h.state.cell_text(1, 0), "x");
+    assert_eq!(h.state.cell_text(1, 1), "x42");
+    assert_eq!(h.state.cell_text(2, 0), "xtail");
+    assert_eq!(h.state.cell_text(2, 1), "x");
+    // 整區一筆提交、一筆 undo，標籤與狀態都看得到。
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None, "confirm must exit Visual");
+    assert_eq!(h.state.cursor(), (3, 1), "Enter moves down from the anchor");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 3x2"));
+    assert_eq!(h.state.status(), Some("已套用 6 格"));
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0]).contains(&compact("已套用 6 格")),
+        "status line must show the applied count:\n{}",
+        h.buffer_text()
+    );
+
+    // 一次 `u` 還原整區。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "alpha");
+    assert_eq!(
+        h.state.cell(0, 1).formula.as_ref().map(|f| f.as_str()),
+        Some("=1+1")
+    );
+    assert_eq!(h.state.cell_text(1, 0), "");
+    assert_eq!(h.state.cell_text(1, 1), "42");
+    assert_eq!(h.state.cell_text(2, 0), "tail");
+}
+
+#[test]
+fn range_edit_a_appends_every_cell_and_footnotes_formula_errors() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    stage_range_edit_mixed(&mut h);
+
+    h.press(KeyCode::Char('a'));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    assert_eq!(h.state.status(), Some("範圍編輯 3x2"));
+    type_str(&mut h, "x");
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.cell_text(0, 0), "alphax");
+    // 公式格尾端接字變成解析失敗的公式，錯誤在狀態列以格數尾註。
+    assert_eq!(
+        h.state.cell(0, 1).formula.as_ref().map(|f| f.as_str()),
+        Some("=1+1x")
+    );
+    assert!(
+        matches!(h.state.value(0, 1), Value::Error(_)),
+        "appended formula must evaluate to an error value"
+    );
+    assert_eq!(h.state.cell_text(1, 0), "x");
+    assert_eq!(h.state.cell_text(1, 1), "42x");
+    assert_eq!(h.state.cell_text(2, 0), "tailx");
+    assert_eq!(h.state.cell_text(2, 1), "x");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 3x2"));
+    assert_eq!(h.state.status(), Some("已套用 6 格（1 格公式錯誤）"));
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0]).contains(&compact("已套用 6 格（1 格公式錯誤）")),
+        "status must footnote the formula error count:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn range_edit_footnotes_precision_loss_after_formula_errors() {
+    // 同一段插入段：數字格變成 16 位有效數字（精度損失）、公式格解析失敗。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "123456789012345");
+    put_cell(&mut h, 0, 1, "=SUM(");
+    select_rect(&mut h, 0, 0, 0, 1);
+
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "0");
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(
+        h.state.status(),
+        Some("已套用 2 格（1 格公式錯誤、1 格精度損失）")
+    );
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0])
+            .contains(&compact("已套用 2 格（1 格公式錯誤、1 格精度損失）")),
+        "status must footnote errors before precision:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn range_edit_cancel_writes_nothing_and_keeps_selection() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 1, 1, "b");
+    select_rect(&mut h, 0, 0, 1, 1);
+    let before_cells = [(0, 0, "a"), (0, 1, ""), (1, 0, ""), (1, 1, "b")];
+
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "Z");
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
+    assert_eq!(h.state.cursor(), (1, 1));
+    assert!(h.state.editor().is_none());
+    for (row, col, want) in before_cells {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            want,
+            "cancel must not write ({row},{col})"
+        );
+    }
+    assert_eq!(h.state.undo_depth(), 0);
+
+    // 選取保留，可直接 `a` 重來。
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "Q");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.cell_text(0, 0), "aQ");
+    assert_eq!(h.state.cell_text(1, 1), "bQ");
+    assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn range_edit_empty_confirm_is_noop_but_still_exits() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 1, 1, "b");
+    select_rect(&mut h, 0, 0, 1, 1);
+    let workbook = h.state.workbook_snapshot();
+
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.workbook_snapshot(), workbook);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.last_undo_label(), None);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.cursor(), (2, 1), "Enter still applies its move");
+}
+
+#[test]
+fn range_edit_empty_confirm_does_not_overwrite_repeat() {
+    // 先建立一筆可重播的編輯，再做一次空範圍確認：重播暫存器不得被覆寫。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 2, 2, "seed");
+    h.place_cursor(2, 2);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "R");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.cell_text(2, 2), "Rseed");
+
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 1, 1, "b");
+    select_rect(&mut h, 0, 0, 1, 1);
+    h.press(KeyCode::Char('a'));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.undo_depth(), 1, "empty confirm must not push");
+
+    // `.` 仍重播先前的單格編輯（C3 的整格結果），不是空的範圍編輯。
+    h.place_cursor(4, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(4, 0), "Rseed");
+    assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn visual_single_cell_a_matches_normal_append() {
+    let mut baseline = Harness::new(80, 20);
+    put_cell(&mut baseline, 0, 0, "Hi");
+    baseline.press(KeyCode::Char('a'));
+    type_str(&mut baseline, "X");
+    baseline.press(KeyCode::Esc);
+
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Hi");
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('a'));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    type_str(&mut h, "X");
+    h.press(KeyCode::Esc);
+
+    assert_eq!(h.state.cell_text(0, 0), "HiX");
+    assert_eq!(h.state.cell(0, 0), baseline.state.cell(0, 0));
+    assert_eq!(h.state.cursor(), baseline.state.cursor());
+    assert_eq!(h.state.undo_depth(), baseline.state.undo_depth());
+    assert_eq!(h.state.last_undo_label(), baseline.state.last_undo_label());
+    assert_eq!(h.state.selection().anchor, None, "no residual selection");
+}
+
+#[test]
+fn visual_single_cell_i_matches_normal_insert() {
+    use crate::model::Value;
+    let mut baseline = Harness::new(80, 20);
+    put_cell(&mut baseline, 0, 0, "Hi");
+    baseline.press(KeyCode::Char('i'));
+    type_str(&mut baseline, "X");
+    baseline.press(KeyCode::Enter);
+
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Hi");
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    type_str(&mut h, "X");
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.cell_text(0, 0), "XHi");
+    assert_eq!(h.state.cell(0, 0), baseline.state.cell(0, 0));
+    assert_eq!(h.state.value(0, 0), Value::Text("XHi".to_string()));
+    assert_eq!(h.state.cursor(), baseline.state.cursor());
+    assert_eq!(h.state.undo_depth(), baseline.state.undo_depth());
+    assert_eq!(h.state.last_undo_label(), baseline.state.last_undo_label());
+    assert_eq!(h.state.selection().anchor, None, "no residual selection");
+}
+
+#[test]
+fn range_edit_locked_content_survives_navigation() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "B");
+    put_cell(&mut h, 0, 1, "C");
+    select_rect(&mut h, 0, 0, 0, 1);
+
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "X");
+    // Delete／Left／Home／Backspace 都不能跨進錨定內容。
+    h.press(KeyCode::Delete);
+    h.press(KeyCode::Left);
+    h.press(KeyCode::Home);
+    h.press(KeyCode::Backspace);
+    h.press(KeyCode::Esc);
+
+    assert_eq!(h.state.cell_text(0, 0), "XB");
+    assert_eq!(h.state.cell_text(0, 1), "XC");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.status(), Some("已套用 2 格"));
+}
+
+#[test]
+fn range_edit_esc_confirms_stay_and_tab_confirms_right() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    select_rect(&mut h, 0, 0, 0, 1);
+
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "X");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 1), "Esc confirms and stays");
+    assert_eq!(h.state.cell_text(0, 0), "Xa");
+    assert_eq!(h.state.cell_text(0, 1), "Xb");
+    assert_eq!(h.state.undo_depth(), 1);
+
+    // Tab：確認整區後右移一格。
+    put_cell(&mut h, 2, 0, "c");
+    put_cell(&mut h, 2, 1, "d");
+    select_rect(&mut h, 2, 0, 2, 1);
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "Y");
+    h.press(KeyCode::Tab);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (2, 2), "Tab confirms and moves right");
+    assert_eq!(h.state.cell_text(2, 0), "cY");
+    assert_eq!(h.state.cell_text(2, 1), "dY");
+    assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn range_edit_terminal_paste_stays_in_the_session() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    select_rect(&mut h, 0, 0, 0, 1);
+
+    h.press(KeyCode::Char('i'));
+    h.paste("a\nb");
+
+    assert_eq!(h.state.mode(), Mode::Insert);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 1),
+        "paste must not move the cell cursor"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "paste must not commit a cell");
+    assert_eq!(h.state.cell_text(0, 0), "a", "no cell was written by paste");
+    assert_eq!(h.state.cell_text(0, 1), "b");
+    // 整段只進插入段（既有內容仍在緩衝尾端），不分段落格。
+    assert_eq!(editing(&h.state).text(), "a\nbb");
+    assert_eq!(editing(&h.state).inserted_text(), "a\nb");
+    h.render();
+    assert!(
+        h.buffer_text().contains("[I]"),
+        "paste must keep the Insert session:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn range_edit_is_unavailable_with_vim_disabled() {
+    // Vim 關閉時 Visual 只能由滑鼠拖曳建立（#105）；`i`／`a` 必須沒有動作。
+    let mut h = Harness::new(80, 20);
+    h.state.set_vim(false);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 1, 1, "b");
+    h.render();
+    let (x0, y0) = screen_cell(&h, "A", "1");
+    let (x1, y1) = screen_cell(&h, "B", "2");
+    left_click(&mut h, x0, y0);
+    left_drag(&mut h, x1, y1);
+    assert_eq!(h.state.mode(), Mode::Visual);
+    let bounds = h.state.selected_bounds();
+    let anchor = h.state.selection().anchor;
+
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::Char('a'));
+
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selected_bounds(), bounds);
+    assert_eq!(h.state.selection().anchor, anchor);
+    assert!(h.state.editor().is_none());
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.cell_text(0, 0), "a");
+    assert_eq!(h.state.cell_text(1, 1), "b");
+}
+
+#[test]
+fn range_edit_mouse_click_confirms_region_then_moves() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    select_rect(&mut h, 0, 0, 0, 1);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "X");
+    h.render();
+
+    let (x, y) = screen_cell(&h, "D", "4");
+    left_click(&mut h, x, y);
+
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (3, 3), "click moves after the commit");
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.cell_text(0, 0), "Xa");
+    assert_eq!(h.state.cell_text(0, 1), "Xb");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 1x2"));
+}
+
+#[test]
+fn range_edit_undo_redo_roundtrip() {
+    let mut h = Harness::new(80, 20);
+    stage_range_edit_mixed(&mut h);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "x");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.undo_depth(), 1);
+
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "alpha");
+    assert_eq!(
+        h.state.cell(0, 1).formula.as_ref().map(|f| f.as_str()),
+        Some("=1+1")
+    );
+    assert_eq!(h.state.cell_text(2, 1), "");
+    assert_eq!(h.state.redo_depth(), 1);
+
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(h.state.cell_text(0, 0), "xalpha");
+    assert_eq!(h.state.cell_text(0, 1), "x=1+1");
+    assert_eq!(h.state.cell_text(2, 1), "x");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.redo_depth(), 0);
+}
+
+#[test]
+fn range_edit_help_descriptions_cover_visual_and_keep_keys() {
+    // 只改 `desc`：`i`／`a` 的 key 與所在群不變，說明涵蓋 Visual 整區。
+    let entries = crate::vim::help_entries();
+    let i: Vec<_> = entries.iter().filter(|entry| entry.key == "i").collect();
+    let a: Vec<_> = entries.iter().filter(|entry| entry.key == "a").collect();
+    assert_eq!(i.len(), 1, "directory must have exactly one i entry");
+    assert_eq!(a.len(), 1, "directory must have exactly one a entry");
+    assert_eq!(i[0].desc, "文首編輯（Visual 整區）");
+    assert_eq!(a[0].desc, "文尾編輯（Visual 整區）");
+    assert_eq!(i[0].group, "Insert");
+    assert_eq!(a[0].group, "Insert");
+
+    let mut h = Harness::new(120, 90);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    let text = compact(&h.buffer_text());
+    for want in ["文首編輯（Visual 整區）", "文尾編輯（Visual 整區）"] {
+        assert!(
+            text.contains(&compact(want)),
+            "help overlay must show {want}:\n{}",
+            h.buffer_text()
+        );
+    }
 }
