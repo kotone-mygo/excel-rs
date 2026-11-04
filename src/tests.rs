@@ -519,6 +519,28 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
 }
 
 #[test]
+fn mouse_events_do_not_enter_dot_replay_or_overwrite_repeat() {
+    // #104：滑鼠不進 `.` 重播、不寫 `Repeat`；先前的編輯仍可重播。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "hi");
+    h.press(KeyCode::Enter); // 提交 A1 並下移到 A2；Repeat 記住這次編輯
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), "hi");
+
+    h.render();
+    h.mouse(MouseEventKind::Moved, 33, 6);
+    let (x, y) = screen_cell(&h, "B", "3");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (2, 1));
+
+    // `.` 仍重播剛才的編輯（若點擊污染 Repeat 就不會落到 B3）。
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(2, 1), "hi", "dot must replay the edit");
+    assert_eq!(h.state.cursor(), (3, 1), "edit's confirm move must apply");
+}
+
+#[test]
 fn mouse_capture_failure_warns_once_in_status() {
     // #104：擷取失敗不中止啟動；狀態列留一則警告。終端機序列沒有注入點
     // （見 spec Testing Decisions），此處直接走 `main` 的 production 通報接縫。
