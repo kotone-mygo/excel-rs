@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{CursorCell, Editor, Paint, Side};
+use crate::editor::{CursorCell, Editor, Paint, compose};
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -29,6 +29,9 @@ pub const ROW_HEADER_W: u16 = 5;
 pub const TABLE_BORDER_W: u16 = 2;
 /// 固定開銷（行首欄 + 外框）。
 pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
+
+/// 硬換行佔位字形：作用格的 paint 與範圍編輯的單列預覽共用（顯示寬 1）。
+const BREAK_GLYPH: &str = "⏎";
 
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
 pub struct RenderState<'a> {
@@ -152,7 +155,7 @@ fn paint_text(paint: &Paint) -> ratatui::text::Text<'static> {
                 // 編輯器已為它保留 1 格寬度（`hard_break_glyph_is_one_cell_wide`）。
                 lines.push(cursor_line(
                     &line.text,
-                    Span::styled("⏎".to_string(), reverse),
+                    Span::styled(BREAK_GLYPH.to_string(), reverse),
                     "",
                 ));
             }
@@ -179,15 +182,14 @@ pub fn cell_text(cell: &ModelCell) -> String {
 
 /// 範圍編輯預覽文字（#110）：該格確認後會寫進去的原始文字，截斷到欄寬。
 ///
-/// `insert_before` 為真即 `i`（插入段在前）；預覽不求值、不參與版面
-/// （ADR-0023），呼叫端只拿它替換最後繪製的顯示文字。
+/// 合成規則與確認共用 [`compose`]；`insert_before` 為真即 `i`。預覽是單列
+/// 顯示：格內換行沿用作用格的 [`BREAK_GLYPH`] 佔位，先算進顯示寬再截斷
+/// （不把換行交給 `CellWidget`，否則非作用格只看得到第一行）。預覽不求值、
+/// 不參與版面（ADR-0023），呼叫端只拿它替換最後繪製的顯示文字。
 fn preview_text(base: &str, inserted: &str, insert_before: bool, width: u16) -> String {
-    let composed = if insert_before {
-        format!("{inserted}{base}")
-    } else {
-        format!("{base}{inserted}")
-    };
-    split_at_display_width(&composed, width as usize).0
+    let composed = compose(base, inserted, insert_before);
+    let one_line = composed.replace('\n', BREAK_GLYPH);
+    split_at_display_width(&one_line, width as usize).0
 }
 
 /// 範圍編輯預覽（#110）：矩形、插入段與插入側；每幀由 `app` 的矩形與編輯器推導一次。
@@ -202,7 +204,7 @@ struct RangePreview {
     right: usize,
     /// 本次工作階段的插入段。
     inserted: String,
-    /// 插入段是否落在每格既有內容之前（`i`）。
+    /// 插入段是否落在每格錨定內容之前（`i`）。
     insert_before: bool,
 }
 
@@ -281,14 +283,14 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 插入側未知（非範圍編輯）時沒有預覽；預覽不求值、不參與版面（ADR-0023）。
     let range_preview = state.range_edit.and_then(|(top, left, bottom, right)| {
         let editor = state.editor?;
-        let side = editor.locked_side()?;
+        let insert_before = editor.insert_before()?;
         Some(RangePreview {
             top,
             left,
             bottom,
             right,
             inserted: editor.inserted_text(),
-            insert_before: matches!(side, Side::After),
+            insert_before,
         })
     });
 

@@ -13258,7 +13258,7 @@ fn range_edit_i_prefixes_every_cell_and_commits_once() {
     type_str(&mut h, "x");
     h.press(KeyCode::Enter);
 
-    // 六格都是插入段＋原內容；公式格變成文字（同一套輸入分類規則）。
+    // 六格都是插入段＋錨定內容；公式格變成文字（同一套輸入分類規則）。
     assert_eq!(h.state.cell_text(0, 0), "xalpha");
     assert_eq!(h.state.cell_text(0, 1), "x=1+1");
     assert_eq!(h.state.cell(0, 1).formula, None);
@@ -13381,6 +13381,14 @@ fn range_edit_cancel_writes_nothing_and_keeps_selection() {
         );
     }
     assert_eq!(h.state.undo_depth(), 0);
+    // 取消後不得留下進入時的範圍訊息（回 Visual，選取保留）。
+    assert_eq!(h.state.status(), None, "cancel must clear the entry status");
+    h.render();
+    assert!(
+        !h.buffer_text().contains("範圍編輯"),
+        "cancel must not leave the stale entry status:\n{}",
+        h.buffer_text()
+    );
 
     // 選取保留，可直接 `a` 重來。
     h.press(KeyCode::Char('a'));
@@ -13389,6 +13397,27 @@ fn range_edit_cancel_writes_nothing_and_keeps_selection() {
     assert_eq!(h.state.cell_text(0, 0), "aQ");
     assert_eq!(h.state.cell_text(1, 1), "bQ");
     assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn single_cell_insert_cancel_keeps_existing_status() {
+    // 只有範圍編輯的取消清狀態；單格 Insert 的取消不碰先前訊息。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "zzz");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.status(), Some("無命中：zzz"));
+
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "X");
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert!(h.state.editor().is_none());
+    assert_eq!(
+        h.state.status(),
+        Some("無命中：zzz"),
+        "single-cell cancel must not clear the status"
+    );
 }
 
 #[test]
@@ -13408,6 +13437,22 @@ fn range_edit_empty_confirm_is_noop_but_still_exits() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.cursor(), (2, 1), "Enter still applies its move");
+    assert_eq!(
+        h.state.status(),
+        Some("已套用 0 格"),
+        "an empty confirm must report zero applied cells"
+    );
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0]).contains(&compact("已套用 0 格")),
+        "status line must report zero applied cells:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        !h.buffer_text().contains("範圍編輯"),
+        "the entry status must not survive a no-op confirm:\n{}",
+        h.buffer_text()
+    );
 }
 
 #[test]
@@ -13486,7 +13531,7 @@ fn visual_single_cell_i_matches_normal_insert() {
 }
 
 #[test]
-fn range_edit_locked_content_survives_navigation() {
+fn range_edit_anchored_content_survives_navigation() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "B");
     put_cell(&mut h, 0, 1, "C");
@@ -13546,7 +13591,9 @@ fn range_edit_terminal_paste_stays_in_the_session() {
 
     h.press(KeyCode::Char('i'));
     h.paste("a\nb");
+    h.render();
 
+    // 整段只進插入段：不分段落格、不提交、格游標不動，仍留在 Insert。
     assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(
         h.state.cursor(),
@@ -13556,10 +13603,12 @@ fn range_edit_terminal_paste_stays_in_the_session() {
     assert_eq!(h.state.undo_depth(), 0, "paste must not commit a cell");
     assert_eq!(h.state.cell_text(0, 0), "a", "no cell was written by paste");
     assert_eq!(h.state.cell_text(0, 1), "b");
-    // 整段只進插入段（既有內容仍在緩衝尾端），不分段落格。
-    assert_eq!(editing(&h.state).text(), "a\nbb");
-    assert_eq!(editing(&h.state).inserted_text(), "a\nb");
-    h.render();
+    // 畫面：矩形內看到「貼上的插入段＋錨定內容」，換行顯示成 `⏎`。
+    let row = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row.contains("a⏎ba"),
+        "the preview must show the pasted insert text:\n{row}"
+    );
     assert!(
         h.buffer_text().contains("[I]"),
         "paste must keep the Insert session:\n{}",
@@ -13749,7 +13798,7 @@ fn range_edit_repeat_clamps_to_grid_edge() {
 #[test]
 fn range_edit_repeat_noop_keeps_history_and_register() {
     // 插入段是空白：文字格會多出空白（原命令因此被記錄），但數字格與公式格
-    // 重新分類後與原內容相同；重播到只有數字／公式的區域即 no-op。
+    // 重新分類後與原字串相同；重播到只有數字／公式的區域即 no-op。
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "abc");
     put_cell(&mut h, 1, 0, "42");
@@ -13765,6 +13814,7 @@ fn range_edit_repeat_noop_keeps_history_and_register() {
     put_cell(&mut h, 5, 5, "42");
     put_cell(&mut h, 6, 5, "=1+1");
     let before = h.state.workbook_snapshot();
+    let status_before = h.state.status().map(str::to_string);
     h.place_cursor(5, 5);
     h.press(KeyCode::Char('.'));
 
@@ -13774,6 +13824,11 @@ fn range_edit_repeat_noop_keeps_history_and_register() {
         "no-op replay must not write any cell"
     );
     assert_eq!(h.state.undo_depth(), 1, "no-op replay pushes no history");
+    assert_eq!(
+        h.state.status(),
+        status_before.as_deref(),
+        "no-op replay must stay silent"
+    );
     assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
     assert_eq!(h.state.cursor(), (5, 5));
 
@@ -13848,6 +13903,83 @@ fn range_edit_help_descriptions_cover_visual_and_keep_keys() {
 }
 
 #[test]
+fn range_edit_multiline_insert_lands_in_every_cell() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    put_cell(&mut h, 1, 0, "c");
+    select_rect(&mut h, 0, 0, 1, 1);
+
+    h.press(KeyCode::Char('i'));
+    h.render();
+    // 作用格的多行緩衝本來就會依 ADR-0009 長高；預覽列（第 1 列）不得被
+    // 撐高，所以用第 2 列的起點觀察「預覽不參與版面」。
+    let layout_row2 = screen_cell(&h, "A", "2");
+    type_str(&mut h, "x");
+    h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_str(&mut h, "y");
+    assert_eq!(h.state.mode(), Mode::Insert);
+    h.render();
+
+    // 預覽是單列：格內換行顯示成既有 `⏎` 佔位，破口之後的插入段仍看得到。
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("x⏎ya"),
+        "A1 preview must show the break placeholder:\n{row1}"
+    );
+    assert!(
+        row1.contains("x⏎yb"),
+        "B1 preview must show the text after the break:\n{row1}"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(
+        row2.contains("x⏎yc"),
+        "A2 preview must show the text after the break:\n{row2}"
+    );
+    assert_eq!(
+        screen_cell(&h, "A", "2"),
+        layout_row2,
+        "the multiline preview must keep the preview row single-line"
+    );
+
+    // 確認：每一格都寫入含格內換行的同一個插入段，值仍是文字。
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.status(), Some("已套用 4 格"));
+    for (row, col, want) in [
+        (0, 0, "x\nya"),
+        (0, 1, "x\nyb"),
+        (1, 0, "x\nyc"),
+        (1, 1, "x\ny"),
+    ] {
+        assert_eq!(h.state.cell_text(row, col), want, "cell ({row},{col})");
+        assert_eq!(h.state.formula_text(row, col), None);
+        assert!(
+            matches!(h.state.value(row, col), Value::Text(v) if v.contains('\n')),
+            "cell ({row},{col}) must keep the line break in its text value"
+        );
+    }
+
+    // 佔位先算進顯示寬再截斷：欄寬 5 時看得到 `xxxx⏎`，不會先把換行截掉。
+    let mut n = Harness::new(80, 20);
+    n.stage_col_width(0, 5);
+    put_cell(&mut n, 0, 0, "a");
+    put_cell(&mut n, 0, 1, "b");
+    select_rect(&mut n, 0, 0, 0, 1);
+    n.press(KeyCode::Char('i'));
+    type_str(&mut n, "xxxx");
+    n.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_str(&mut n, "y");
+    n.render();
+    let row = screen_row(&n, screen_cell(&n, "A", "1").1);
+    assert!(
+        row.contains("xxxx⏎"),
+        "the break placeholder must be measured before truncation:\n{row}"
+    );
+}
+
+#[test]
 fn range_edit_preview_shows_composed_text() {
     use ratatui::style::{Color, Modifier};
     let mut h = Harness::new(80, 20);
@@ -13864,7 +13996,7 @@ fn range_edit_preview_shows_composed_text() {
     type_str(&mut h, "x");
     h.render();
 
-    // 五個非作用格：插入段 + 原內容；公式格是組合後的原文，不是值。
+    // 五個非作用格：插入段 + 錨定內容；公式格是組合後的原文，不是值。
     let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
     assert!(row1.contains("xalpha"), "A1 preview must compose:\n{row1}");
     assert!(
@@ -13880,7 +14012,7 @@ fn range_edit_preview_shows_composed_text() {
     assert!(row2.contains("x42"), "B2 preview must compose:\n{row2}");
     let row3 = screen_row(&h, screen_cell(&h, "A", "3").1);
     assert!(row3.contains("xtail"), "A3 preview must compose:\n{row3}");
-    // 作用格仍是編輯器的 paint：長原內容格內捲動、游標反白都照舊。
+    // 作用格仍是編輯器的 paint：長錨定內容格內捲動、游標反白都照舊。
     assert!(
         row3.contains("x0123456789A"),
         "active cell must keep the editor scroll window:\n{row3}"
@@ -13951,7 +14083,7 @@ fn range_edit_preview_shows_composed_text() {
     assert!(!modifier.contains(Modifier::ITALIC));
     assert_eq!(bg, Color::Yellow, "cancel must keep the selection");
 
-    // `a`：預覽是原內容 + 插入段（方向由編輯器的錨定端決定）。
+    // `a`：預覽是錨定內容 + 插入段（方向由編輯器的錨定端決定）。
     h.press(KeyCode::Char('a'));
     type_str(&mut h, "y");
     h.render();
