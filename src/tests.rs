@@ -1003,7 +1003,7 @@ fn overlay_short_windows_keep_border_content_and_footer() {
         assert_chrome(&help, width, height, "help");
         help.press(KeyCode::Char('j'));
         help.render();
-        assert_chrome(&help, width, height, "helped");
+        assert_chrome(&help, width, height, "help scrolled");
         help.press(KeyCode::Esc);
 
         let mut cheat = Harness::new(width, height);
