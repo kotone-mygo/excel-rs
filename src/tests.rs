@@ -10834,7 +10834,11 @@ fn dot_replay_size_mismatch_writes_nothing_and_keeps_register() {
     h.place_cursor(8, 7);
     h.press(KeyCode::Char('.'));
 
-    assert_eq!(h.state.status(), Some("選取 3x3 與剪貼簿 2x2 不成倍數"));
+    assert_eq!(
+        h.state.status(),
+        Some("區域 3x3 與剪貼簿 2x2 不成倍數"),
+        "Normal replay has no selection, so the error names the recorded 區域"
+    );
     assert_eq!(h.state.mode(), Mode::Normal, "replay stays in Normal");
     assert_eq!(h.state.undo_depth(), 1, "failed replay pushes no history");
     assert_eq!(

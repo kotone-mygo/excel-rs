@@ -1244,8 +1244,16 @@ impl AppState {
         else {
             // 不整除：提交接縫之前返回，不寫入、不入歷史、不動未存檔；
             // 保留 Visual 讓使用者調整選取（ADR-0021）。
+            //
+            // 措辭跟著有沒有選取：Visual `p` 有選取矩形，說「選取」；Normal
+            // `p` 與 `.` 重播都沒有選取，說「區域」（重播不重新框選）。
+            let target = if self.mode == Mode::Visual {
+                "選取"
+            } else {
+                "區域"
+            };
             self.report_error(format!(
-                "選取 {rows}x{cols} 與剪貼簿 {}x{} 不成倍數",
+                "{target} {rows}x{cols} 與剪貼簿 {}x{} 不成倍數",
                 clip.rows, clip.cols
             ));
             return None;
