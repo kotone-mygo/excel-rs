@@ -183,9 +183,13 @@ struct EditRepeat {
 enum Repeat {
     /// 剪下；`rows`/`cols` 為上次選取尺寸，重播以當前格為左上（越界夾取）。
     Cut { rows: usize, cols: usize },
-    /// 貼上；`rows`/`cols` 為貼上區域尺寸（Normal 記剪貼簿、Visual 記選取），
-    /// 重播以當前格為左上、當前剪貼簿與同一條逐軸規則重新求值。
-    Paste { rows: usize, cols: usize },
+    /// 貼上；`region_rows`/`region_cols` 為上次的貼上區域尺寸（Normal 記
+    /// 剪貼簿尺寸、Visual 記選取尺寸），重播時重新解讀成當前格起算的目標
+    /// 區域，並以當前剪貼簿與同一條逐軸規則重新求值。
+    Paste {
+        region_rows: usize,
+        region_cols: usize,
+    },
     /// 加寬游標欄。
     WidenCol,
     /// 收窄游標欄。
@@ -1279,8 +1283,8 @@ impl AppState {
         let committed = self.paste_area(region, clip);
         self.remember(
             Repeat::Paste {
-                rows: region.rows,
-                cols: region.cols,
+                region_rows: region.rows,
+                region_cols: region.cols,
             },
             committed,
         );
@@ -1811,7 +1815,10 @@ impl AppState {
         };
         match repeat {
             Repeat::Cut { rows, cols } => self.repeat_cut(rows, cols),
-            Repeat::Paste { rows, cols } => self.repeat_paste(rows, cols),
+            Repeat::Paste {
+                region_rows,
+                region_cols,
+            } => self.repeat_paste(region_rows, region_cols),
             Repeat::WidenCol => {
                 self.widen_col();
             }
@@ -1870,12 +1877,15 @@ impl AppState {
         self.cut_range(top, left, bottom, right);
     }
 
-    /// 重播貼上：以當前格為左上、記錄的區域尺寸與當前剪貼簿，套用同一條
-    /// 逐軸尺寸規則（[`AppState::paste_region`]）；重播路徑不重新記錄（ADR-0017）。
-    fn repeat_paste(&mut self, rows: usize, cols: usize) {
-        let Some((region, clip)) =
-            self.paste_region(self.cursor_row, self.cursor_col, Some((rows, cols)))
-        else {
+    /// 重播貼上：以當前格為左上、記錄的區域尺寸（`region_rows`／
+    /// `region_cols`）與當前剪貼簿，套用同一條逐軸尺寸規則
+    /// （[`AppState::paste_region`]）；重播路徑不重新記錄（ADR-0017）。
+    fn repeat_paste(&mut self, region_rows: usize, region_cols: usize) {
+        let Some((region, clip)) = self.paste_region(
+            self.cursor_row,
+            self.cursor_col,
+            Some((region_rows, region_cols)),
+        ) else {
             return;
         };
         self.paste_area(region, clip);
