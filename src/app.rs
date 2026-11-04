@@ -100,6 +100,27 @@ pub fn append_log_line(line: &str) {
     }
 }
 
+/// 垂直滾輪的覆蓋層捲動增量（一次 ±[`OVERLAY_WHEEL_STEP`] 行）；
+/// 橫向滾輪與其他事件回 `None`。
+fn vertical_wheel_delta(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollDown => Some(OVERLAY_WHEEL_STEP),
+        MouseEventKind::ScrollUp => Some(-OVERLAY_WHEEL_STEP),
+        _ => None,
+    }
+}
+
+/// 任一方向滾輪事件（含終端機原生水平回報；Insert 中全部無效）。
+fn is_wheel(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+    )
+}
+
 /// 貼上時可插入輸入緩衝的一般字元：所有控制字元（C0、C1、DEL）除外（#40、#38）；
 /// Insert 的 `\t`／`\n` 在正規化時已先保留為分段鍵義。
 fn is_paste_char(ch: char) -> bool {
@@ -3142,12 +3163,10 @@ impl AppState {
             return;
         }
         // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
-        // 其餘滑鼠事件一律忽略。
+        // 其餘滑鼠事件一律忽略；公式速查優先於命令列／搜尋，再優先於一覽。
         if self.cheat_sheet_visible {
-            match event.kind {
-                MouseEventKind::ScrollDown => self.scroll_cheat_sheet(OVERLAY_WHEEL_STEP),
-                MouseEventKind::ScrollUp => self.scroll_cheat_sheet(-OVERLAY_WHEEL_STEP),
-                _ => {}
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
             }
             return;
         }
@@ -3156,22 +3175,13 @@ impl AppState {
             return;
         }
         if self.help_visible {
-            match event.kind {
-                MouseEventKind::ScrollDown => self.scroll_help(OVERLAY_WHEEL_STEP),
-                MouseEventKind::ScrollUp => self.scroll_help(-OVERLAY_WHEEL_STEP),
-                _ => {}
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
             }
             return;
         }
         // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
-        let wheel = matches!(
-            event.kind,
-            MouseEventKind::ScrollUp
-                | MouseEventKind::ScrollDown
-                | MouseEventKind::ScrollLeft
-                | MouseEventKind::ScrollRight
-        );
-        if wheel && self.mode == Mode::Insert {
+        if is_wheel(event.kind) && self.mode == Mode::Insert {
             return;
         }
         match event.kind {
@@ -3203,6 +3213,15 @@ impl AppState {
             MouseEventKind::Up(MouseButton::Left) => self.mouse_up(),
             // 移動、右／中鍵與其他放開都不作用。
             _ => {}
+        }
+    }
+
+    /// 把垂直滾輪增量套到目前開啟的覆蓋層（公式速查優先於按鍵一覽）。
+    fn scroll_open_overlay(&mut self, delta: isize) {
+        if self.cheat_sheet_visible {
+            self.scroll_cheat_sheet(delta);
+        } else if self.help_visible {
+            self.scroll_help(delta);
         }
     }
 
