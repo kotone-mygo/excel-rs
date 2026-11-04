@@ -291,9 +291,10 @@ fn left_drag(h: &mut Harness, column: u16, row: u16) {
     h.mouse(MouseEventKind::Drag(MouseButton::Left), column, row);
 }
 
-/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）。
-fn left_up(h: &mut Harness) {
-    h.mouse(MouseEventKind::Up(MouseButton::Left), 0, 0);
+/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）；座標即
+/// 指標放開的位置，必須命中資料格才會收合。
+fn left_up(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Up(MouseButton::Left), column, row);
 }
 
 #[test]
@@ -801,7 +802,7 @@ fn overlay_clicks_change_nothing() {
 
     left_click(&mut h, 10, 5);
     left_drag(&mut h, 15, 6);
-    left_up(&mut h);
+    left_up(&mut h, 15, 6);
     h.mouse(MouseEventKind::Down(MouseButton::Right), 10, 5);
     h.mouse(MouseEventKind::Down(MouseButton::Middle), 10, 5);
     h.mouse(MouseEventKind::Moved, 20, 8);
@@ -833,7 +834,7 @@ fn overlay_clicks_change_nothing() {
     let before = c.buffer_text();
     left_click(&mut c, 10, 5);
     left_drag(&mut c, 15, 6);
-    left_up(&mut c);
+    left_up(&mut c, 15, 6);
     assert_eq!(c.state.mode(), Mode::Insert);
     assert_eq!(editing(&c.state).text(), text);
     assert_eq!(c.state.cursor(), cursor);
@@ -1351,7 +1352,7 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
     assert!(!type_cmd(&mut h, "set mouse off"));
     left_click(&mut h, 33, 6);
     left_drag(&mut h, 33, 6);
-    left_up(&mut h);
+    left_up(&mut h, 33, 6);
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
@@ -1527,7 +1528,7 @@ fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
     assert_eq!(h.state.undo_depth(), 0, "drag must not record undo");
 
     // 放開後仍在 Visual，選取不變；`y` 以該選取為目標。
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
     assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
     h.press(KeyCode::Char('y'));
@@ -1549,7 +1550,7 @@ fn mouse_drag_reverse_produces_same_normalized_rectangle() {
     let (ex, ey) = screen_cell(&forward, "E", "5");
     left_click(&mut forward, ax, ay);
     left_drag(&mut forward, cx, cy);
-    left_up(&mut forward);
+    left_up(&mut forward, cx, cy);
 
     let mut reverse = Harness::new(80, 20);
     reverse.render();
@@ -1557,7 +1558,7 @@ fn mouse_drag_reverse_produces_same_normalized_rectangle() {
     let (rcx, rcy) = screen_cell(&reverse, "C", "3");
     left_click(&mut reverse, rcx, rcy);
     left_drag(&mut reverse, rax, ray);
-    left_up(&mut reverse);
+    left_up(&mut reverse, rax, ray);
 
     assert_eq!(reverse.state.mode(), Mode::Visual);
     assert_eq!(reverse.state.cursor(), (0, 0), "drag cell is the cursor");
@@ -1609,7 +1610,7 @@ fn mouse_drag_outside_grid_clamps_to_nearest_visible_cell() {
         (1, 1, 13, 4),
         "out-of-range coordinates clamp, not panic"
     );
-    left_up(&mut h);
+    left_up(&mut h, 65535, 65535);
     assert_eq!(h.state.mode(), Mode::Visual, "range > 1 cell stays Visual");
     h.render();
     assert!(
@@ -1642,7 +1643,7 @@ fn mouse_drag_back_to_pressed_cell_exits_visual_on_release() {
     left_drag(&mut h, ax, ay);
     assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
 
-    left_up(&mut h);
+    left_up(&mut h, ax, ay);
     assert_eq!(h.state.mode(), Mode::Normal, "one-cell release collapses");
     assert_eq!(h.state.selection().anchor, None);
     h.render();
@@ -1658,7 +1659,7 @@ fn mouse_click_without_drag_ends_normal_without_selection() {
     h.render();
     let (x, y) = screen_cell(&h, "B", "3");
     left_click(&mut h, x, y);
-    left_up(&mut h);
+    left_up(&mut h, x, y);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (2, 1));
     assert_eq!(h.state.selection().anchor, None);
@@ -1672,6 +1673,32 @@ fn mouse_click_without_drag_ends_normal_without_selection() {
 }
 
 #[test]
+fn mouse_release_on_header_or_border_does_not_collapse_visual() {
+    // #104：標頭／邊框／狀態列上的按下與放開都不得改變可觀察狀態；放開
+    // 即使屬於被忽略的點擊對，也不能收合鍵盤建立的單格 Visual。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    let anchor = h.state.selection().anchor;
+    let bounds = h.state.selected_bounds();
+    h.render();
+
+    for (x, y) in [(33, 1), (0, 3), (79, 3), (10, 18)] {
+        left_click(&mut h, x, y);
+        left_up(&mut h, x, y);
+        assert_eq!(h.state.mode(), Mode::Visual, "({x},{y}) must keep Visual");
+        assert_eq!(h.state.selection().anchor, anchor, "({x},{y}) anchor");
+        assert_eq!(h.state.selected_bounds(), bounds, "({x},{y}) selection");
+    }
+
+    // 對照：放開在資料格上仍會收合單格選取。
+    let (x, y) = screen_cell(&h, "A", "1");
+    left_up(&mut h, x, y);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+}
+
+#[test]
 fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
     // #105／US8：#104 的按下先收合舊選取，Drag 再以新的按下格為錨點，
     // 所以 Visual 中重新拖一段會換成新選取。
@@ -1681,7 +1708,7 @@ fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
     let (bx, by) = screen_cell(&h, "B", "2");
     left_click(&mut h, ax, ay);
     left_drag(&mut h, bx, by);
-    left_up(&mut h);
+    left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
 
@@ -1702,7 +1729,7 @@ fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
         "new press cell anchors"
     );
     assert_eq!(h.state.selected_bounds(), (2, 2, 3, 3));
-    left_up(&mut h);
+    left_up(&mut h, dx, dy);
     assert_eq!(h.state.mode(), Mode::Visual);
     h.render();
     let text = h.buffer_text();
@@ -1727,7 +1754,7 @@ fn mouse_drag_does_not_touch_undo_dot_replay_or_dirty() {
     let (cx, cy) = screen_cell(&h, "C", "3");
     left_click(&mut h, ax, ay);
     left_drag(&mut h, cx, cy);
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.undo_depth(), 1, "drag must not push undo");
     assert!(h.state.is_dirty(), "drag must not change unsaved state");
@@ -1750,7 +1777,7 @@ fn mouse_drag_release_lets_d_cut_the_selected_range() {
     let (cx, cy) = screen_cell(&h, "C", "3");
     left_click(&mut h, ax, ay);
     left_drag(&mut h, cx, cy);
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual);
 
     h.press(KeyCode::Char('d'));
@@ -1784,7 +1811,7 @@ fn mouse_drag_in_insert_keeps_editing() {
     h.render();
     let (bx, by) = screen_cell(&h, "B", "2");
     left_drag(&mut h, bx, by);
-    left_up(&mut h);
+    left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.selection().anchor, None);
@@ -1806,12 +1833,12 @@ fn mouse_drag_works_with_vim_disabled() {
     assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
     h.render();
     assert!(h.buffer_text().contains("A1:C3"));
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
 
     let (bx, by) = screen_cell(&h, "B", "2");
     left_click(&mut h, bx, by);
-    left_up(&mut h);
+    left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
 }

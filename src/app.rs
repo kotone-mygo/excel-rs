@@ -3213,7 +3213,7 @@ impl AppState {
                 self.mouse_down(event.column, event.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(event.column, event.row),
-            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(),
+            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(event.column, event.row),
             // 移動、右／中鍵與其他放開都不作用。
             _ => {}
         }
@@ -3278,11 +3278,18 @@ impl AppState {
         );
     }
 
-    /// 左鍵放開（#105）：Visual 中正規化選取只有一格（按下後沒有真的拖曳）
-    /// 才收合回 Normal；真的拖過範圍則留在 Visual，可以接著 `y`／`d`／`p`。
-    /// 非 Visual 不作用；仍不進 `.` 重播、不寫 `Repeat`、不進復原棧。
-    fn mouse_up(&mut self) {
+    /// 左鍵放開（#105）：只有在資料格上放開，Visual 的正規化選取又只有一格
+    /// （按下後沒有真的拖曳）時才收合回 Normal；真的拖過範圍則留在 Visual，
+    /// 可以接著 `y`／`d`／`p`。
+    ///
+    /// 放開座標落在標頭、邊框、狀態列或最後一欄右側空白時，代表這個點擊對
+    /// 從頭到尾都被忽略，不得收合鍵盤建立的單格 Visual（#104）。非 Visual
+    /// 不作用；仍不進 `.` 重播、不寫 `Repeat`、不進復原棧。
+    fn mouse_up(&mut self, column: u16, row: u16) {
         if !self.is_visual() {
+            return;
+        }
+        if crate::ui::viewport::hit_test(&self.mouse_geometry, column, row).is_none() {
             return;
         }
         let (top, left, bottom, right) = self.selected_bounds();
