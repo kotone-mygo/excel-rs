@@ -519,6 +519,24 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
 }
 
 #[test]
+fn mouse_capture_failure_warns_once_in_status() {
+    // #104：擷取失敗不中止啟動；狀態列留一則警告。終端機序列沒有注入點
+    // （見 spec Testing Decisions），此處直接走 `main` 的 production 通報接縫。
+    let mut h = Harness::new(80, 20);
+    h.state.warn_mouse_capture_failed("unsupported");
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains("滑鼠擷取失敗") && msg.contains("unsupported"),
+        "status must warn about capture failure, got: {msg}"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("滑鼠擷取失敗"),
+        "warning must render in the status bar"
+    );
+}
+
+#[test]
 fn mouse_click_works_with_vim_disabled() {
     // #104／US29：滑鼠不依賴 Vim 開關，關閉時點擊行為相同。
     let mut h = Harness::new(80, 20);

@@ -1185,6 +1185,12 @@ impl AppState {
         );
     }
 
+    /// 啟動時終端機滑鼠擷取失敗：照常運作，狀態列留一則警告（`main` 呼叫，#104）。
+    pub fn warn_mouse_capture_failed(&mut self, detail: &str) {
+        append_log_line(&format!("WARN 滑鼠擷取失敗：{detail}"));
+        self.set_status(format!("滑鼠擷取失敗，鍵盤仍可用：{detail}"));
+    }
+
     /// 切換全域自動換行（`W`，#34 骨架：只翻旗標加狀態列訊息）。
     ///
     /// 不動活頁簿、工作表、格游標、選取錨點與未存檔旗標，不入復原棧；
