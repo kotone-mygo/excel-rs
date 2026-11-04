@@ -2083,7 +2083,8 @@ impl AppState {
             bottom: top + rows - 1,
             right: left + cols - 1,
         };
-        self.apply_range_edit(block, text, matches!(side, Side::Before), |_| {});
+        // 重播 no-op 保持安靜：不補 `已套用 0 格`（`.` 的既有語意）。
+        let _ = self.apply_range_edit(block, text, matches!(side, Side::Before), |_| {});
     }
 
     /// 保證作用中工作表索引有效（刪表後夾取，空簿兜底 0）。
@@ -2405,16 +2406,17 @@ impl AppState {
     ///
     /// `block` 是已夾進表內的目標區域；`finish` 在整區落格成功後（或整區
     /// no-op 時）執行，負責確認路徑的清編輯器、退選取與確認鍵移動。no-op
-    /// 不提交、不設狀態、不記錄重播（重播暫存器由呼叫端決定）。成功才依
-    /// 落格後的值統計公式錯誤並設狀態；失敗時接縫回滾，`finish` 不執行、
-    /// 區域不留下部分結果。
+    /// 不提交、不設「已套用」狀態、不記錄重播（重播暫存器由呼叫端決定）。
+    /// 成功才依落格後的值統計公式錯誤並設狀態；失敗時接縫回滾，`finish`
+    /// 不執行、區域不留下部分結果。回傳（提交結果、實際變更格數）；變更
+    /// 格數 0 即 no-op，確認路徑據此補上 `已套用 0 格`。
     fn apply_range_edit(
         &mut self,
         block: RangeBlock,
         inserted: &str,
         insert_before: bool,
         finish: impl FnOnce(&mut AppState),
-    ) -> Commit {
+    ) -> (Commit, usize) {
         let (changes, precision) = self.range_edit_changes(block, inserted, insert_before);
         let n = changes.len();
         let (rows, cols) = (block.rows(), block.cols());
@@ -2422,7 +2424,7 @@ impl AppState {
         // no-op：不提交、不記錄，仍執行呼叫端的收尾。
         if n == 0 {
             finish(self);
-            return Commit::default();
+            return (Commit::default(), 0);
         }
 
         let addresses: Vec<(usize, usize)> =
@@ -2440,7 +2442,7 @@ impl AppState {
             Ok(())
         });
         if !committed.pushed {
-            return committed;
+            return (committed, n);
         }
         // 落格後的值才是最終值（重算已由接縫完成）：錯誤逐筆寫 log。
         let mut errors = 0usize;
@@ -2465,7 +2467,7 @@ impl AppState {
             format!("已套用 {n} 格（{}）", notes.join("、"))
         };
         self.set_status(status);
-        committed
+        (committed, n)
     }
 
     /// 確認範圍編輯：先在提交前算完整區，再一次提交、一筆 undo（#109）。
@@ -2484,17 +2486,22 @@ impl AppState {
         let inserted = editor.inserted_text();
         // 編輯器的錨定端 → 插入側：錨定在插入段之後＝ `i`。
         let insert_before = editor.insert_before().unwrap_or(false);
-        let committed = self.apply_range_edit(block, &inserted, insert_before, |state| {
-            state.mode = Mode::Normal;
-            state.editor = None;
-            state.range_edit = None;
-            state.anchor = None;
-            if drow != 0 || dcol != 0 {
-                state.move_cursor(drow, dcol);
-            } else {
-                state.clear_pending();
-            }
-        });
+        let (committed, applied) =
+            self.apply_range_edit(block, &inserted, insert_before, |state| {
+                state.mode = Mode::Normal;
+                state.editor = None;
+                state.range_edit = None;
+                state.anchor = None;
+                if drow != 0 || dcol != 0 {
+                    state.move_cursor(drow, dcol);
+                } else {
+                    state.clear_pending();
+                }
+            });
+        // 空確認也是確認：狀態列說 0 格，不留在進入時的範圍訊息。
+        if applied == 0 {
+            self.set_status("已套用 0 格".to_string());
+        }
         // 重播記插入側（`Before`＝`i`），與編輯器的錨定端相反。
         let side = if insert_before {
             Side::Before
@@ -2528,6 +2535,10 @@ impl AppState {
         };
         // 矩形一律清掉；`clear_pending` 不碰 anchor，選取因此保留。
         self.clear_pending();
+        if was_range {
+            // 進入訊息只屬於工作階段；取消後不留過期的「範圍編輯」。
+            self.status_message = None;
+        }
     }
 
     /// Insert 單鍵（永不離開主迴圈；`Ctrl-C` 為取消非離開）。

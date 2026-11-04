@@ -13381,6 +13381,14 @@ fn range_edit_cancel_writes_nothing_and_keeps_selection() {
         );
     }
     assert_eq!(h.state.undo_depth(), 0);
+    // 取消後不得留下進入時的範圍訊息（回 Visual，選取保留）。
+    assert_eq!(h.state.status(), None, "cancel must clear the entry status");
+    h.render();
+    assert!(
+        !h.buffer_text().contains("範圍編輯"),
+        "cancel must not leave the stale entry status:\n{}",
+        h.buffer_text()
+    );
 
     // 選取保留，可直接 `a` 重來。
     h.press(KeyCode::Char('a'));
@@ -13389,6 +13397,27 @@ fn range_edit_cancel_writes_nothing_and_keeps_selection() {
     assert_eq!(h.state.cell_text(0, 0), "aQ");
     assert_eq!(h.state.cell_text(1, 1), "bQ");
     assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn single_cell_insert_cancel_keeps_existing_status() {
+    // 只有範圍編輯的取消清狀態；單格 Insert 的取消不碰先前訊息。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "zzz");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.status(), Some("無命中：zzz"));
+
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "X");
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert!(h.state.editor().is_none());
+    assert_eq!(
+        h.state.status(),
+        Some("無命中：zzz"),
+        "single-cell cancel must not clear the status"
+    );
 }
 
 #[test]
@@ -13408,6 +13437,22 @@ fn range_edit_empty_confirm_is_noop_but_still_exits() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.cursor(), (2, 1), "Enter still applies its move");
+    assert_eq!(
+        h.state.status(),
+        Some("已套用 0 格"),
+        "an empty confirm must report zero applied cells"
+    );
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0]).contains(&compact("已套用 0 格")),
+        "status line must report zero applied cells:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        !h.buffer_text().contains("範圍編輯"),
+        "the entry status must not survive a no-op confirm:\n{}",
+        h.buffer_text()
+    );
 }
 
 #[test]
@@ -13765,6 +13810,7 @@ fn range_edit_repeat_noop_keeps_history_and_register() {
     put_cell(&mut h, 5, 5, "42");
     put_cell(&mut h, 6, 5, "=1+1");
     let before = h.state.workbook_snapshot();
+    let status_before = h.state.status().map(str::to_string);
     h.place_cursor(5, 5);
     h.press(KeyCode::Char('.'));
 
@@ -13774,6 +13820,11 @@ fn range_edit_repeat_noop_keeps_history_and_register() {
         "no-op replay must not write any cell"
     );
     assert_eq!(h.state.undo_depth(), 1, "no-op replay pushes no history");
+    assert_eq!(
+        h.state.status(),
+        status_before.as_deref(),
+        "no-op replay must stay silent"
+    );
     assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
     assert_eq!(h.state.cursor(), (5, 5));
 
