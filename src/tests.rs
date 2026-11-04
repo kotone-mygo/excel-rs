@@ -4082,16 +4082,17 @@ fn visual_paste_single_cell_selection_expands_whole_block() {
 #[test]
 fn visual_paste_size_mismatch_keeps_visual_and_writes_nothing() {
     // #101：選取較大但不成倍數 → 不寫入、不入歷史、不動未存檔，保留 Visual。
+    // #100 review：從乾淨文件起算（未存檔 false、undo 深度 0），才能抓出假的
+    // dirty 標記；活頁簿快照前後相等釘住「什麼都沒寫」。
     let mut h = Harness::new(80, 20);
     clipboard_2x2(&mut h);
-    // 先做一筆真編輯，建立 undo 深度與未存檔的比較基準。
-    h.place_cursor(10, 10);
-    h.press(KeyCode::Char('i'));
-    type_str(&mut h, "keep");
-    h.press(KeyCode::Esc);
-    let undo_before = h.state.undo_depth();
-    assert!(h.state.is_dirty());
+    assert_eq!(h.state.undo_depth(), 0);
+    assert!(
+        !h.state.is_dirty(),
+        "fixture must start on a clean document"
+    );
     select_rect(&mut h, 4, 3, 6, 4);
+    let before = h.state.workbook_snapshot();
 
     h.press(KeyCode::Char('p'));
 
@@ -4100,18 +4101,20 @@ fn visual_paste_size_mismatch_keeps_visual_and_writes_nothing() {
     assert_eq!(h.state.selection().anchor, Some((4, 3)));
     assert_eq!(h.state.selected_bounds(), (4, 3, 6, 4));
     assert_eq!(h.state.cursor(), (6, 4), "cursor must not move");
-    assert_eq!(
-        h.state.undo_depth(),
-        undo_before,
-        "failed paste pushes no history"
-    );
+    assert_eq!(h.state.undo_depth(), 0, "failed paste pushes no history");
+    assert_eq!(h.state.last_undo_label(), None);
     assert!(
-        h.state.is_dirty(),
-        "failed paste leaves unsaved state unchanged"
+        !h.state.is_dirty(),
+        "failed paste must not mark the document dirty"
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "failed paste must leave the whole workbook untouched"
     );
     assert_eq!(h.state.cell_text(4, 3), "", "failed paste writes nothing");
+    assert_eq!(h.state.cell_text(5, 4), "");
     assert_eq!(h.state.cell_text(6, 4), "");
-    assert_eq!(h.state.cell_text(10, 10), "keep");
 }
 
 #[test]
