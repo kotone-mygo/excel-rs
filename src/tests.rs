@@ -75,6 +75,11 @@ impl Harness {
         self.state.place_cursor(row, col);
     }
 
+    /// 情境 hook：模擬啟動時滑鼠擷取失敗的通報（`main` 的 production 路徑）。
+    pub fn warn_mouse_capture_failed(&mut self, detail: &str) {
+        self.state.warn_mouse_capture_failed(detail);
+    }
+
     /// 情境 hook：把原始格寫到作用中工作表（保留白空格、空字串與型別）。
     pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
         self.state.stage_cell(row, col, cell);
@@ -158,18 +163,9 @@ impl Harness {
     pub fn status_rows(&self) -> Vec<String> {
         let buf = self.terminal.backend().buffer();
         let area = buf.area;
-        let mut rows = Vec::new();
-        for y in area.height.saturating_sub(3)..area.height {
-            let mut row = String::new();
-            let mut x = 0;
-            while x < area.width {
-                let symbol = buf[(x, y)].symbol();
-                row.push_str(symbol);
-                x += crate::text::display_width(symbol).max(1) as u16;
-            }
-            rows.push(row.trim_end().to_string());
-        }
-        rows
+        (area.height.saturating_sub(3)..area.height)
+            .map(|y| row_text(buf, y))
+            .collect()
     }
 
     /// 每列 `|` 的顯示欄位置（#26 直欄對齊斷言共用；隱藏 `backend().buffer()` 鏈）。
@@ -199,9 +195,8 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| *c != ' ').collect()
 }
 
-/// 畫面第 `y` 列的顯示文字（跳過寬字元尾格，沿 `status_rows` 手法）。
-fn screen_row(h: &Harness, y: u16) -> String {
-    let buf = h.terminal.backend().buffer();
+/// 畫面第 `y` 列的顯示文字（跳過寬字元尾格；`status_rows` 與 `screen_row` 共用）。
+fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
     let mut row = String::new();
     let mut x = 0;
     while x < buf.area.width {
@@ -210,6 +205,11 @@ fn screen_row(h: &Harness, y: u16) -> String {
         x += crate::text::display_width(symbol).max(1) as u16;
     }
     row.trim_end().to_string()
+}
+
+/// 畫面第 `y` 列的顯示文字（`row_text` 的 harness 便利入口）。
+fn screen_row(h: &Harness, y: u16) -> String {
+    row_text(h.terminal.backend().buffer(), y)
 }
 
 /// 情境 hook：只改視窗左錨點，保留 `top` 與 `lines`/`cols`（同直接寫 `viewport.left`）。
@@ -291,9 +291,10 @@ fn left_drag(h: &mut Harness, column: u16, row: u16) {
     h.mouse(MouseEventKind::Drag(MouseButton::Left), column, row);
 }
 
-/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）。
-fn left_up(h: &mut Harness) {
-    h.mouse(MouseEventKind::Up(MouseButton::Left), 0, 0);
+/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）；座標即
+/// 指標放開的位置，必須命中資料格才會收合。
+fn left_up(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Up(MouseButton::Left), column, row);
 }
 
 #[test]
@@ -801,7 +802,7 @@ fn overlay_clicks_change_nothing() {
 
     left_click(&mut h, 10, 5);
     left_drag(&mut h, 15, 6);
-    left_up(&mut h);
+    left_up(&mut h, 15, 6);
     h.mouse(MouseEventKind::Down(MouseButton::Right), 10, 5);
     h.mouse(MouseEventKind::Down(MouseButton::Middle), 10, 5);
     h.mouse(MouseEventKind::Moved, 20, 8);
@@ -833,7 +834,7 @@ fn overlay_clicks_change_nothing() {
     let before = c.buffer_text();
     left_click(&mut c, 10, 5);
     left_drag(&mut c, 15, 6);
-    left_up(&mut c);
+    left_up(&mut c, 15, 6);
     assert_eq!(c.state.mode(), Mode::Insert);
     assert_eq!(editing(&c.state).text(), text);
     assert_eq!(c.state.cursor(), cursor);
@@ -845,15 +846,21 @@ fn overlay_clicks_change_nothing() {
 #[test]
 fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
     // #107：footer 固定在框內最後一列、兩覆蓋共用同一行文字、不隨內容捲動，
-    // 也不會重複出現在內容列。
+    // 也不會重複出現在內容列；80×20 的內寬 78 足以完整顯示 76 欄，不得截斷。
+    let footer = crate::ui::OVERLAY_FOOTER;
+    assert_eq!(
+        crate::text::display_width(footer),
+        76,
+        "footer must stay 76 display columns"
+    );
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('?'));
     h.render();
     let footer_y = 18; // 80×20：最後一列內緣（上下邊框各佔 1 列）。
     let top_footer = screen_row(&h, footer_y);
     assert!(
-        compact(&top_footer).contains(&compact(crate::ui::OVERLAY_FOOTER)),
-        "help footer must sit on the last inner row:\n{top_footer}"
+        top_footer.contains(footer),
+        "help footer must render whole on the last inner row (no truncation):\n{top_footer}"
     );
     let top = h.buffer_text();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
@@ -866,7 +873,7 @@ fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
     );
     for y in 1..footer_y {
         assert!(
-            !compact(&screen_row(&h, y)).contains(&compact(crate::ui::OVERLAY_FOOTER)),
+            !screen_row(&h, y).contains(footer),
             "footer text must not repeat in content row {y}"
         );
     }
@@ -875,9 +882,13 @@ fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
     let mut c = Harness::new(80, 20);
     c.press(KeyCode::F(1));
     c.render();
+    let cheat_footer = screen_row(&c, footer_y);
+    assert!(
+        cheat_footer.contains(footer),
+        "cheat sheet footer must render whole on the last inner row:\n{cheat_footer}"
+    );
     assert_eq!(
-        screen_row(&c, footer_y),
-        top_footer,
+        cheat_footer, top_footer,
         "both overlays must share the same footer line"
     );
     c.mouse(MouseEventKind::ScrollDown, 10, 5);
@@ -898,7 +909,7 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
         h.press(KeyCode::Char('?'));
         h.render();
         let footer_y = (0..height)
-            .find(|&y| compact(&screen_row(&h, y)).contains(&compact(crate::ui::OVERLAY_FOOTER)))
+            .find(|&y| screen_row(&h, y).contains(crate::ui::OVERLAY_FOOTER))
             .unwrap_or_else(|| panic!("footer must render at height {height}"));
         assert_eq!(
             footer_y,
@@ -985,8 +996,8 @@ fn overlay_short_windows_keep_border_content_and_footer() {
             "{overlay} {width}×{height}: bottom border missing:\n{bottom}"
         );
         assert!(
-            compact(&screen_row(h, height - 2)).contains(&compact(crate::ui::OVERLAY_FOOTER)),
-            "{overlay} {width}×{height}: footer missing on last inner row"
+            screen_row(h, height - 2).contains(crate::ui::OVERLAY_FOOTER),
+            "{overlay} {width}×{height}: footer missing or truncated on last inner row"
         );
         if height > 3 {
             assert!(
@@ -1037,6 +1048,107 @@ fn click_after_free_scroll_lands_on_pointer_cell() {
     assert!(
         h.status_rows()[0].contains("B9"),
         "status must show the clicked cell:\n{text}"
+    );
+}
+
+#[test]
+fn click_after_horizontal_scroll_lands_on_pointer_cell() {
+    // #104 AC「水平捲動後」／#103「水平捲動後命中」：原生右捲兩次後，由畫面
+    // 的欄名與列號交叉推導點擊點，不重用命中公式；左捲回原點後同樣可點。
+    let mut h = Harness::new(80, 20);
+    for col in 0..8 {
+        put_text(&mut h, 4, col, &format!("V{col}"));
+    }
+    h.render();
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(
+        h.state.viewport().left,
+        2,
+        "two native right-wheel events scroll two columns"
+    );
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        !text.contains("VA") && !text.contains("VB"),
+        "columns A/B must be off screen:\n{text}"
+    );
+
+    let (x, y) = screen_cell(&h, "D", "5");
+    left_click(&mut h, x, y);
+    assert_eq!(
+        h.state.cursor(),
+        (4, 3),
+        "click must land on D5 in the scrolled viewport"
+    );
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("D5"),
+        "status must show the clicked address:\n{}",
+        h.status_rows()[0]
+    );
+
+    // 左捲兩次回到 A 起點，再用同一套畫面推導點 B2。
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    assert_eq!(h.state.viewport().left, 0);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (1, 1), "click after scrolling back left");
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("B2"),
+        "status must show B2 after scrolling back:\n{}",
+        h.status_rows()[0]
+    );
+}
+
+#[test]
+fn left_press_restores_follow_before_overlay_and_cmdline_early_returns() {
+    // #106／spec「任何 Down(Left) 都把 follow 設回 true」：覆蓋層與命令列即使
+    // 忽略點擊，也必須恢復跟隨。兩者用既有命令開啟（按鍵本身就會恢復跟隨，
+    // 蓋掉 free-scroll 原點），再驗證下一幀把視窗拉回游標。
+    fn stage_scrolled_rows() -> Harness {
+        let mut h = Harness::new(80, 20);
+        for row in 0..20 {
+            put_text(&mut h, row, 0, &format!("R{row:02}"));
+        }
+        h.render();
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+        assert_eq!(h.state.viewport().top, 6);
+        h
+    }
+
+    let mut help = stage_scrolled_rows();
+    help.state.open_help();
+    help.render();
+    assert_eq!(
+        help.state.viewport().top,
+        6,
+        "opening help by command keeps the free-scroll origin"
+    );
+    left_click(&mut help, 10, 5);
+    assert!(help.state.help_visible(), "overlay click stays ignored");
+    help.render();
+    assert_eq!(
+        help.state.viewport().top,
+        0,
+        "ignored left press in help must still restore follow"
+    );
+
+    let mut cmdline = stage_scrolled_rows();
+    cmdline.state.enter_command();
+    cmdline.render();
+    assert_eq!(cmdline.state.viewport().top, 6);
+    left_click(&mut cmdline, 10, 5);
+    assert!(cmdline.state.mode().is_cmd_input());
+    cmdline.render();
+    assert_eq!(
+        cmdline.state.viewport().top,
+        0,
+        "ignored left press in the command line must still restore follow"
     );
 }
 
@@ -1240,7 +1352,7 @@ fn mouse_events_are_ignored_when_mouse_disabled() {
     assert!(!type_cmd(&mut h, "set mouse off"));
     left_click(&mut h, 33, 6);
     left_drag(&mut h, 33, 6);
-    left_up(&mut h);
+    left_up(&mut h, 33, 6);
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
@@ -1298,20 +1410,31 @@ fn mouse_events_do_not_enter_dot_replay_or_overwrite_repeat() {
 }
 
 #[test]
-fn mouse_capture_failure_warns_once_in_status() {
-    // #104：擷取失敗不中止啟動；狀態列留一則警告。終端機序列沒有注入點
-    // （見 spec Testing Decisions），此處直接走 `main` 的 production 通報接縫。
+fn mouse_capture_failure_warns_and_keeps_keyboard_usable() {
+    // #104：擷取失敗不中止啟動；狀態列留一則警告，鍵盤照常可用。終端機
+    // 序列沒有注入點（見 spec Testing Decisions），此處走 `main` 的
+    // production 通報接縫，經 `Harness` 的一行委派。
     let mut h = Harness::new(80, 20);
-    h.state.warn_mouse_capture_failed("unsupported");
+    h.warn_mouse_capture_failed("unsupported");
     let msg = h.state.status().unwrap_or_default().to_string();
     assert!(
         msg.contains("滑鼠擷取失敗") && msg.contains("unsupported"),
         "status must warn about capture failure, got: {msg}"
     );
+    assert_eq!(
+        msg.matches("滑鼠擷取失敗").count(),
+        1,
+        "exactly one warning status must exist"
+    );
+    // 警告後 app 仍可用：按 `l` 把格游標移到 B1。
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (0, 1), "keyboard must stay usable");
     h.render();
-    assert!(
-        compact(&h.buffer_text()).contains("滑鼠擷取失敗"),
-        "warning must render in the status bar"
+    let status = h.status_rows()[0].clone();
+    assert_eq!(
+        status.matches("滑鼠擷取失敗").count(),
+        1,
+        "warning must render exactly once in the status bar:\n{status}"
     );
 }
 
@@ -1405,7 +1528,7 @@ fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
     assert_eq!(h.state.undo_depth(), 0, "drag must not record undo");
 
     // 放開後仍在 Visual，選取不變；`y` 以該選取為目標。
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
     assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
     h.press(KeyCode::Char('y'));
@@ -1427,7 +1550,7 @@ fn mouse_drag_reverse_produces_same_normalized_rectangle() {
     let (ex, ey) = screen_cell(&forward, "E", "5");
     left_click(&mut forward, ax, ay);
     left_drag(&mut forward, cx, cy);
-    left_up(&mut forward);
+    left_up(&mut forward, cx, cy);
 
     let mut reverse = Harness::new(80, 20);
     reverse.render();
@@ -1435,7 +1558,7 @@ fn mouse_drag_reverse_produces_same_normalized_rectangle() {
     let (rcx, rcy) = screen_cell(&reverse, "C", "3");
     left_click(&mut reverse, rcx, rcy);
     left_drag(&mut reverse, rax, ray);
-    left_up(&mut reverse);
+    left_up(&mut reverse, rax, ray);
 
     assert_eq!(reverse.state.mode(), Mode::Visual);
     assert_eq!(reverse.state.cursor(), (0, 0), "drag cell is the cursor");
@@ -1487,7 +1610,7 @@ fn mouse_drag_outside_grid_clamps_to_nearest_visible_cell() {
         (1, 1, 13, 4),
         "out-of-range coordinates clamp, not panic"
     );
-    left_up(&mut h);
+    left_up(&mut h, 65535, 65535);
     assert_eq!(h.state.mode(), Mode::Visual, "range > 1 cell stays Visual");
     h.render();
     assert!(
@@ -1520,7 +1643,7 @@ fn mouse_drag_back_to_pressed_cell_exits_visual_on_release() {
     left_drag(&mut h, ax, ay);
     assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
 
-    left_up(&mut h);
+    left_up(&mut h, ax, ay);
     assert_eq!(h.state.mode(), Mode::Normal, "one-cell release collapses");
     assert_eq!(h.state.selection().anchor, None);
     h.render();
@@ -1536,7 +1659,7 @@ fn mouse_click_without_drag_ends_normal_without_selection() {
     h.render();
     let (x, y) = screen_cell(&h, "B", "3");
     left_click(&mut h, x, y);
-    left_up(&mut h);
+    left_up(&mut h, x, y);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (2, 1));
     assert_eq!(h.state.selection().anchor, None);
@@ -1550,6 +1673,32 @@ fn mouse_click_without_drag_ends_normal_without_selection() {
 }
 
 #[test]
+fn mouse_release_on_header_or_border_does_not_collapse_visual() {
+    // #104：標頭／邊框／狀態列上的按下與放開都不得改變可觀察狀態；放開
+    // 即使屬於被忽略的點擊對，也不能收合鍵盤建立的單格 Visual。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    let anchor = h.state.selection().anchor;
+    let bounds = h.state.selected_bounds();
+    h.render();
+
+    for (x, y) in [(33, 1), (0, 3), (79, 3), (10, 18)] {
+        left_click(&mut h, x, y);
+        left_up(&mut h, x, y);
+        assert_eq!(h.state.mode(), Mode::Visual, "({x},{y}) must keep Visual");
+        assert_eq!(h.state.selection().anchor, anchor, "({x},{y}) anchor");
+        assert_eq!(h.state.selected_bounds(), bounds, "({x},{y}) selection");
+    }
+
+    // 對照：放開在資料格上仍會收合單格選取。
+    let (x, y) = screen_cell(&h, "A", "1");
+    left_up(&mut h, x, y);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+}
+
+#[test]
 fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
     // #105／US8：#104 的按下先收合舊選取，Drag 再以新的按下格為錨點，
     // 所以 Visual 中重新拖一段會換成新選取。
@@ -1559,7 +1708,7 @@ fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
     let (bx, by) = screen_cell(&h, "B", "2");
     left_click(&mut h, ax, ay);
     left_drag(&mut h, bx, by);
-    left_up(&mut h);
+    left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
 
@@ -1580,7 +1729,7 @@ fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
         "new press cell anchors"
     );
     assert_eq!(h.state.selected_bounds(), (2, 2, 3, 3));
-    left_up(&mut h);
+    left_up(&mut h, dx, dy);
     assert_eq!(h.state.mode(), Mode::Visual);
     h.render();
     let text = h.buffer_text();
@@ -1605,7 +1754,7 @@ fn mouse_drag_does_not_touch_undo_dot_replay_or_dirty() {
     let (cx, cy) = screen_cell(&h, "C", "3");
     left_click(&mut h, ax, ay);
     left_drag(&mut h, cx, cy);
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.undo_depth(), 1, "drag must not push undo");
     assert!(h.state.is_dirty(), "drag must not change unsaved state");
@@ -1628,7 +1777,7 @@ fn mouse_drag_release_lets_d_cut_the_selected_range() {
     let (cx, cy) = screen_cell(&h, "C", "3");
     left_click(&mut h, ax, ay);
     left_drag(&mut h, cx, cy);
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual);
 
     h.press(KeyCode::Char('d'));
@@ -1662,7 +1811,7 @@ fn mouse_drag_in_insert_keeps_editing() {
     h.render();
     let (bx, by) = screen_cell(&h, "B", "2");
     left_drag(&mut h, bx, by);
-    left_up(&mut h);
+    left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.selection().anchor, None);
@@ -1684,12 +1833,12 @@ fn mouse_drag_works_with_vim_disabled() {
     assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
     h.render();
     assert!(h.buffer_text().contains("A1:C3"));
-    left_up(&mut h);
+    left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
 
     let (bx, by) = screen_cell(&h, "B", "2");
     left_click(&mut h, bx, by);
-    left_up(&mut h);
+    left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
 }

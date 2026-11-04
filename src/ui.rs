@@ -603,7 +603,7 @@ pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
 /// 一覽與公式速查共用同一行；以全形 `｜` 分隔，避免 ASCII `|` 干擾一覽的
 /// 直欄對齊斷言。內容不隨捲動移動，矮視窗由渲染層夾取。
 pub const OVERLAY_FOOTER: &str =
-    "滑鼠：點擊/拖曳/滾輪｜複製：Shift/Alt/Option（依終端機）或 :set mouse off";
+    "點擊移動/拖曳選取/滾輪捲動｜複製 Shift/Alt/Option(依終端機)或 :set mouse off";
 
 /// 覆蓋框的固定開銷列數（上邊框 + 下邊框 + footer；#107）。
 const OVERLAY_CHROME_ROWS: u16 = 3;

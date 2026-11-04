@@ -100,6 +100,27 @@ pub fn append_log_line(line: &str) {
     }
 }
 
+/// 垂直滾輪的覆蓋層捲動增量（一次 ±[`OVERLAY_WHEEL_STEP`] 行）；
+/// 橫向滾輪與其他事件回 `None`。
+fn vertical_wheel_delta(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollDown => Some(OVERLAY_WHEEL_STEP),
+        MouseEventKind::ScrollUp => Some(-OVERLAY_WHEEL_STEP),
+        _ => None,
+    }
+}
+
+/// 任一方向滾輪事件（含終端機原生水平回報；Insert 中全部無效）。
+fn is_wheel(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+    )
+}
+
 /// 貼上時可插入輸入緩衝的一般字元：所有控制字元（C0、C1、DEL）除外（#40、#38）；
 /// Insert 的 `\t`／`\n` 在正規化時已先保留為分段鍵義。
 fn is_paste_char(ch: char) -> bool {
@@ -720,15 +741,14 @@ impl AppState {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
-    /// 移動游標（含夾取；視窗由下一幀推導跟隨）。
+    /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
+    /// [`AppState::move_cursor_to`]，夾取與清除待定前綴只有一份實作。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
         let rows = self.row_count() as isize;
         let cols = self.col_count() as isize;
         let r = (self.cursor_row as isize + drow).clamp(0, rows - 1) as usize;
         let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
-        self.cursor_row = r;
-        self.cursor_col = c;
-        self.clear_pending();
+        self.move_cursor_to(r, c);
     }
 
     /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限並清除待定前綴。
@@ -3142,13 +3162,17 @@ impl AppState {
         if !self.mouse_enabled() {
             return;
         }
+        // 任何左鍵按下都恢復跟隨（ADR-0022），即使事件落在覆蓋層、命令列、
+        // 標頭或邊框而被忽略：下一幀推導會把視窗拉回游標。放在早退之前，
+        // 讓「任何 Down(Left)」沒有例外。
+        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.follow = true;
+        }
         // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
-        // 其餘滑鼠事件一律忽略。
+        // 其餘滑鼠事件一律忽略；公式速查優先於命令列／搜尋，再優先於一覽。
         if self.cheat_sheet_visible {
-            match event.kind {
-                MouseEventKind::ScrollDown => self.scroll_cheat_sheet(OVERLAY_WHEEL_STEP),
-                MouseEventKind::ScrollUp => self.scroll_cheat_sheet(-OVERLAY_WHEEL_STEP),
-                _ => {}
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
             }
             return;
         }
@@ -3157,22 +3181,13 @@ impl AppState {
             return;
         }
         if self.help_visible {
-            match event.kind {
-                MouseEventKind::ScrollDown => self.scroll_help(OVERLAY_WHEEL_STEP),
-                MouseEventKind::ScrollUp => self.scroll_help(-OVERLAY_WHEEL_STEP),
-                _ => {}
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
             }
             return;
         }
         // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
-        let wheel = matches!(
-            event.kind,
-            MouseEventKind::ScrollUp
-                | MouseEventKind::ScrollDown
-                | MouseEventKind::ScrollLeft
-                | MouseEventKind::ScrollRight
-        );
-        if wheel && self.mode == Mode::Insert {
+        if is_wheel(event.kind) && self.mode == Mode::Insert {
             return;
         }
         match event.kind {
@@ -3194,16 +3209,22 @@ impl AppState {
                 self.scroll_viewport_cols(false);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // 任何左鍵按下都恢復跟隨（ADR-0022），即使它落在標頭或邊框
-                // 而被忽略：下一幀推導會把視窗拉回游標；命中仍用上一幀的
-                // 自由捲動幾何。
-                self.follow = true;
+                // 跟隨已在上方的統一入口恢復；命中仍用上一幀的自由捲動幾何。
                 self.mouse_down(event.column, event.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(event.column, event.row),
-            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(),
+            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(event.column, event.row),
             // 移動、右／中鍵與其他放開都不作用。
             _ => {}
+        }
+    }
+
+    /// 把垂直滾輪增量套到目前開啟的覆蓋層（公式速查優先於按鍵一覽）。
+    fn scroll_open_overlay(&mut self, delta: isize) {
+        if self.cheat_sheet_visible {
+            self.scroll_cheat_sheet(delta);
+        } else if self.help_visible {
+            self.scroll_help(delta);
         }
     }
 
@@ -3257,11 +3278,18 @@ impl AppState {
         );
     }
 
-    /// 左鍵放開（#105）：Visual 中正規化選取只有一格（按下後沒有真的拖曳）
-    /// 才收合回 Normal；真的拖過範圍則留在 Visual，可以接著 `y`／`d`／`p`。
-    /// 非 Visual 不作用；仍不進 `.` 重播、不寫 `Repeat`、不進復原棧。
-    fn mouse_up(&mut self) {
+    /// 左鍵放開（#105）：只有在資料格上放開，Visual 的正規化選取又只有一格
+    /// （按下後沒有真的拖曳）時才收合回 Normal；真的拖過範圍則留在 Visual，
+    /// 可以接著 `y`／`d`／`p`。
+    ///
+    /// 放開座標落在標頭、邊框、狀態列或最後一欄右側空白時，代表這個點擊對
+    /// 從頭到尾都被忽略，不得收合鍵盤建立的單格 Visual（#104）。非 Visual
+    /// 不作用；仍不進 `.` 重播、不寫 `Repeat`、不進復原棧。
+    fn mouse_up(&mut self, column: u16, row: u16) {
         if !self.is_visual() {
+            return;
+        }
+        if crate::ui::viewport::hit_test(&self.mouse_geometry, column, row).is_none() {
             return;
         }
         let (top, left, bottom, right) = self.selected_bounds();
@@ -3270,38 +3298,20 @@ impl AppState {
         }
     }
 
-    /// 滾輪垂直自由捲動（ADR-0022）：由已存原點沿列累加顯示列高，跨至少
-    /// [`WHEEL_STEP_LINES`] 個顯示行（取整列、至少 1 列），夾在合法列範圍。
-    ///
-    /// 只依已存視窗預算量測，不追逐游標；滾輪在 Insert 與覆蓋層被擋掉，
-    /// 因此量測不需要編輯列。
+    /// 滾輪垂直自由捲動（ADR-0022）：列原點計算在顯示層
+    /// [`crate::ui::viewport::scrolled_top`]，這裡只傳入 [`WHEEL_STEP_LINES`]
+    /// 政策與已存視窗預算。
     fn scroll_viewport_rows(&mut self, down: bool) {
-        let viewport = self.viewport;
-        let (left, cols, lines) = (viewport.left, viewport.cols.max(1), viewport.lines.max(1));
-        let wrap = self.wrap_enabled;
-        let top = {
-            let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
-                return;
-            };
-            let height_at = |row: usize| {
-                crate::ui::viewport::display_height(sheet, row, left, cols, wrap, lines, None)
-            };
-            let mut top = viewport.top.min(MAX_ROWS - 1);
-            let mut covered = 0usize;
-            if down {
-                while covered < WHEEL_STEP_LINES && top + 1 < MAX_ROWS {
-                    covered = covered.saturating_add(height_at(top));
-                    top += 1;
-                }
-            } else {
-                while covered < WHEEL_STEP_LINES && top > 0 {
-                    top -= 1;
-                    covered = covered.saturating_add(height_at(top));
-                }
-            }
-            top
+        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+            return;
         };
-        self.viewport.top = top;
+        self.viewport.top = crate::ui::viewport::scrolled_top(
+            sheet,
+            self.viewport,
+            self.wrap_enabled,
+            WHEEL_STEP_LINES,
+            down,
+        );
     }
 
     /// 滾輪水平自由捲動（ADR-0022）：一次一欄，夾在合法欄範圍。
