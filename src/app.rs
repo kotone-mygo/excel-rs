@@ -240,7 +240,8 @@ enum Repeat {
     Edit(EditRepeat),
     /// 範圍編輯：矩形尺寸、插入段與插入側（`Before`＝`i`、`After`＝`a`）。
     ///
-    /// #109 只記錄；`.` 的重播臂由 #111 接上（ADR-0017「重播命令，不重播效果」）。
+    /// 重播以當前格為左上、尺寸夾到表內，並以同一條逐格規則重新求值
+    /// （ADR-0017「重播命令，不重播效果」）。
     RangeEdit {
         /// 上次範圍的列數。
         rows: usize,
@@ -1978,8 +1979,12 @@ impl AppState {
                 self.delete_col_at(self.cursor_col);
             }
             Repeat::Edit(edit) => self.repeat_edit(&edit),
-            // #109 只記錄範圍編輯；重播臂由 #111 接上（變體與記錄點在本票）。
-            Repeat::RangeEdit { .. } => {}
+            Repeat::RangeEdit {
+                rows,
+                cols,
+                text,
+                side,
+            } => self.repeat_range_edit(rows, cols, &text, side),
         }
     }
 
@@ -2054,6 +2059,30 @@ impl AppState {
         };
         let cell = ModelCell::from_input(&shifted);
         self.commit_cell(cell, edit.drow, edit.dcol);
+    }
+
+    /// 重播範圍編輯：以當前格為矩形左上、記錄的尺寸與插入段，逐格套用、
+    /// 一筆提交（#111、ADR-0023）。
+    ///
+    /// 區域夾到表內，標籤與狀態用夾取後的有效尺寸；no-op 不提交、不覆寫
+    /// 暫存器（ADR-0017「重播命令，不重播效果」）。`.` 只在 Normal 分派，
+    /// 重播不移動游標，因此沒有確認路徑的收尾。
+    fn repeat_range_edit(&mut self, rows: usize, cols: usize, text: &str, side: Side) {
+        let top = self.cursor_row;
+        let left = self.cursor_col;
+        let rows = rows.min(MAX_ROWS - top);
+        let cols = cols.min(MAX_COLS - left);
+        // 記錄的尺寸必為正（只有真的改變的範圍才會入棧）；防禦空尺寸。
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let block = RangeBlock {
+            top,
+            left,
+            bottom: top + rows - 1,
+            right: left + cols - 1,
+        };
+        self.apply_range_edit(block, text, matches!(side, Side::Before), |_| {});
     }
 
     /// 保證作用中工作表索引有效（刪表後夾取，空簿兜底 0）。
@@ -2341,26 +2370,19 @@ impl AppState {
         committed
     }
 
-    /// 確認範圍編輯：先在提交前算完整區，再一次提交、一筆 undo（#109）。
+    /// 範圍編輯的逐格結果（確認與重播共用）：真會改變的格與精度損失格數。
     ///
-    /// `i`／`a` 的差別只在插入段接在該格可編輯文字的哪一側；每格結果都交給
-    /// [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套規則。整區結果
-    /// 都與原內容相同時不提交、不記錄重播，但仍正常退場並套用確認鍵移動。
-    /// 落格失敗時活頁簿由接縫回滾，編輯器與矩形保留（與單格一致）。
-    fn confirm_range_edit(&mut self, drow: isize, dcol: isize) -> Commit {
-        let Some(block) = self.range_edit else {
-            return Commit::default();
-        };
-        let (rows, cols) = (block.rows(), block.cols());
-        let Some(editor) = self.editor.as_ref() else {
-            return Commit::default();
-        };
-        let inserted = editor.inserted_text();
-        // 編輯器的錨定端 → 插入側：`After`（錨定在插入段之後）＝ `i`。
-        let insert_before = matches!(editor.locked_side(), Some(EditorSide::After));
-
-        // 提交前算完每一格並與舊值比較：閉包只負責逐格寫入。
-        let mut changes: Vec<(usize, usize, ModelCell)> = Vec::new();
+    /// 每格結果＝插入段接在該格可編輯文字的開頭（`insert_before`）或結尾，
+    /// 再交給 [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套規則。
+    /// 同值與同公式原文都是 no-op（快取值由接縫保證最新，比照
+    /// [`AppState::commit_cell`]）。
+    fn range_edit_changes(
+        &self,
+        block: RangeBlock,
+        inserted: &str,
+        insert_before: bool,
+    ) -> (Vec<(usize, usize, ModelCell)>, usize) {
+        let mut changes = Vec::new();
         let mut precision = 0usize;
         for row in block.top..=block.bottom {
             for col in block.left..=block.right {
@@ -2372,7 +2394,6 @@ impl AppState {
                     format!("{base}{inserted}")
                 };
                 let cell = ModelCell::from_input(&composed);
-                // 同公式原文＝no-op（快取值由接縫保證最新，比照 commit_cell）。
                 let same_formula = old.formula.is_some() && old.formula == cell.formula;
                 if old == cell || same_formula {
                     continue;
@@ -2383,19 +2404,30 @@ impl AppState {
                 changes.push((row, col, cell));
             }
         }
-        let n = changes.len();
+        (changes, precision)
+    }
 
-        // no-op：不提交、不記錄，仍清編輯器、退選取並套用 ConfirmMove。
+    /// 套用一次範圍編輯（確認與重播共用）：提交前算完整區，再一次提交。
+    ///
+    /// `block` 是已夾進表內的目標區域；`finish` 在整區落格成功後（或整區
+    /// no-op 時）執行，負責確認路徑的清編輯器、退選取與確認鍵移動。no-op
+    /// 不提交、不設狀態、不記錄重播（重播暫存器由呼叫端決定）。成功才依
+    /// 落格後的值統計公式錯誤並設狀態；失敗時接縫回滾，`finish` 不執行、
+    /// 區域不留下部分結果。
+    fn apply_range_edit(
+        &mut self,
+        block: RangeBlock,
+        inserted: &str,
+        insert_before: bool,
+        finish: impl FnOnce(&mut AppState),
+    ) -> Commit {
+        let (changes, precision) = self.range_edit_changes(block, inserted, insert_before);
+        let n = changes.len();
+        let (rows, cols) = (block.rows(), block.cols());
+
+        // no-op：不提交、不記錄，仍執行呼叫端的收尾。
         if n == 0 {
-            self.mode = Mode::Normal;
-            self.editor = None;
-            self.range_edit = None;
-            self.anchor = None;
-            if drow != 0 || dcol != 0 {
-                self.move_cursor(drow, dcol);
-            } else {
-                self.clear_pending();
-            }
+            finish(self);
             return Commit::default();
         }
 
@@ -2409,16 +2441,8 @@ impl AppState {
                     .set(*row, *col, cell.clone())
                     .map_err(|e| e.to_string())?;
             }
-            // 先全部落格成功，才清工作階段與退選取（失敗時編輯器與矩形保留）。
-            state.mode = Mode::Normal;
-            state.editor = None;
-            state.range_edit = None;
-            state.anchor = None;
-            if drow != 0 || dcol != 0 {
-                state.move_cursor(drow, dcol);
-            } else {
-                state.clear_pending();
-            }
+            // 先全部落格成功，才執行收尾（失敗時編輯器與矩形保留）。
+            finish(state);
             Ok(())
         });
         if !committed.pushed {
@@ -2447,6 +2471,36 @@ impl AppState {
             format!("已套用 {n} 格（{}）", notes.join("、"))
         };
         self.set_status(status);
+        committed
+    }
+
+    /// 確認範圍編輯：先在提交前算完整區，再一次提交、一筆 undo（#109）。
+    ///
+    /// `i`／`a` 的差別只在插入段接在該格可編輯文字的哪一側；整區結果都與
+    /// 原內容相同時不提交、不記錄重播，但仍正常退場並套用確認鍵移動。
+    /// 落格失敗時活頁簿由接縫回滾，編輯器與矩形保留（與單格一致）。
+    fn confirm_range_edit(&mut self, drow: isize, dcol: isize) -> Commit {
+        let Some(block) = self.range_edit else {
+            return Commit::default();
+        };
+        let (rows, cols) = (block.rows(), block.cols());
+        let Some(editor) = self.editor.as_ref() else {
+            return Commit::default();
+        };
+        let inserted = editor.inserted_text();
+        // 編輯器的錨定端 → 插入側：`After`（錨定在插入段之後）＝ `i`。
+        let insert_before = matches!(editor.locked_side(), Some(EditorSide::After));
+        let committed = self.apply_range_edit(block, &inserted, insert_before, |state| {
+            state.mode = Mode::Normal;
+            state.editor = None;
+            state.range_edit = None;
+            state.anchor = None;
+            if drow != 0 || dcol != 0 {
+                state.move_cursor(drow, dcol);
+            } else {
+                state.clear_pending();
+            }
+        });
         // 重播記插入側（`Before`＝`i`），與編輯器的錨定端相反。
         let side = if insert_before {
             Side::Before

@@ -13629,6 +13629,184 @@ fn range_edit_undo_redo_roundtrip() {
     assert_eq!(h.state.redo_depth(), 0);
 }
 
+// ---- 範圍編輯重播（#111）：`.` 在當前格重播同尺寸的範圍編輯。 ----
+
+#[test]
+fn range_edit_repeat_replays_region_size() {
+    // 完成一次 3x2 的 `a` 後移到別處按 `.`：以當前格為左上，同尺寸、同插入段、
+    // 同插入側重播，整區一筆提交；重播不重新記錄暫存器。
+    let mut h = Harness::new(80, 20);
+    stage_range_edit_mixed(&mut h);
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "x");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.undo_depth(), 1);
+
+    // 目標區先放文字：`a` 的插入段必須接在每一格尾端（方向被保留）。
+    for (row, col, text) in [
+        (5, 4, "p"),
+        (5, 5, "q"),
+        (6, 4, "r"),
+        (6, 5, "s"),
+        (7, 4, "t"),
+        (7, 5, "=1+1"),
+    ] {
+        put_cell(&mut h, row, col, text);
+    }
+    h.place_cursor(5, 4);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(5, 4), "px");
+    assert_eq!(h.state.cell_text(5, 5), "qx");
+    assert_eq!(h.state.cell_text(6, 4), "rx");
+    assert_eq!(h.state.cell_text(6, 5), "sx");
+    assert_eq!(h.state.cell_text(7, 4), "tx");
+    // 公式格尾端接字變成解析失敗的公式：重播沿用 #109 的公式錯誤尾註。
+    assert_eq!(h.state.formula_text(7, 5).as_deref(), Some("=1+1x"));
+    assert_eq!(h.state.undo_depth(), 2, "replay is one more undo entry");
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 3x2"));
+    assert_eq!(h.state.status(), Some("已套用 6 格（1 格公式錯誤）"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (5, 4), "replay must not move the cursor");
+
+    // 重播不覆寫暫存器：第二次 `.` 仍是同一個 3x2 命令。
+    h.place_cursor(10, 2);
+    h.press(KeyCode::Char('.'));
+    for row in 10..=12 {
+        for col in 2..=3 {
+            assert_eq!(h.state.cell_text(row, col), "x");
+        }
+    }
+    assert_eq!(h.state.undo_depth(), 3);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 3x2"));
+}
+
+#[test]
+fn range_edit_repeat_clamps_to_grid_edge() {
+    // 重播區域碰到表邊界時夾到表內：不報錯、不留部分結果，標籤與狀態用
+    // 夾取後的有效尺寸；暫存器仍記原尺寸。
+    let mut h = Harness::new(80, 20);
+    select_rect(&mut h, 0, 0, 2, 1);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "x");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 3x2"));
+
+    // 最後兩列、最後一欄：列夾成 2、欄夾成 1。
+    let edge_row = MAX_ROWS - 2;
+    let edge_col = MAX_COLS - 1;
+    h.place_cursor(edge_row, edge_col);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(edge_row, edge_col), "x");
+    assert_eq!(h.state.cell_text(edge_row + 1, edge_col), "x");
+    assert_eq!(
+        h.state.cell_text(edge_row, edge_col - 1),
+        "",
+        "cells outside the clamped region must stay untouched"
+    );
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
+    assert_eq!(h.state.status(), Some("已套用 2 格"));
+
+    // 最後一列、最後一欄：兩個軸都夾成 1x1，仍是一筆提交。
+    h.place_cursor(MAX_ROWS - 1, MAX_COLS - 1);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(MAX_ROWS - 1, MAX_COLS - 1), "xx");
+    assert_eq!(h.state.undo_depth(), 3);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 1x1"));
+    assert_eq!(h.state.status(), Some("已套用 1 格"));
+
+    // 重播不覆寫暫存器：離開邊界後 `.` 仍是原本的 3x2。
+    h.place_cursor(10, 10);
+    h.press(KeyCode::Char('.'));
+    for row in 10..=12 {
+        for col in 10..=11 {
+            assert_eq!(h.state.cell_text(row, col), "x");
+        }
+    }
+    assert_eq!(h.state.undo_depth(), 4);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 3x2"));
+    assert_eq!(h.state.status(), Some("已套用 6 格"));
+    assert_eq!(h.state.cursor(), (10, 10));
+}
+
+#[test]
+fn range_edit_repeat_noop_keeps_history_and_register() {
+    // 插入段是空白：文字格會多出空白（原命令因此被記錄），但數字格與公式格
+    // 重新分類後與原內容相同；重播到只有數字／公式的區域即 no-op。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "abc");
+    put_cell(&mut h, 1, 0, "42");
+    select_rect(&mut h, 0, 0, 1, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, " ");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.cell_text(0, 0), " abc");
+    assert_eq!(h.state.cell_text(1, 0), "42");
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
+
+    put_cell(&mut h, 5, 5, "42");
+    put_cell(&mut h, 6, 5, "=1+1");
+    let before = h.state.workbook_snapshot();
+    h.place_cursor(5, 5);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "no-op replay must not write any cell"
+    );
+    assert_eq!(h.state.undo_depth(), 1, "no-op replay pushes no history");
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
+    assert_eq!(h.state.cursor(), (5, 5));
+
+    // 暫存器未被覆寫：`.` 到文字格仍以 2x1、插入段空白、前綴重播。
+    put_cell(&mut h, 8, 8, "xyz");
+    h.place_cursor(8, 8);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(8, 8), " xyz");
+    assert_eq!(h.state.cell_text(9, 8), "");
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
+    assert_eq!(h.state.status(), Some("已套用 1 格"));
+}
+
+#[test]
+fn single_cell_insert_and_append_dot_repeat_unchanged() {
+    // #111：單格 `i`／`a` 的 `.` 仍重播整格文字與確認鍵移動，不因範圍編輯改變。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "abc");
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "X");
+    h.press(KeyCode::Tab);
+    assert_eq!(h.state.cell_text(0, 0), "abcX");
+    assert_eq!(h.state.cursor(), (0, 1));
+
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.cell_text(0, 1),
+        "abcX",
+        "dot must replay the whole final text"
+    );
+    assert_eq!(h.state.cursor(), (0, 2), "dot applies the confirm move");
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.last_undo_label(), Some("編輯 B1"));
+
+    // `i`：同樣的整格重播（Enter 下移）。
+    put_cell(&mut h, 4, 0, "seed");
+    h.place_cursor(4, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "P");
+    h.press(KeyCode::Enter);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.cell_text(5, 0), "Pseed");
+    assert_eq!(h.state.cursor(), (6, 0));
+    assert_eq!(h.state.undo_depth(), 4);
+}
+
 #[test]
 fn range_edit_help_descriptions_cover_visual_and_keep_keys() {
     // 只改 `desc`：`i`／`a` 的 key 與所在群不變，說明涵蓋 Visual 整區。
