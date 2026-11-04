@@ -1041,6 +1041,59 @@ fn click_after_free_scroll_lands_on_pointer_cell() {
 }
 
 #[test]
+fn click_after_horizontal_scroll_lands_on_pointer_cell() {
+    // #104 AC「水平捲動後」／#103「水平捲動後命中」：原生右捲兩次後，由畫面
+    // 的欄名與列號交叉推導點擊點，不重用命中公式；左捲回原點後同樣可點。
+    let mut h = Harness::new(80, 20);
+    for col in 0..8 {
+        put_text(&mut h, 4, col, &format!("V{col}"));
+    }
+    h.render();
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(
+        h.state.viewport().left,
+        2,
+        "two native right-wheel events scroll two columns"
+    );
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        !text.contains("VA") && !text.contains("VB"),
+        "columns A/B must be off screen:\n{text}"
+    );
+
+    let (x, y) = screen_cell(&h, "D", "5");
+    left_click(&mut h, x, y);
+    assert_eq!(
+        h.state.cursor(),
+        (4, 3),
+        "click must land on D5 in the scrolled viewport"
+    );
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("D5"),
+        "status must show the clicked address:\n{}",
+        h.status_rows()[0]
+    );
+
+    // 左捲兩次回到 A 起點，再用同一套畫面推導點 B2。
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    h.mouse(MouseEventKind::ScrollLeft, 10, 5);
+    assert_eq!(h.state.viewport().left, 0);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (1, 1), "click after scrolling back left");
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("B2"),
+        "status must show B2 after scrolling back:\n{}",
+        h.status_rows()[0]
+    );
+}
+
+#[test]
 fn click_on_ignored_area_after_free_scroll_restores_follow() {
     // #106：任何左鍵按下都恢復跟隨，即使它落在欄名列上而被忽略、不移動游標。
     let mut h = Harness::new(80, 20);
