@@ -13899,6 +13899,83 @@ fn range_edit_help_descriptions_cover_visual_and_keep_keys() {
 }
 
 #[test]
+fn range_edit_multiline_insert_lands_in_every_cell() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    put_cell(&mut h, 1, 0, "c");
+    select_rect(&mut h, 0, 0, 1, 1);
+
+    h.press(KeyCode::Char('i'));
+    h.render();
+    // 作用格的多行緩衝本來就會依 ADR-0009 長高；預覽列（第 1 列）不得被
+    // 撐高，所以用第 2 列的起點觀察「預覽不參與版面」。
+    let layout_row2 = screen_cell(&h, "A", "2");
+    type_str(&mut h, "x");
+    h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_str(&mut h, "y");
+    assert_eq!(h.state.mode(), Mode::Insert);
+    h.render();
+
+    // 預覽是單列：格內換行顯示成既有 `⏎` 佔位，破口之後的插入段仍看得到。
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("x⏎ya"),
+        "A1 preview must show the break placeholder:\n{row1}"
+    );
+    assert!(
+        row1.contains("x⏎yb"),
+        "B1 preview must show the text after the break:\n{row1}"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(
+        row2.contains("x⏎yc"),
+        "A2 preview must show the text after the break:\n{row2}"
+    );
+    assert_eq!(
+        screen_cell(&h, "A", "2"),
+        layout_row2,
+        "the multiline preview must keep the preview row single-line"
+    );
+
+    // 確認：每一格都寫入含格內換行的同一個插入段，值仍是文字。
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.status(), Some("已套用 4 格"));
+    for (row, col, want) in [
+        (0, 0, "x\nya"),
+        (0, 1, "x\nyb"),
+        (1, 0, "x\nyc"),
+        (1, 1, "x\ny"),
+    ] {
+        assert_eq!(h.state.cell_text(row, col), want, "cell ({row},{col})");
+        assert_eq!(h.state.formula_text(row, col), None);
+        assert!(
+            matches!(h.state.value(row, col), Value::Text(v) if v.contains('\n')),
+            "cell ({row},{col}) must keep the line break in its text value"
+        );
+    }
+
+    // 佔位先算進顯示寬再截斷：欄寬 5 時看得到 `xxxx⏎`，不會先把換行截掉。
+    let mut n = Harness::new(80, 20);
+    n.stage_col_width(0, 5);
+    put_cell(&mut n, 0, 0, "a");
+    put_cell(&mut n, 0, 1, "b");
+    select_rect(&mut n, 0, 0, 0, 1);
+    n.press(KeyCode::Char('i'));
+    type_str(&mut n, "xxxx");
+    n.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_str(&mut n, "y");
+    n.render();
+    let row = screen_row(&n, screen_cell(&n, "A", "1").1);
+    assert!(
+        row.contains("xxxx⏎"),
+        "the break placeholder must be measured before truncation:\n{row}"
+    );
+}
+
+#[test]
 fn range_edit_preview_shows_composed_text() {
     use ratatui::style::{Color, Modifier};
     let mut h = Harness::new(80, 20);

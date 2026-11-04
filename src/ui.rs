@@ -30,6 +30,9 @@ pub const TABLE_BORDER_W: u16 = 2;
 /// 固定開銷（行首欄 + 外框）。
 pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
 
+/// 硬換行佔位字形：作用格的 paint 與範圍編輯的單列預覽共用（顯示寬 1）。
+const BREAK_GLYPH: &str = "⏎";
+
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
 pub struct RenderState<'a> {
     /// 活頁簿。
@@ -152,7 +155,7 @@ fn paint_text(paint: &Paint) -> ratatui::text::Text<'static> {
                 // 編輯器已為它保留 1 格寬度（`hard_break_glyph_is_one_cell_wide`）。
                 lines.push(cursor_line(
                     &line.text,
-                    Span::styled("⏎".to_string(), reverse),
+                    Span::styled(BREAK_GLYPH.to_string(), reverse),
                     "",
                 ));
             }
@@ -179,11 +182,14 @@ pub fn cell_text(cell: &ModelCell) -> String {
 
 /// 範圍編輯預覽文字（#110）：該格確認後會寫進去的原始文字，截斷到欄寬。
 ///
-/// 合成規則與確認共用 [`compose`]；`insert_before` 為真即 `i`。預覽不求值、
+/// 合成規則與確認共用 [`compose`]；`insert_before` 為真即 `i`。預覽是單列
+/// 顯示：格內換行沿用作用格的 [`BREAK_GLYPH`] 佔位，先算進顯示寬再截斷
+/// （不把換行交給 `CellWidget`，否則非作用格只看得到第一行）。預覽不求值、
 /// 不參與版面（ADR-0023），呼叫端只拿它替換最後繪製的顯示文字。
 fn preview_text(base: &str, inserted: &str, insert_before: bool, width: u16) -> String {
     let composed = compose(base, inserted, insert_before);
-    split_at_display_width(&composed, width as usize).0
+    let one_line = composed.replace('\n', BREAK_GLYPH);
+    split_at_display_width(&one_line, width as usize).0
 }
 
 /// 範圍編輯預覽（#110）：矩形、插入段與插入側；每幀由 `app` 的矩形與編輯器推導一次。
