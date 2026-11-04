@@ -28,6 +28,9 @@ use crate::vim::{
 /// Undo 深度（沿 spec：100 步環形丟棄）。
 pub const UNDO_DEPTH: usize = 100;
 
+/// 滾輪一次的垂直步長（顯示行；ADR-0022）。
+const WHEEL_STEP_LINES: usize = 3;
+
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
 ///
 /// 模式、選取 anchor、內部剪貼簿、自動換行與視窗不在快照裡（ADR-0013）。
@@ -266,6 +269,9 @@ pub struct AppState {
     status_message: Option<String>,
     /// 跨幀保留的視窗（每幀由 [`crate::ui::viewport::derive`] 推導一次，ADR-0011）。
     viewport: crate::ui::viewport::Viewport,
+    /// 是否跟隨格游標（滾輪設 `false`；任何鍵或左鍵按下恢復 `true`，ADR-0022）。
+    /// 純檢視狀態，不進檔案內容、不影響未存檔變更。
+    follow: bool,
     /// 上一幀的命中幾何（每幀由同一份切片產出，供下一個滑鼠事件使用，#104）。
     mouse_geometry: crate::ui::viewport::HitGeometry,
     /// Undo 棧（前後快照，至多 [`UNDO_DEPTH`] 步，環形丟棄最早）。
@@ -349,6 +355,7 @@ impl AppState {
             wrap_enabled: false,
             status_message,
             viewport: crate::ui::viewport::Viewport::default(),
+            follow: true,
             mouse_geometry: crate::ui::viewport::HitGeometry::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -2850,6 +2857,9 @@ impl AppState {
 
     /// 處理單鍵；回傳 `true` 表示離開主迴圈（`:q`/`:wq`/`Ctrl-C`，裸 `q` 無動作）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        // 任何鍵盤輸入都恢復跟隨（ADR-0022）：下一幀推導把視窗拉回游標，
+        // 包括不移動游標、不改變任何狀態的鍵。
+        self.follow = true;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
@@ -3110,8 +3120,8 @@ impl AppState {
     ///
     /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 按鍵
     /// 一覽 → Insert → grid；覆蓋層與模態輸入開啟時一律忽略。左鍵按下移動
-    /// 格游標（#104）、拖曳建立 Visual 選取（#105）；`Moved`、右／中鍵與滾輪
-    /// 屬後續票（#106／#107），不改變任何狀態。滑鼠事件永不進 `.` 重播、
+    /// 格游標（#104）、拖曳建立 Visual 選取（#105）、放開收合單格選取；滾輪
+    /// 自由捲動視窗（#106，含終端機原生水平事件）。滑鼠事件永不進 `.` 重播、
     /// 不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
         // `:set mouse off` 後即使終端機仍送事件也一律忽略（US24 的降級）。
@@ -3122,11 +3132,45 @@ impl AppState {
         if self.cheat_sheet_visible || self.mode.is_cmd_input() || self.help_visible {
             return;
         }
+        // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
+        let wheel = matches!(
+            event.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        );
+        if wheel && self.mode == Mode::Insert {
+            return;
+        }
         match event.kind {
-            MouseEventKind::Down(MouseButton::Left) => self.mouse_down(event.column, event.row),
+            // 滾輪自由捲動視窗（ADR-0022）：游標不動、不進歷史，跟隨關閉。
+            MouseEventKind::ScrollDown => {
+                self.follow = false;
+                self.scroll_viewport_rows(true);
+            }
+            MouseEventKind::ScrollUp => {
+                self.follow = false;
+                self.scroll_viewport_rows(false);
+            }
+            MouseEventKind::ScrollRight => {
+                self.follow = false;
+                self.scroll_viewport_cols(true);
+            }
+            MouseEventKind::ScrollLeft => {
+                self.follow = false;
+                self.scroll_viewport_cols(false);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // 任何左鍵按下都恢復跟隨（ADR-0022），即使它落在標頭或邊框
+                // 而被忽略：下一幀推導會把視窗拉回游標；命中仍用上一幀的
+                // 自由捲動幾何。
+                self.follow = true;
+                self.mouse_down(event.column, event.row);
+            }
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(event.column, event.row),
             MouseEventKind::Up(MouseButton::Left) => self.mouse_up(),
-            // 移動、右／中鍵與滾輪都不作用（#106／#107 再擴充）。
+            // 移動、右／中鍵與其他放開都不作用。
             _ => {}
         }
     }
@@ -3192,6 +3236,50 @@ impl AppState {
         if top == bottom && left == right {
             self.exit_visual();
         }
+    }
+
+    /// 滾輪垂直自由捲動（ADR-0022）：由已存原點沿列累加顯示列高，跨至少
+    /// [`WHEEL_STEP_LINES`] 個顯示行（取整列、至少 1 列），夾在合法列範圍。
+    ///
+    /// 只依已存視窗預算量測，不追逐游標；滾輪在 Insert 與覆蓋層被擋掉，
+    /// 因此量測不需要編輯列。
+    fn scroll_viewport_rows(&mut self, down: bool) {
+        let viewport = self.viewport;
+        let (left, cols, lines) = (viewport.left, viewport.cols.max(1), viewport.lines.max(1));
+        let wrap = self.wrap_enabled;
+        let top = {
+            let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+                return;
+            };
+            let height_at = |row: usize| {
+                crate::ui::viewport::display_height(sheet, row, left, cols, wrap, lines, None)
+            };
+            let mut top = viewport.top.min(MAX_ROWS - 1);
+            let mut covered = 0usize;
+            if down {
+                while covered < WHEEL_STEP_LINES && top + 1 < MAX_ROWS {
+                    covered = covered.saturating_add(height_at(top));
+                    top += 1;
+                }
+            } else {
+                while covered < WHEEL_STEP_LINES && top > 0 {
+                    top -= 1;
+                    covered = covered.saturating_add(height_at(top));
+                }
+            }
+            top
+        };
+        self.viewport.top = top;
+    }
+
+    /// 滾輪水平自由捲動（ADR-0022）：一次一欄，夾在合法欄範圍。
+    fn scroll_viewport_cols(&mut self, right: bool) {
+        let left = self.viewport.left.min(MAX_COLS - 1);
+        self.viewport.left = if right {
+            (left + 1).min(MAX_COLS - 1)
+        } else {
+            left.saturating_sub(1)
+        };
     }
 
     /// Insert 貼上的分段鍵義（#41）：一般字元累積進編輯器緩衝，遇 `\t`／
@@ -3316,6 +3404,7 @@ impl AppState {
             &self.workbook.sheets[self.sheet],
             self.cursor_row,
             self.cursor_col,
+            self.follow,
             self.viewport,
             grid_width,
             grid_height,
