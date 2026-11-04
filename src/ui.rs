@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{CursorCell, Editor, Paint};
+use crate::editor::{CursorCell, Editor, Paint, compose};
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -29,6 +29,9 @@ pub const ROW_HEADER_W: u16 = 5;
 pub const TABLE_BORDER_W: u16 = 2;
 /// 固定開銷（行首欄 + 外框）。
 pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
+
+/// 硬換行佔位字形：作用格的 paint 與範圍編輯的單列預覽共用（顯示寬 1）。
+const BREAK_GLYPH: &str = "⏎";
 
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
 pub struct RenderState<'a> {
@@ -58,6 +61,8 @@ pub struct RenderState<'a> {
     pub slice: &'a Slice,
     /// Insert 編輯器（`mode == Insert` 時 `Some`，否則 `None`）。
     pub editor: Option<&'a Editor>,
+    /// 範圍編輯矩形（上、左、下、右；`mode == Insert` 且有範圍時 `Some`，#110 預覽用）。
+    pub range_edit: Option<(usize, usize, usize, usize)>,
     /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時 `Some`）。
     pub cmd_buffer: Option<&'a [char]>,
     /// 命令列 / 搜尋文字游標（字元索引）。
@@ -150,7 +155,7 @@ fn paint_text(paint: &Paint) -> ratatui::text::Text<'static> {
                 // 編輯器已為它保留 1 格寬度（`hard_break_glyph_is_one_cell_wide`）。
                 lines.push(cursor_line(
                     &line.text,
-                    Span::styled("⏎".to_string(), reverse),
+                    Span::styled(BREAK_GLYPH.to_string(), reverse),
                     "",
                 ));
             }
@@ -173,6 +178,41 @@ pub fn cell_text(cell: &ModelCell) -> String {
         return f.to_string();
     }
     cell.value.to_string()
+}
+
+/// 範圍編輯預覽文字（#110）：該格確認後會寫進去的原始文字，截斷到欄寬。
+///
+/// 合成規則與確認共用 [`compose`]；`insert_before` 為真即 `i`。預覽是單列
+/// 顯示：格內換行沿用作用格的 [`BREAK_GLYPH`] 佔位，先算進顯示寬再截斷
+/// （不把換行交給 `CellWidget`，否則非作用格只看得到第一行）。預覽不求值、
+/// 不參與版面（ADR-0023），呼叫端只拿它替換最後繪製的顯示文字。
+fn preview_text(base: &str, inserted: &str, insert_before: bool, width: u16) -> String {
+    let composed = compose(base, inserted, insert_before);
+    let one_line = composed.replace('\n', BREAK_GLYPH);
+    split_at_display_width(&one_line, width as usize).0
+}
+
+/// 範圍編輯預覽（#110）：矩形、插入段與插入側；每幀由 `app` 的矩形與編輯器推導一次。
+struct RangePreview {
+    /// 矩形最上列。
+    top: usize,
+    /// 矩形最左欄。
+    left: usize,
+    /// 矩形最下列。
+    bottom: usize,
+    /// 矩形最右欄。
+    right: usize,
+    /// 本次工作階段的插入段。
+    inserted: String,
+    /// 插入段是否落在每格錨定內容之前（`i`）。
+    insert_before: bool,
+}
+
+impl RangePreview {
+    /// `(row, col)` 是否落在矩形內（作用格由呼叫端另行排除）。
+    fn covers(&self, row: usize, col: usize) -> bool {
+        (self.top..=self.bottom).contains(&row) && (self.left..=self.right).contains(&col)
+    }
 }
 
 /// 將整幅面積切為 grid 區與狀態列區（與原型一致：下 3 列為狀態列）。
@@ -239,6 +279,20 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             None => false,
         }
     };
+    // 範圍編輯預覽（#110）：矩形、插入段與插入側每幀推導一次。編輯器缺席或
+    // 插入側未知（非範圍編輯）時沒有預覽；預覽不求值、不參與版面（ADR-0023）。
+    let range_preview = state.range_edit.and_then(|(top, left, bottom, right)| {
+        let editor = state.editor?;
+        let insert_before = editor.insert_before()?;
+        Some(RangePreview {
+            top,
+            left,
+            bottom,
+            right,
+            inserted: editor.inserted_text(),
+            insert_before,
+        })
+    });
 
     let mut header = vec![CellWidget::from("")];
     for c in left..end_col {
@@ -362,6 +416,29 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 && let Some(paint) = paint.as_ref()
             {
                 cells.push(CellWidget::from(paint_text(paint)).style(styles[gi]));
+                continue;
+            }
+            // 範圍編輯預覽（#110）：矩形內非作用格改顯示確認後會寫進去的原始
+            // 文字，截斷到欄寬並保留選取底色。`texts`／`spilled`／列高推導仍
+            // 用真實內容，所以預覽不參與版面（ADR-0023）。
+            if !is_cursor
+                && let Some(preview) = &range_preview
+                && preview.covers(r, c)
+            {
+                let base = sheet.get(r, c).editable_text();
+                let text = preview_text(
+                    &base,
+                    &preview.inserted,
+                    preview.insert_before,
+                    sheet.col_width(c),
+                );
+                cells.push(
+                    CellWidget::from(text).style(
+                        styles[gi]
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                );
                 continue;
             }
             if let Some(per_col) = wrapped {

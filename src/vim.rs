@@ -65,6 +65,10 @@ pub enum NormalAction {
     EnterInsertHead,
     /// `a` 文尾進入 Insert（#13）。
     EnterInsertTail,
+    /// Visual 下 `i`：對選取整區做文首插入（#109；模式差異只在翻譯層）。
+    RangeInsertHead,
+    /// Visual 下 `a`：對選取整區做文尾插入（#109）。
+    RangeInsertTail,
     /// `v` 進入 Visual（#14，錨點為當前格）。
     EnterVisual,
     /// Visual 下 `v`/`V`/`q` 退出選取（#56；`EnterVisual` 仍為進入）。
@@ -289,8 +293,10 @@ pub fn translate_g_prefix(code: KeyCode, mods: KeyModifiers) -> Option<GPrefixAc
 /// - 非 Normal/Visual 模式：一律 `None`。
 ///
 /// 註：本函數擁有 Normal/Visual 的模式差異（#56）：Visual 下 `v`/`V` 與裸
-/// `q` 譯為 [`NormalAction::ExitVisual`]，`i`/`a` 不譯；Normal 下 `v`/`V`
-/// 仍為 [`NormalAction::EnterVisual`]。
+/// `q` 譯為 [`NormalAction::ExitVisual`]，`i`/`a` 譯為
+/// [`NormalAction::RangeInsertHead`]／[`NormalAction::RangeInsertTail`]；Normal
+/// 下 `v`/`V` 仍為 [`NormalAction::EnterVisual`]、`i`/`a` 仍為
+/// [`NormalAction::EnterInsertHead`]／[`NormalAction::EnterInsertTail`]。
 pub fn translate_normal(
     mode: Mode,
     vim_enabled: bool,
@@ -365,8 +371,16 @@ pub fn translate_normal(
         KeyCode::Char('w') => Some(NormalAction::WordNext),
         KeyCode::Char('W') => Some(NormalAction::ToggleWrap),
         KeyCode::Char('b') => Some(NormalAction::WordPrev),
-        KeyCode::Char('i') if mode == Mode::Normal => Some(NormalAction::EnterInsertHead),
-        KeyCode::Char('a') if mode == Mode::Normal => Some(NormalAction::EnterInsertTail),
+        KeyCode::Char('i') => Some(if mode == Mode::Visual {
+            NormalAction::RangeInsertHead
+        } else {
+            NormalAction::EnterInsertHead
+        }),
+        KeyCode::Char('a') => Some(if mode == Mode::Visual {
+            NormalAction::RangeInsertTail
+        } else {
+            NormalAction::EnterInsertTail
+        }),
         KeyCode::Char('v') | KeyCode::Char('V') => Some(if mode == Mode::Visual {
             NormalAction::ExitVisual
         } else {
@@ -671,14 +685,14 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Insert",
             key: "i",
             action: "進入 Insert",
-            desc: "文首編輯",
+            desc: "文首編輯（Visual 整區）",
             needs_vim: true,
         },
         KeybindingEntry {
             group: "Insert",
             key: "a",
             action: "進入 Insert",
-            desc: "文尾編輯",
+            desc: "文尾編輯（Visual 整區）",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1227,9 +1241,10 @@ mod tests {
     }
 
     #[test]
-    fn i_a_enter_insert_head_tail_only_with_vim_on() {
+    fn i_a_enter_insert_in_normal_and_range_insert_in_visual() {
         use NormalAction as A;
         let m = KeyModifiers::empty();
+        // Normal：i/a 仍是文首／文尾進入 Insert。
         assert_eq!(
             translate_normal(Mode::Normal, true, KeyCode::Char('i'), m),
             Some(A::EnterInsertHead)
@@ -1238,27 +1253,65 @@ mod tests {
             translate_normal(Mode::Normal, true, KeyCode::Char('a'), m),
             Some(A::EnterInsertTail)
         );
+        // Visual：同一對鍵改走範圍編輯（#109，契約見 ADR-0023）。
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('i'), m),
+            Some(A::RangeInsertHead)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('a'), m),
+            Some(A::RangeInsertTail)
+        );
+        // 大寫 I/A 兩種模式都仍不映射（只認小寫）。
+        for mode in [Mode::Normal, Mode::Visual] {
+            assert_eq!(
+                translate_normal(mode, true, KeyCode::Char('I'), m),
+                None,
+                "{mode:?} I must stay unmapped"
+            );
+            assert_eq!(
+                translate_normal(mode, true, KeyCode::Char('A'), m),
+                None,
+                "{mode:?} A must stay unmapped"
+            );
+        }
         // vim 關閉：i/a 不觸發（Enter 另行進編輯）。
-        assert_eq!(
-            translate_normal(Mode::Normal, false, KeyCode::Char('i'), m),
-            None
-        );
-        assert_eq!(
-            translate_normal(Mode::Normal, false, KeyCode::Char('a'), m),
-            None
-        );
-        // 帶 CONTROL/ALT 不觸發；非 Normal 不觸發。
-        assert_eq!(
-            translate_normal(
-                Mode::Normal,
-                true,
-                KeyCode::Char('i'),
-                KeyModifiers::CONTROL
-            ),
-            None
-        );
+        for mode in [Mode::Normal, Mode::Visual] {
+            assert_eq!(
+                translate_normal(mode, false, KeyCode::Char('i'), m),
+                None,
+                "{mode:?} i with vim off must be None"
+            );
+            assert_eq!(
+                translate_normal(mode, false, KeyCode::Char('a'), m),
+                None,
+                "{mode:?} a with vim off must be None"
+            );
+        }
+        // 帶 CONTROL/ALT 不觸發；Insert 不觸發。
+        for mode in [Mode::Normal, Mode::Visual] {
+            assert_eq!(
+                translate_normal(mode, true, KeyCode::Char('i'), KeyModifiers::CONTROL),
+                None,
+                "{mode:?} Ctrl-i must be None"
+            );
+            assert_eq!(
+                translate_normal(
+                    mode,
+                    true,
+                    KeyCode::Char('a'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                None,
+                "{mode:?} Ctrl-Alt-a must be None"
+            );
+        }
         assert_eq!(
             translate_normal(Mode::Insert, true, KeyCode::Char('i'), m),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('a'), m),
             None
         );
     }
@@ -1438,14 +1491,14 @@ mod tests {
             translate_normal(Mode::Normal, false, KeyCode::Char('q'), m),
             None
         );
-        // `i`/`a` 只在 Normal 映射；Visual 下忽略（#56）。
+        // `i`/`a` 依模式映射：Normal 進入 Insert，Visual 進入範圍編輯（#109）。
         assert_eq!(
             translate_normal(Mode::Visual, true, KeyCode::Char('i'), m),
-            None
+            Some(A::RangeInsertHead)
         );
         assert_eq!(
             translate_normal(Mode::Visual, true, KeyCode::Char('a'), m),
-            None
+            Some(A::RangeInsertTail)
         );
         assert_eq!(
             translate_normal(Mode::Normal, true, KeyCode::Char('i'), m),
@@ -1756,6 +1809,8 @@ mod tests {
                 NormalAction::HalfDown => has("Ctrl-D"),
                 NormalAction::EnterInsertHead => has("i"),
                 NormalAction::EnterInsertTail => has("a"),
+                NormalAction::RangeInsertHead => has("i"),
+                NormalAction::RangeInsertTail => has("a"),
                 NormalAction::EnterVisual => has("v"),
                 NormalAction::ExitVisual => has("q"),
                 NormalAction::Yank => has("y"),
@@ -1790,6 +1845,8 @@ mod tests {
             NormalAction::HalfDown,
             NormalAction::EnterInsertHead,
             NormalAction::EnterInsertTail,
+            NormalAction::RangeInsertHead,
+            NormalAction::RangeInsertTail,
             NormalAction::EnterVisual,
             NormalAction::ExitVisual,
             NormalAction::Yank,
