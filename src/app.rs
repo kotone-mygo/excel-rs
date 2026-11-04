@@ -1294,6 +1294,12 @@ impl AppState {
                 for block_col in 0..region.blocks_across {
                     let dr = region.top + block_row * clip_rows;
                     let dc = region.left + block_col * clip_cols;
+                    // 起點已在 grid 外的塊整塊跳過：`paste_clipboard` 對越界左上
+                    // 回 `Err`，若讓它擲回，提交接縫會把整次貼上（含已貼好的
+                    // 前幾塊）回滾（#100 review）。
+                    if dr >= MAX_ROWS || dc >= MAX_COLS {
+                        continue;
+                    }
                     let drow = dr as isize - clip.src_row as isize;
                     let dcol = dc as isize - clip.src_col as isize;
                     // 每塊各自位移：塊內維持與來源相同的相對位移，塊間不可共用。

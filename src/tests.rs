@@ -10920,6 +10920,62 @@ fn dot_replays_recorded_region_with_current_clipboard() {
 }
 
 #[test]
+fn dot_replay_skips_blocks_whose_origin_is_off_grid() {
+    // #100 review（硬性）：Normal 貼 2x2 → 改 1x1 剪貼簿 → 在最後一列／欄按 `.`。
+    // 記錄區域的後續塊起點落在 grid 外；整塊跳過，不能讓 `paste_clipboard`
+    // 擲回（提交接縫會把整次重播回滾）。狀態 / undo 標籤只算實際落格。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(4, 3);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    put_cell(&mut h, 0, 0, "solo");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "fixture must switch to a 1x1 clipboard"
+    );
+
+    let edge = (MAX_ROWS - 1, MAX_COLS - 1);
+    h.place_cursor(edge.0, edge.1);
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.cell_text(edge.0, edge.1), "solo");
+    assert_eq!(
+        h.state.status(),
+        Some("已貼上 1 格"),
+        "replay must clip at the grid edge instead of failing"
+    );
+    assert_eq!(h.state.last_undo_label(), Some("貼上 1 格"));
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), edge);
+    assert_eq!(
+        h.state.clipboard().map(|c| (c.rows, c.cols)),
+        Some((1, 1)),
+        "clipped replay must leave the clipboard unchanged"
+    );
+
+    // 重播成功不覆寫暫存器：換到空曠處再 `.` 仍以記錄的 2x2 區域填滿。
+    h.place_cursor(8, 6);
+    h.press(KeyCode::Char('.'));
+    for row in 8..=9 {
+        for col in 6..=7 {
+            assert_eq!(
+                h.state.cell_text(row, col),
+                "solo",
+                "recorded 2x2 region must still replay after the clipped replay"
+            );
+        }
+    }
+    assert_eq!(h.state.status(), Some("已貼上 4 格"));
+    assert_eq!(h.state.undo_depth(), 3);
+}
+
+#[test]
 fn empty_cut_keeps_clipboard_for_paste() {
     // #86 review：空剪下是 no-op，不覆寫剪貼簿；之後 `p` 仍貼得出先前複製的內容。
     let mut h = Harness::new(80, 20);
