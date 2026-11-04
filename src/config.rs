@@ -1,4 +1,4 @@
-//! TOML config 寬容載入（MVP 只讀 `[vim] enabled`，多餘鍵忽略）。
+//! TOML config 寬容載入（`[vim] enabled`、`[mouse] enabled`，多餘鍵忽略）。
 //!
 //! - 缺檔：全預設啟動，無警告。
 //! - 壞檔（讀失敗 / 解析失敗）：預設啟動 + 警告字串（由 `app` 顯示於 status bar）。
@@ -26,12 +26,33 @@ impl Default for VimConfig {
     }
 }
 
-/// 全域設定（MVP 只有 `[vim]`）。
+/// 滑鼠擷取設定（#104）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MouseConfig {
+    /// 啟動時是否擷取滑鼠，預設 `true`。
+    #[serde(default = "default_mouse_enabled")]
+    pub enabled: bool,
+}
+
+fn default_mouse_enabled() -> bool {
+    true
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// 全域設定（`[vim]`、`[mouse]`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct Config {
     /// Vim 設定；缺段落時用預設。
     #[serde(default)]
     pub vim: VimConfig,
+    /// 滑鼠擷取設定；缺段落時用預設（開啟）。
+    #[serde(default)]
+    pub mouse: MouseConfig,
 }
 
 /// 預設 config 路徑：`$XDG_CONFIG_HOME/excel-rs/config.toml`，
@@ -162,6 +183,33 @@ future_opt = 42
         assert!(!cfg.vim.enabled);
         let (cfg2, _) = parse_tolerant("[vim]\nenabled = true\n");
         assert!(cfg2.vim.enabled);
+    }
+
+    #[test]
+    fn mouse_defaults_to_enabled_when_section_missing() {
+        let (cfg, warning) = parse_tolerant("[vim]\nenabled = true\n");
+        assert!(warning.is_none());
+        assert!(cfg.mouse.enabled, "mouse must default on");
+        assert!(Config::default().mouse.enabled);
+    }
+
+    #[test]
+    fn mouse_disabled_is_respected() {
+        let (cfg, warning) = parse_tolerant("[mouse]\nenabled = false\n");
+        assert!(warning.is_none(), "mouse config must not warn: {warning:?}");
+        assert!(!cfg.mouse.enabled);
+        let (cfg2, _) = parse_tolerant("[mouse]\nenabled = true\n");
+        assert!(cfg2.mouse.enabled);
+    }
+
+    #[test]
+    fn extra_keys_inside_mouse_are_ignored() {
+        let (cfg, warning) = parse_tolerant("[mouse]\nenabled = false\nfuture_opt = 1\n");
+        assert!(
+            warning.is_none(),
+            "extra keys must not warn, got: {warning:?}"
+        );
+        assert!(!cfg.mouse.enabled);
     }
 
     #[test]
