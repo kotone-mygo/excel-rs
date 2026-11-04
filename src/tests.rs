@@ -13591,7 +13591,9 @@ fn range_edit_terminal_paste_stays_in_the_session() {
 
     h.press(KeyCode::Char('i'));
     h.paste("a\nb");
+    h.render();
 
+    // 整段只進插入段：不分段落格、不提交、格游標不動，仍留在 Insert。
     assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(
         h.state.cursor(),
@@ -13601,10 +13603,12 @@ fn range_edit_terminal_paste_stays_in_the_session() {
     assert_eq!(h.state.undo_depth(), 0, "paste must not commit a cell");
     assert_eq!(h.state.cell_text(0, 0), "a", "no cell was written by paste");
     assert_eq!(h.state.cell_text(0, 1), "b");
-    // 整段只進插入段（錨定內容仍在緩衝尾端），不分段落格。
-    assert_eq!(editing(&h.state).text(), "a\nbb");
-    assert_eq!(editing(&h.state).inserted_text(), "a\nb");
-    h.render();
+    // 畫面：矩形內看到「貼上的插入段＋錨定內容」，換行顯示成 `⏎`。
+    let row = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row.contains("a⏎ba"),
+        "the preview must show the pasted insert text:\n{row}"
+    );
     assert!(
         h.buffer_text().contains("[I]"),
         "paste must keep the Insert session:\n{}",
