@@ -207,6 +207,33 @@ enum Repeat {
     Edit(EditRepeat),
 }
 
+/// Visual／Normal 貼上區域的逐軸展開結果（#101、ADR-0021）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PasteRegion {
+    /// 區域左上列（Visual 為選取左上、Normal 為格游標）。
+    top: usize,
+    /// 區域左上欄。
+    left: usize,
+    /// 沿列軸重複的塊數（每塊即剪貼簿尺寸）。
+    blocks_down: usize,
+    /// 沿欄軸重複的塊數。
+    blocks_across: usize,
+}
+
+/// 單軸塊數：區域 >= 剪貼簿時須整除，較小時只貼一塊、擴張到剪貼簿尺寸。
+///
+/// 零長剪貼簿不可貼（呼叫端已擋掉空剪貼簿），回 `None` 避免除以零。
+fn axis_blocks(region: usize, clip: usize) -> Option<usize> {
+    if clip == 0 {
+        return None;
+    }
+    if region >= clip {
+        region.is_multiple_of(clip).then_some(region / clip)
+    } else {
+        Some(1)
+    }
+}
+
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
     /// 活頁簿（測試只能經具名查詢或情境 hook 存取）。
@@ -1178,54 +1205,106 @@ impl AppState {
         committed
     }
 
-    /// `p` 貼上：剪貼簿左上對齊游標；公式先以文法位移（`$` 不動、越界裸
-    /// `#REF!`），語法外者原文保留並計入 skipped 警示；空剪貼簿則提示。
+    /// 依逐軸尺寸規則展開貼上區域（#101、ADR-0021）。
+    ///
+    /// `rows`／`cols` 為目標區域尺寸：Visual 是正規化選取，Normal 是剪貼簿
+    /// 本身。該軸區域 >= 剪貼簿時必須整除、沿軸重複 `軸長 / 剪貼簿軸長`
+    /// 塊；較小時只貼一塊並擴張到剪貼簿尺寸。兩軸獨立，所以 2x2 剪貼簿
+    /// 貼進 1x4 選取會寫出 2x4。回傳 `None` 表示該軸不成倍數，呼叫端須在
+    /// 提交接縫之前報錯。
+    fn paste_region(
+        &self,
+        top: usize,
+        left: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<PasteRegion> {
+        let clip = self.clipboard.as_ref()?;
+        Some(PasteRegion {
+            top,
+            left,
+            blocks_down: axis_blocks(rows, clip.rows)?,
+            blocks_across: axis_blocks(cols, clip.cols)?,
+        })
+    }
+
+    /// `p` 貼上：Normal 以格游標為左上貼整塊剪貼簿；Visual 以正規化選取
+    /// 為貼上區域，依逐軸尺寸規則重複或擴張（ADR-0021）。
+    ///
+    /// 公式逐塊依「塊左上 − 剪貼簿來源左上」以文法位移（`$` 不動、越界裸
+    /// `#REF!`），語法外者原文保留並計入 skipped 警示；空剪貼簿維持提示並
+    /// 退選取；選取與剪貼簿不成倍數時不寫入、不入歷史並保留 Visual。
     pub fn paste(&mut self) -> Commit {
-        let clip = match &self.clipboard {
-            Some(c) if !c.is_empty() => c.clone(),
-            _ => {
-                self.report_error("剪貼簿為空".to_string());
-                self.exit_visual();
-                self.mode = Mode::Normal;
-                return Commit::default();
-            }
+        let Some((clip_rows, clip_cols)) = self
+            .clipboard
+            .as_ref()
+            .filter(|clip| !clip.is_empty())
+            .map(|clip| (clip.rows, clip.cols))
+        else {
+            self.report_error("剪貼簿為空".to_string());
+            self.exit_visual();
+            self.mode = Mode::Normal;
+            return Commit::default();
         };
-        let (dr, dc) = (self.cursor_row, self.cursor_col);
-        // 預先算標籤：貼上格數即實際落格數（超界格由 model 跳過）。
-        let rows = clip.rows.min(MAX_ROWS.saturating_sub(dr));
-        let cols = clip.cols.min(MAX_COLS.saturating_sub(dc));
-        let label = format!("貼上 {} 格", rows * cols);
+        // Visual 從正規化選取左上起算；Normal 的目標區域就是剪貼簿尺寸。
+        let (top, left, rows, cols) = match self.mode {
+            Mode::Visual => {
+                let (t, l, b, r) = self.selected_bounds();
+                (t, l, b - t + 1, r - l + 1)
+            }
+            _ => (self.cursor_row, self.cursor_col, clip_rows, clip_cols),
+        };
+        let Some(region) = self.paste_region(top, left, rows, cols) else {
+            // 不整除：提交接縫之前返回，不寫入、不入歷史、不動未存檔；
+            // 保留 Visual 讓使用者調整選取（ADR-0021）。
+            self.report_error(format!(
+                "選取 {rows}x{cols} 與剪貼簿 {clip_rows}x{clip_cols} 不成倍數"
+            ));
+            return Commit::default();
+        };
+        let clip = self.clipboard.clone().expect("clipboard checked above");
+        // 預先算標籤：貼上格數即目標區域夾到 grid 的格數（超界格由 model 跳過）。
+        let label_rows = (region.blocks_down * clip_rows).min(MAX_ROWS.saturating_sub(region.top));
+        let label_cols =
+            (region.blocks_across * clip_cols).min(MAX_COLS.saturating_sub(region.left));
+        let label = format!("貼上 {} 格", label_rows * label_cols);
         let sheet = self.sheet;
         self.commit(label, move |state| {
-            let drow = dr as isize - clip.src_row as isize;
-            let dcol = dc as isize - clip.src_col as isize;
-            // model 只落格：公式位移在 app 以同一套文法做，語法外者原樣並計數。
-            let mut clip = clip;
             let mut skipped = 0usize;
-            for row in &mut clip.cells {
-                for cell in row {
-                    let Some(cell_formula) = &mut cell.formula else {
-                        continue;
-                    };
-                    // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
-                    let Some(shifted) = formula::shift_refs(cell_formula.as_str(), drow, dcol)
-                    else {
-                        skipped += 1;
-                        continue;
-                    };
-                    *cell_formula = Formula::new(shifted);
+            let mut pasted = 0usize;
+            for block_row in 0..region.blocks_down {
+                for block_col in 0..region.blocks_across {
+                    let dr = region.top + block_row * clip_rows;
+                    let dc = region.left + block_col * clip_cols;
+                    let drow = dr as isize - clip.src_row as isize;
+                    let dcol = dc as isize - clip.src_col as isize;
+                    // 每塊各自位移：塊內維持與來源相同的相對位移，塊間不可共用。
+                    let mut block = clip.clone();
+                    for row in &mut block.cells {
+                        for cell in row {
+                            let Some(cell_formula) = &mut cell.formula else {
+                                continue;
+                            };
+                            // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
+                            let Some(shifted) =
+                                formula::shift_refs(cell_formula.as_str(), drow, dcol)
+                            else {
+                                skipped += 1;
+                                continue;
+                            };
+                            *cell_formula = Formula::new(shifted);
+                        }
+                    }
+                    match state.workbook.sheets[sheet].paste_clipboard(dr, dc, &block) {
+                        Ok(landed) => pasted += landed.len(),
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
             }
-            let outcome = match state.workbook.sheets[sheet].paste_clipboard(dr, dc, &clip) {
-                Ok(pasted) => {
-                    state.set_skipped_status(&format!("已貼上 {} 格", pasted.len()), skipped);
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            };
+            state.set_skipped_status(&format!("已貼上 {pasted} 格"), skipped);
+            // 成功才退選取回 Normal、格游標不動（與 `y`／`d`／`g=` 一致）。
             state.exit_visual();
-            state.mode = Mode::Normal;
-            outcome
+            Ok(())
         })
     }
 
