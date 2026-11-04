@@ -31,6 +31,10 @@ pub const UNDO_DEPTH: usize = 100;
 /// 滾輪一次的垂直步長（顯示行；ADR-0022）。
 const WHEEL_STEP_LINES: usize = 3;
 
+/// 覆蓋層滾輪步長（內容行；#107）：垂直滾輪一次捲 3 行，沿用各覆蓋
+/// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
+const OVERLAY_WHEEL_STEP: isize = 3;
+
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
 ///
 /// 模式、選取 anchor、內部剪貼簿、自動換行與視窗不在快照裡（ADR-0013）。
@@ -318,7 +322,8 @@ pub struct AppState {
     help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
     help_scroll: usize,
-    /// 一覽上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#23）。
+    /// 一覽上次已知的內容可見行數（半頁步長與夾取依據，`draw_to` 更新；
+    /// 已扣上下邊框與固定 footer，#23／#107）。
     help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     help_return_mode: Mode,
@@ -330,7 +335,8 @@ pub struct AppState {
     cheat_sheet_visible: bool,
     /// 公式速查捲動偏移（行數，#85）。
     cheat_sheet_scroll: usize,
-    /// 公式速查上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#85）。
+    /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
+    /// 更新；已扣上下邊框與固定 footer，#85／#107）。
     cheat_sheet_vis_lines: usize,
 }
 
@@ -539,6 +545,12 @@ impl AppState {
     #[cfg(test)]
     pub fn help_scroll_limit(&self) -> usize {
         self.help_max_scroll()
+    }
+
+    /// 公式速查捲動偏移（測試查詢）。
+    #[cfg(test)]
+    pub fn cheat_sheet_scroll(&self) -> usize {
+        self.cheat_sheet_scroll
     }
 
     /// 跨幀視窗錨點（測試查詢）。
@@ -3119,17 +3131,37 @@ impl AppState {
     /// 處理滑鼠事件（單一輸入接縫；`main` 只負責轉發與終端機擷取對帳，#104）。
     ///
     /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 按鍵
-    /// 一覽 → Insert → grid；覆蓋層與模態輸入開啟時一律忽略。左鍵按下移動
-    /// 格游標（#104）、拖曳建立 Visual 選取（#105）、放開收合單格選取；滾輪
-    /// 自由捲動視窗（#106，含終端機原生水平事件）。滑鼠事件永不進 `.` 重播、
-    /// 不寫 `Repeat`、不進復原棧。
+    /// 一覽 → Insert → grid。兩個覆蓋層開啟時垂直滾輪捲動覆蓋內容（一次
+    /// [`OVERLAY_WHEEL_STEP`] 行，沿用各覆蓋的夾取），點擊等其他事件一律
+    /// 不作用（不關閉、不移游標、不改捲動）；命令列／搜尋輸入與 Insert 中
+    /// 滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
+    /// 放開收合單格選取；滾輪自由捲動視窗（#106，含終端機原生水平事件）。
+    /// 滑鼠事件永不進 `.` 重播、不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
         // `:set mouse off` 後即使終端機仍送事件也一律忽略（US24 的降級）。
         if !self.mouse_enabled() {
             return;
         }
-        // 覆蓋層與命令列／搜尋輸入的優先序與 `handle_key` 相同。
-        if self.cheat_sheet_visible || self.mode.is_cmd_input() || self.help_visible {
+        // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
+        // 其餘滑鼠事件一律忽略。
+        if self.cheat_sheet_visible {
+            match event.kind {
+                MouseEventKind::ScrollDown => self.scroll_cheat_sheet(OVERLAY_WHEEL_STEP),
+                MouseEventKind::ScrollUp => self.scroll_cheat_sheet(-OVERLAY_WHEEL_STEP),
+                _ => {}
+            }
+            return;
+        }
+        // 命令列／搜尋輸入中所有滑鼠事件都不作用（US18）。
+        if self.mode.is_cmd_input() {
+            return;
+        }
+        if self.help_visible {
+            match event.kind {
+                MouseEventKind::ScrollDown => self.scroll_help(OVERLAY_WHEEL_STEP),
+                MouseEventKind::ScrollUp => self.scroll_help(-OVERLAY_WHEEL_STEP),
+                _ => {}
+            }
             return;
         }
         // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
@@ -3391,11 +3423,12 @@ impl AppState {
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
         let area = frame.area();
-        // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
-        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        // #23／#107：一覽內容可見行數跟著終端高自適應（扣邊框與 footer），
+        // 偏移重夾取不 panic。
+        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_help_scroll();
-        // #85：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
-        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
+        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_cheat_sheet_scroll();
         let grid_area = crate::ui::grid_area(area);
         let (grid_width, grid_height) = (grid_area.width, grid_area.height);

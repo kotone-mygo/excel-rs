@@ -11,7 +11,7 @@ pub mod viewport;
 
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
@@ -540,6 +540,7 @@ fn help_format_row(cells: HelpCells<'_>, widths: [usize; 4]) -> ratatui::text::L
 /// [`crate::vim`] 目錄真相源（`HELP_*` 常數 + [`crate::vim::help_entries`]），
 /// 本層不擁有按鍵文案；`|` 分隔供畫面斷言。
 /// `scroll` 為行偏移，夾取於 `0..=help_max_scroll(visible)`，超界不 panic。
+/// 框內最後一列固定為 [`OVERLAY_FOOTER`]（#107），不隨 `scroll` 移動。
 ///
 /// #26：四欄（按鍵、動作、說明、Vim 標註）在六群全表範圍內共用同一組
 /// 最大顯示寬（含標頭列），左對齊右補空格；群標題維持獨立行。
@@ -575,22 +576,7 @@ pub fn draw_help(frame: &mut Frame, scroll: usize) {
             lines.push(help_format_row(help_cells_of(e), widths));
         }
     }
-    let visible = overlay_visible_lines(frame.area().height);
-    let max = help_max_scroll(visible);
-    let scroll = scroll.min(max);
-    // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
-    // 矮視窗下只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩）。
-    frame.render_widget(Clear, frame.area());
-    let end = (scroll + visible).min(lines.len());
-    let view: Vec<Line> = lines[scroll..end].to_vec();
-    frame.render_widget(
-        Paragraph::new(view).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(crate::vim::HELP_BLOCK_TITLE),
-        ),
-        frame.area(),
-    );
+    draw_overlay(frame, crate::vim::HELP_BLOCK_TITLE, &lines, scroll);
 }
 
 /// 按鍵綁定一覽總行數（標題 + 欄頭 + 群標題 + 條目，#23 捲動上限依據）。
@@ -603,33 +589,65 @@ pub const CHEAT_SHEET_BLOCK_TITLE: &str = "公式速查 (Esc/q/F1 關閉)";
 
 /// 公式速查覆蓋（#85 全螢幕唯讀）：只排版；內容行由 `app` 從公式模組推導
 /// 後經 [`RenderState::cheat_sheet_lines`] 傳入。行偏移夾取於
-/// `0..=overlay_max_scroll(總行, 可見)`，超界不 panic。
+/// `0..=overlay_max_scroll(總行, 可見)`，超界不 panic；框內最後一列同樣
+/// 固定為 [`OVERLAY_FOOTER`]（#107）。
 pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
     use ratatui::text::Line;
 
-    let visible = overlay_visible_lines(frame.area().height);
-    let scroll = scroll.min(overlay_max_scroll(lines.len(), visible));
-    // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
-    // 矮視窗下只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩）。
-    frame.render_widget(Clear, frame.area());
-    let end = (scroll + visible).min(lines.len());
-    let view: Vec<Line> = lines[scroll..end]
-        .iter()
-        .map(|line| Line::from(line.clone()))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(view).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(CHEAT_SHEET_BLOCK_TITLE),
-        ),
-        frame.area(),
-    );
+    let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.clone())).collect();
+    draw_overlay(frame, CHEAT_SHEET_BLOCK_TITLE, &lines, scroll);
 }
 
-/// 全螢幕覆蓋可見行數（框內高，扣上下邊框；至少 1；#23 一覽與 #85 公式速查共用）。
+/// 全螢幕覆蓋底部固定說明列（#107）：滑鼠手勢與交還終端機原生選取的方法。
+///
+/// 一覽與公式速查共用同一行；以全形 `｜` 分隔，避免 ASCII `|` 干擾一覽的
+/// 直欄對齊斷言。內容不隨捲動移動，矮視窗由渲染層夾取。
+pub const OVERLAY_FOOTER: &str =
+    "滑鼠：點擊/拖曳/滾輪｜複製：Shift/Alt/Option（依終端機）或 :set mouse off";
+
+/// 覆蓋框的固定開銷列數（上邊框 + 下邊框 + footer；#107）。
+const OVERLAY_CHROME_ROWS: u16 = 3;
+
+/// 兩個全螢幕覆蓋共用的框＋固定 footer 排版（#107）。
+///
+/// 清底後只畫一次邊框與標題，再把框內切成內容（最後一列以外）與 footer；
+/// 內容只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩），footer 不隨
+/// `scroll` 移動。矮視窗夾取：框內沒有列時只畫邊框，不 panic。
+fn draw_overlay(frame: &mut Frame, title: &str, lines: &[ratatui::text::Line<'_>], scroll: usize) {
+    let area = frame.area();
+    let visible = overlay_visible_lines(area.height);
+    let scroll = scroll.min(overlay_max_scroll(lines.len(), visible));
+    // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
+    frame.render_widget(Clear, area);
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    // 框內最後一列固定給 footer；其餘給內容（矮窗夾成 0，只畫邊框）。
+    let footer_rows = u16::from(inner.height > 0);
+    let content_height = inner.height.saturating_sub(footer_rows);
+    let content_area = Rect {
+        height: content_height,
+        ..inner
+    };
+    let footer_area = Rect {
+        y: inner.y + content_height,
+        height: footer_rows,
+        ..inner
+    };
+    let end = (scroll + visible).min(lines.len());
+    let view: Vec<_> = lines[scroll..end].to_vec();
+    if content_area.height > 0 {
+        frame.render_widget(Paragraph::new(view), content_area);
+    }
+    if footer_area.height > 0 {
+        frame.render_widget(Paragraph::new(OVERLAY_FOOTER), footer_area);
+    }
+}
+
+/// 全螢幕覆蓋內容可見行數（高扣上下邊框與固定 footer；至少 1；#23 一覽與
+/// #85 公式速查共用，#107 同步扣掉 footer）。
 pub fn overlay_visible_lines(area_height: u16) -> usize {
-    (area_height.saturating_sub(2) as usize).max(1)
+    (area_height.saturating_sub(OVERLAY_CHROME_ROWS) as usize).max(1)
 }
 
 /// 溢出顯示列計算（Seam B 純函數，ADR-0003）。
