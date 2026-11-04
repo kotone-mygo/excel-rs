@@ -72,6 +72,18 @@ impl RejectReason {
     }
 }
 
+/// 範圍編輯的逐格合成：把插入段接在錨定內容之前（`i`）或之後（`a`）。
+///
+/// 確認落格與預覽共用這條規則；預覽只再截斷，確認寫入的是這裡的原始文字。
+/// 格內換行的顯示映射屬渲染層，不進本函式。
+pub fn compose(base: &str, inserted: &str, insert_before: bool) -> String {
+    if insert_before {
+        format!("{inserted}{base}")
+    } else {
+        format!("{base}{inserted}")
+    }
+}
+
 /// 編輯中格供 viewport 量測的輸入：欄索引 + 完整硬行。
 ///
 /// owned、每次查詢現算、不快取；不含捲動窗與游標（ADR-0014）。
@@ -1085,6 +1097,16 @@ mod tests {
                 "editor.rs must not declare sibling `{sibling}`"
             );
         }
+    }
+
+    #[test]
+    fn compose_puts_the_insert_on_the_requested_side() {
+        assert_eq!(compose("abc", "x", true), "xabc");
+        assert_eq!(compose("abc", "x", false), "abcx");
+        assert_eq!(compose("", "x", true), "x");
+        assert_eq!(compose("abc", "", false), "abc");
+        // 插入段可含格內換行；合成不改寫，顯示映射屬渲染層。
+        assert_eq!(compose("b", "x\ny", true), "x\nyb");
     }
 
     // ---- 錨定內容（#109）：錨定內容唯讀，插入段是唯一可編輯區。 ----

@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 
 use crate::commit::{self, Commit};
 use crate::config::Config;
-use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor};
+use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
@@ -2070,9 +2070,10 @@ impl AppState {
     fn repeat_range_edit(&mut self, rows: usize, cols: usize, text: &str, side: Side) {
         let top = self.cursor_row;
         let left = self.cursor_col;
-        let rows = rows.min(MAX_ROWS - top);
-        let cols = cols.min(MAX_COLS - left);
-        // 記錄的尺寸必為正（只有真的改變的範圍才會入棧）；防禦空尺寸。
+        let rows = rows.min(MAX_ROWS.saturating_sub(top));
+        let cols = cols.min(MAX_COLS.saturating_sub(left));
+        // 記錄的尺寸必為正（只有真的改變的範圍才會入棧）；夾取後仍可能為 0，
+        // 守衛避免空矩形。
         if rows == 0 || cols == 0 {
             return;
         }
@@ -2369,10 +2370,10 @@ impl AppState {
 
     /// 範圍編輯的逐格結果（確認與重播共用）：真會改變的格與精度損失格數。
     ///
-    /// 每格結果＝插入段接在該格可編輯文字的開頭（`insert_before`）或結尾，
-    /// 再交給 [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套規則。
-    /// 同值與同公式原文都是 no-op（快取值由接縫保證最新，比照
-    /// [`AppState::commit_cell`]）。
+    /// 每格結果＝[`compose`] 把插入段接在該格錨定內容的開頭（`insert_before`）
+    /// 或結尾，再交給 [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套
+    /// 規則；渲染層的預覽共用同一個合成函式。同值與同公式原文都是 no-op
+    /// （快取值由接縫保證最新，比照 [`AppState::commit_cell`]）。
     fn range_edit_changes(
         &self,
         block: RangeBlock,
@@ -2385,11 +2386,7 @@ impl AppState {
             for col in block.left..=block.right {
                 let old = self.workbook.sheets[self.sheet].get(row, col);
                 let base = old.editable_text();
-                let composed = if insert_before {
-                    format!("{inserted}{base}")
-                } else {
-                    format!("{base}{inserted}")
-                };
+                let composed = compose(&base, inserted, insert_before);
                 let cell = ModelCell::from_input(&composed);
                 let same_formula = old.formula.is_some() && old.formula == cell.formula;
                 if old == cell || same_formula {

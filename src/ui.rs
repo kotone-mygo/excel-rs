@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{CursorCell, Editor, Paint};
+use crate::editor::{CursorCell, Editor, Paint, compose};
 use crate::model::{Cell as ModelCell, MAX_COLS, Workbook, col_name};
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -179,14 +179,10 @@ pub fn cell_text(cell: &ModelCell) -> String {
 
 /// 範圍編輯預覽文字（#110）：該格確認後會寫進去的原始文字，截斷到欄寬。
 ///
-/// `insert_before` 為真即 `i`（插入段在前）；預覽不求值、不參與版面
-/// （ADR-0023），呼叫端只拿它替換最後繪製的顯示文字。
+/// 合成規則與確認共用 [`compose`]；`insert_before` 為真即 `i`。預覽不求值、
+/// 不參與版面（ADR-0023），呼叫端只拿它替換最後繪製的顯示文字。
 fn preview_text(base: &str, inserted: &str, insert_before: bool, width: u16) -> String {
-    let composed = if insert_before {
-        format!("{inserted}{base}")
-    } else {
-        format!("{base}{inserted}")
-    };
+    let composed = compose(base, inserted, insert_before);
     split_at_display_width(&composed, width as usize).0
 }
 
