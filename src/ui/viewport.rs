@@ -7,11 +7,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use ratatui::layout::Rect;
+
 use crate::editor::EditRow;
 use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
 use crate::text::split_at_display_width;
 
-use super::{GRID_OVERHEAD_W, cell_text, hard_line_slices};
+use super::{GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
@@ -57,6 +59,189 @@ pub struct Slice {
     pub viewport: Viewport,
     /// 自 `viewport.top` 起、長度為 `min(lines, MAX_ROWS - top)` 的列。
     pub rows: Vec<RowLayout>,
+}
+
+/// 每幀命中幾何：由當幀 [`Slice`] 與 grid 區塊產出，供下一個事件使用。
+///
+/// 與繪製同一份事實（ADR-0022）：只留命中需要的資料——grid 區塊（含邊框）、
+/// 視窗原點、各可見列高與各可見欄寬；命中函式不重算排版常數。
+#[derive(Debug, Clone, Default)]
+pub struct HitGeometry {
+    /// grid 區塊（含上下左右邊框，與 [`crate::ui::draw`] 同一塊）。
+    grid: Rect,
+    /// 視窗列原點（切片第一列的絕對列號）。
+    top: usize,
+    /// 視窗欄原點（切片第一欄的絕對欄號）。
+    left: usize,
+    /// 自 `top` 起的可見列高（顯示列高，含折行與存量列高）。
+    row_heights: Vec<u16>,
+    /// 自 `left` 起的可見欄寬（與表格欄寬同一來源）。
+    col_widths: Vec<u16>,
+}
+
+impl HitGeometry {
+    /// 由當幀切片與 grid 區塊建幾何：同一次推導的切片，不另算排版。
+    pub fn from_slice(grid: Rect, slice: &Slice, sheet: &Worksheet) -> Self {
+        let left = slice.viewport.left;
+        let end = painted_end(left, slice.viewport.cols);
+        let col_widths = (left..end).map(|c| sheet.col_width(c)).collect();
+        let row_heights = slice
+            .rows
+            .iter()
+            .map(|row| u16::try_from(row.height).unwrap_or(u16::MAX))
+            .collect();
+        Self {
+            grid,
+            top: slice.viewport.top,
+            left,
+            row_heights,
+            col_widths,
+        }
+    }
+}
+
+/// grid 命中邊界（不含邊框的內緣與資料區起點）。
+struct GridBounds {
+    /// 第一可見資料列（欄名列之下）。
+    data_top: u16,
+    /// 第一可見資料欄（列號欄與欄距之後）。
+    data_left: u16,
+    /// 內緣右界（不含右邊框）。
+    inner_right: u16,
+    /// 內緣下界（不含下邊框）。
+    inner_bottom: u16,
+}
+
+/// 由 grid 區塊推命中邊界；空區塊回 `None`（不 panic）。
+fn grid_bounds(geometry: &HitGeometry) -> Option<GridBounds> {
+    let grid = geometry.grid;
+    if grid.width == 0 || grid.height == 0 {
+        return None;
+    }
+    // 內緣不含四邊邊框：`Borders::ALL` 每邊 `TABLE_BORDER_W / 2`（左右合計
+    // 即 [`TABLE_BORDER_W`]）；右／下邊框本身不命中。
+    let border = TABLE_BORDER_W / 2;
+    let inner_left = grid.x.checked_add(border)?;
+    let inner_top = grid.y.checked_add(border)?;
+    let inner_right = grid.x.checked_add(grid.width)?.checked_sub(border)?;
+    let inner_bottom = grid.y.checked_add(grid.height)?.checked_sub(border)?;
+    // 內緣第一列是欄名列；資料列自下一列起。
+    let data_top = inner_top.checked_add(1)?;
+    // 列號欄 + 欄距之後才是第一欄資料；右側空白與邊框不命中。
+    let data_left = inner_left
+        .checked_add(ROW_HEADER_W)?
+        .checked_add(COLUMN_SPACING)?;
+    Some(GridBounds {
+        data_top,
+        data_left,
+        inner_right,
+        inner_bottom,
+    })
+}
+
+/// 螢幕座標 → 格位址 `(列, 欄)`；標頭、邊框、欄距與空白區回 `None`。
+///
+/// 純函式（ADR-0022）：y 由欄名列之下累加顯示列高、止於下邊框；x 由列號欄與
+/// 欄距之後累加欄寬、止於右邊框。最後一列／欄可被裁切，最後一欄右側空白忽略。
+/// 溢出顯示的文字以指標所在欄為準，不追來源格。
+pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
+    let bounds = grid_bounds(geometry)?;
+    if row < bounds.data_top || row >= bounds.inner_bottom {
+        return None;
+    }
+    if column < bounds.data_left || column >= bounds.inner_right {
+        return None;
+    }
+    let mut y = bounds.data_top;
+    let mut hit_row = None;
+    for (offset, height) in geometry.row_heights.iter().enumerate() {
+        let height = (*height).max(1);
+        if row < y {
+            break;
+        }
+        if row < y.saturating_add(height) {
+            hit_row = Some(geometry.top.saturating_add(offset));
+            break;
+        }
+        y = y.saturating_add(height);
+        if y >= bounds.inner_bottom {
+            break;
+        }
+    }
+    let hit_row = hit_row?;
+    let mut x = bounds.data_left;
+    for (offset, width) in geometry.col_widths.iter().enumerate() {
+        let width = (*width).max(1);
+        if column < x {
+            break;
+        }
+        if column < x.saturating_add(width) {
+            return Some((hit_row, geometry.left.saturating_add(offset)));
+        }
+        x = x.saturating_add(width).saturating_add(COLUMN_SPACING);
+        if x >= bounds.inner_right {
+            break;
+        }
+    }
+    None
+}
+
+/// 螢幕座標 → 最近的合法可見格；命中時與 [`hit_test`] 相同。
+///
+/// 供拖曳夾取（ADR-0022）：指標在資料區外（標頭、邊框、狀態列、最後一欄
+/// 右側空白、超界值）時投影到最近的可見資料格，正規化矩形因此永遠落在畫得
+/// 出的格上。沒有可見資料列／欄時回 `None`，不 panic。
+pub fn hit_test_clamped(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
+    if let Some(hit) = hit_test(geometry, column, row) {
+        return Some(hit);
+    }
+    let bounds = grid_bounds(geometry)?;
+    if bounds.data_top >= bounds.inner_bottom
+        || bounds.data_left >= bounds.inner_right
+        || geometry.row_heights.is_empty()
+        || geometry.col_widths.is_empty()
+    {
+        return None;
+    }
+    let row_offset = nearest_visible_row(geometry, row, &bounds)?;
+    let col_offset = nearest_visible_col(geometry, column, &bounds)?;
+    Some((
+        geometry.top.saturating_add(row_offset),
+        geometry.left.saturating_add(col_offset),
+    ))
+}
+
+/// 指標列 → 最近可見列位移：資料區之上夾到第一列、之下夾到最後可見列。
+fn nearest_visible_row(geometry: &HitGeometry, row: u16, bounds: &GridBounds) -> Option<usize> {
+    let mut y = bounds.data_top;
+    for (offset, height) in geometry.row_heights.iter().enumerate() {
+        if y >= bounds.inner_bottom {
+            return offset.checked_sub(1);
+        }
+        let end = y.saturating_add((*height).max(1));
+        if row < end {
+            return Some(offset);
+        }
+        y = end;
+    }
+    geometry.row_heights.len().checked_sub(1)
+}
+
+/// 指標欄 → 最近可見欄位移：左側夾到第一欄、右側空白與邊框夾到最後可見欄；
+/// 指標落在欄距時取右鄰欄（下一個間隔的最近可見格）。
+fn nearest_visible_col(geometry: &HitGeometry, column: u16, bounds: &GridBounds) -> Option<usize> {
+    let mut x = bounds.data_left;
+    for (offset, width) in geometry.col_widths.iter().enumerate() {
+        if x >= bounds.inner_right {
+            return offset.checked_sub(1);
+        }
+        let end = x.saturating_add((*width).max(1));
+        if column < end {
+            return Some(offset);
+        }
+        x = end.saturating_add(COLUMN_SPACING);
+    }
+    geometry.col_widths.len().checked_sub(1)
 }
 
 /// 單列量測結果；一幀內同一列只量一次（[`derive`] 記憶化）。
@@ -206,6 +391,21 @@ fn measure_row(
     }
 }
 
+/// 單列顯示列高（滾輪步長用）：與 [`derive`] 共用同一支 [`measure_row`]。
+///
+/// 內容驅動時為折行後高度（含 `lines` 上限），否則為存量列高。
+pub fn display_height(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    cols: usize,
+    wrap_enabled: bool,
+    lines: usize,
+    edit: Option<&EditRow>,
+) -> usize {
+    measure_row(sheet, row, left, cols, wrap_enabled, lines, edit).height
+}
+
 /// 單列顯示列高查詢（狀態列用）：內容驅動時回 `Some(顯示列高)`，否則 `None`。
 ///
 /// 與 [`derive`] 共用同一支 [`measure_row`]，不重複量測折行規則。
@@ -222,7 +422,45 @@ pub fn row_display_height(
     measured.content_driven.then_some(measured.height)
 }
 
-/// 每幀唯一推導：由格游標、前一個視窗與 grid 尺寸衍生當幀視窗與列切片。
+/// 滾輪垂直自由捲動後的列原點（ADR-0022）：由 `prev` 沿列累加顯示列高，
+/// 跨越至少 `step_lines` 個顯示行（取整列、至少 1 列），夾在合法列範圍。
+///
+/// `down` 為真往後捲、否則往前捲；只量測 `prev` 已存的視窗預算，不追逐
+/// 游標。與 [`derive`] 共用 [`display_height`]／[`measure_row`]，不重寫列高
+/// 與折行規則。純函數，超界原點與退化預算只夾取、不 panic。
+pub fn scrolled_top(
+    sheet: &Worksheet,
+    prev: Viewport,
+    wrap_enabled: bool,
+    step_lines: usize,
+    down: bool,
+) -> usize {
+    let left = prev.left;
+    let cols = prev.cols.max(1);
+    let lines = prev.lines.max(1);
+    let height_at = |row: usize| display_height(sheet, row, left, cols, wrap_enabled, lines, None);
+    let mut top = prev.top.min(MAX_ROWS - 1);
+    let mut covered = 0usize;
+    if down {
+        while covered < step_lines && top + 1 < MAX_ROWS {
+            covered = covered.saturating_add(height_at(top));
+            top += 1;
+        }
+    } else {
+        while covered < step_lines && top > 0 {
+            top -= 1;
+            covered = covered.saturating_add(height_at(top));
+        }
+    }
+    top
+}
+
+/// 每幀唯一推導：由格游標、跟隨開關、前一個視窗與 grid 尺寸衍生當幀視窗與
+/// 列切片。
+///
+/// `follow` 為真時追逐游標並保證游標列整列、游標欄在可見預算內
+/// （ADR-0005／ADR-0011）；為假時兩個原點沿用 `prev` 並只夾回合法範圍，
+/// 不追逐游標，游標可以離開畫面（ADR-0022 的自由捲動）。
 ///
 /// 純函數，不修改輸入。每列只量測一次（原點與切片共用同一份折行結果）。
 // 八個輸入即 ADR-0011 的推導介面；打包成結構只會讓呼叫端多一層轉接。
@@ -231,6 +469,7 @@ pub fn derive(
     sheet: &Worksheet,
     cursor_row: usize,
     cursor_col: usize,
+    follow: bool,
     prev: Viewport,
     grid_width: u16,
     grid_height: u16,
@@ -238,13 +477,18 @@ pub fn derive(
     edit: Option<&EditRow>,
 ) -> Slice {
     let lines = visible_lines(grid_height).max(1);
-    let left = left_for_sheet(grid_width, cursor_col, prev.left, sheet);
+    // 跟隨時追逐游標；自由捲動時沿用上一個原點，只夾回合法範圍（ADR-0022）。
+    let left = if follow {
+        left_for_sheet(grid_width, cursor_col, prev.left, sheet)
+    } else {
+        prev.left.min(MAX_COLS - 1)
+    };
     let cols = visible_cols_for_sheet(grid_width, left, sheet).max(1);
     let painted_cols = painted_end(left, cols).saturating_sub(left);
     // 記憶化：高度感知原點可能先量上方列，切片再取用同一份結果。
     let measured = RefCell::new(HashMap::<usize, MeasuredRow>::new());
     let edit_for_row = |row: usize| if row == cursor_row { edit } else { None };
-    let top = {
+    let top = if follow {
         let height_at = |row: usize| -> usize {
             let mut cache = measured.borrow_mut();
             if let Some(entry) = cache.get(&row) {
@@ -265,6 +509,8 @@ pub fn derive(
             height
         };
         origin_height_aware(cursor_row, prev.top, lines, height_at)
+    } else {
+        prev.top.min(MAX_ROWS - 1)
     };
     let end_row = (top + lines).min(MAX_ROWS);
     let rows: Vec<RowLayout> = (top..end_row)
@@ -294,17 +540,21 @@ pub fn derive(
         lines,
         cols,
     };
-    debug_assert!(
-        left <= cursor_col && cursor_col < left + cols,
-        "格游標欄必須在可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
-    );
-    debug_assert!(
-        {
-            let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
-            cursor_row_visible(top, cursor_row, &heights, lines)
-        },
-        "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
-    );
+    // ADR-0005／ADR-0011 的可見性不變式只在跟隨時成立：自由捲動（含水平）
+    // 刻意讓游標離開畫面，不可以斷言游標可見。
+    if follow {
+        debug_assert!(
+            left <= cursor_col && cursor_col < left + cols,
+            "格游標欄必須在可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
+        );
+        debug_assert!(
+            {
+                let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
+                cursor_row_visible(top, cursor_row, &heights, lines)
+            },
+            "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
+        );
+    }
     Slice { viewport, rows }
 }
 
@@ -431,6 +681,161 @@ pub fn wrap_display_height(needed: usize, vis_lines: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 合成命中幾何：grid 區塊、視窗原點、各列高與各欄寬直接給定（不經推導）。
+    fn synthetic(
+        grid: Rect,
+        top: usize,
+        left: usize,
+        row_heights: &[u16],
+        col_widths: &[u16],
+    ) -> HitGeometry {
+        HitGeometry {
+            grid,
+            top,
+            left,
+            row_heights: row_heights.to_vec(),
+            col_widths: col_widths.to_vec(),
+        }
+    }
+
+    #[test]
+    fn hit_test_ignores_headers_borders_and_status_area() {
+        // 固定版面：grid 80x17（表頭 y=1、資料 y=2..15、下邊框 y=16），欄名列 x=1..5。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)), "first data cell");
+        // 上緣、欄名列、左緣、列號欄、下邊框、狀態列、超界座標一律忽略。
+        for (x, y) in [
+            (8, 0),     // 上緣
+            (8, 1),     // 欄名列
+            (0, 4),     // 左緣
+            (3, 4),     // 列號欄
+            (8, 16),    // 下邊框
+            (8, 17),    // 狀態列
+            (8, 65535), // release 環繞的超界列
+            (65535, 4), // 超界欄
+        ] {
+            assert_eq!(hit_test(&g, x, y), None, "({x},{y}) must be ignored");
+        }
+    }
+
+    #[test]
+    fn hit_test_accumulates_display_row_heights() {
+        // 列高 2/3/1：同一邏輯列的不同顯示行都映到同一列。
+        let g = synthetic(Rect::new(0, 0, 80, 20), 5, 0, &[2, 3, 1], &[12; 5]);
+        for y in [2, 3] {
+            assert_eq!(hit_test(&g, 7, y), Some((5, 0)), "row 5 at y={y}");
+        }
+        for y in [4, 5, 6] {
+            assert_eq!(hit_test(&g, 7, y), Some((6, 0)), "row 6 at y={y}");
+        }
+        assert_eq!(hit_test(&g, 7, 7), Some((7, 0)));
+    }
+
+    #[test]
+    fn hit_test_ignores_one_cell_column_gap() {
+        // 欄距 1：欄 0 佔 x=7..18，x=19 是欄距，欄 1 自 x=20 起。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12, 12]);
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)));
+        assert_eq!(hit_test(&g, 18, 2), Some((0, 0)));
+        assert_eq!(hit_test(&g, 19, 2), None, "spacing column must be ignored");
+        assert_eq!(hit_test(&g, 20, 2), Some((0, 1)));
+        assert_eq!(hit_test(&g, 31, 2), Some((0, 1)));
+        assert_eq!(hit_test(&g, 32, 2), None, "gap after the last column");
+    }
+
+    #[test]
+    fn hit_test_stops_clipped_last_row_at_bottom_border() {
+        // grid 高 6：內緣 y=1..5；第三列名義高 3，但只露出第一行就被下邊框裁切。
+        let g = synthetic(Rect::new(0, 0, 20, 6), 0, 0, &[1, 1, 3], &[12]);
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)));
+        assert_eq!(hit_test(&g, 7, 3), Some((1, 0)));
+        assert_eq!(hit_test(&g, 7, 4), Some((2, 0)), "clipped row still maps");
+        assert_eq!(hit_test(&g, 7, 5), None, "bottom border");
+        assert_eq!(hit_test(&g, 7, 6), None);
+    }
+
+    #[test]
+    fn hit_test_clips_last_column_and_ignores_blank_right_of_it() {
+        // 最後一欄名義寬 75 被右邊框裁切：欄內 x 仍選該欄，邊框本身忽略。
+        let clipped = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[75]);
+        assert_eq!(hit_test(&clipped, 7, 2), Some((0, 0)));
+        assert_eq!(hit_test(&clipped, 78, 2), Some((0, 0)));
+        assert_eq!(hit_test(&clipped, 79, 2), None, "right border");
+
+        // 最後一欄右側的空白（欄寬總和小於內寬）忽略。
+        let blank = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12]);
+        assert_eq!(hit_test(&blank, 18, 2), Some((0, 0)));
+        for x in [20, 40, 78] {
+            assert_eq!(hit_test(&blank, x, 2), None, "blank right of column");
+        }
+    }
+
+    #[test]
+    fn hit_test_maps_viewport_origin_to_absolute_addresses() {
+        // 視窗原點 (3, 2)：螢幕左上資料格是 C4（0-based 列 3、欄 2）。
+        let g = synthetic(Rect::new(0, 0, 80, 20), 3, 2, &[1; 14], &[12; 3]);
+        assert_eq!(hit_test(&g, 7, 2), Some((3, 2)));
+        assert_eq!(hit_test(&g, 20, 5), Some((6, 3)));
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_above_data_area_to_first_visible_cell() {
+        // 拖曳到上邊框、欄名列或螢幕外：夾到第一可見列與指標所在／最近欄。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 3, 2, &[1; 14], &[12; 5]);
+        for (x, y) in [(8, 0), (8, 1), (7, 0)] {
+            assert_eq!(hit_test_clamped(&g, x, y), Some((3, 2)), "({x},{y})");
+        }
+        // 欄已命中時只夾列：x=20 是第二可見欄（絕對欄 3）。
+        assert_eq!(hit_test_clamped(&g, 20, 0), Some((3, 3)));
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_below_bottom_border_to_last_visible_row() {
+        // 下邊框、狀態列與超界列都夾到最後可見列（14 列資料的最後一列）。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        for (x, y) in [(8, 16), (8, 17), (8, 65535)] {
+            assert_eq!(hit_test_clamped(&g, x, y), Some((13, 0)), "({x},{y})");
+        }
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_left_of_data_columns_to_first_visible_column() {
+        // 左邊框與列號欄都夾到第一可見欄；列仍由 y 決定。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        for x in [0, 3, 6] {
+            assert_eq!(hit_test_clamped(&g, x, 4), Some((2, 0)), "x={x}");
+        }
+    }
+
+    #[test]
+    fn hit_test_clamped_snaps_right_of_last_painted_column_to_last_column() {
+        // 最後一欄右側空白、右邊框與超界欄都夾到最後可見欄。
+        let g = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[12; 5]);
+        for x in [72, 75, 78, 79, 65535] {
+            assert_eq!(hit_test_clamped(&g, x, 4), Some((2, 4)), "x={x}");
+        }
+    }
+
+    #[test]
+    fn hit_test_clamped_keeps_clipped_last_row_and_column() {
+        // grid 高 6：第三列只露第一行就被下邊框裁切；最後一欄寬 75 被右邊框裁切。
+        let g = synthetic(Rect::new(0, 0, 20, 6), 0, 0, &[1, 1, 3], &[75]);
+        assert_eq!(hit_test_clamped(&g, 7, 5), Some((2, 0)), "bottom border");
+        assert_eq!(hit_test_clamped(&g, 7, 6), Some((2, 0)), "outside grid");
+        assert_eq!(hit_test_clamped(&g, 19, 2), Some((0, 0)), "right border");
+    }
+
+    #[test]
+    fn hit_test_clamped_returns_none_without_visible_cells() {
+        // 空幾何與無資料列的 grid 不可夾取：回 None 不 panic。
+        let empty = synthetic(Rect::new(0, 0, 0, 0), 0, 0, &[], &[]);
+        assert_eq!(hit_test_clamped(&empty, 3, 3), None);
+        let no_rows = synthetic(Rect::new(0, 0, 80, 3), 0, 0, &[], &[12]);
+        assert_eq!(hit_test_clamped(&no_rows, 3, 3), None);
+        let no_cols = synthetic(Rect::new(0, 0, 80, 17), 0, 0, &[1; 14], &[]);
+        assert_eq!(hit_test_clamped(&no_cols, 3, 3), None);
+    }
 
     #[test]
     fn wrap_short_exact_ascii_and_empty() {
@@ -674,11 +1079,129 @@ mod tests {
     }
 
     #[test]
-    fn derive_keeps_cursor_visible_contained_idempotent_and_sliced() {
+    fn scrolled_top_steps_three_flat_rows() {
+        let ws = Worksheet::new("S");
+        let prev = Viewport {
+            top: 0,
+            left: 0,
+            lines: 20,
+            cols: 8,
+        };
+        assert_eq!(scrolled_top(&ws, prev, false, 3, true), 3);
+        assert_eq!(scrolled_top(&ws, prev, false, 3, false), 0);
+
+        let lower = Viewport { top: 6, ..prev };
+        assert_eq!(scrolled_top(&ws, lower, false, 3, false), 3);
+    }
+
+    #[test]
+    fn scrolled_top_rounds_tall_rows_up_to_whole_rows() {
+        // 一次 3 顯示行：列高 h 每次前進 ceil(3/h) 列，至少 1 列。
+        for height in 2..=8u16 {
+            let mut ws = Worksheet::new("S");
+            for row in 0..12 {
+                ws.set_row_height(row, height).unwrap();
+            }
+            let prev = Viewport {
+                top: 0,
+                left: 0,
+                lines: 20,
+                cols: 8,
+            };
+            let want = (3usize.div_ceil(height as usize)).max(1);
+            assert_eq!(
+                scrolled_top(&ws, prev, false, 3, true),
+                want,
+                "down at row height {height}"
+            );
+            let lower = Viewport { top: 8, ..prev };
+            assert_eq!(
+                scrolled_top(&ws, lower, false, 3, false),
+                8 - want,
+                "up at row height {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrolled_top_clamps_at_last_row_when_scrolling_down() {
+        let ws = Worksheet::new("S");
+        let prev = Viewport {
+            top: MAX_ROWS - 1,
+            left: 0,
+            lines: 20,
+            cols: 8,
+        };
+        assert_eq!(scrolled_top(&ws, prev, false, 3, true), MAX_ROWS - 1);
+        let near = Viewport {
+            top: MAX_ROWS - 2,
+            ..prev
+        };
+        assert_eq!(scrolled_top(&ws, near, false, 3, true), MAX_ROWS - 1);
+        let out = Viewport {
+            top: MAX_ROWS + 5,
+            ..prev
+        };
+        assert_eq!(
+            scrolled_top(&ws, out, false, 3, true),
+            MAX_ROWS - 1,
+            "out-of-range origin clamps before stepping"
+        );
+    }
+
+    #[test]
+    fn scrolled_top_clamps_at_first_row_when_scrolling_up() {
+        let ws = Worksheet::new("S");
+        for top in [0, 1, 2] {
+            let prev = Viewport {
+                top,
+                left: 0,
+                lines: 20,
+                cols: 8,
+            };
+            assert_eq!(
+                scrolled_top(&ws, prev, false, 3, false),
+                0,
+                "up from row {top}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrolled_top_is_pure_and_never_panics() {
+        // 相同輸入重複呼叫得到同一答案；退化預算與超界原點都不 panic。
+        let ws = Worksheet::new("S");
+        let cases = [
+            Viewport::default(),
+            Viewport {
+                top: MAX_ROWS,
+                left: MAX_COLS,
+                lines: 0,
+                cols: 0,
+            },
+            Viewport {
+                top: MAX_ROWS - 1,
+                left: 0,
+                lines: 1,
+                cols: 1,
+            },
+        ];
+        for prev in cases {
+            for down in [false, true] {
+                let first = scrolled_top(&ws, prev, false, 3, down);
+                let second = scrolled_top(&ws, prev, false, 3, down);
+                assert_eq!(first, second, "scrolled_top must be pure");
+                assert!(first < MAX_ROWS, "origin must stay in range");
+            }
+        }
+    }
+
+    #[test]
+    fn derive_follows_cursor_or_preserves_free_scroll_origin() {
         use crate::model::Cell;
 
         // 取樣維度：grid 寬高、欄寬、存量列高（含超過行預算者）、W、格內換行、
-        // 編輯範圍與前一個視窗（滯後）。
+        // 編輯範圍、前一個視窗（滯後）與跟隨開關。
         let grid_sizes = [(0u16, 0u16), (20, 3), (40, 4), (80, 8), (80, 20), (120, 30)];
         let widths = [4u16, 20];
         let cursor_rows = [0usize, 2, 7, MAX_ROWS - 1];
@@ -700,6 +1223,13 @@ mod tests {
             Viewport {
                 top: MAX_ROWS - 2,
                 left: 0,
+                lines: 20,
+                cols: 8,
+            },
+            // 超界原點：自由捲動只夾回合法範圍。
+            Viewport {
+                top: MAX_ROWS,
+                left: MAX_COLS,
                 lines: 20,
                 cols: 8,
             },
@@ -748,76 +1278,113 @@ mod tests {
                                     lines: lines.clone(),
                                 });
                                 for &prev in &prev_views {
-                                    let ctx = || {
-                                        format!(
-                                            "content={content:?} width={width} grid={grid_width}x{grid_height} \
-                                             wrap={wrap} cursor=({cursor_row},{cursor_col}) edit={edit_idx} prev={prev:?}"
-                                        )
-                                    };
-                                    let slice = derive(
-                                        ws,
-                                        cursor_row,
-                                        cursor_col,
-                                        prev,
-                                        grid_width,
-                                        grid_height,
-                                        wrap,
-                                        edit.as_ref(),
-                                    );
-                                    // (a) 列原點在格游標列之上或同列。
-                                    assert!(slice.viewport.top <= cursor_row, "{}", ctx());
-                                    assert_eq!(slice.viewport.lines, lines, "{}", ctx());
-                                    // (c) 格游標欄落在 [left, left + cols)。
-                                    assert!(slice.viewport.left <= cursor_col, "{}", ctx());
-                                    assert!(
-                                        cursor_col < slice.viewport.left + slice.viewport.cols,
-                                        "{}",
-                                        ctx()
-                                    );
-                                    // (e) 切片長度 = min(lines, MAX_ROWS - top)。
-                                    assert_eq!(
-                                        slice.rows.len(),
-                                        lines.min(MAX_ROWS - slice.viewport.top),
-                                        "{}",
-                                        ctx()
-                                    );
-                                    // (b) 游標列整列可見；存量列高超過行預算時置頂（ADR-0005）。
-                                    let offset = cursor_row - slice.viewport.top;
-                                    assert!(offset < slice.rows.len(), "{}", ctx());
-                                    let height = slice.rows[offset].height;
-                                    if height > lines {
-                                        assert_eq!(slice.viewport.top, cursor_row, "{}", ctx());
-                                    } else {
-                                        let above: usize =
-                                            slice.rows[..offset].iter().map(|r| r.height).sum();
-                                        assert!(above + height <= lines, "{}", ctx());
-                                    }
-                                    // (f) 前一個原點在游標列之上卻被推到更上緣時，必是它
-                                    // 原本就塞不下（最小捲動）；用回傳切片的高度檢查。
-                                    if prev.top <= cursor_row && slice.viewport.top < prev.top {
-                                        let start = prev.top - slice.viewport.top;
-                                        let end = cursor_row - slice.viewport.top;
-                                        assert!(end < slice.rows.len(), "{}", ctx());
-                                        let sum: usize =
-                                            slice.rows[start..=end].iter().map(|r| r.height).sum();
-                                        assert!(
-                                            sum > lines,
-                                            "previous origin still fits: sum={sum} {}",
+                                    for &follow in &[true, false] {
+                                        let ctx = || {
+                                            format!(
+                                                "content={content:?} width={width} grid={grid_width}x{grid_height} \
+                                                 wrap={wrap} cursor=({cursor_row},{cursor_col}) edit={edit_idx} \
+                                                 prev={prev:?} follow={follow}"
+                                            )
+                                        };
+                                        let slice = derive(
+                                            ws,
+                                            cursor_row,
+                                            cursor_col,
+                                            follow,
+                                            prev,
+                                            grid_width,
+                                            grid_height,
+                                            wrap,
+                                            edit.as_ref(),
+                                        );
+                                        // (e) 行預算與切片長度 = min(lines, MAX_ROWS - top)：
+                                        // 跟隨與自由捲動同一契約。
+                                        assert_eq!(slice.viewport.lines, lines, "{}", ctx());
+                                        assert_eq!(
+                                            slice.rows.len(),
+                                            lines.min(MAX_ROWS - slice.viewport.top),
+                                            "{}",
                                             ctx()
                                         );
+                                        if follow {
+                                            // (a) 列原點在格游標列之上或同列。
+                                            assert!(slice.viewport.top <= cursor_row, "{}", ctx());
+                                            // (c) 格游標欄落在 [left, left + cols)。
+                                            assert!(slice.viewport.left <= cursor_col, "{}", ctx());
+                                            assert!(
+                                                cursor_col
+                                                    < slice.viewport.left + slice.viewport.cols,
+                                                "{}",
+                                                ctx()
+                                            );
+                                            // (b) 游標列整列可見；存量列高超過行預算時置頂
+                                            // （ADR-0005）。
+                                            let offset = cursor_row - slice.viewport.top;
+                                            assert!(offset < slice.rows.len(), "{}", ctx());
+                                            let height = slice.rows[offset].height;
+                                            if height > lines {
+                                                assert_eq!(
+                                                    slice.viewport.top,
+                                                    cursor_row,
+                                                    "{}",
+                                                    ctx()
+                                                );
+                                            } else {
+                                                let above: usize = slice.rows[..offset]
+                                                    .iter()
+                                                    .map(|r| r.height)
+                                                    .sum();
+                                                assert!(above + height <= lines, "{}", ctx());
+                                            }
+                                            // (f) 前一個原點在游標列之上卻被推到更上緣時，
+                                            // 必是它原本就塞不下（最小捲動）；用回傳切片的高度
+                                            // 檢查。
+                                            if prev.top <= cursor_row
+                                                && slice.viewport.top < prev.top
+                                            {
+                                                let start = prev.top - slice.viewport.top;
+                                                let end = cursor_row - slice.viewport.top;
+                                                assert!(end < slice.rows.len(), "{}", ctx());
+                                                let sum: usize = slice.rows[start..=end]
+                                                    .iter()
+                                                    .map(|r| r.height)
+                                                    .sum();
+                                                assert!(
+                                                    sum > lines,
+                                                    "previous origin still fits: sum={sum} {}",
+                                                    ctx()
+                                                );
+                                            }
+                                        } else {
+                                            // 自由捲動：兩個原點都沿用前值（只夾回合法範圍），
+                                            // 不追逐游標；游標列／欄可見性刻意不成立。
+                                            assert_eq!(
+                                                slice.viewport.top,
+                                                prev.top.min(MAX_ROWS - 1),
+                                                "{}",
+                                                ctx()
+                                            );
+                                            assert_eq!(
+                                                slice.viewport.left,
+                                                prev.left.min(MAX_COLS - 1),
+                                                "{}",
+                                                ctx()
+                                            );
+                                        }
+                                        // (d) 同一 follow 下以結果自身為前一個視窗再推導不震盪。
+                                        let again = derive(
+                                            ws,
+                                            cursor_row,
+                                            cursor_col,
+                                            follow,
+                                            slice.viewport,
+                                            grid_width,
+                                            grid_height,
+                                            wrap,
+                                            edit.as_ref(),
+                                        );
+                                        assert_eq!(again.viewport, slice.viewport, "{}", ctx());
                                     }
-                                    // (d) 以結果自身為前一個視窗再推導不震盪。
-                                    let again = derive(
-                                        ws,
-                                        cursor_row,
-                                        cursor_col,
-                                        slice.viewport,
-                                        grid_width,
-                                        grid_height,
-                                        wrap,
-                                        edit.as_ref(),
-                                    );
-                                    assert_eq!(again.viewport, slice.viewport, "{}", ctx());
                                 }
                             }
                         }

@@ -3,6 +3,8 @@
 Status: accepted（`EditScope` 由編輯器的 `EditRow` 取代，ADR-0014）
 
 > `EditScope` 已由編輯器的 `EditRow` 取代（ADR-0014）：viewport 的 `derive`／`row_display_height` 改收 `Option<&EditRow>`，推導契約不變；編輯格的捲動窗也改由編輯器擁有。其餘視窗推導、時機與不變式不變。
+>
+> 部分由 ADR-0022 修訂：`derive` 多收 `follow`；自由捲動時不追逐游標，跟隨時契約不變。
 
 視窗目前由兩處推導。`AppState` 快取 `viewport_top`、`viewport_left`、`vis_cols`、`vis_lines`、`last_grid_width`、`last_grid_height`，移動、編輯、結構與切表命令共 29 處 `keep_visible`，每次都重跑一次寬度預算與顯示列高；`ui::draw` 再自行重算可見欄數、以 `top.min(cursor_row)`／`left.min(cursor_col)` 夾取原點，並逐列重新量測顯示列高與折行文字。兩者只能靠註解保證一致：對同一個事實給出不同答案時，編譯器不會發現。
 

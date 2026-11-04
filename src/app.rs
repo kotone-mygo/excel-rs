@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::commit::{self, Commit};
 use crate::config::Config;
@@ -27,6 +27,13 @@ use crate::vim::{
 
 /// Undo 深度（沿 spec：100 步環形丟棄）。
 pub const UNDO_DEPTH: usize = 100;
+
+/// 滾輪一次的垂直步長（顯示行；ADR-0022）。
+const WHEEL_STEP_LINES: usize = 3;
+
+/// 覆蓋層滾輪步長（內容行；#107）：垂直滾輪一次捲 3 行，沿用各覆蓋
+/// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
+const OVERLAY_WHEEL_STEP: isize = 3;
 
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
 ///
@@ -91,6 +98,27 @@ pub fn append_log_line(line: &str) {
             .unwrap_or(0);
         let _ = writeln!(f, "[{ts}] {line}");
     }
+}
+
+/// 垂直滾輪的覆蓋層捲動增量（一次 ±[`OVERLAY_WHEEL_STEP`] 行）；
+/// 橫向滾輪與其他事件回 `None`。
+fn vertical_wheel_delta(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollDown => Some(OVERLAY_WHEEL_STEP),
+        MouseEventKind::ScrollUp => Some(-OVERLAY_WHEEL_STEP),
+        _ => None,
+    }
+}
+
+/// 任一方向滾輪事件（含終端機原生水平回報；Insert 中全部無效）。
+fn is_wheel(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+    )
 }
 
 /// 貼上時可插入輸入緩衝的一般字元：所有控制字元（C0、C1、DEL）除外（#40、#38）；
@@ -257,12 +285,20 @@ pub struct AppState {
     mode: Mode,
     /// Vim 開關。
     vim_enabled: bool,
+    /// 滑鼠擷取期望狀態（config 初始、`:set mouse on|off` 改；`main` 每次
+    /// 讀事件前與終端機現況對帳，#104）。
+    mouse_enabled: bool,
     /// 全域自動換行旗標（#34 純檢視：預設關，不寫檔不入復原棧）。
     wrap_enabled: bool,
     /// 狀態列訊息（含 config 警告）。
     status_message: Option<String>,
     /// 跨幀保留的視窗（每幀由 [`crate::ui::viewport::derive`] 推導一次，ADR-0011）。
     viewport: crate::ui::viewport::Viewport,
+    /// 是否跟隨格游標（滾輪設 `false`；任何鍵或左鍵按下恢復 `true`，ADR-0022）。
+    /// 純檢視狀態，不進檔案內容、不影響未存檔變更。
+    follow: bool,
+    /// 上一幀的命中幾何（每幀由同一份切片產出，供下一個滑鼠事件使用，#104）。
+    mouse_geometry: crate::ui::viewport::HitGeometry,
     /// Undo 棧（前後快照，至多 [`UNDO_DEPTH`] 步，環形丟棄最早）。
     undo_stack: Vec<UndoEntry>,
     /// Redo 棧（undo 後可重做；新操作清空）。
@@ -307,7 +343,8 @@ pub struct AppState {
     help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
     help_scroll: usize,
-    /// 一覽上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#23）。
+    /// 一覽上次已知的內容可見行數（半頁步長與夾取依據，`draw_to` 更新；
+    /// 已扣上下邊框與固定 footer，#23／#107）。
     help_vis_lines: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     help_return_mode: Mode,
@@ -319,7 +356,8 @@ pub struct AppState {
     cheat_sheet_visible: bool,
     /// 公式速查捲動偏移（行數，#85）。
     cheat_sheet_scroll: usize,
-    /// 公式速查上次已知可見行數（半頁步長與夾取依據，`draw_to` 更新，#85）。
+    /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
+    /// 更新；已扣上下邊框與固定 footer，#85／#107）。
     cheat_sheet_vis_lines: usize,
 }
 
@@ -340,9 +378,12 @@ impl AppState {
             cursor_col: 0,
             mode: Mode::Normal,
             vim_enabled: config.vim.enabled,
+            mouse_enabled: config.mouse.enabled,
             wrap_enabled: false,
             status_message,
             viewport: crate::ui::viewport::Viewport::default(),
+            follow: true,
+            mouse_geometry: crate::ui::viewport::HitGeometry::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_g: false,
@@ -527,6 +568,12 @@ impl AppState {
         self.help_max_scroll()
     }
 
+    /// 公式速查捲動偏移（測試查詢）。
+    #[cfg(test)]
+    pub fn cheat_sheet_scroll(&self) -> usize {
+        self.cheat_sheet_scroll
+    }
+
     /// 跨幀視窗錨點（測試查詢）。
     #[cfg(test)]
     pub fn viewport(&self) -> crate::ui::viewport::Viewport {
@@ -567,6 +614,11 @@ impl AppState {
     #[cfg(test)]
     pub fn vim_enabled(&self) -> bool {
         self.vim_enabled
+    }
+
+    /// 滑鼠擷取期望狀態（`main` 每次讀事件前的對帳依據，也是具名查詢）。
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse_enabled
     }
 
     /// 全域自動換行旗標（測試查詢）。
@@ -689,14 +741,22 @@ impl AppState {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
-    /// 移動游標（含夾取；視窗由下一幀推導跟隨）。
+    /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
+    /// [`AppState::move_cursor_to`]，夾取與清除待定前綴只有一份實作。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
         let rows = self.row_count() as isize;
         let cols = self.col_count() as isize;
         let r = (self.cursor_row as isize + drow).clamp(0, rows - 1) as usize;
         let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
-        self.cursor_row = r;
-        self.cursor_col = c;
+        self.move_cursor_to(r, c);
+    }
+
+    /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限並清除待定前綴。
+    ///
+    /// 與相對移動同語意（丟棄數字前綴、不進歷史）；視窗由下一幀推導跟隨。
+    pub fn move_cursor_to(&mut self, row: usize, col: usize) {
+        self.cursor_row = row.min(self.row_count().saturating_sub(1));
+        self.cursor_col = col.min(self.col_count().saturating_sub(1));
         self.clear_pending();
     }
 
@@ -1147,6 +1207,27 @@ impl AppState {
             }
             .to_string(),
         );
+    }
+
+    /// 設定滑鼠擷取期望狀態（冪等；狀態列明示開／關）。
+    ///
+    /// 只改期望值，終端機實際擷取由 `main` 在下一輪讀事件前對帳（#104）。
+    pub fn set_mouse(&mut self, enabled: bool) {
+        self.mouse_enabled = enabled;
+        self.set_status(
+            if enabled {
+                "滑鼠已開啟"
+            } else {
+                "滑鼠已關閉"
+            }
+            .to_string(),
+        );
+    }
+
+    /// 啟動時終端機滑鼠擷取失敗：照常運作，狀態列留一則警告（`main` 呼叫，#104）。
+    pub fn warn_mouse_capture_failed(&mut self, detail: &str) {
+        append_log_line(&format!("WARN 滑鼠擷取失敗：{detail}"));
+        self.set_status(format!("滑鼠擷取失敗，鍵盤仍可用：{detail}"));
     }
 
     /// 切換全域自動換行（`W`，#34 骨架：只翻旗標加狀態列訊息）。
@@ -2380,6 +2461,7 @@ impl AppState {
         self.paste_unconfirmed = false;
         self.clear_pending();
         self.viewport = crate::ui::viewport::Viewport::default();
+        self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
     }
 
     /// 讀取既有 xlsx／csv 換成目前文件（#91、#96）：只讀不寫，失敗不動目前文件。
@@ -2447,13 +2529,15 @@ impl AppState {
         Ok(())
     }
 
-    /// `:set` 子命令（MVP 只認 `vim on|off`，空白寬容）。
+    /// `:set` 子命令（`vim on|off`、`mouse on|off`，空白寬容）。
     fn exec_set(&mut self, rest: &str) {
         match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["vim", "on"] => self.set_vim(true),
             ["vim", "off"] => self.set_vim(false),
+            ["mouse", "on"] => self.set_mouse(true),
+            ["mouse", "off"] => self.set_mouse(false),
             _ => {
-                self.report_error("用法：:set vim on|off".to_string());
+                self.report_error("用法：:set vim on|off | :set mouse on|off".to_string());
             }
         }
     }
@@ -2603,7 +2687,7 @@ impl AppState {
                     ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
-                     :set vim on|off 切換 | / 搜尋 n/N 走訪 | \
+                     :set vim on|off、:set mouse on|off 切換 | / 搜尋 n/N 走訪 | \
                      Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
                      ? 按鍵綁定一覽"
                         .to_string(),
@@ -2805,6 +2889,9 @@ impl AppState {
 
     /// 處理單鍵；回傳 `true` 表示離開主迴圈（`:q`/`:wq`/`Ctrl-C`，裸 `q` 無動作）。
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        // 任何鍵盤輸入都恢復跟隨（ADR-0022）：下一幀推導把視窗拉回游標，
+        // 包括不移動游標、不改變任何狀態的鍵。
+        self.follow = true;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
@@ -3061,6 +3148,182 @@ impl AppState {
         }
     }
 
+    /// 處理滑鼠事件（單一輸入接縫；`main` 只負責轉發與終端機擷取對帳，#104）。
+    ///
+    /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 按鍵
+    /// 一覽 → Insert → grid。兩個覆蓋層開啟時垂直滾輪捲動覆蓋內容（一次
+    /// [`OVERLAY_WHEEL_STEP`] 行，沿用各覆蓋的夾取），點擊等其他事件一律
+    /// 不作用（不關閉、不移游標、不改捲動）；命令列／搜尋輸入與 Insert 中
+    /// 滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
+    /// 放開收合單格選取；滾輪自由捲動視窗（#106，含終端機原生水平事件）。
+    /// 滑鼠事件永不進 `.` 重播、不寫 `Repeat`、不進復原棧。
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        // `:set mouse off` 後即使終端機仍送事件也一律忽略（US24 的降級）。
+        if !self.mouse_enabled() {
+            return;
+        }
+        // 任何左鍵按下都恢復跟隨（ADR-0022），即使事件落在覆蓋層、命令列、
+        // 標頭或邊框而被忽略：下一幀推導會把視窗拉回游標。放在早退之前，
+        // 讓「任何 Down(Left)」沒有例外。
+        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.follow = true;
+        }
+        // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
+        // 其餘滑鼠事件一律忽略；公式速查優先於命令列／搜尋，再優先於一覽。
+        if self.cheat_sheet_visible {
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
+            }
+            return;
+        }
+        // 命令列／搜尋輸入中所有滑鼠事件都不作用（US18）。
+        if self.mode.is_cmd_input() {
+            return;
+        }
+        if self.help_visible {
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
+            }
+            return;
+        }
+        // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
+        if is_wheel(event.kind) && self.mode == Mode::Insert {
+            return;
+        }
+        match event.kind {
+            // 滾輪自由捲動視窗（ADR-0022）：游標不動、不進歷史，跟隨關閉。
+            MouseEventKind::ScrollDown => {
+                self.follow = false;
+                self.scroll_viewport_rows(true);
+            }
+            MouseEventKind::ScrollUp => {
+                self.follow = false;
+                self.scroll_viewport_rows(false);
+            }
+            MouseEventKind::ScrollRight => {
+                self.follow = false;
+                self.scroll_viewport_cols(true);
+            }
+            MouseEventKind::ScrollLeft => {
+                self.follow = false;
+                self.scroll_viewport_cols(false);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // 跟隨已在上方的統一入口恢復；命中仍用上一幀的自由捲動幾何。
+                self.mouse_down(event.column, event.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(event.column, event.row),
+            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(event.column, event.row),
+            // 移動、右／中鍵與其他放開都不作用。
+            _ => {}
+        }
+    }
+
+    /// 把垂直滾輪增量套到目前開啟的覆蓋層（公式速查優先於按鍵一覽）。
+    fn scroll_open_overlay(&mut self, delta: isize) {
+        if self.cheat_sheet_visible {
+            self.scroll_cheat_sheet(delta);
+        } else if self.help_visible {
+            self.scroll_help(delta);
+        }
+    }
+
+    /// 左鍵按下：Insert 中先提交再移格；其餘模式收合舊選取後絕對移格。
+    fn mouse_down(&mut self, column: u16, row: u16) {
+        // 命中幾何來自上一幀（主迴圈先畫再讀）；標頭、邊框、空白與超界不命中。
+        let Some((row, col)) = crate::ui::viewport::hit_test(&self.mouse_geometry, column, row)
+        else {
+            return;
+        };
+        if self.mode == Mode::Insert {
+            // 點同一格維持編輯（不提交、不移動）。
+            if (row, col) == (self.cursor_row, self.cursor_col) {
+                return;
+            }
+            // 先走一般提交路徑保留已輸入內容；提交失敗留在 Insert 不移格。
+            self.confirm_edit(0, 0);
+            if self.mode == Mode::Insert {
+                return;
+            }
+            self.move_cursor_to(row, col);
+            return;
+        }
+        // Visual 中點擊收合選取回 Normal（錨點復位），再絕對移格。
+        if self.is_visual() {
+            self.exit_visual();
+        }
+        self.move_cursor_to(row, col);
+    }
+
+    /// 左鍵拖曳（#105）：第一筆 Drag 以按下格（`Down` 已把游標移到那裡）為
+    /// 錨點進入 Visual，之後只移動；移動走相對路徑，數字前綴照既有規則丟棄、
+    /// 不進歷史。出界座標夾到最近的合法可見格（#105／US9）。
+    fn mouse_drag(&mut self, column: u16, row: u16) {
+        // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
+        if self.mode == Mode::Insert {
+            return;
+        }
+        let Some((row, col)) =
+            crate::ui::viewport::hit_test_clamped(&self.mouse_geometry, column, row)
+        else {
+            return;
+        };
+        if !self.is_visual() {
+            // 按下格已是游標位置，錨點即按下格；已在 Visual 則保留原錨點。
+            self.enter_visual();
+        }
+        self.move_cursor(
+            row as isize - self.cursor_row as isize,
+            col as isize - self.cursor_col as isize,
+        );
+    }
+
+    /// 左鍵放開（#105）：只有在資料格上放開，Visual 的正規化選取又只有一格
+    /// （按下後沒有真的拖曳）時才收合回 Normal；真的拖過範圍則留在 Visual，
+    /// 可以接著 `y`／`d`／`p`。
+    ///
+    /// 放開座標落在標頭、邊框、狀態列或最後一欄右側空白時，代表這個點擊對
+    /// 從頭到尾都被忽略，不得收合鍵盤建立的單格 Visual（#104）。非 Visual
+    /// 不作用；仍不進 `.` 重播、不寫 `Repeat`、不進復原棧。
+    fn mouse_up(&mut self, column: u16, row: u16) {
+        if !self.is_visual() {
+            return;
+        }
+        if crate::ui::viewport::hit_test(&self.mouse_geometry, column, row).is_none() {
+            return;
+        }
+        let (top, left, bottom, right) = self.selected_bounds();
+        if top == bottom && left == right {
+            self.exit_visual();
+        }
+    }
+
+    /// 滾輪垂直自由捲動（ADR-0022）：列原點計算在顯示層
+    /// [`crate::ui::viewport::scrolled_top`]，這裡只傳入 [`WHEEL_STEP_LINES`]
+    /// 政策與已存視窗預算。
+    fn scroll_viewport_rows(&mut self, down: bool) {
+        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+            return;
+        };
+        self.viewport.top = crate::ui::viewport::scrolled_top(
+            sheet,
+            self.viewport,
+            self.wrap_enabled,
+            WHEEL_STEP_LINES,
+            down,
+        );
+    }
+
+    /// 滾輪水平自由捲動（ADR-0022）：一次一欄，夾在合法欄範圍。
+    fn scroll_viewport_cols(&mut self, right: bool) {
+        let left = self.viewport.left.min(MAX_COLS - 1);
+        self.viewport.left = if right {
+            (left + 1).min(MAX_COLS - 1)
+        } else {
+            left.saturating_sub(1)
+        };
+    }
+
     /// Insert 貼上的分段鍵義（#41）：一般字元累積進編輯器緩衝，遇 `\t`／
     /// `\n` 依確認鍵義落格；`\n` 的欄位移回貼上起始欄（Excel 式表格貼上）。
     fn paste_into_insert(&mut self, text: &str) {
@@ -3170,18 +3433,21 @@ impl AppState {
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
         let area = frame.area();
-        // #23：一覽可見行數跟著終端高自適應，偏移重夾取不 panic。
-        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        // #23／#107：一覽內容可見行數跟著終端高自適應（扣邊框與 footer），
+        // 偏移重夾取不 panic。
+        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_help_scroll();
-        // #85：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
-        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height).max(1);
+        // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
+        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_cheat_sheet_scroll();
-        let (grid_width, grid_height) = crate::ui::grid_dimensions(area);
+        let grid_area = crate::ui::grid_area(area);
+        let (grid_width, grid_height) = (grid_area.width, grid_area.height);
         let edit_row = self.edit_row();
         let slice = crate::ui::viewport::derive(
             &self.workbook.sheets[self.sheet],
             self.cursor_row,
             self.cursor_col,
+            self.follow,
             self.viewport,
             grid_width,
             grid_height,
@@ -3189,6 +3455,12 @@ impl AppState {
             edit_row.as_ref(),
         );
         self.viewport = slice.viewport;
+        // #104：命中幾何與繪製同源（同一份切片 + 同一塊 grid 區），存給下一個事件。
+        self.mouse_geometry = crate::ui::viewport::HitGeometry::from_slice(
+            grid_area,
+            &slice,
+            &self.workbook.sheets[self.sheet],
+        );
         let cmd_buffer = if self.mode.is_cmd_input() {
             Some(self.cmd_buffer.as_slice())
         } else {
