@@ -3162,6 +3162,12 @@ impl AppState {
         if !self.mouse_enabled() {
             return;
         }
+        // 任何左鍵按下都恢復跟隨（ADR-0022），即使事件落在覆蓋層、命令列、
+        // 標頭或邊框而被忽略：下一幀推導會把視窗拉回游標。放在早退之前，
+        // 讓「任何 Down(Left)」沒有例外。
+        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.follow = true;
+        }
         // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
         // 其餘滑鼠事件一律忽略；公式速查優先於命令列／搜尋，再優先於一覽。
         if self.cheat_sheet_visible {
@@ -3203,10 +3209,7 @@ impl AppState {
                 self.scroll_viewport_cols(false);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // 任何左鍵按下都恢復跟隨（ADR-0022），即使它落在標頭或邊框
-                // 而被忽略：下一幀推導會把視窗拉回游標；命中仍用上一幀的
-                // 自由捲動幾何。
-                self.follow = true;
+                // 跟隨已在上方的統一入口恢復；命中仍用上一幀的自由捲動幾何。
                 self.mouse_down(event.column, event.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(event.column, event.row),

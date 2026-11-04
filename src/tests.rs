@@ -1104,6 +1104,54 @@ fn click_after_horizontal_scroll_lands_on_pointer_cell() {
 }
 
 #[test]
+fn left_press_restores_follow_before_overlay_and_cmdline_early_returns() {
+    // #106／spec「任何 Down(Left) 都把 follow 設回 true」：覆蓋層與命令列即使
+    // 忽略點擊，也必須恢復跟隨。兩者用既有命令開啟（按鍵本身就會恢復跟隨，
+    // 蓋掉 free-scroll 原點），再驗證下一幀把視窗拉回游標。
+    fn stage_scrolled_rows() -> Harness {
+        let mut h = Harness::new(80, 20);
+        for row in 0..20 {
+            put_text(&mut h, row, 0, &format!("R{row:02}"));
+        }
+        h.render();
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+        h.mouse(MouseEventKind::ScrollDown, 10, 5);
+        assert_eq!(h.state.viewport().top, 6);
+        h
+    }
+
+    let mut help = stage_scrolled_rows();
+    help.state.open_help();
+    help.render();
+    assert_eq!(
+        help.state.viewport().top,
+        6,
+        "opening help by command keeps the free-scroll origin"
+    );
+    left_click(&mut help, 10, 5);
+    assert!(help.state.help_visible(), "overlay click stays ignored");
+    help.render();
+    assert_eq!(
+        help.state.viewport().top,
+        0,
+        "ignored left press in help must still restore follow"
+    );
+
+    let mut cmdline = stage_scrolled_rows();
+    cmdline.state.enter_command();
+    cmdline.render();
+    assert_eq!(cmdline.state.viewport().top, 6);
+    left_click(&mut cmdline, 10, 5);
+    assert!(cmdline.state.mode().is_cmd_input());
+    cmdline.render();
+    assert_eq!(
+        cmdline.state.viewport().top,
+        0,
+        "ignored left press in the command line must still restore follow"
+    );
+}
+
+#[test]
 fn click_on_ignored_area_after_free_scroll_restores_follow() {
     // #106：任何左鍵按下都恢復跟隨，即使它落在欄名列上而被忽略、不移動游標。
     let mut h = Harness::new(80, 20);
