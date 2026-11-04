@@ -845,15 +845,21 @@ fn overlay_clicks_change_nothing() {
 #[test]
 fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
     // #107：footer 固定在框內最後一列、兩覆蓋共用同一行文字、不隨內容捲動，
-    // 也不會重複出現在內容列。
+    // 也不會重複出現在內容列；80×20 的內寬 78 足以完整顯示 76 欄，不得截斷。
+    let footer = crate::ui::OVERLAY_FOOTER;
+    assert_eq!(
+        crate::text::display_width(footer),
+        76,
+        "footer must stay 76 display columns"
+    );
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('?'));
     h.render();
     let footer_y = 18; // 80×20：最後一列內緣（上下邊框各佔 1 列）。
     let top_footer = screen_row(&h, footer_y);
     assert!(
-        compact(&top_footer).contains(&compact(crate::ui::OVERLAY_FOOTER)),
-        "help footer must sit on the last inner row:\n{top_footer}"
+        top_footer.contains(footer),
+        "help footer must render whole on the last inner row (no truncation):\n{top_footer}"
     );
     let top = h.buffer_text();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
@@ -866,7 +872,7 @@ fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
     );
     for y in 1..footer_y {
         assert!(
-            !compact(&screen_row(&h, y)).contains(&compact(crate::ui::OVERLAY_FOOTER)),
+            !screen_row(&h, y).contains(footer),
             "footer text must not repeat in content row {y}"
         );
     }
@@ -875,9 +881,13 @@ fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
     let mut c = Harness::new(80, 20);
     c.press(KeyCode::F(1));
     c.render();
+    let cheat_footer = screen_row(&c, footer_y);
+    assert!(
+        cheat_footer.contains(footer),
+        "cheat sheet footer must render whole on the last inner row:\n{cheat_footer}"
+    );
     assert_eq!(
-        screen_row(&c, footer_y),
-        top_footer,
+        cheat_footer, top_footer,
         "both overlays must share the same footer line"
     );
     c.mouse(MouseEventKind::ScrollDown, 10, 5);
@@ -898,7 +908,7 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
         h.press(KeyCode::Char('?'));
         h.render();
         let footer_y = (0..height)
-            .find(|&y| compact(&screen_row(&h, y)).contains(&compact(crate::ui::OVERLAY_FOOTER)))
+            .find(|&y| screen_row(&h, y).contains(crate::ui::OVERLAY_FOOTER))
             .unwrap_or_else(|| panic!("footer must render at height {height}"));
         assert_eq!(
             footer_y,
@@ -985,8 +995,8 @@ fn overlay_short_windows_keep_border_content_and_footer() {
             "{overlay} {width}×{height}: bottom border missing:\n{bottom}"
         );
         assert!(
-            compact(&screen_row(h, height - 2)).contains(&compact(crate::ui::OVERLAY_FOOTER)),
-            "{overlay} {width}×{height}: footer missing on last inner row"
+            screen_row(h, height - 2).contains(crate::ui::OVERLAY_FOOTER),
+            "{overlay} {width}×{height}: footer missing or truncated on last inner row"
         );
         if height > 3 {
             assert!(
