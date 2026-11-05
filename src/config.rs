@@ -58,10 +58,10 @@ pub struct Config {
 /// 預設 config 路徑：`$XDG_CONFIG_HOME/excel-rs/config.toml`，
 /// 未設則 `$HOME/.config/excel-rs/config.toml`。
 pub fn default_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("excel-rs").join("config.toml");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("excel-rs").join("config.toml");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)

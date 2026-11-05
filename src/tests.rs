@@ -3787,7 +3787,7 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     let rows: String = (0..MAX_ROWS).map(|i| format!("r{i}\n")).collect();
     let row_path = write_csv_fixture("exact-rows.csv", &rows);
     let wide: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
-    let col_path = write_csv_fixture("exact-cols.csv", &wide.join(","));
+    let col_path = write_csv_fixture("exact-cols.csv", wide.join(","));
     let mut h = Harness::new(200, 20);
 
     assert!(!type_cmd(&mut h, &format!("e {}", row_path.display())));

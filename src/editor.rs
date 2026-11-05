@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(e, 16);
         // 可視窗顯示寬 + 尾空格 <= 欄寬。
         let slice: String = long[s..e].iter().collect();
-        assert!(display_width(&slice) + 1 <= 12);
+        assert!(display_width(&slice) < 12);
         // 游標在中段亦可見，且窗含游標。
         let (s2, e2) = scroll_window(&long, 8, 5);
         assert!(s2 <= 8 && 8 < e2);
@@ -678,7 +678,7 @@ mod tests {
             assert_eq!(paint.lines[0].cursor, Some(CursorCell::Break));
             assert!(!paint.lines[0].text.contains('⏎'));
             assert!(
-                display_width(&paint.lines[0].text) + 1 <= width,
+                display_width(&paint.lines[0].text) < width,
                 "the break glyph must fit inside width {width}"
             );
             assert_eq!(paint.lines[1].text, "b");
@@ -694,7 +694,7 @@ mod tests {
         let paint = cjk.paint(3, 1);
         assert_eq!(paint.lines[0].text, "中");
         assert_eq!(paint.lines[0].cursor, Some(CursorCell::Break));
-        assert!(display_width(&paint.lines[0].text) + 1 <= 3);
+        assert!(display_width(&paint.lines[0].text) < 3);
     }
 
     #[test]
@@ -708,7 +708,7 @@ mod tests {
                 line.cursor,
                 Some(CursorCell::Char(line.text.chars().count()))
             );
-            assert!(display_width(&line.text) + 1 <= width);
+            assert!(display_width(&line.text) < width);
         }
         // 寬度不足：窗向左捲動，尾端仍預留 1 格反白空白。
         assert_eq!(editor.paint(3, 1).lines[0].text, "bc");
@@ -737,7 +737,7 @@ mod tests {
         let end = Editor::begin("中文字", true).paint(5, 1);
         assert_eq!(end.lines[0].text, "文字");
         assert_eq!(end.lines[0].cursor, Some(CursorCell::Char(2)));
-        assert!(display_width(&end.lines[0].text) + 1 <= 5);
+        assert!(display_width(&end.lines[0].text) < 5);
     }
 
     #[test]

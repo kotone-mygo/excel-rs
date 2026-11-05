@@ -413,23 +413,23 @@ fn expr_parser_with<'src>(
             let int_part = chumsky::text::int(10);
             // `1` / `1.5` / `1e3` / `1.5e-2`
             let with_int = int_part
-                .then(just('.').then(digits.clone()).or_not())
+                .then(just('.').then(digits).or_not())
                 .then(
                     just('e')
                         .or(just('E'))
                         .then(just('+').or(just('-')).or_not())
-                        .then(digits.clone())
+                        .then(digits)
                         .or_not(),
                 )
                 .to_slice();
             // `.5` / `.5e2`
             let lead_dot = just('.')
-                .then(digits.clone())
+                .then(digits)
                 .then(
                     just('e')
                         .or(just('E'))
                         .then(just('+').or(just('-')).or_not())
-                        .then(digits.clone())
+                        .then(digits)
                         .or_not(),
                 )
                 .to_slice();
@@ -486,7 +486,6 @@ fn expr_parser_with<'src>(
         let cell_or_range = {
             // 先取不含 Expr 的裸細胞解析器（供範圍組合與站點回報）。
             let bare_cell = sheet_prefix
-                .clone()
                 .or_not()
                 .then(just('$').or_not())
                 .then(
@@ -527,7 +526,6 @@ fn expr_parser_with<'src>(
                     })
                 });
             bare_cell
-                .clone()
                 .then(just(':').padded().ignore_then(bare_cell).or_not())
                 .map(move |(a, b_opt)| {
                     let span = raw_site_span(&a, b_opt.as_ref());
@@ -1569,7 +1567,7 @@ pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcSta
                 let mut d = Vec::new();
                 collect_deps(&ast, *def_sheet, workbook, &mut d);
                 // 去重（範圍自交、重複參照）。
-                d.sort_unstable_by(|a, b| (a.sheet, a.row, a.col).cmp(&(b.sheet, b.row, b.col)));
+                d.sort_unstable_by_key(|a| (a.sheet, a.row, a.col));
                 d.dedup();
                 deps.insert(*addr, d);
                 asts.insert(*addr, ast);
@@ -1598,10 +1596,8 @@ pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcSta
     let mut queue: VecDeque<Address> = VecDeque::new();
     for a in &initial {
         // 初陳舊本身若為公式格，入閉包。
-        if formula_set.contains(a) {
-            if closure.insert(*a) {
-                queue.push_back(*a);
-            }
+        if formula_set.contains(a) && closure.insert(*a) {
+            queue.push_back(*a);
         }
         // 其依賴者 BFS。
         let mut bfs: VecDeque<Address> = VecDeque::new();
@@ -1621,7 +1617,7 @@ pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcSta
         }
     }
     // 解析失敗但初陳舊者亦入閉包（直接標錯）。
-    for (a, _) in &parse_err {
+    for a in parse_err.keys() {
         if initial.contains(a) {
             closure.insert(*a);
         }

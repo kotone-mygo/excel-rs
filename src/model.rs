@@ -42,7 +42,7 @@ impl Address {
     }
 
     /// `A1` 字串（不含表名），如 `B2`。
-    pub fn to_a1(&self) -> String {
+    pub fn to_a1(self) -> String {
         format!("{}{}", col_name(self.col), self.row + 1)
     }
 }
@@ -107,9 +107,10 @@ impl fmt::Display for CellError {
 }
 
 /// 值：一格求值後的結果；錯誤值是值的一種。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Value {
     /// 空格。
+    #[default]
     Empty,
     /// 字串。
     Text(String),
@@ -121,12 +122,6 @@ pub enum Value {
     Date(String),
     /// 錯誤值。
     Error(CellError),
-}
-
-impl Default for Value {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl fmt::Display for Value {
@@ -255,15 +250,13 @@ impl Cell {
         if !matches!(
             lower.as_str(),
             "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
-        ) {
-            if let Ok(n) = trimmed.parse::<f64>() {
-                if n.is_finite() {
-                    return Self {
-                        formula: None,
-                        value: Value::Number(n),
-                    };
-                }
-            }
+        ) && let Ok(n) = trimmed.parse::<f64>()
+            && n.is_finite()
+        {
+            return Self {
+                formula: None,
+                value: Value::Number(n),
+            };
         }
         if is_valid_date(trimmed) {
             return Self {
@@ -373,10 +366,10 @@ pub fn is_valid_date(s: &str) -> bool {
         Ok(d) => d,
         Err(_) => return false,
     };
-    if month < 1 || month > 12 || day < 1 {
+    if !(1..=12).contains(&month) || day < 1 {
         return false;
     }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
