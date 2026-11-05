@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
-/// Grid 上限（沿 spec）：每表至多 10,000 列 × 256 欄。
-pub const MAX_ROWS: usize = 10_000;
-/// Grid 上限：欄數。
-pub const MAX_COLS: usize = 256;
+/// 位址空間（ADR-0024）：每表列數，等於 Excel grid 的 1,048,576 列。
+pub const MAX_ROWS: usize = 1_048_576;
+/// 位址空間（ADR-0024）：每表欄數，等於 Excel grid 的 16,384 欄（末欄 XFD）。
+pub const MAX_COLS: usize = 16_384;
 /// 每簿至多 32 個工作表。
 pub const MAX_SHEETS: usize = 32;
 /// 預設欄寬（字元數）。
@@ -1039,12 +1039,32 @@ mod tests {
     }
 
     #[test]
+    fn address_space_is_the_excel_grid() {
+        // #117／ADR-0024：位址空間 = Excel grid，最後一格是 XFD1048576。
+        assert_eq!((MAX_ROWS, MAX_COLS), (1_048_576, 16_384));
+        assert_eq!(
+            Address::new(0, MAX_ROWS - 1, MAX_COLS - 1).to_a1(),
+            "XFD1048576"
+        );
+        assert_eq!(col_name(MAX_COLS - 1), "XFD");
+
+        let mut ws = Worksheet::new("Sheet1");
+        let cell = Cell::from_input("corner");
+        ws.set(MAX_ROWS - 1, MAX_COLS - 1, cell.clone())
+            .expect("the last cell of the Excel grid must be writable");
+        assert_eq!(ws.get(MAX_ROWS - 1, MAX_COLS - 1), cell);
+    }
+
+    #[test]
     fn set_out_of_bounds_is_rejected() {
         let mut ws = Worksheet::new("Sheet1");
         let cell = Cell {
             formula: Some("x".into()),
             value: Value::Text("x".into()),
         };
+        // 0-based 第 1,048,576 列／第 16,384 欄起拒絕。
+        assert!(ws.set(1_048_576, 0, cell.clone()).is_err());
+        assert!(ws.set(0, 16_384, cell.clone()).is_err());
         assert!(ws.set(MAX_ROWS, 0, cell.clone()).is_err());
         assert!(ws.set(0, MAX_COLS, cell).is_err());
     }
