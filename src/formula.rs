@@ -2038,17 +2038,17 @@ mod tests {
 
     #[test]
     fn range_functions_over_blank_heavy_rectangle_stay_correct() {
-        // A1:A10000 只有三個已用格；範圍函數結果與逐座標展開相同。
+        // A1:A1048576 只有三個已用格；範圍函數結果與逐座標展開相同。
         let mut wb = wb_with(&[
             ("A1", "1"),
-            ("A5000", "2"),
-            ("A10000", "3"),
-            ("B1", "=SUM(A1:A10000)"),
-            ("B2", "=AVERAGE(A1:A10000)"),
-            ("B3", "=COUNT(A1:A10000)"),
-            ("B4", "=COUNTA(A1:A10000)"),
-            ("B5", "=MIN(A1:A10000)"),
-            ("B6", "=MAX(A1:A10000)"),
+            ("A524288", "2"),
+            ("A1048576", "3"),
+            ("B1", "=SUM(A1:A1048576)"),
+            ("B2", "=AVERAGE(A1:A1048576)"),
+            ("B3", "=COUNT(A1:A1048576)"),
+            ("B4", "=COUNTA(A1:A1048576)"),
+            ("B5", "=MIN(A1:A1048576)"),
+            ("B6", "=MAX(A1:A1048576)"),
         ]);
         recalc_all(&mut wb);
         assert_eq!(value_at(&wb, "B1"), Value::Number(6.0));
@@ -2065,9 +2065,9 @@ mod tests {
         let mut wb = wb_with(&[
             ("A1", "5"),
             ("A2", "=1/0"),
-            ("B1", "=SUM(A1:A10000)"),
-            ("B2", "=COUNT(A1:A10000)"),
-            ("B3", "=COUNTA(A1:A10000)"),
+            ("B1", "=SUM(A1:A1048576)"),
+            ("B2", "=COUNT(A1:A1048576)"),
+            ("B3", "=COUNTA(A1:A1048576)"),
         ]);
         recalc_all(&mut wb);
         assert_eq!(value_at(&wb, "B1"), Value::Error(CellError::Div0));
@@ -2096,7 +2096,7 @@ mod tests {
         let mut wb = Workbook::new();
         wb.sheets[0].set(0, 0, Cell::from_input("1")).unwrap();
         wb.sheets[0].set(4999, 0, Cell::from_input("2")).unwrap();
-        let Expr::Func(_, args) = parse("=SUM(A1:A10000)").expect("SUM parses") else {
+        let Expr::Func(_, args) = parse("=SUM(A1:A1048576)").expect("SUM parses") else {
             panic!("SUM must parse as a function");
         };
         let ctx = Ctx {
@@ -2106,7 +2106,7 @@ mod tests {
         let flat = flatten_args(&args, &ctx).expect("SUM args flatten");
         assert!(
             flat.len() <= 3,
-            "範圍求值必須只走已用格（2 格 + 1 空白哨兵），不得展開 10000 個位址：got {}",
+            "範圍求值必須只走已用格（2 格 + 1 空白哨兵），不得展開 1048576 個位址：got {}",
             flat.len()
         );
         assert_eq!(numeric_list(&flat).unwrap(), vec![1.0, 2.0]);
