@@ -76,3 +76,8 @@ case path from the ADR's acceptance note.
 Finish by reporting the integration branch and closing the tickets. Merging to
 `main` and pushing are the user's call: do them only when the request asked for
 them.
+
+`./scripts/spec_close.py <ticket>... --spec <issue> --integration <branch>`
+writes the closure comments with the merge commits, the tickets' commits and the
+tip already filled in. Add a line under each heading saying what landed, then
+re-run with `--dry-run` to check the bodies and `--apply` to post them.
