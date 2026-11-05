@@ -5223,6 +5223,134 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
 }
 
 #[test]
+fn colon_w_warns_when_used_range_may_exhaust_memory_on_reopen() {
+    // 只有 A1 與 XFD1048576 有內容：bounding box 約 172 億格，超過 2,000 萬
+    // 門檻；存檔仍成功，狀態列在既有確認訊息後附加重新開啟的警告（ADR-0024）。
+    let mut h = Harness::new(200, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+    let path = tmp_xlsx("reopen-warning.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    assert!(path.exists(), "the warning must not block or fail the save");
+    assert!(
+        !h.state.is_dirty(),
+        "a successful save must update the baseline"
+    );
+    let expected = format!("已存檔 {}（重新開啟可能耗盡記憶體）", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        rows[0].contains("重新開啟可能耗盡記憶體"),
+        "warning must render in the status row:\n{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  "),
+        "other status fields must stay unchanged:\n{}",
+        rows[0]
+    );
+    assert!(
+        !rows[0].contains("[+]"),
+        "saved document must not show the unsaved marker:\n{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_w_keeps_the_exact_existing_status_without_the_warning() {
+    // 一般活頁簿存檔：狀態訊息與改動前逐字相同，沒有新警告。
+    let mut h = Harness::new(200, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    h.stage_cell(2, 2, ModelCell::from_input("=1+1"));
+    let path = tmp_xlsx("ordinary-save.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let expected = format!("已存檔 {}", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        !rows[0].contains("重新開啟可能耗盡記憶體"),
+        "ordinary save must not warn:\n{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  "),
+        "other status fields must stay unchanged:\n{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_w_failed_save_shows_no_reopen_warning() {
+    // 大 bounding box + 寫入失敗：錯誤照常顯示，但不得先出現重新開啟警告。
+    let mut h = Harness::new(200, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+    let path = tmp_xlsx("no-such-dir").join("failed.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let msg = h.state.status().expect("failed save must set status");
+    assert!(
+        msg.contains("寫入失敗"),
+        "failed save must surface the error: {msg}"
+    );
+    assert!(
+        !msg.contains("重新開啟可能耗盡記憶體"),
+        "failed save must not warn: {msg}"
+    );
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, MAX_COLS - 1),
+        "far",
+        "failed save must leave the workbook unchanged"
+    );
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        rows[0].contains("寫入失敗"),
+        "failure must render in the status row:\n{}",
+        rows[0]
+    );
+    assert!(
+        !rows[0].contains("重新開啟可能耗盡記憶體"),
+        "failure must not render the warning:\n{}",
+        rows[0]
+    );
+}
+
+#[test]
+fn colon_w_warns_for_oversized_used_range_on_any_sheet() {
+    // 檢查看全簿：重新開啟會讀每一張表，非作用中表過大也可能耗盡記憶體。
+    let mut h = Harness::new(200, 20);
+    h.state.add_sheet("Data");
+    h.stage_cell_in(1, 0, 0, ModelCell::from_input("other-near"));
+    h.stage_cell_in(1, MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+    h.state.switch_to_sheet(0);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    let path = tmp_xlsx("any-sheet-warning.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let msg = h.state.status().expect("save must set status");
+    assert!(
+        msg.contains("重新開啟可能耗盡記憶體"),
+        "oversized non-active sheet must warn: {msg}"
+    );
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        rows[0].contains("重新開啟可能耗盡記憶體"),
+        "warning must render in the status row:\n{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].contains("Sheet1!A1"),
+        "active sheet and cursor must stay unchanged:\n{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn colon_help_lists_commands_in_status() {
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "help"));
@@ -5857,6 +5985,90 @@ fn single_cell_yank_cut_paste_without_visual() {
     h.place_cursor(h.state.cursor().0, 3);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_text(0, 3), "solo");
+}
+
+#[test]
+fn whole_column_yank_to_last_row_copies_with_full_geometry() {
+    // #119：v + 1048576G 選整欄到最後一列，y 完成並回報完整選取尺寸；
+    // 剪貼簿只存已用格（稀疏結構由 model 單元測試釘住）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "top");
+    put_cell(&mut h, 700_000, 0, "middle");
+    put_cell(&mut h, MAX_ROWS - 1, 0, "bottom");
+    put_cell(&mut h, 1, 1, "neighbour");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1048576");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+
+    h.press(KeyCode::Char('y'));
+
+    assert_eq!(h.state.status(), Some("已複製 1048576x1"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    let clip = h.state.clipboard().expect("y must fill the clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (MAX_ROWS, 1),
+        "copy geometry is the whole selection, not just the used rows"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "yank records no history");
+    assert_eq!(h.state.cell_text(1, 1), "neighbour", "yank writes nothing");
+}
+
+#[test]
+fn whole_column_cut_clears_only_used_cells_to_last_row() {
+    // #119：整欄 d 只清矩形內的已用格，矩形外不動；剪貼簿保留完整幾何，
+    // 狀態與 undo 標籤回報完整選取尺寸。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "top");
+    put_cell(&mut h, 700_000, 0, "middle");
+    put_cell(&mut h, MAX_ROWS - 1, 0, "bottom");
+    put_cell(&mut h, 0, 1, "keep-top");
+    put_cell(&mut h, MAX_ROWS - 1, 1, "keep-bottom");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1048576");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+
+    h.press(KeyCode::Char('d'));
+
+    assert_eq!(h.state.status(), Some("已剪下 1048576x1"));
+    assert_eq!(h.state.last_undo_label(), Some("剪下 1048576x1"));
+    assert_eq!(h.state.undo_depth(), 1, "the whole cut is one commit");
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.cell_text(0, 0), "", "used cell at the top cleared");
+    assert_eq!(h.state.cell_text(700_000, 0), "", "used cell cleared");
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, 0),
+        "",
+        "used cell at the last row cleared"
+    );
+    assert_eq!(
+        h.state.cell_text(0, 1),
+        "keep-top",
+        "cells outside the cut rectangle stay"
+    );
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, 1),
+        "keep-bottom",
+        "cells outside the cut rectangle stay at the last row"
+    );
+    let clip = h.state.clipboard().expect("cut must fill the clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (MAX_ROWS, 1),
+        "cut geometry is the whole selection"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("已剪下 1048576x1")),
+        "status line must show the cut completion:\n{}",
+        h.buffer_text()
+    );
 }
 
 // ---- 視覺貼上填滿選取（#100） ----
