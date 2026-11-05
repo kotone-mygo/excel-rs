@@ -5859,6 +5859,90 @@ fn single_cell_yank_cut_paste_without_visual() {
     assert_eq!(h.state.cell_text(0, 3), "solo");
 }
 
+#[test]
+fn whole_column_yank_to_last_row_copies_with_full_geometry() {
+    // #119：v + 1048576G 選整欄到最後一列，y 完成並回報完整選取尺寸；
+    // 剪貼簿只存已用格（稀疏結構由 model 單元測試釘住）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "top");
+    put_cell(&mut h, 700_000, 0, "middle");
+    put_cell(&mut h, MAX_ROWS - 1, 0, "bottom");
+    put_cell(&mut h, 1, 1, "neighbour");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1048576");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+
+    h.press(KeyCode::Char('y'));
+
+    assert_eq!(h.state.status(), Some("已複製 1048576x1"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    let clip = h.state.clipboard().expect("y must fill the clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (MAX_ROWS, 1),
+        "copy geometry is the whole selection, not just the used rows"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "yank records no history");
+    assert_eq!(h.state.cell_text(1, 1), "neighbour", "yank writes nothing");
+}
+
+#[test]
+fn whole_column_cut_clears_only_used_cells_to_last_row() {
+    // #119：整欄 d 只清矩形內的已用格，矩形外不動；剪貼簿保留完整幾何，
+    // 狀態與 undo 標籤回報完整選取尺寸。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "top");
+    put_cell(&mut h, 700_000, 0, "middle");
+    put_cell(&mut h, MAX_ROWS - 1, 0, "bottom");
+    put_cell(&mut h, 0, 1, "keep-top");
+    put_cell(&mut h, MAX_ROWS - 1, 1, "keep-bottom");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1048576");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+
+    h.press(KeyCode::Char('d'));
+
+    assert_eq!(h.state.status(), Some("已剪下 1048576x1"));
+    assert_eq!(h.state.last_undo_label(), Some("剪下 1048576x1"));
+    assert_eq!(h.state.undo_depth(), 1, "the whole cut is one commit");
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.cell_text(0, 0), "", "used cell at the top cleared");
+    assert_eq!(h.state.cell_text(700_000, 0), "", "used cell cleared");
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, 0),
+        "",
+        "used cell at the last row cleared"
+    );
+    assert_eq!(
+        h.state.cell_text(0, 1),
+        "keep-top",
+        "cells outside the cut rectangle stay"
+    );
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, 1),
+        "keep-bottom",
+        "cells outside the cut rectangle stay at the last row"
+    );
+    let clip = h.state.clipboard().expect("cut must fill the clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (MAX_ROWS, 1),
+        "cut geometry is the whole selection"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("已剪下 1048576x1")),
+        "status line must show the cut completion:\n{}",
+        h.buffer_text()
+    );
+}
+
 // ---- 視覺貼上填滿選取（#100） ----
 
 #[test]
