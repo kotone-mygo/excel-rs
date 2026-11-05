@@ -786,6 +786,23 @@ impl AppState {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
+    /// 作用中工作表的使用範圍 `(top, left, bottom, right)`；空表回 `None`。
+    ///
+    /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
+    fn used_range(&self) -> Option<(usize, usize, usize, usize)> {
+        self.workbook.sheets[self.sheet].used_range()
+    }
+
+    /// 最後使用列（空表回第 1 列）。
+    fn last_used_row(&self) -> usize {
+        self.used_range().map_or(0, |(_, _, bottom, _)| bottom)
+    }
+
+    /// 最後使用欄（空表回 A 欄）。
+    fn last_used_col(&self) -> usize {
+        self.used_range().map_or(0, |(_, _, _, right)| right)
+    }
+
     /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
     /// [`AppState::move_cursor_to`]，夾取與清除待定前綴只有一份實作。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
@@ -811,9 +828,9 @@ impl AppState {
         self.clear_pending();
     }
 
-    /// `G` 到底（保持欄不變，夾取於 10,000 列邊界）。
+    /// `G` 到底（保持欄不變；目標是最後使用列，空表回第 1 列，#114）。
     pub fn go_bottom(&mut self) {
-        self.cursor_row = self.row_count() - 1;
+        self.cursor_row = self.last_used_row();
         self.clear_pending();
     }
 
@@ -823,20 +840,22 @@ impl AppState {
         self.clear_pending();
     }
 
-    /// `$` 行末（末欄 256 欄邊界）。
+    /// `$` 行末（目標是最後使用欄，空表回 A 欄，#114）。
     pub fn row_end(&mut self) {
-        self.cursor_col = self.col_count() - 1;
+        self.cursor_col = self.last_used_col();
         self.clear_pending();
     }
 
-    /// `w` 下個詞首：同列向右找下個非空連段起點；無則行末夾取。
+    /// `w` 下個詞首：同列向右找下個非空連段起點；無則夾到最後使用欄。
     ///
-    /// 詞定義：連續非空格為一詞（空格 = 空儲存格）。
+    /// 詞定義：連續非空格為一詞（空格 = 空儲存格）。行末邊界是使用範圍的
+    /// 右緣，不是位址空間末欄（#114）；空表回 A 欄。
     pub fn word_forward(&mut self) {
         let row = self.cursor_row;
         let cur = self.cursor_col;
-        let mut target = self.col_count() - 1;
-        for c in (cur + 1)..self.col_count() {
+        let last = self.last_used_col();
+        let mut target = last;
+        for c in (cur + 1)..=last {
             if !self.is_empty_cell(row, c) && (c == 0 || self.is_empty_cell(row, c - 1)) {
                 target = c;
                 break;
@@ -882,15 +901,17 @@ impl AppState {
 
     /// 詞跳重複共用迴圈（`N+w`/`N+b` 同形：夾取步數、撞邊即停）。
     ///
-    /// 直接迴圈單步語義，不改單步行為；步數夾於欄數上限故超大
-    /// 數字亦飽和不 panic；到行首/行末即停不換列；錨點由單步
-    /// 保留（Visual 下即擴展選取）。
+    /// 直接迴圈單步語義，不改單步行為；步數與前進邊界都夾在使用範圍的
+    /// 欄寬（空表為 1 步），故超大數字亦飽和不 panic、不在空列掃過整個
+    /// 位址空間；到行首/行末即停不換列；錨點由單步保留（Visual 下即
+    /// 擴展選取）。
     fn repeat_word_motion(&mut self, n: usize, forward: bool) {
-        let steps = n.max(1).min(self.col_count());
+        let last = self.last_used_col();
+        let steps = n.max(1).min(last + 1);
         for _ in 0..steps {
             if forward {
                 self.word_forward();
-                if self.cursor_col + 1 >= self.col_count() {
+                if self.cursor_col >= last {
                     break;
                 }
             } else {
@@ -971,8 +992,8 @@ impl AppState {
 
     /// 絕對列跳轉（`G`/`gg` 共用：有數字到第 N 列 1-based，無則到邊）。
     ///
-    /// `to_bottom` 為真走到底（`G` 語義），否則到頂（`gg` 語義）；
-    /// 保持欄不變，Visual 下錨點不動即擴展選取。
+    /// 無數字時 `G` 到最後使用列、`gg` 到第 1 列（#114）；有數字是位置型
+    /// 跳轉，仍夾於位址空間。保持欄不變，Visual 下錨點不動即擴展選取。
     fn go_absolute(&mut self, to_bottom: bool) {
         match self.pending_count.take() {
             Some(n) => self.go_to_row_1based(n),
