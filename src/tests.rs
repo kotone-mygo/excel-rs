@@ -16,6 +16,8 @@ use crate::editor::Editor;
 use crate::model::{Cell as ModelCell, MAX_COLS, MAX_ROWS, Workbook};
 use crate::vim::Mode;
 
+// ---- 測試 harness（腳本化按鍵 → AppState → TestBackend） ----
+
 /// Headless 測試 harness：腳本化按鍵 → `AppState` → `TestBackend` 斷言。
 #[cfg(test)]
 pub struct Harness {
@@ -218,6 +220,8 @@ fn stage_viewport_left(h: &mut Harness, left: usize) {
     h.stage_viewport_anchor(top, left);
 }
 
+// ---- 游標移動與邊界 ----
+
 #[test]
 fn hjkl_moves_cursor_and_renders_in_test_backend() {
     // Seam 1 demo：腳本化按鍵 → AppState → TestBackend 斷言。
@@ -257,6 +261,8 @@ fn movement_clamps_at_grid_edges() {
     assert_eq!(h.state.cursor(), (0, 0));
 }
 
+// ---- 畫面查詢輔助 ----
+
 /// 由畫面推點擊點（#104：不重用命中公式）：欄名在表頭列 `y=1`，列號在
 /// 左側 `x=1..=5`；回傳兩者交叉的格內左上角座標。列號可取多位數（`14`）。
 fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
@@ -294,6 +300,8 @@ fn cell_style(
     let cell = &h.terminal.backend().buffer()[(column, row)];
     (cell.fg, cell.bg, cell.modifier)
 }
+
+// ---- 滑鼠：點擊、滾輪與跟隨（#103） ----
 
 /// 左鍵按下（#104 點擊的唯一事件形狀）。
 fn left_click(h: &mut Harness, column: u16, row: u16) {
@@ -1500,6 +1508,8 @@ fn mouse_click_lands_correctly_in_clipped_last_column() {
     assert_eq!(h.state.cursor(), (1, 0), "right border must be ignored");
 }
 
+// ---- 滑鼠：拖曳選取（#103） ----
+
 #[test]
 fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
     // #105／US3：按住拖曳即時更新 Visual 選取，放開後仍留在 Visual，
@@ -1857,6 +1867,8 @@ fn mouse_drag_works_with_vim_disabled() {
     assert_eq!(h.state.selection().anchor, None);
 }
 
+// ---- 換行顯示切換 ----
+
 #[test]
 fn wrap_toggle_flips_flag_in_normal_with_status_and_stable_cursor() {
     // #34：Normal 下 `W` 翻轉全域換行旗標，狀態列明示開/關，格游標不動。
@@ -1987,6 +1999,8 @@ fn help_overlay_lists_wrap_toggle_with_vim_marker() {
     );
 }
 
+// ---- gg／G／0／$ 跳躍 ----
+
 #[test]
 fn gg_goes_to_first_row_keeping_col() {
     let mut h = Harness::new(80, 20);
@@ -2095,6 +2109,8 @@ fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
         },
     );
 }
+
+// ---- 換行顯示與列高 ----
 
 #[test]
 fn wrap_on_long_text_wraps_in_col_and_right_empty_blank() {
@@ -2707,6 +2723,8 @@ fn wrap_off_returns_to_spillover() {
     );
 }
 
+// ---- 單字移動（w／b） ----
+
 #[test]
 fn w_jumps_to_next_word_start_on_same_row() {
     let mut h = Harness::new(80, 20);
@@ -2774,6 +2792,8 @@ fn w_b_on_empty_row_clamp_without_panic() {
     h.press(KeyCode::Char('b'));
     assert_eq!(h.state.cursor().1, 0);
 }
+
+// ---- 半頁捲動與視窗跟隨 ----
 
 #[test]
 fn ctrl_d_u_move_half_page_by_visible_lines() {
@@ -2881,6 +2901,8 @@ fn type_str(h: &mut Harness, s: &str) {
         h.press(KeyCode::Char(ch));
     }
 }
+
+// ---- 插入模式：進入、確認與編輯器生命週期 ----
 
 #[test]
 fn i_enters_at_head_a_at_tail() {
@@ -3109,6 +3131,8 @@ fn insert_owns_an_editor_and_every_exit_drops_it() {
     off.press(KeyCode::Esc);
     assert!(off.state.editor().is_none());
 }
+
+// ---- 插入模式：多行、換行鍵與確認移動 ----
 
 #[test]
 fn insert_up_down_home_end_and_join_lines() {
@@ -3364,6 +3388,8 @@ fn insert_lands_value_and_esc_stays_enter_down_tab_right() {
     assert_eq!(h.state.cursor(), (1, 1));
 }
 
+// ---- 公式編輯重算與 harness 增量 ----
+
 #[test]
 fn formula_edit_recalcs_and_shows_values_in_harness() {
     // Seam 2 經 harness：公式落格即算、改源格連動（差分種子觸發閉包）。
@@ -3460,6 +3486,8 @@ fn insert_q_types_not_quit_and_normal_ctrl_c_quits() {
     assert!(quit3);
 }
 
+// ---- 檔案與命令輔助 ----
+
 fn type_cmd(h: &mut Harness, s: &str) -> bool {
     // 前導 `:` 進命令列，逐字輸入，`Enter` 執行；回傳是否離開。
     h.press(KeyCode::Char(':'));
@@ -3527,6 +3555,8 @@ fn cleanup_csv_fixture(path: &std::path::Path) {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+// ---- CSV 唯讀開啟（#95） ----
 
 #[test]
 fn colon_e_opens_csv_and_resets_document() {
@@ -3787,7 +3817,7 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     let rows: String = (0..MAX_ROWS).map(|i| format!("r{i}\n")).collect();
     let row_path = write_csv_fixture("exact-rows.csv", &rows);
     let wide: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
-    let col_path = write_csv_fixture("exact-cols.csv", &wide.join(","));
+    let col_path = write_csv_fixture("exact-cols.csv", wide.join(","));
     let mut h = Harness::new(200, 20);
 
     assert!(!type_cmd(&mut h, &format!("e {}", row_path.display())));
@@ -4140,6 +4170,8 @@ fn colon_w_failed_write_keeps_save_target() {
     let _ = std::fs::remove_file(&previous);
 }
 
+// ---- :e 開啟既有活頁簿與標題列（#90） ----
+
 #[test]
 fn colon_e_opens_existing_xlsx_and_resets_document() {
     // #91：`:e <路徑>` 換成檔案內容，游標回 A1、歷史清空、乾淨、只讀。
@@ -4420,6 +4452,8 @@ fn title_shows_file_basename_or_unnamed() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+// ---- :new 建立新文件（#90） ----
 
 #[test]
 fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
@@ -4790,6 +4824,8 @@ fn edit_commit(h: &mut Harness, row: usize, col: usize, text: &str) -> Commit {
     h.state.confirm_edit(0, 0)
 }
 
+// ---- :set vim／mouse ----
+
 #[test]
 fn colon_set_vim_switches_with_status_and_rejects_bad_arg() {
     let mut h = Harness::new(80, 20);
@@ -4877,6 +4913,8 @@ fn appstate_new_respects_disabled_mouse_config() {
     assert!(!type_cmd(&mut h, "set mouse on"));
     assert!(h.state.mouse_enabled());
 }
+
+// ---- 命令列輸入與 :w／:q ----
 
 #[test]
 fn colon_esc_cancels_and_backspace_edits_buffer() {
@@ -4966,6 +5004,8 @@ fn colon_help_lists_commands_in_status() {
         "help must render in status bar:\n{text}"
     );
 }
+
+// ---- 工作表命令（:sheetnew 等） ----
 
 #[test]
 fn colon_sheetnew_adds_named_sheet_and_undoes() {
@@ -5364,6 +5404,8 @@ fn clipboard_2x2(h: &mut Harness) {
     h.press(KeyCode::Char('y'));
 }
 
+// ---- 視覺模式與剪貼簿（y／d／p） ----
+
 #[test]
 fn visual_enter_expand_and_esc_resets() {
     use crate::vim::Mode;
@@ -5581,6 +5623,8 @@ fn single_cell_yank_cut_paste_without_visual() {
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_text(0, 3), "solo");
 }
+
+// ---- 視覺貼上填滿選取（#100） ----
 
 #[test]
 fn visual_paste_fills_selection_from_single_cell_clipboard() {
@@ -5940,6 +5984,8 @@ fn visual_paste_with_empty_clipboard_exits_visual() {
     assert_eq!(h.state.undo_depth(), 0);
 }
 
+// ---- 插入／刪除列與欄 ----
+
 #[test]
 fn row_insert_delete_keeps_addresses_coherent() {
     let mut h = Harness::new(80, 20);
@@ -6009,6 +6055,8 @@ fn press_autofit(h: &mut Harness) {
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('='));
 }
+
+// ---- 自動適寬（g=） ----
 
 #[test]
 fn autofit_normal_g_equals_fits_cursor_column_and_reports_width() {
@@ -6491,6 +6539,8 @@ fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
     );
 }
 
+// ---- 多表操作與模式殘留 ----
+
 #[test]
 fn multiple_ops_leave_no_anchor_or_mode_residue() {
     let mut h = Harness::new(80, 20);
@@ -6648,6 +6698,8 @@ fn gt_g_t_wrap_and_vim_off_and_visual_exit() {
     assert_eq!(h.state.active_sheet(), 0);
 }
 
+// ---- 工作表限制與移動 ----
+
 #[test]
 fn sheet_name_violations_report_via_status() {
     let mut h = Harness::new(80, 20);
@@ -6743,6 +6795,8 @@ fn move_sheet_remaps_active_and_keeps_values() {
     h.render();
 }
 
+// ---- vim 切換 ----
+
 #[test]
 fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -6834,6 +6888,8 @@ fn type_search(h: &mut Harness, s: &str) {
     assert_eq!(h.state.mode(), Mode::Normal);
 }
 
+// ---- 搜尋（/、n） ----
+
 #[test]
 fn slash_search_jumps_and_n_n_walk_with_wrap() {
     let mut h = Harness::new(80, 20);
@@ -6913,6 +6969,8 @@ fn cmdline_and_search_input_render_with_prefix() {
     assert!(text2.contains("/a"), "status must show /a input:\n{text2}");
     h.press(KeyCode::Esc);
 }
+
+// ---- 未存檔標記與復原／重做 ----
 
 #[test]
 fn dirty_marker_shows_until_saved() {
@@ -7094,6 +7152,8 @@ fn undo_ring_drops_oldest_beyond_100() {
     assert_eq!(h.state.cell_text(0, 0), "v104");
 }
 
+// ---- 結構性操作與復原 ----
+
 #[test]
 fn structural_and_formula_undo_keep_addresses_coherent() {
     // 結構操作（增刪列欄/表）與公式變更皆可 undo 不錯位。
@@ -7186,6 +7246,8 @@ fn structural_and_formula_undo_keep_addresses_coherent() {
     h.press(KeyCode::Char('u'));
     assert_eq!(h.state.cell_text(0, 0), "10");
 }
+
+// ---- 錯誤回報（狀態列與日誌） ----
 
 #[test]
 fn user_errors_surface_in_status_and_log() {
@@ -7353,6 +7415,8 @@ fn user_errors_surface_in_status_and_log() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 按鍵一覽覆蓋（?） ----
 
 #[test]
 fn help_overlay_opens_in_normal_with_header_and_nav_entries() {
@@ -8156,6 +8220,8 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     assert_eq!(v.state.selection().anchor, anchor);
 }
 
+// ---- 公式速查覆蓋（F1） ----
+
 #[test]
 fn cheat_sheet_opens_and_closes_in_normal_visual_and_insert() {
     // #85：`F1` 在 Normal／Visual／Insert 都能開；`Esc`／`q`／`F1` 關閉後
@@ -8685,6 +8751,8 @@ fn help_overlay_describes_visual_paste_target() {
     );
 }
 
+// ---- 欄寬推移與溢出顯示 ----
+
 #[test]
 fn widen_col_shrinks_visible_count_by_width_budget() {
     // 加寬→同畫面容納欄數變少（寬度預算制，Q1/Q3）。
@@ -8774,6 +8842,8 @@ fn spill_blocked_by_value_hides_continuation() {
 fn status_text(h: &Harness) -> String {
     h.status_rows().join("\n")
 }
+
+// ---- 公式列顯示 ----
 
 #[test]
 fn formula_line_shows_cursor_cell_formula_verbatim() {
@@ -9063,6 +9133,8 @@ fn formula_line_returns_to_raw_formula_after_leaving_error_cell() {
         h.buffer_text()
     );
 }
+
+// ---- 提示列（函式簽名與參照語法） ----
 
 #[test]
 fn hint_line_lists_every_table_function_after_equals_in_insert() {
@@ -9483,6 +9555,8 @@ fn hint_line_leaves_status_and_formula_rows_unchanged() {
     );
 }
 
+// ---- 結構性命令（六個） ----
+
 #[test]
 fn six_structural_commands_move_cells_and_keep_status() {
     // 列：A 在第 2 列、B 在第 4 列；游標第 2 列。
@@ -9724,6 +9798,8 @@ fn press_digits(h: &mut Harness, digits: &str) {
         h.press(KeyCode::Char(ch));
     }
 }
+
+// ---- 數字前綴 ----
 
 #[test]
 fn numeric_prefix_repeats_relative_moves() {
@@ -10450,6 +10526,8 @@ fn pending_display_vanishes_after_discard_without_status_conflict() {
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
 }
+
+// ---- 終端機貼上與分段確認 ----
 
 #[test]
 fn paste_single_line_lands_fully_and_enter_confirms() {
@@ -11208,6 +11286,8 @@ fn paste_ignored_in_normal_visual_and_help_overlay() {
     }
 }
 
+// ---- 左側溢出（spill_left_tests） ----
+
 mod spill_left_tests {
     //! #47：溢出來源欄捲出視窗左緣後，可見空欄仍按絕對欄位顯示正確片段。
     use super::*;
@@ -11781,6 +11861,8 @@ mod spill_left_tests {
     }
 }
 
+// ---- 提交接縫與未存檔基線 ----
+
 #[test]
 fn save_then_undo_reports_unsaved_blocks_q_and_redo_clears_it() {
     let mut h = Harness::new(80, 20);
@@ -12263,6 +12345,8 @@ fn all_sixteen_commands_go_through_commit() {
     h.state.undo();
     assert_eq!(h.state.cell_text(0, 0), "");
 }
+
+// ---- .（重播） ----
 
 #[test]
 fn dot_repeats_column_width_at_current_column() {
@@ -12758,6 +12842,8 @@ fn dot_repeats_row_insert_below_at_cursor() {
     assert_eq!(h.state.undo_depth(), 2);
 }
 
+// ---- 數字精度提示 ----
+
 #[test]
 fn typed_long_number_warns_precision_loss_with_stored_and_original() {
     let mut h = Harness::new(80, 20);
@@ -12931,6 +13017,8 @@ fn precision_hint_leaves_cell_display_width_formula_line_and_spill_unchanged() {
     assert!(rows[0].contains("精度損失"), "status line shows hint");
     assert_eq!(rows[1], "", "number cell leaves the formula line empty");
 }
+
+// ---- 單引號文字前綴與重新編輯 ----
 
 #[test]
 fn lone_single_quote_leaves_empty_cell_and_stays_clean() {
@@ -13842,6 +13930,8 @@ fn range_edit_repeat_noop_keeps_history_and_register() {
     assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x1"));
     assert_eq!(h.state.status(), Some("已套用 1 格"));
 }
+
+// ---- 範圍編輯預覽與說明（#110） ----
 
 #[test]
 fn single_cell_insert_and_append_dot_repeat_unchanged() {

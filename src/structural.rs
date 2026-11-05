@@ -346,14 +346,10 @@ fn map_site(site: &ReferenceSite, change: &StructuralChange) -> SiteRewrite {
     // 把映射後的 lo／hi 寫回原本持有該座標的端點，維持書寫順序。
     let remap = |original: usize| if original == lo { lo_next } else { hi_next };
     let start = axis_position(&site.start, change.axis, remap(start_coord));
-    let end = match &site.end {
-        Some(end) => Some(axis_position(
-            end,
-            change.axis,
-            remap(axis_coord(end, change.axis)),
-        )),
-        None => None,
-    };
+    let end = site
+        .end
+        .as_ref()
+        .map(|end| axis_position(end, change.axis, remap(axis_coord(end, change.axis))));
     let start_moved = moved(&site.start, start);
     let end_moved = match (&site.end, end) {
         (Some(end), Some((col, row))) => moved(end, (col, row)),

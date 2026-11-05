@@ -47,6 +47,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - Behavior tests and `Harness` live in the crate-root `#[cfg(test)]` module,
   outside `app`; `app` keeps only the single internal seam test. Tests must not
   read `AppState` fields or call private helpers (ADR-0015).
+- Each block of `src/tests.rs` opens with `// ---- <名稱>（#<issue>） ----` so
+  `grep -n '^// ----' src/tests.rs` reads as the file's index. Name the feature,
+  or the helper group when the block is shared plumbing, and cite the issue when
+  the block belongs to one. Add `：<一句>` after the name only when the name
+  alone would under-specify the block.
 - When a test already asserts the rendered screen, assert the facts the screen
   shows through the status line or grid (`buffer_text()`): address, mode,
   selection, `[+]`, pending digits, status message, visible cells, help

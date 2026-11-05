@@ -65,10 +65,10 @@ pub struct UndoEntry {
 /// 日誌檔路徑：`~/.local/share/excel-rs/excel-rs.log`
 ///（`XDG_DATA_HOME` 有設則用之）。
 pub fn log_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("excel-rs").join("excel-rs.log");
-        }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("excel-rs").join("excel-rs.log");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
