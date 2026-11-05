@@ -5222,13 +5222,20 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// 存檔警告 fixture：A1 與 XFD1048576 各一格，bounding box 約 172 億格，
+/// 讓成功存檔的警告條件成立；存檔路徑與寫入結果由各測試決定。
+fn stage_oversized_save_workbook(h: &mut Harness) {
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+}
+
 #[test]
 fn colon_w_warns_when_used_range_may_exhaust_memory_on_reopen() {
     // 只有 A1 與 XFD1048576 有內容：bounding box 約 172 億格，超過 2,000 萬
-    // 門檻；存檔仍成功，狀態列在既有確認訊息後附加重新開啟的警告（ADR-0024）。
-    let mut h = Harness::new(200, 20);
-    h.stage_cell(0, 0, ModelCell::from_input("near"));
-    h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+    // 門檻；存檔仍成功，狀態列附加重新開啟的警告（ADR-0024）。80×24 終端
+    // 讓變動長度的路徑把狀態列右緣填滿：警告必須在裁切前，不能是尾端。
+    let mut h = Harness::new(80, 24);
+    stage_oversized_save_workbook(&mut h);
     let path = tmp_xlsx("reopen-warning.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     assert!(path.exists(), "the warning must not block or fail the save");
@@ -5236,13 +5243,13 @@ fn colon_w_warns_when_used_range_may_exhaust_memory_on_reopen() {
         !h.state.is_dirty(),
         "a successful save must update the baseline"
     );
-    let expected = format!("已存檔 {}（重新開啟可能耗盡記憶體）", path.display());
+    let expected = format!("已存檔（重新開啟可能耗盡記憶體）{}", path.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     h.render();
     let rows = h.status_rows();
     assert!(
         rows[0].contains("重新開啟可能耗盡記憶體"),
-        "warning must render in the status row:\n{}",
+        "warning must survive the 80-column status row clip:\n{}",
         rows[0]
     );
     assert!(
@@ -5287,8 +5294,7 @@ fn colon_w_keeps_the_exact_existing_status_without_the_warning() {
 fn colon_w_failed_save_shows_no_reopen_warning() {
     // 大 bounding box + 寫入失敗：錯誤照常顯示，但不得先出現重新開啟警告。
     let mut h = Harness::new(200, 20);
-    h.stage_cell(0, 0, ModelCell::from_input("near"));
-    h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+    stage_oversized_save_workbook(&mut h);
     let path = tmp_xlsx("no-such-dir").join("failed.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     let msg = h.state.status().expect("failed save must set status");

@@ -2776,11 +2776,14 @@ impl AppState {
         self.file_path = Some(path.to_path_buf());
         self.refresh_unsaved();
         // 存檔成功後才檢查使用範圍；失敗走 `?` 先返回，不顯示此警告。
-        // 警告只附加在本次狀態訊息，不是常駐欄位，也不阻止存檔。
-        let mut message = format!("已存檔 {}", path.display());
-        if workbook_used_range_exceeds_reopen_threshold(&self.workbook) {
-            message.push_str(&format!("（{REOPEN_WARNING}）"));
-        }
+        // 警告只附加在本次狀態訊息，不是常駐欄位，也不阻止存檔。警告放在
+        // 可變長度的路徑前：狀態列是單行且從右緣裁切，放尾端會讓 80 欄
+        // 終端裁掉警告本身，而警告正是這個訊息存在的理由（#120）。
+        let message = if workbook_used_range_exceeds_reopen_threshold(&self.workbook) {
+            format!("已存檔（{REOPEN_WARNING}）{}", path.display())
+        } else {
+            format!("已存檔 {}", path.display())
+        };
         self.set_status(message);
         Ok(())
     }
