@@ -1501,21 +1501,19 @@ impl AppState {
                     let drow = dr as isize - clip.src_row as isize;
                     let dcol = dc as isize - clip.src_col as isize;
                     // 每塊各自位移：塊內維持與來源相同的相對位移，塊間不可共用。
+                    // 剪貼簿只存非空格，逐格走訪成本與已用格成正比（#119）。
                     let mut block = clip.clone();
-                    for row in &mut block.cells {
-                        for cell in row {
-                            let Some(cell_formula) = &mut cell.formula else {
-                                continue;
-                            };
-                            // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
-                            let Some(shifted) =
-                                formula::shift_refs(cell_formula.as_str(), drow, dcol)
-                            else {
-                                skipped += 1;
-                                continue;
-                            };
-                            *cell_formula = Formula::new(shifted);
-                        }
+                    for cell in block.cells_mut() {
+                        let Some(cell_formula) = &mut cell.formula else {
+                            continue;
+                        };
+                        // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
+                        let Some(shifted) = formula::shift_refs(cell_formula.as_str(), drow, dcol)
+                        else {
+                            skipped += 1;
+                            continue;
+                        };
+                        *cell_formula = Formula::new(shifted);
                     }
                     match state.workbook.sheets[sheet].paste_clipboard(dr, dc, &block) {
                         Ok(landed) => pasted += landed.len(),

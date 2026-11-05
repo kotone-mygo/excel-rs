@@ -700,17 +700,18 @@ impl Worksheet {
         Ok(())
     }
 
-    /// 複製矩形（含空位，`top..=bottom`，`left..=right`）。
+    /// 複製矩形（只存非空格，`top..=bottom`，`left..=right`）。
+    ///
+    /// 幾何（`rows`／`cols`）是完整矩形，貼上的尺寸規則照舊；內容只走訪
+    /// 已用格，成本與矩形內的已用格成正比，不隨選取面積配置或走訪（#119）。
     pub fn copy_range(&self, top: usize, left: usize, bottom: usize, right: usize) -> Clipboard {
         let (t, b) = (top.min(bottom), top.max(bottom));
         let (l, r) = (left.min(right), left.max(right));
-        let mut cells: Vec<Vec<Cell>> = Vec::new();
-        for row in t..=b {
-            let mut line: Vec<Cell> = Vec::new();
-            for col in l..=r {
-                line.push(self.get(row, col));
+        let mut cells: HashMap<(usize, usize), Cell> = HashMap::new();
+        for ((row, col), cell) in self.iter_cells() {
+            if row >= t && row <= b && col >= l && col <= r {
+                cells.insert((row - t, col - l), cell.clone());
             }
-            cells.push(line);
         }
         Clipboard {
             src_row: t,
@@ -722,13 +723,19 @@ impl Worksheet {
     }
 
     /// 清空矩形（剪下後來源清空用）。
+    ///
+    /// 只收集並移除矩形內的已用格，不逐座標走訪選取面積（#119）。
     pub fn clear_range(&mut self, top: usize, left: usize, bottom: usize, right: usize) {
         let (t, b) = (top.min(bottom), top.max(bottom));
         let (l, r) = (left.min(right), left.max(right));
-        for row in t..=b {
-            for col in l..=r {
-                let _ = self.set(row, col, Cell::default());
-            }
+        let used: Vec<(usize, usize)> = self
+            .cells
+            .keys()
+            .copied()
+            .filter(|&(row, col)| row >= t && row <= b && col >= l && col <= r)
+            .collect();
+        for key in used {
+            self.cells.remove(&key);
         }
     }
 
@@ -759,7 +766,7 @@ impl Worksheet {
                 if tr >= MAX_ROWS || tc >= MAX_COLS {
                     continue;
                 }
-                let mut cell = clip.cells[r][c].clone();
+                let mut cell = clip.cells.get(&(r, c)).cloned().unwrap_or_default();
                 if cell.formula.is_some() {
                     cell.value = Value::Empty;
                 }
@@ -952,7 +959,11 @@ impl Selection {
     }
 }
 
-/// 內部剪貼簿：矩形值 + 公式原文 + 來源左上（供參照偏移）。
+/// 內部剪貼簿：矩形幾何 + 非空格 + 來源左上（供參照偏移）。
+///
+/// `rows`／`cols` 是完整選取矩形，決定貼上的尺寸規則與積木排列；`cells`
+/// 只保存非空格（相對來源左上的座標），所以複製大面積空白選取的成本與
+/// 已用格成正比（#119）。空格仍佔矩形中的位置：貼上時照樣覆蓋目標。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Clipboard {
     /// 來源左上列。
@@ -963,14 +974,22 @@ pub struct Clipboard {
     pub rows: usize,
     /// 欄數。
     pub cols: usize,
-    /// 列主序格（含空位）。
-    pub cells: Vec<Vec<Cell>>,
+    /// 非空格，鍵為相對來源左上的 `(row, col)`。
+    cells: HashMap<(usize, usize), Cell>,
 }
 
 impl Clipboard {
     /// 是否為空（無內容不可貼）。
+    ///
+    /// 複製到的矩形即使全是空格，仍是可貼的剪貼簿：貼上會覆蓋目標
+    /// （ADR-0021），所以只有零尺寸才算空。
     pub fn is_empty(&self) -> bool {
-        self.rows == 0 || self.cols == 0 || self.cells.is_empty()
+        self.rows == 0 || self.cols == 0
+    }
+
+    /// 非空格（相對來源左上），供公式位移等逐格改寫路徑使用。
+    pub(crate) fn cells_mut(&mut self) -> impl Iterator<Item = &mut Cell> {
+        self.cells.values_mut()
     }
 }
 
@@ -1390,6 +1409,79 @@ mod tests {
         // 超長字串情境：200 欄寬亦允許。
         ws.set_col_width(0, 200).unwrap();
         assert_eq!(ws.col_width(0), 200);
+    }
+
+    #[test]
+    fn copy_range_over_huge_rectangle_stores_only_used_cells() {
+        // #119：整欄選取到第 1,048,576 列時，剪貼簿幾何仍是完整選取，但只
+        // 保存矩形內的非空格（成本與已用格成正比，不隨選取面積配置）。
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(0, 0, Cell::from_input("top")).unwrap();
+        ws.set(MAX_ROWS - 1, 0, Cell::from_input("bottom")).unwrap();
+        ws.set(5, 1, Cell::from_input("outside")).unwrap();
+
+        let clip = ws.copy_range(0, 0, MAX_ROWS - 1, 0);
+
+        assert_eq!((clip.src_row, clip.src_col), (0, 0));
+        assert_eq!((clip.rows, clip.cols), (MAX_ROWS, 1));
+        assert_eq!(
+            clip.cells.len(),
+            2,
+            "only the two non-empty cells inside the rectangle are stored"
+        );
+    }
+
+    #[test]
+    fn clipboard_of_a_blank_rectangle_is_still_pastable() {
+        // #119：稀疏存放不得讓「複製空白矩形」變成空剪貼簿；貼上仍要覆蓋
+        // 目標（ADR-0021 的空格覆蓋語義）。
+        let ws = Worksheet::new("Sheet1");
+        let clip = ws.copy_range(3, 4, 3, 5);
+
+        assert_eq!((clip.rows, clip.cols), (1, 2));
+        assert_eq!(clip.cells.len(), 0, "a blank rectangle stores no cells");
+        assert!(
+            !clip.is_empty(),
+            "a copied blank rectangle can still be pasted"
+        );
+    }
+
+    #[test]
+    fn paste_blank_rectangle_still_erases_targets_and_counts_landed_cells() {
+        // #119：稀疏剪貼簿保留「空格覆蓋目標」：空白 1x2 貼到有內容的目標
+        // 兩格都清空，回傳的落格清單仍包含空格（`已貼上 N 格` 的計數來源）。
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(4, 4, Cell::from_input("old1")).unwrap();
+        ws.set(4, 5, Cell::from_input("old2")).unwrap();
+        let clip = ws.copy_range(0, 0, 0, 1);
+
+        let landed = ws.paste_clipboard(4, 4, &clip).unwrap();
+
+        assert_eq!(landed, vec![(4, 4), (4, 5)]);
+        assert_eq!(ws.get(4, 4), Cell::default());
+        assert_eq!(ws.get(4, 5), Cell::default());
+    }
+
+    #[test]
+    fn clear_range_over_huge_rectangle_removes_only_used_cells_inside() {
+        // #119：整欄清除只動矩形內的已用格，矩形外的內容不動；不依面積鋪格。
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(0, 0, Cell::from_input("top")).unwrap();
+        ws.set(700_000, 0, Cell::from_input("middle")).unwrap();
+        ws.set(MAX_ROWS - 1, 0, Cell::from_input("bottom")).unwrap();
+        ws.set(5, 1, Cell::from_input("outside")).unwrap();
+
+        ws.clear_range(0, 0, MAX_ROWS - 1, 0);
+
+        assert_eq!(ws.get(0, 0), Cell::default());
+        assert_eq!(ws.get(700_000, 0), Cell::default());
+        assert_eq!(ws.get(MAX_ROWS - 1, 0), Cell::default());
+        assert_eq!(
+            ws.get(5, 1),
+            Cell::from_input("outside"),
+            "cells outside the rectangle stay"
+        );
+        assert_eq!(ws.iter_cells().count(), 1, "only the outside cell remains");
     }
 
     #[test]
