@@ -905,17 +905,17 @@ fn flatten_range(ctx: &Ctx, rect: Rect, out: &mut Vec<Value>) {
         return;
     }
     let used_count = used.len();
-    let mut next = (rect.sr, rect.sc);
-    let mut marked = false;
+    let mut cursor = (rect.sr, rect.sc);
+    let mut blank_pushed = false;
     for ((row, col), cell) in used {
-        if (row, col) > next && !marked {
+        if (row, col) > cursor && !blank_pushed {
             out.push(Value::Empty);
-            marked = true;
+            blank_pushed = true;
         }
         out.push(cell.value.clone());
-        next = rect.successor(row, col);
+        cursor = rect.successor(row, col);
     }
-    if !marked && used_count < rect.area() {
+    if !blank_pushed && used_count < rect.area() {
         out.push(Value::Empty);
     }
 }
