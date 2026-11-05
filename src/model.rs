@@ -414,6 +414,24 @@ impl Worksheet {
         self.cells.iter().map(|(k, v)| (*k, v))
     }
 
+    /// 矩形內的已用格（`top..=bottom`、`left..=right`，四邊皆含）。
+    ///
+    /// 只走訪稀疏格，成本與已用格數成正比，不隨矩形面積展開（ADR-0024）；
+    /// 順序沿用 [`Worksheet::iter_cells`] 的稀疏映射順序，需要排序的呼叫端
+    /// 自行排序。界線由呼叫端保證有序（本函式不正規化）。
+    pub(crate) fn cells_in(
+        &self,
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+    ) -> impl Iterator<Item = ((usize, usize), &Cell)> {
+        self.cells.iter().filter_map(move |(&(row, col), cell)| {
+            (row >= top && row <= bottom && col >= left && col <= right)
+                .then_some(((row, col), cell))
+        })
+    }
+
     /// 使用範圍 `(top, left, bottom, right)`：有值或有公式的儲存格的最小
     /// 涵蓋矩形；欄寬、列高、游標與選取都不算，空表回 `None`。
     ///
@@ -708,10 +726,8 @@ impl Worksheet {
         let (t, b) = (top.min(bottom), top.max(bottom));
         let (l, r) = (left.min(right), left.max(right));
         let mut cells: HashMap<(usize, usize), Cell> = HashMap::new();
-        for ((row, col), cell) in self.iter_cells() {
-            if row >= t && row <= b && col >= l && col <= r {
-                cells.insert((row - t, col - l), cell.clone());
-            }
+        for ((row, col), cell) in self.cells_in(t, l, b, r) {
+            cells.insert((row - t, col - l), cell.clone());
         }
         Clipboard {
             src_row: t,
@@ -729,10 +745,8 @@ impl Worksheet {
         let (t, b) = (top.min(bottom), top.max(bottom));
         let (l, r) = (left.min(right), left.max(right));
         let used: Vec<(usize, usize)> = self
-            .cells
-            .keys()
-            .copied()
-            .filter(|&(row, col)| row >= t && row <= b && col >= l && col <= r)
+            .cells_in(t, l, b, r)
+            .map(|((row, col), _)| (row, col))
             .collect();
         for key in used {
             self.cells.remove(&key);
@@ -1482,6 +1496,31 @@ mod tests {
             "cells outside the rectangle stay"
         );
         assert_eq!(ws.iter_cells().count(), 1, "only the outside cell remains");
+    }
+
+    #[test]
+    fn cells_in_visits_only_used_cells_inside_inclusive_bounds() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(1, 1, Cell::from_input("a")).unwrap();
+        ws.set(1, 4, Cell::from_input("b")).unwrap();
+        ws.set(3, 3, Cell::from_input("c")).unwrap();
+        ws.set(5, 1, Cell::from_input("d")).unwrap();
+
+        let mut inside: Vec<(usize, usize)> = ws
+            .cells_in(1, 1, 3, 3)
+            .map(|((row, col), _)| (row, col))
+            .collect();
+        inside.sort_unstable();
+        assert_eq!(
+            inside,
+            vec![(1, 1), (3, 3)],
+            "all four edges are inclusive; cells outside the rectangle are skipped"
+        );
+        assert_eq!(
+            ws.cells_in(0, 0, 0, 0).count(),
+            0,
+            "a blank rectangle yields no cells without walking its area"
+        );
     }
 
     #[test]

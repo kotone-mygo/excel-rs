@@ -299,6 +299,13 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         header.push(CellWidget::from(col_name(c)));
     }
     let mut table_rows: Vec<Row> = vec![Row::new(header)];
+    // #118：溢出掃描的左下界每幀只推導一次，否則每個可見列都重掃已用格。
+    let spill_used_left = state
+        .workbook
+        .sheets
+        .get(si)
+        .and_then(|sheet| sheet.used_range())
+        .map(|(_, used_left, _, _)| used_left);
     for (offset, layout) in state.slice.rows.iter().enumerate() {
         let r = top + offset;
         let sheet = &state.workbook.sheets[si];
@@ -325,7 +332,7 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
             // #118：起點以使用範圍與作用中欄為界，不隨遠端欄號走到第 0 欄；
             // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
             let scan_start = crate::ui::viewport::spill_scan_start(
-                sheet,
+                spill_used_left,
                 left,
                 r,
                 state.cursor_row,

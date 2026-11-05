@@ -810,21 +810,22 @@ impl AppState {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
-    /// 作用中工作表的使用範圍 `(top, left, bottom, right)`；空表回 `None`。
+    /// 最後使用列（空表回第 1 列）。
     ///
     /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
-    fn used_range(&self) -> Option<(usize, usize, usize, usize)> {
-        self.workbook.sheets[self.sheet].used_range()
-    }
-
-    /// 最後使用列（空表回第 1 列）。
     fn last_used_row(&self) -> usize {
-        self.used_range().map_or(0, |(_, _, bottom, _)| bottom)
+        self.workbook.sheets[self.sheet]
+            .used_range()
+            .map_or(0, |(_, _, bottom, _)| bottom)
     }
 
     /// 最後使用欄（空表回 A 欄）。
+    ///
+    /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
     fn last_used_col(&self) -> usize {
-        self.used_range().map_or(0, |(_, _, _, right)| right)
+        self.workbook.sheets[self.sheet]
+            .used_range()
+            .map_or(0, |(_, _, _, right)| right)
     }
 
     /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
@@ -875,9 +876,18 @@ impl AppState {
     /// 詞定義：連續非空格為一詞（空格 = 空儲存格）。行末邊界是使用範圍的
     /// 右緣，不是位址空間末欄（#114）；空表回 A 欄。
     pub fn word_forward(&mut self) {
+        let last = self.last_used_col();
+        self.word_forward_bounded(last);
+    }
+
+    /// `w` 的單步本體（行末 `last` 由呼叫端給定）。
+    ///
+    /// 單鍵 [`AppState::word_forward`] 先查一次最後使用欄；`N+w` 逐階重用
+    /// 同一個 `last`，因此步數再多也不會每步重掃已用格（#114 的「大數字
+    /// 前綴不隨欄數平方成長」）。
+    fn word_forward_bounded(&mut self, last: usize) {
         let row = self.cursor_row;
         let cur = self.cursor_col;
-        let last = self.last_used_col();
         let mut target = last;
         for c in (cur + 1)..=last {
             if !self.is_empty_cell(row, c) && (c == 0 || self.is_empty_cell(row, c - 1)) {
@@ -928,13 +938,13 @@ impl AppState {
     /// 直接迴圈單步語義，不改單步行為；步數與前進邊界都夾在使用範圍的
     /// 欄寬（空表為 1 步），故超大數字亦飽和不 panic、不在空列掃過整個
     /// 位址空間；到行首/行末即停不換列；錨點由單步保留（Visual 下即
-    /// 擴展選取）。
+    /// 擴展選取）。使用範圍右緣只查一次，`w` 逐階走有界單步，不重掃已用格。
     fn repeat_word_motion(&mut self, n: usize, forward: bool) {
         let last = self.last_used_col();
         let steps = n.max(1).min(last + 1);
         for _ in 0..steps {
             if forward {
-                self.word_forward();
+                self.word_forward_bounded(last);
                 if self.cursor_col >= last {
                     break;
                 }
@@ -948,8 +958,15 @@ impl AppState {
     }
 
     /// `N+w` 連跑 N 次下個詞首（同列撞行末即停；#31）。
+    ///
+    /// 單步（無前綴）走 [`AppState::word_forward`] 的單鍵入口；多步才進
+    /// 快取使用範圍的共用迴圈。
     fn word_forward_repeat(&mut self, n: usize) {
-        self.repeat_word_motion(n, true);
+        if n <= 1 {
+            self.word_forward();
+        } else {
+            self.repeat_word_motion(n, true);
+        }
     }
 
     /// `N+b` 連跑 N 次上個詞首（同列撞行首即停；#31）。
@@ -2759,11 +2776,14 @@ impl AppState {
         self.file_path = Some(path.to_path_buf());
         self.refresh_unsaved();
         // 存檔成功後才檢查使用範圍；失敗走 `?` 先返回，不顯示此警告。
-        // 警告只附加在本次狀態訊息，不是常駐欄位，也不阻止存檔。
-        let mut message = format!("已存檔 {}", path.display());
-        if workbook_used_range_exceeds_reopen_threshold(&self.workbook) {
-            message.push_str(&format!("（{REOPEN_WARNING}）"));
-        }
+        // 警告只附加在本次狀態訊息，不是常駐欄位，也不阻止存檔。警告放在
+        // 可變長度的路徑前：狀態列是單行且從右緣裁切，放尾端會讓 80 欄
+        // 終端裁掉警告本身，而警告正是這個訊息存在的理由（#120）。
+        let message = if workbook_used_range_exceeds_reopen_threshold(&self.workbook) {
+            format!("已存檔（{REOPEN_WARNING}）{}", path.display())
+        } else {
+            format!("已存檔 {}", path.display())
+        };
         self.set_status(message);
         Ok(())
     }

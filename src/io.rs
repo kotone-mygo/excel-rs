@@ -1282,12 +1282,15 @@ mod tests {
         }
     }
 
+    /// #117 驗收（不進一般 CI）：50,000 列 × 300 欄的稀疏簿完整載入、
+    /// 存回後逐格比對。calamine 依 bounding box 配置 dense range
+    /// （`Range::from_sparse`），開檔峰值約 0.5 GB（ADR-0024）。
+    ///
+    /// 實測（2026-11-05，`--release` test binary，`/usr/bin/time -v`）：
+    /// wall 0.35 s、peak RSS 479,944 KiB（約 469 MiB）。
     #[test]
     #[ignore = "manual acceptance: 50,000 x 300 sparse workbook (~0.5 GB calamine peak)"]
     fn sparse_50k_by_300_workbook_roundtrips_losslessly() {
-        // #117 驗收（不進一般 CI）：50,000 列 × 300 欄的稀疏簿完整載入、
-        // 存回後逐格比對。calamine 依 bounding box 配置 dense range
-        // （Range::from_sparse），開檔峰值約 0.5 GB（ADR-0024）。
         use crate::model::Workbook;
         use std::collections::HashMap;
         let mut wb = Workbook::new();
