@@ -896,8 +896,7 @@ fn flatten_range(ctx: &Ctx, rect: Rect, out: &mut Vec<Value>) {
         return;
     }
     let mut used: Vec<((usize, usize), &Cell)> = ctx.workbook.sheets[rect.sheet]
-        .iter_cells()
-        .filter(|((row, col), _)| rect.contains_pos(*row, *col))
+        .cells_in(rect.sr, rect.sc, rect.er, rect.ec)
         .collect();
     used.sort_unstable_by_key(|((row, col), _)| (*row, *col));
     if used.is_empty() {
@@ -1572,8 +1571,7 @@ fn collect_deps(expr: &Expr, ctx: &Ctx, out: &mut Vec<Address>, ranges: &mut Vec
             };
             out.extend(
                 ctx.workbook.sheets[rect.sheet]
-                    .iter_cells()
-                    .filter(|((row, col), _)| rect.contains_pos(*row, *col))
+                    .cells_in(rect.sr, rect.sc, rect.er, rect.ec)
                     .map(|((row, col), _)| Address::new(rect.sheet, row, col)),
             );
             ranges.push(rect);
