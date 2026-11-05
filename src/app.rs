@@ -35,13 +35,6 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 重新開啟的 bounding-box 警告門檻（ADR-0024）：使用範圍矩形超過此格數時，
-/// calamine 依 bounding box 配置 dense range，重新開啟可能耗盡記憶體。
-const REOPEN_WARNING_CELLS: u64 = 20_000_000;
-
-/// 存檔成功且使用範圍過大時附加到狀態列的警告文字（ADR-0024）。
-const REOPEN_WARNING: &str = "重新開啟可能耗盡記憶體";
-
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
 ///
 /// 模式、選取 anchor、內部剪貼簿、自動換行與視窗不在快照裡（ADR-0013）。
@@ -170,23 +163,6 @@ fn csv_truncation_notice(truncation: crate::io::CsvTruncation) -> String {
         (false, true) => format!("（僅載入前 {MAX_COLS} 欄）"),
         (false, false) => String::new(),
     }
-}
-
-/// 活頁簿是否有任何工作表的列用範圍 bounding box 超過重新開啟門檻
-/// （ADR-0024）。
-///
-/// 檢查全簿而非只有作用中工作表：開啟會讀取每一張表，任何一張表的
-/// bounding box 過大，重新開啟都可能耗盡記憶體。空表沒有使用範圍，永不警告。
-fn workbook_used_range_exceeds_reopen_threshold(workbook: &Workbook) -> bool {
-    workbook.sheets.iter().any(|sheet| {
-        sheet
-            .used_range()
-            .is_some_and(|(top, left, bottom, right)| {
-                let rows = (bottom - top + 1) as u64;
-                let cols = (right - left + 1) as u64;
-                rows.saturating_mul(cols) > REOPEN_WARNING_CELLS
-            })
-    })
 }
 
 /// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
@@ -2775,16 +2751,7 @@ impl AppState {
         self.saved_content = commit::file_content(&self.workbook);
         self.file_path = Some(path.to_path_buf());
         self.refresh_unsaved();
-        // 存檔成功後才檢查使用範圍；失敗走 `?` 先返回，不顯示此警告。
-        // 警告只附加在本次狀態訊息，不是常駐欄位，也不阻止存檔。警告放在
-        // 可變長度的路徑前：狀態列是單行且從右緣裁切，放尾端會讓 80 欄
-        // 終端裁掉警告本身，而警告正是這個訊息存在的理由（#120）。
-        let message = if workbook_used_range_exceeds_reopen_threshold(&self.workbook) {
-            format!("已存檔（{REOPEN_WARNING}）{}", path.display())
-        } else {
-            format!("已存檔 {}", path.display())
-        };
-        self.set_status(message);
+        self.set_status(format!("已存檔 {}", path.display()));
         Ok(())
     }
 

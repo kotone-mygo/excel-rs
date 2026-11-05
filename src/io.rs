@@ -13,7 +13,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use calamine::{CellErrorType, Data, Reader, Xlsx};
+use calamine::{CellErrorType, DataRef, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
@@ -62,22 +62,26 @@ impl IoError {
     }
 }
 
-/// calamine `Data` → 模型 [`Value`]（樣式丟棄，只留值語義）。
-#[allow(dead_code)]
-fn data_to_value(data: &Data) -> Value {
+/// calamine `DataRef` → 模型 [`Value`]（樣式丟棄，只留值語義）。
+///
+/// 串流 API 逐格借用活頁簿的 shared strings（`SharedString`），映射規則與
+/// 舊 dense `Data` 路徑逐項相同（ADR-0025）：xlsx 的字串格永遠是文字，不跑
+/// CSV 的「顯示不變」重分類（ADR-0020）。
+fn data_ref_to_value(data: &DataRef<'_>) -> Value {
     match data {
-        Data::Empty => Value::Empty,
-        Data::Int(i) => Value::Number(*i as f64),
-        Data::Float(f) => {
+        DataRef::Empty => Value::Empty,
+        DataRef::Int(i) => Value::Number(*i as f64),
+        DataRef::Float(f) => {
             if f.is_finite() {
                 Value::Number(*f)
             } else {
                 Value::Text(f.to_string())
             }
         }
-        Data::String(s) => Value::Text(crate::text::normalize_line_endings(s)),
-        Data::Bool(b) => Value::Bool(*b),
-        Data::DateTime(dt) => {
+        DataRef::String(s) => Value::Text(crate::text::normalize_line_endings(s)),
+        DataRef::SharedString(s) => Value::Text(crate::text::normalize_line_endings(s)),
+        DataRef::Bool(b) => Value::Bool(*b),
+        DataRef::DateTime(dt) => {
             let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
             // MVP 只存日期（`YYYY-MM-DD`，無時區）；時間丟棄。
             let s = format!("{y:04}-{m:02}-{d:02}");
@@ -87,7 +91,7 @@ fn data_to_value(data: &Data) -> Value {
                 Value::Text(s)
             }
         }
-        Data::DateTimeIso(s) => {
+        DataRef::DateTimeIso(s) => {
             // ISO 前綴 `YYYY-MM-DD` 為日期，其餘為字串。
             if s.len() >= 10 {
                 let cand = &s[..10];
@@ -97,8 +101,8 @@ fn data_to_value(data: &Data) -> Value {
             }
             Value::Text(s.clone())
         }
-        Data::DurationIso(s) => Value::Text(s.clone()),
-        Data::Error(e) => Value::Error(match e {
+        DataRef::DurationIso(s) => Value::Text(s.clone()),
+        DataRef::Error(e) => Value::Error(match e {
             CellErrorType::Div0 => CellError::Div0,
             CellErrorType::Name => CellError::Name,
             CellErrorType::Ref => CellError::Ref,
@@ -268,10 +272,17 @@ fn csv_sheet_name(path: &Path) -> String {
 
 /// 讀取 xlsx（值 + 公式字串，樣式/圖表丟棄）。
 ///
-/// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式。
-/// - 公式格保留檔案內快取值（重算由提交接縫負責）。
-/// - 不略過任何格：位址空間就是 Excel grid（ADR-0024），模型 [`Worksheet::set`]
-///   是唯一的邊界；超 32 表拒絕報錯（不靜默降級）。
+/// 逐表、逐格串流（`XlsxCellReader::next_cell_with_formula`，ADR-0025）：開檔
+/// 記憶體與已用格數成正比，不隨最遠兩格的 bounding box 面積展開。串流回的
+/// 是絕對位址，直接寫進稀疏 [`Worksheet`]，不再加 range offset。
+///
+/// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式；
+///   空公式字串視為沒有公式（快取值非空仍是值格）。
+/// - 公式格保留檔案內快取值（重算由提交接縫負責）；快取為空也保留公式格。
+/// - 空白 `<c>`（無值、無公式）不進模型。
+/// - 非 worksheet 的 sheet（chartsheet／dialogsheet）與任何讀不動的表都留成
+///   空表，開檔不失敗（沿用舊 dense 路徑的容忍政策）；超 32 表拒絕報錯
+///   （不靜默降級）。
 fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
@@ -286,67 +297,47 @@ fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
     }
     let mut out = Workbook { sheets: Vec::new() };
     for name in names {
-        let range = xl.worksheet_range(&name).unwrap_or_default();
-        let formulas = xl.worksheet_formula(&name).unwrap_or_default();
         let mut ws = crate::model::Worksheet::new(name.clone());
-        // 先收值（`cells()` 為相對座標，需加 `start` 回絕對位址）。
-        let mut cached: std::collections::HashMap<(usize, usize), Value> =
-            std::collections::HashMap::new();
-        let start = range.start().unwrap_or((0, 0));
-        let (sr, sc) = (start.0 as usize, start.1 as usize);
-        for (rr, cc, data) in range.cells() {
-            let (row, col) = (sr + rr, sc + cc);
-            let v = data_to_value(data);
-            if v != Value::Empty {
-                cached.insert((row, col), v);
-            }
-        }
-        // 公式覆蓋（含檔案內快取）。
-        let fstart = formulas.start().unwrap_or((0, 0));
-        let (fsr, fsc) = (fstart.0 as usize, fstart.1 as usize);
-        for (rr, cc, f) in formulas.cells() {
-            let (row, col) = (fsr + rr, fsc + cc);
-            if f.is_empty() {
-                continue;
-            }
-            let raw = if f.starts_with('=') {
-                f.clone()
-            } else {
-                format!("={f}")
+        // 舊 dense 路徑對任何單表讀取錯誤都 `unwrap_or_default()`；這裡照舊
+        // 吞掉、留空表，不讓一張表讀不動就讓整個檔案開不起來。非 worksheet
+        // （chartsheet／dialogsheet）沒有 sheetData，也走同一個分支。
+        let Ok(mut reader) = xl.worksheet_cells_reader(&name) else {
+            out.sheets.push(ws);
+            continue;
+        };
+        let mut read_failed = false;
+        loop {
+            let cell = match reader.next_cell_with_formula() {
+                Ok(Some(cell)) => cell,
+                Ok(None) => break,
+                Err(_) => {
+                    read_failed = true;
+                    break;
+                }
             };
-            let v = cached.remove(&(row, col)).unwrap_or(Value::Empty);
-            let cell = Cell {
-                formula: Some(Formula::new(raw)),
-                value: v,
-            };
-            let _ = ws.set(row, col, cell);
-        }
-        // 餘下非公式值。
-        for ((row, col), v) in cached {
-            let cell = match v {
-                Value::Error(e) => Cell {
-                    formula: None,
-                    value: Value::Error(e),
+            let (row, col) = (cell.pos.0 as usize, cell.pos.1 as usize);
+            let value = data_ref_to_value(&cell.value);
+            let cell = match cell.formula.as_deref() {
+                Some(formula) if !formula.is_empty() => Cell {
+                    formula: Some(Formula::new(if formula.starts_with('=') {
+                        formula.to_string()
+                    } else {
+                        format!("={formula}")
+                    })),
+                    value,
                 },
-                Value::Empty => Cell::default(),
-                Value::Text(s) => Cell {
+                // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
+                _ if value == Value::Empty => continue,
+                _ => Cell {
                     formula: None,
-                    value: Value::Text(s),
-                },
-                Value::Number(n) => Cell {
-                    formula: None,
-                    value: Value::Number(n),
-                },
-                Value::Bool(b) => Cell {
-                    formula: None,
-                    value: Value::Bool(b),
-                },
-                Value::Date(s) => Cell {
-                    formula: None,
-                    value: Value::Date(s),
+                    value,
                 },
             };
             let _ = ws.set(row, col, cell);
+        }
+        if read_failed {
+            // 與舊路徑一致：讀到一半失敗的表整張留空，不保留半套資料。
+            ws = crate::model::Worksheet::new(name);
         }
         out.sheets.push(ws);
     }
@@ -1282,42 +1273,330 @@ mod tests {
         }
     }
 
-    /// #117 驗收（不進一般 CI）：50,000 列 × 300 欄的稀疏簿完整載入、
-    /// 存回後逐格比對。calamine 依 bounding box 配置 dense range
-    /// （`Range::from_sparse`），開檔峰值約 0.5 GB（ADR-0024）。
+    #[test]
+    fn xlsx_text_is_never_reclassified_by_csv_rules() {
+        // #113 characterization：ADR-0020 的「顯示不變」重分類只適用 CSV。
+        // xlsx 的字串格即使長得像數字、布林或公式，讀回仍是文字、沒有公式。
+        use crate::model::Workbook;
+        let texts = ["42", "00123", "1e5", "TRUE", "=SUM(A1:A2)"];
+        let mut wb = Workbook::new();
+        for (col, text) in texts.iter().enumerate() {
+            wb.sheets[0]
+                .set(
+                    0,
+                    col,
+                    Cell {
+                        formula: None,
+                        value: Value::Text((*text).to_string()),
+                    },
+                )
+                .expect("in bounds");
+        }
+        let path = tmp_path("text-not-retyped.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let back = load_workbook(&path).expect("load must succeed");
+        for (col, text) in texts.iter().enumerate() {
+            let cell = back.sheets[0].get(0, col);
+            assert_eq!(
+                cell.value,
+                Value::Text((*text).to_string()),
+                "{text:?} must stay text after an xlsx round trip"
+            );
+            assert_eq!(
+                cell.formula, None,
+                "{text:?} must not become a formula cell"
+            );
+        }
+        assert_eq!(
+            back.sheets[0].iter_cells().count(),
+            texts.len(),
+            "only the text cells may enter the model"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_loads_32_sheets_and_rejects_33() {
+        // #113：loader 層釘住工作表上限——32 表可開，33 表報「工作表超過上限
+        // 32」而不靜默降級。
+        use crate::model::MAX_SHEETS;
+        for count in [MAX_SHEETS, MAX_SHEETS + 1] {
+            let mut xw = XlsxWorkbook::new();
+            for i in 0..count {
+                let ws = xw.add_worksheet();
+                ws.set_name(format!("S{}", i + 1))
+                    .expect("unique sheet name");
+                ws.write_string(0, 0, format!("sheet{i}"))
+                    .expect("write marker cell");
+            }
+            let path = tmp_path(&format!("sheets-{count}.xlsx"));
+            xw.save(&path).expect("save fixture");
+            if count == MAX_SHEETS {
+                let wb = load_workbook(&path).expect("32 sheets must load");
+                assert_eq!(wb.sheet_count(), MAX_SHEETS);
+                assert_eq!(wb.sheets[0].name, "S1");
+                assert_eq!(
+                    wb.sheets[MAX_SHEETS - 1].name,
+                    format!("S{MAX_SHEETS}"),
+                    "the last allowed sheet must be kept"
+                );
+            } else {
+                let err = load_workbook(&path).expect_err("33 sheets must be rejected");
+                assert!(
+                    err.to_string().contains("工作表超過上限 32"),
+                    "expected the sheet-cap message, got: {err}"
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn xlsx_chartsheet_opens_as_an_empty_sheet() {
+        // #113：chartsheet 沒有 sheetData，照現行容忍政策變成空表，開檔不失敗。
+        use rust_xlsxwriter::{Chart, ChartType};
+        let mut xw = XlsxWorkbook::new();
+        let ws = xw.add_worksheet();
+        ws.write_number(0, 0, 10.0).expect("write chart data");
+        ws.write_number(1, 0, 20.0).expect("write chart data");
+        let mut chart = Chart::new(ChartType::Column);
+        chart.add_series().set_values("Sheet1!$A$1:$A$2");
+        xw.add_chartsheet()
+            .insert_chart(0, 0, &chart)
+            .expect("insert chart");
+        let path = tmp_path("chartsheet.xlsx");
+        xw.save(&path).expect("save fixture");
+        let wb = load_workbook(&path).expect("chartsheet must not fail the open");
+        assert_eq!(
+            wb.sheet_count(),
+            2,
+            "chartsheet must still appear as a sheet"
+        );
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(10.0));
+        assert_eq!(
+            wb.sheets[1].iter_cells().count(),
+            0,
+            "chartsheet must become an empty sheet"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 把 xlsx 的 `xl/worksheets/sheet1.xml` 換成指定 XML（#113 手工 fixture）。
+    fn rewrite_sheet1_xml(path: &Path, xml: &str) {
+        use std::io::{Read, Write};
+        let file = std::fs::File::open(path).expect("open xlsx");
+        let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).expect("zip entry");
+            let name = entry.name().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read zip entry");
+            entries.push((name, data));
+        }
+        drop(archive);
+        let file = std::fs::File::create(path).expect("rewrite xlsx");
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file(&name, options).expect("start zip entry");
+            if name == "xl/worksheets/sheet1.xml" {
+                writer.write_all(xml.as_bytes()).expect("write sheet XML");
+            } else {
+                writer.write_all(&data).expect("copy zip entry");
+            }
+        }
+        writer.finish().expect("finish xlsx");
+    }
+
+    #[test]
+    fn xlsx_blank_and_empty_formula_cells_follow_the_model_rules() {
+        // #113：空白 `<c>` 不進模型；空公式字串視為無公式（快取值非空仍是
+        // 值格）；公式格即使快取值為空也保留公式與空值。
+        let mut xw = XlsxWorkbook::new();
+        xw.add_worksheet();
+        let path = tmp_path("blank-cells.xlsx");
+        xw.save(&path).expect("save fixture");
+        rewrite_sheet1_xml(
+            &path,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:E1"/>
+  <sheetData>
+    <row r="1">
+      <c r="A1"/>
+      <c r="B1"><f></f></c>
+      <c r="C1"><f></f><v>7</v></c>
+      <c r="D1"><f>A1+1</f></c>
+      <c r="E1"><v>9</v></c>
+    </row>
+  </sheetData>
+</worksheet>
+"#,
+        );
+        let wb = load_workbook(&path).expect("handcrafted sheet must load");
+        let ws = &wb.sheets[0];
+        assert_eq!(
+            ws.get(0, 0),
+            Cell::default(),
+            "blank <c> must not enter the model"
+        );
+        assert_eq!(
+            ws.get(0, 1),
+            Cell::default(),
+            "bodyless formula with no cached value must not enter the model"
+        );
+        assert_eq!(
+            ws.get(0, 2),
+            Cell {
+                formula: None,
+                value: Value::Number(7.0)
+            },
+            "empty formula text must fall back to the cached value"
+        );
+        assert_eq!(
+            ws.get(0, 3),
+            Cell {
+                formula: Some(Formula::new("=A1+1")),
+                value: Value::Empty
+            },
+            "a formula-only cell must keep the formula and an empty value"
+        );
+        assert_eq!(
+            ws.get(0, 4).value,
+            Value::Number(9.0),
+            "a plain value cell must be kept"
+        );
+        assert_eq!(
+            ws.iter_cells().count(),
+            3,
+            "only C1, D1 and E1 may enter the model"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_unreadable_sheet_opens_as_an_empty_sheet() {
+        // #113：舊 dense 路徑對單表讀取錯誤 `unwrap_or_default()`；串流路徑
+        // 照舊吞掉，該表留空、其他表不受影響，開檔不失敗。
+        let mut xw = XlsxWorkbook::new();
+        let broken = xw.add_worksheet();
+        broken.set_name("Broken").expect("unique sheet name");
+        broken.write_string(0, 0, "gone").expect("write marker");
+        let ok = xw.add_worksheet();
+        ok.set_name("Data").expect("unique sheet name");
+        ok.write_string(0, 0, "kept").expect("write marker");
+        let path = tmp_path("broken-sheet.xlsx");
+        xw.save(&path).expect("save fixture");
+        rewrite_sheet1_xml(
+            &path,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1"><v>1</v>"#,
+        );
+        let wb = load_workbook(&path).expect("a corrupt sheet must not fail the open");
+        assert_eq!(wb.sheet_count(), 2);
+        assert_eq!(wb.sheets[0].name, "Broken");
+        assert_eq!(
+            wb.sheets[0].iter_cells().count(),
+            0,
+            "the unreadable sheet must stay empty"
+        );
+        assert_eq!(wb.sheets[1].name, "Data");
+        assert_eq!(
+            wb.sheets[1].get(0, 0).value,
+            Value::Text("kept".to_string()),
+            "other sheets must stay readable"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #113 驗收（不進一般 CI）：只有 A1 與 XFD1048576 兩個值的簿，bounding
+    /// box 約 172 億格，dense `Range::from_sparse` 會直接 abort。串流 reader
+    /// 下開檔記憶體與已用格數成正比，兩格都讀得到。
+    ///
+    /// 重現（先編譯，再限制虛擬記憶體跑單一測試；`<hash>` 由 `--no-run` 輸出
+    /// 或 `target/release/deps/` 取得）：
+    ///
+    /// ```text
+    /// ./scripts/cargo.sh test --release --no-run
+    /// (ulimit -v 524288; ./target/release/deps/excel_rs-<hash> --ignored --exact \
+    ///     io::tests::xlsx_opens_a1_and_xfd1048576_under_a_memory_cap --nocapture)
+    /// ```
+    #[test]
+    #[ignore = "manual acceptance: A1 + XFD1048576 under a 512 MB virtual-memory cap"]
+    fn xlsx_opens_a1_and_xfd1048576_under_a_memory_cap() {
+        use crate::model::{MAX_COLS, MAX_ROWS, Workbook};
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("near"))
+            .expect("A1 in bounds");
+        wb.sheets[0]
+            .set(MAX_ROWS - 1, MAX_COLS - 1, Cell::from_input("far"))
+            .expect("XFD1048576 in bounds");
+        let path = tmp_path("extreme-corners.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let back = load_workbook(&path).expect("the extreme rectangle must load");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("near".to_string()),
+            "A1 must survive"
+        );
+        assert_eq!(
+            back.sheets[0].get(MAX_ROWS - 1, MAX_COLS - 1).value,
+            Value::Text("far".to_string()),
+            "XFD1048576 must survive"
+        );
+        assert_eq!(
+            back.sheets[0].iter_cells().count(),
+            2,
+            "only the two used cells may enter the model"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 產生 50k×300 fixture（另一個 process 執行，供下面純開檔量測使用）。
+    #[test]
+    #[ignore = "manual measurement: prepare the 50,000 x 300 fixture"]
+    fn prepare_sparse_50k_fixture() {
+        let path = sparse_50k_fixture_path();
+        write_sparse_50k_fixture(&path, &sparse_50k_cells());
+        assert!(path.exists(), "fixture must exist after preparation");
+    }
+
+    /// #113／#117 驗收（不進一般 CI）：50,000 列 × 300 欄的稀疏簿完整載入、
+    /// 逐格比對，不新增 timing assertion。fixture 是四角 + 3,000 散格（A1 的
+    /// 角與 `v0` 重疊，實際 3,003 個已用格）。
+    ///
+    /// 量測方法（fixture 先由另一個 process 產生，第二次執行才是純「開檔」）：
+    ///
+    /// ```text
+    /// ./scripts/cargo.sh test --release --no-run
+    /// BIN=$(ls target/release/deps/excel_rs-* | grep -v '\.d$' | head -1)
+    /// "$BIN" --ignored --exact io::tests::prepare_sparse_50k_fixture
+    /// /usr/bin/time -v "$BIN" --ignored --exact io::tests::sparse_50k_by_300_workbook_loads_losslessly
+    /// ```
     ///
     /// 實測（2026-11-05，`--release` test binary，`/usr/bin/time -v`）：
-    /// wall 0.35 s、peak RSS 479,944 KiB（約 469 MiB）。
+    /// - before（dense `Range::from_sparse`，ADR-0024）：wall 0.35 s、
+    ///   peak RSS 479,944 KiB（約 469 MiB；dense range 主導，產生＋開檔同一
+    ///   process）。
+    /// - after（串流 reader，ADR-0025）：wall < 0.01 s、peak RSS 7,296–
+    ///   11,004 KiB（約 7–11 MiB；fixture 由前置 process 產生，只量開檔，
+    ///   冷啟動首跑較高）。
     #[test]
-    #[ignore = "manual acceptance: 50,000 x 300 sparse workbook (~0.5 GB calamine peak)"]
-    fn sparse_50k_by_300_workbook_roundtrips_losslessly() {
-        use crate::model::Workbook;
+    #[ignore = "manual acceptance: 50,000 x 300 sparse workbook (streaming open)"]
+    fn sparse_50k_by_300_workbook_loads_losslessly() {
         use std::collections::HashMap;
-        let mut wb = Workbook::new();
-        let mut expected: HashMap<(usize, usize), String> = HashMap::new();
-        // 四角。
-        for (i, (r, c)) in [(0, 0), (0, 299), (49_999, 0), (49_999, 299)]
-            .into_iter()
-            .enumerate()
-        {
-            let text = format!("corner{i}");
-            wb.sheets[0]
-                .set(r, c, Cell::from_input(&text))
-                .expect("in bounds");
-            expected.insert((r, c), text);
-        }
-        // 數千個散格（決定性、不鋪滿 1,500 萬格）。
-        for i in 0..3_000usize {
-            let row = (i * 37) % 50_000;
-            let col = (i * 91) % 300;
-            let text = format!("v{i}");
-            wb.sheets[0]
-                .set(row, col, Cell::from_input(&text))
-                .expect("in bounds");
-            expected.insert((row, col), text);
-        }
-        let path = tmp_path("sparse-50k.xlsx");
-        save_workbook(&wb, &path).expect("save must succeed");
+        let path = sparse_50k_fixture_path();
+        assert!(
+            path.exists(),
+            "run `prepare_sparse_50k_fixture` first: {}",
+            path.display()
+        );
+        let cells = sparse_50k_cells();
+        let expected: HashMap<(usize, usize), String> = cells.iter().cloned().collect();
         let back = load_workbook(&path).expect("load must succeed");
         let mut seen = 0usize;
         for ((row, col), cell) in back.sheets[0].iter_cells() {
@@ -1336,7 +1615,41 @@ mod tests {
             expected.len(),
             "every non-empty cell must survive the round trip"
         );
-        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 50k×300 fixture 的決定性內容：四角 + 3,000 個散格（不鋪滿 1,500 萬
+    /// 格；A1 與 `v0` 重疊，去重後 3,003 個已用格）。
+    fn sparse_50k_cells() -> Vec<((usize, usize), String)> {
+        let mut cells = Vec::new();
+        for (i, (r, c)) in [(0, 0), (0, 299), (49_999, 0), (49_999, 299)]
+            .into_iter()
+            .enumerate()
+        {
+            cells.push(((r, c), format!("corner{i}")));
+        }
+        for i in 0..3_000usize {
+            let row = (i * 37) % 50_000;
+            let col = (i * 91) % 300;
+            cells.push(((row, col), format!("v{i}")));
+        }
+        cells
+    }
+
+    /// 固定 fixture 路徑：第二個 process 直接開既有檔，才量得到純開檔峰值。
+    fn sparse_50k_fixture_path() -> PathBuf {
+        std::env::temp_dir().join("excel-rs-sparse-50000x300-v1.xlsx")
+    }
+
+    /// 產生 50k×300 fixture。
+    fn write_sparse_50k_fixture(path: &Path, cells: &[((usize, usize), String)]) {
+        use crate::model::Workbook;
+        let mut wb = Workbook::new();
+        for ((row, col), text) in cells {
+            wb.sheets[0]
+                .set(*row, *col, Cell::from_input(text))
+                .expect("in bounds");
+        }
+        save_workbook(&wb, path).expect("save fixture");
     }
 
     #[test]

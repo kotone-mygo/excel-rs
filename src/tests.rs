@@ -5222,38 +5222,26 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// 存檔警告 fixture：A1 與 XFD1048576 各一格，bounding box 約 172 億格，
-/// 讓成功存檔的警告條件成立；存檔路徑與寫入結果由各測試決定。
-fn stage_oversized_save_workbook(h: &mut Harness) {
+#[test]
+fn colon_w_saves_an_extreme_bounding_box_without_a_reopen_warning() {
+    // #113：A1+XFD1048576 的簿存檔成功；狀態列只有 `已存檔 <path>`，舊的
+    // 「重新開啟可能耗盡記憶體」警告已隨串流 reader 移除（ADR-0025）。
+    let mut h = Harness::new(80, 24);
     h.stage_cell(0, 0, ModelCell::from_input("near"));
     h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
-}
-
-#[test]
-fn colon_w_warns_when_used_range_may_exhaust_memory_on_reopen() {
-    // 只有 A1 與 XFD1048576 有內容：bounding box 約 172 億格，超過 2,000 萬
-    // 門檻；存檔仍成功，狀態列附加重新開啟的警告（ADR-0024）。80×24 終端
-    // 讓變動長度的路徑把狀態列右緣填滿：警告必須在裁切前，不能是尾端。
-    let mut h = Harness::new(80, 24);
-    stage_oversized_save_workbook(&mut h);
-    let path = tmp_xlsx("reopen-warning.xlsx");
+    let path = tmp_xlsx("extreme-bounding-box.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
-    assert!(path.exists(), "the warning must not block or fail the save");
+    assert!(path.exists(), "the extreme bounding box must save");
     assert!(
         !h.state.is_dirty(),
         "a successful save must update the baseline"
     );
-    let expected = format!("已存檔（重新開啟可能耗盡記憶體）{}", path.display());
+    let expected = format!("已存檔 {}", path.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     h.render();
     let rows = h.status_rows();
     assert!(
-        rows[0].contains("重新開啟可能耗盡記憶體"),
-        "warning must survive the 80-column status row clip:\n{}",
-        rows[0]
-    );
-    assert!(
-        rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  "),
+        rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  已存檔"),
         "other status fields must stay unchanged:\n{}",
         rows[0]
     );
@@ -5266,8 +5254,8 @@ fn colon_w_warns_when_used_range_may_exhaust_memory_on_reopen() {
 }
 
 #[test]
-fn colon_w_keeps_the_exact_existing_status_without_the_warning() {
-    // 一般活頁簿存檔：狀態訊息與改動前逐字相同，沒有新警告。
+fn colon_w_keeps_the_exact_existing_status() {
+    // 一般活頁簿存檔：狀態訊息逐字只有 `已存檔 <path>`。
     let mut h = Harness::new(200, 20);
     h.stage_cell(0, 0, ModelCell::from_input("near"));
     h.stage_cell(2, 2, ModelCell::from_input("=1+1"));
@@ -5278,11 +5266,6 @@ fn colon_w_keeps_the_exact_existing_status_without_the_warning() {
     h.render();
     let rows = h.status_rows();
     assert!(
-        !rows[0].contains("重新開啟可能耗盡記憶體"),
-        "ordinary save must not warn:\n{}",
-        rows[0]
-    );
-    assert!(
         rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  "),
         "other status fields must stay unchanged:\n{}",
         rows[0]
@@ -5291,10 +5274,10 @@ fn colon_w_keeps_the_exact_existing_status_without_the_warning() {
 }
 
 #[test]
-fn colon_w_failed_save_shows_no_reopen_warning() {
-    // 大 bounding box + 寫入失敗：錯誤照常顯示，但不得先出現重新開啟警告。
+fn colon_w_failed_save_keeps_the_error_status() {
+    // 寫入失敗：錯誤照常顯示，工作簿不變。
     let mut h = Harness::new(200, 20);
-    stage_oversized_save_workbook(&mut h);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
     let path = tmp_xlsx("no-such-dir").join("failed.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     let msg = h.state.status().expect("failed save must set status");
@@ -5302,13 +5285,9 @@ fn colon_w_failed_save_shows_no_reopen_warning() {
         msg.contains("寫入失敗"),
         "failed save must surface the error: {msg}"
     );
-    assert!(
-        !msg.contains("重新開啟可能耗盡記憶體"),
-        "failed save must not warn: {msg}"
-    );
     assert_eq!(
-        h.state.cell_text(MAX_ROWS - 1, MAX_COLS - 1),
-        "far",
+        h.state.cell_text(0, 0),
+        "near",
         "failed save must leave the workbook unchanged"
     );
     h.render();
@@ -5318,42 +5297,6 @@ fn colon_w_failed_save_shows_no_reopen_warning() {
         "failure must render in the status row:\n{}",
         rows[0]
     );
-    assert!(
-        !rows[0].contains("重新開啟可能耗盡記憶體"),
-        "failure must not render the warning:\n{}",
-        rows[0]
-    );
-}
-
-#[test]
-fn colon_w_warns_for_oversized_used_range_on_any_sheet() {
-    // 檢查看全簿：重新開啟會讀每一張表，非作用中表過大也可能耗盡記憶體。
-    let mut h = Harness::new(200, 20);
-    h.state.add_sheet("Data");
-    h.stage_cell_in(1, 0, 0, ModelCell::from_input("other-near"));
-    h.stage_cell_in(1, MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
-    h.state.switch_to_sheet(0);
-    h.stage_cell(0, 0, ModelCell::from_input("near"));
-    let path = tmp_xlsx("any-sheet-warning.xlsx");
-    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
-    let msg = h.state.status().expect("save must set status");
-    assert!(
-        msg.contains("重新開啟可能耗盡記憶體"),
-        "oversized non-active sheet must warn: {msg}"
-    );
-    h.render();
-    let rows = h.status_rows();
-    assert!(
-        rows[0].contains("重新開啟可能耗盡記憶體"),
-        "warning must render in the status row:\n{}",
-        rows[0]
-    );
-    assert!(
-        rows[0].contains("Sheet1!A1"),
-        "active sheet and cursor must stay unchanged:\n{}",
-        rows[0]
-    );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
