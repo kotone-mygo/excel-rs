@@ -414,6 +414,25 @@ impl Worksheet {
         self.cells.iter().map(|(k, v)| (*k, v))
     }
 
+    /// 使用範圍 `(top, left, bottom, right)`：有值或有公式的儲存格的最小
+    /// 涵蓋矩形；欄寬、列高、游標與選取都不算，空表回 `None`。
+    ///
+    /// 由稀疏格推導、不另存欄位，內容增刪（含 undo／redo）即時反映。
+    pub(crate) fn used_range(&self) -> Option<(usize, usize, usize, usize)> {
+        let mut keys = self.cells.keys();
+        let &(row, col) = keys.next()?;
+        let mut range = (row, col, row, col);
+        for &(row, col) in keys {
+            range = (
+                range.0.min(row),
+                range.1.min(col),
+                range.2.max(row),
+                range.3.max(col),
+            );
+        }
+        Some(range)
+    }
+
     /// 寫格（含邊界檢查，超限回 `Err`）。
     pub fn set(&mut self, row: usize, col: usize, cell: Cell) -> Result<(), ModelError> {
         if row >= MAX_ROWS || col >= MAX_COLS {
@@ -1028,6 +1047,46 @@ mod tests {
         };
         assert!(ws.set(MAX_ROWS, 0, cell.clone()).is_err());
         assert!(ws.set(0, MAX_COLS, cell).is_err());
+    }
+
+    #[test]
+    fn used_range_is_absent_on_empty_sheet() {
+        let ws = Worksheet::new("Sheet1");
+        assert_eq!(ws.used_range(), None);
+    }
+
+    #[test]
+    fn used_range_bounds_single_value_cell() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(2, 1, Cell::from_input("x")).unwrap();
+        assert_eq!(ws.used_range(), Some((2, 1, 2, 1)));
+    }
+
+    #[test]
+    fn used_range_covers_formula_only_cell() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(4, 27, Cell::from_input("=1+1")).unwrap();
+        assert_eq!(ws.used_range(), Some((4, 27, 4, 27)));
+    }
+
+    #[test]
+    fn used_range_ignores_column_width_and_row_height() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set_col_width(200, 20).unwrap();
+        ws.set_row_height(300, 5).unwrap();
+        assert_eq!(ws.used_range(), None);
+    }
+
+    #[test]
+    fn used_range_shrinks_after_last_cell_cleared() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(1, 2, Cell::from_input("a")).unwrap();
+        ws.set(9, 5, Cell::from_input("b")).unwrap();
+        assert_eq!(ws.used_range(), Some((1, 2, 9, 5)));
+        ws.set(9, 5, Cell::default()).unwrap();
+        assert_eq!(ws.used_range(), Some((1, 2, 1, 2)));
+        ws.set(1, 2, Cell::default()).unwrap();
+        assert_eq!(ws.used_range(), None);
     }
 
     #[test]

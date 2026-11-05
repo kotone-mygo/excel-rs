@@ -2027,23 +2027,28 @@ fn single_g_cleared_by_other_key() {
 }
 
 #[test]
-fn big_g_goes_to_last_row_keeping_col() {
+fn big_g_goes_to_last_used_row_keeping_col() {
+    // #114：最後內容在 0-based 列 4,999 → `G` 到第 5,000 列，欄不變。
     let mut h = Harness::new(80, 20);
-    h.place_cursor(h.state.cursor().0, 2);
+    put_text(&mut h, 4_999, 2, "x");
+    h.place_cursor(0, 2);
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor(), (MAX_ROWS - 1, 2));
-    assert_eq!(h.state.cursor_a1(), "C10000");
+    assert_eq!(h.state.cursor(), (4_999, 2));
+    assert_eq!(h.state.cursor_a1(), "C5000");
 }
 
 #[test]
-fn zero_and_dollar_jump_row_ends() {
+fn zero_and_dollar_follow_used_range_row_ends() {
+    // #114：`$` 到最後使用欄 AB，列不變；`0` 回行首。
     let mut h = Harness::new(80, 20);
+    put_text(&mut h, 3, 27, "x");
+    h.place_cursor(3, 0);
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
-    assert_eq!(h.state.cursor_a1(), "IV1");
+    assert_eq!(h.state.cursor(), (3, 27));
+    assert_eq!(h.state.cursor_a1(), "AB4");
     h.press(KeyCode::Char('0'));
-    assert_eq!(h.state.cursor().1, 0);
-    assert_eq!(h.state.cursor_a1(), "A1");
+    assert_eq!(h.state.cursor(), (3, 0));
+    assert_eq!(h.state.cursor_a1(), "A4");
 }
 
 #[test]
@@ -2082,20 +2087,113 @@ fn grid_edges_never_panic_and_clamp() {
         h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
     }
     assert_eq!(h.state.cursor(), (0, 0));
-    // 右下超界夾取：$ 到末欄、G 到末列、再走不超界。
-    h.press(KeyCode::Char('$'));
-    h.press(KeyCode::Char('G'));
+    // 右下超界夾取：位置型操作（數字前綴方向鍵、半頁）走到位址空間邊界，
+    // 再走不超界。找內容的 `$`／`G` 已改以使用範圍為界（#114），不在此列。
+    press_digits(&mut h, "999999");
+    h.press(KeyCode::Char('j'));
+    press_digits(&mut h, "999999");
+    h.press(KeyCode::Char('l'));
     assert_eq!(h.state.cursor(), (MAX_ROWS - 1, MAX_COLS - 1));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    h.press(KeyCode::Char('w'));
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert_eq!(h.state.cursor(), (MAX_ROWS - 1, MAX_COLS - 1));
-    // 超界 `b`/`0`/`gg` 回界內亦不 panic。
+    // 超界 `0`/`gg` 回界內亦不 panic。
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor().0, 0);
+}
+
+// ---- 使用範圍導覽（#114） ----
+
+#[test]
+fn empty_sheet_g_and_dollar_fall_back_to_first_row_and_a() {
+    // 空表的使用範圍不存在：`G` 回第 1 列、`$` 回 A 欄，皆不 underflow。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(5, 3);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 3),
+        "G must fall back to row 1 and keep the column"
+    );
+    h.press(KeyCode::Char('$'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "$ must fall back to column A and keep the row"
+    );
+    // `w` 的行末同一個「最後使用欄」邊界，空表回退 A 欄。
+    h.press(KeyCode::Char('w'));
+    assert_eq!(h.state.cursor(), (0, 0));
+}
+
+#[test]
+fn formula_cell_counts_as_content_but_view_state_does_not() {
+    // 使用範圍只認有值或有公式的格；欄寬、列高不算。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('>'));
+    h.press(KeyCode::Char('+'));
+    h.press(KeyCode::Char('G'));
+    h.press(KeyCode::Char('$'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "column width and row height are not content"
+    );
+
+    // 公式格（快取值仍是空）算內容：`G`／`$` 指向它。
+    put_cell(&mut h, 6, 4, "=1+1");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 6, "formula-only row is used");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor(), (6, 4), "formula-only column is used");
+}
+
+#[test]
+fn used_range_follows_delete_and_undo_redo() {
+    // 刪掉最遠的內容後 `G`／`$` 指向新的最後內容；undo／redo 即時反映。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 1, 1, "near");
+    put_text(&mut h, 10, 5, "far");
+    h.place_cursor(10, 5);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor(), (10, 5));
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor(), (10, 5));
+
+    h.press(KeyCode::Char('d')); // 剪下最遠的格。
+    assert_eq!(h.state.cell_text(10, 5), "");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 1, "G follows the new last used row");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor().1, 1, "$ follows the new last used column");
+
+    h.press(KeyCode::Char('u'));
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 10, "undo restores the used range");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor().1, 5, "undo restores the last used column");
+
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 1, "redo shrinks the used range again");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor().1, 1, "redo shrinks the last used column");
+}
+
+#[test]
+fn status_line_does_not_gain_used_range_field() {
+    // 狀態列不新增使用範圍顯示：遠端內容存在時格式與只有 A1 內容時相同。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 10, 3, "x");
+    h.render();
+    assert_eq!(
+        h.status_rows()[0],
+        "[N][vim:on] Sheet1!A1 [1/1]",
+        "status row must stay byte-identical"
+    );
 }
 
 fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
@@ -2567,12 +2665,12 @@ fn tall_row_keeps_cursor_visible_through_motions() {
         h.buffer_text()
     );
 
-    // `G` 到底（第 10,000 列）：游標列可見。
+    // `G` 到最後使用列（第 9 列）：游標列可見。
     h.press(KeyCode::Char('G'));
     h.render();
-    assert_eq!(h.state.cursor().0, crate::model::MAX_ROWS - 1);
+    assert_eq!(h.state.cursor().0, 8);
     assert!(
-        h.buffer_text().contains("10000"),
+        h.buffer_text().contains("MARKA9"),
         "G must keep cursor row visible:\n{}",
         h.buffer_text()
     );
@@ -2742,9 +2840,9 @@ fn w_jumps_to_next_word_start_on_same_row() {
     );
     h.press(KeyCode::Char('w'));
     assert_eq!(h.state.cursor().1, 5);
-    // 已無下個詞 → 行末夾取。
+    // 已無下個詞 → 夾到最後使用欄 F（#114）。
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
+    assert_eq!(h.state.cursor().1, 5);
 }
 
 #[test]
@@ -2785,12 +2883,16 @@ fn w_b_inside_word_and_on_blank_behave_like_vim() {
 }
 
 #[test]
-fn w_b_on_empty_row_clamp_without_panic() {
+fn w_b_on_empty_row_clamp_to_last_used_col_and_row_start() {
+    // #114：空列的水平邊界跟著使用範圍——`w` 夾到最後使用欄 H，
+    // `b` 仍夾到行首 A（行首語義不變）。
     let mut h = Harness::new(80, 20);
+    put_text(&mut h, 5, 7, "x");
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
+    assert_eq!(h.state.cursor(), (0, 7), "w clamps to the last used column");
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor().1, 0);
+    assert_eq!(h.state.cursor(), (0, 0), "b clamps to the row start");
 }
 
 // ---- 半頁捲動與視窗跟隨 ----
@@ -2817,17 +2919,18 @@ fn ctrl_d_u_move_half_page_by_visible_lines() {
 #[test]
 fn viewport_follows_cursor_and_status_shows_address() {
     let mut h = Harness::new(80, 20);
+    put_text(&mut h, 200, 0, "END");
     h.render();
     assert_eq!((h.state.viewport().top, h.state.viewport().left), (0, 0));
-    // 跳到底：視窗原點跟著走，狀態列位址一致。
+    // 跳到最後使用列：視窗原點跟著走，狀態列位址一致。
     h.press(KeyCode::Char('G'));
     h.render();
     assert!(h.state.viewport().top > 0, "viewport must follow to bottom");
-    assert_eq!(h.state.viewport().top + h.state.viewport().lines, MAX_ROWS);
+    assert_eq!(h.state.viewport().top + h.state.viewport().lines, 201);
     let text = h.buffer_text();
     assert!(
-        text.contains("C10000") || text.contains("10000"),
-        "status must show bottom address, got:\n{text}"
+        text.contains("A201"),
+        "status must show the last used row, got:\n{text}"
     );
     // 回頂：視窗回到原點。
     h.press(KeyCode::Char('g'));
@@ -2835,7 +2938,7 @@ fn viewport_follows_cursor_and_status_shows_address() {
     h.render();
     assert_eq!(h.state.viewport().top, 0);
     let text2 = h.buffer_text();
-    assert!(text2.contains("A1") || text2.contains("C1"));
+    assert!(text2.contains("A1"));
 }
 
 #[test]
@@ -9848,9 +9951,11 @@ fn numeric_prefix_applies_to_arrow_keys_and_clamps() {
 #[test]
 fn bare_zero_goes_row_start_and_leading_zeros_are_decimal() {
     // #29：裸 0 仍為行首；30j 的 0 為數字；007j 等同 7。
+    // #114：`$` 先到最後使用欄 D。
     let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 3, "end");
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor_a1(), "IV1");
+    assert_eq!(h.state.cursor_a1(), "D1");
     h.press(KeyCode::Char('0'));
     assert_eq!(h.state.cursor_a1(), "A1");
     press_digits(&mut h, "007");
@@ -9986,7 +10091,8 @@ fn digits_inert_in_help_overlay_and_jk_still_scroll() {
 #[test]
 fn absolute_g_jumps_to_1based_row_keeping_col() {
     // #30：`290G` 到第 290 列且欄不變；`1G` 等同首列；
-    // 裸 `G` 到末列；`99999G` 夾取到末列不 panic。
+    // `99999G` 夾取到末列不 panic。
+    // #114：裸 `G` 到最後使用列——空表回退第 1 列。
     let mut h = Harness::new(80, 20);
     for _ in 0..4 {
         h.press(KeyCode::Char('l'));
@@ -10005,7 +10111,7 @@ fn absolute_g_jumps_to_1based_row_keeping_col() {
     h.press(KeyCode::Char('G'));
     assert_eq!(h.state.cursor_a1(), "E1");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor_a1(), "E10000");
+    assert_eq!(h.state.cursor_a1(), "E1");
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor_a1(), "E1");
@@ -10018,7 +10124,9 @@ fn absolute_g_jumps_to_1based_row_keeping_col() {
 fn absolute_gg_jumps_to_1based_row_both_prefix_orders_and_zero_g() {
     // #30：`10gg` 到第 10 列且欄不變；`29gg` 與 `g29g` 皆到第 29 列；
     // `0G` 為先行首再到底（`0` 不起累）。
+    // #114：裸 `G` 的「到底」是最後使用列，故先放一格遠端內容。
     let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 100, 2, "end");
     for _ in 0..4 {
         h.press(KeyCode::Char('l'));
     }
@@ -10043,11 +10151,11 @@ fn absolute_gg_jumps_to_1based_row_both_prefix_orders_and_zero_g() {
     press_digits(&mut h, "29");
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor_a1(), "E29");
-    // `0G`：先行首（欄歸 0）再到底。
+    // `0G`：先行首（欄歸 0）再到底（最後使用列 100）。
     h.press(KeyCode::Char('0'));
     assert_eq!(h.state.cursor_a1(), "A29");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor_a1(), "A10000");
+    assert_eq!(h.state.cursor_a1(), "A101");
 }
 
 #[test]
@@ -10108,11 +10216,11 @@ fn word_prefix_stops_at_row_edge_without_changing_row() {
     // #31：同列撞行末或行首即停，不 panic 不換列。
     let mut h = Harness::new(80, 20);
     seed_word_row(&mut h);
-    // 撞行末：K1 之後已無詞首，5w 應停在行末 IV1 且列不變。
+    // 撞最後使用欄：K1 之後已無詞首，5w 應停在最後使用欄 K1 且列不變。
     h.place_cursor(0, 10);
     press_digits(&mut h, "5");
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor_a1(), "IV1");
+    assert_eq!(h.state.cursor_a1(), "K1");
     assert_eq!(h.state.cursor().0, 0);
     // 撞行首：A1 之上已無詞首，5b 應停在行首 A1 且列不變。
     h.place_cursor(0, 0);
@@ -10120,16 +10228,17 @@ fn word_prefix_stops_at_row_edge_without_changing_row() {
     h.press(KeyCode::Char('b'));
     assert_eq!(h.state.cursor_a1(), "A1");
     assert_eq!(h.state.cursor().0, 0);
-    // 超大數字飽和不 panic：全空列上 99999w 夾取行末、99999b 夾取行首。
+    // 超大數字飽和不 panic：有使用範圍的空列上 99999w 夾到最後使用欄、
+    // 99999b 夾到行首，列不變（#114）。
     let mut e = Harness::new(80, 20);
+    seed_word_row(&mut e);
+    e.place_cursor(1, 0);
     press_digits(&mut e, "99999");
     e.press(KeyCode::Char('w'));
-    assert_eq!(e.state.cursor_a1(), "IV1");
-    assert_eq!(e.state.cursor().0, 0);
+    assert_eq!(e.state.cursor(), (1, 10));
     press_digits(&mut e, "99999");
     e.press(KeyCode::Char('b'));
-    assert_eq!(e.state.cursor_a1(), "A1");
-    assert_eq!(e.state.cursor().0, 0);
+    assert_eq!(e.state.cursor(), (1, 0));
 }
 
 #[test]
@@ -10272,10 +10381,11 @@ fn nonrepeatable_misc_keys_discard_prefix_single_step() {
     h.press(KeyCode::Char('+'));
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A3");
-    // 3$ 行末一次（欄到末欄），後續 0 回行首。
+    // 3$ 行末一次（欄到最後使用欄 C），後續 0 回行首。
+    put_cell(&mut h, 2, 2, "x");
     press_digits(&mut h, "3");
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor_a1(), "IV3");
+    assert_eq!(h.state.cursor_a1(), "C3");
     h.press(KeyCode::Char('0'));
     assert_eq!(h.state.cursor_a1(), "A3");
     // 3 Ctrl-D 半頁只走半頁一次（非 3 倍），後續 j 單步。

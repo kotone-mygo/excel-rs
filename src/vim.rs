@@ -47,13 +47,13 @@ pub enum NormalAction {
     Move(isize, isize),
     /// 首個 `g`（等第二個 `g` 成 `gg` 到頂）。
     FirstG,
-    /// `G` 到底（末列）。
+    /// `G` 到底（最後使用列，空表首列）。
     GoBottom,
     /// `0` 行首（首欄）。
     RowStart,
-    /// `$` 行末（末欄）。
+    /// `$` 行末（最後使用欄，空表 A 欄）。
     RowEnd,
-    /// `w` 下個詞首（同列下個非空連段起點，無則行末）。
+    /// `w` 下個詞首（同列下個非空連段起點，無則最後使用欄）。
     WordNext,
     /// `b` 上個詞首（同列上個非空連段起點，無則行首）。
     WordPrev,
@@ -503,7 +503,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Normal 導覽",
             key: "G",
             action: "到底",
-            desc: "末列保持欄，N+G到第N列1-based",
+            desc: "最後使用列保持欄，N+G到第N列1-based",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -517,14 +517,14 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Normal 導覽",
             key: "$",
             action: "行末",
-            desc: "末欄",
+            desc: "最後使用欄",
             needs_vim: true,
         },
         KeybindingEntry {
             group: "Normal 導覽",
             key: "w",
             action: "下個詞首",
-            desc: "同列下個非空起點，N+w/b連跳N詞首",
+            desc: "同列下個非空起點，無則最後使用欄；N+w/b連跳N詞首",
             needs_vim: true,
         },
         KeybindingEntry {
