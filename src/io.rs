@@ -270,7 +270,8 @@ fn csv_sheet_name(path: &Path) -> String {
 ///
 /// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式。
 /// - 公式格保留檔案內快取值（重算由提交接縫負責）。
-/// - 超界格（>10k×256）跳過；超 32 表拒絕報錯（不靜默降級）。
+/// - 不略過任何格：位址空間就是 Excel grid（ADR-0024），模型 [`Worksheet::set`]
+///   是唯一的邊界；超 32 表拒絕報錯（不靜默降級）。
 fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
@@ -295,9 +296,6 @@ fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
         let (sr, sc) = (start.0 as usize, start.1 as usize);
         for (rr, cc, data) in range.cells() {
             let (row, col) = (sr + rr, sc + cc);
-            if row >= MAX_ROWS || col >= MAX_COLS {
-                continue;
-            }
             let v = data_to_value(data);
             if v != Value::Empty {
                 cached.insert((row, col), v);
@@ -308,9 +306,6 @@ fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
         let (fsr, fsc) = (fstart.0 as usize, fstart.1 as usize);
         for (rr, cc, f) in formulas.cells() {
             let (row, col) = (fsr + rr, fsc + cc);
-            if row >= MAX_ROWS || col >= MAX_COLS {
-                continue;
-            }
             if f.is_empty() {
                 continue;
             }
@@ -389,9 +384,6 @@ pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
             ws.set_name(&sh.name)
                 .map_err(|e| IoError::Write(e.to_string()))?;
             for ((row, col), cell) in sh.iter_cells() {
-                if row >= MAX_ROWS || col >= MAX_COLS {
-                    continue;
-                }
                 let (r, c) = (row as u32, col as u16);
                 if let Some(f) = &cell.formula
                     && Formula::is_formula_str(f.as_str())
@@ -607,8 +599,22 @@ mod tests {
         }
     }
 
-    /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代 10,000×256 的
-    /// 巨型 fixture。
+    /// xlsx 內 `xl/worksheets/sheet1.xml` 的文字（zip 檢查用，#117）。
+    fn sheet_xml(path: &Path) -> String {
+        use std::io::Read;
+        let file = std::fs::File::open(path).expect("open xlsx");
+        let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+        let mut xml = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .expect("sheet1.xml exists")
+            .read_to_string(&mut xml)
+            .expect("read sheet1.xml");
+        xml
+    }
+
+    /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
+    /// 位址空間上限建巨型 fixture。
     const TEST_LIMITS: CsvLimits = CsvLimits { rows: 3, cols: 2 };
 
     #[test]
@@ -1190,6 +1196,143 @@ mod tests {
                 "value mismatch at ({r},{c})"
             );
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_writes_and_reopens_the_last_excel_grid_cell() {
+        // #117 驗收：在 XFD1048576 有值的檔案寫得出、zip 的 sheet XML 帶該格
+        // 位址，且重新開啟後值還在（單一格，calamine 不會展開大矩形）。
+        use crate::model::{MAX_COLS, MAX_ROWS, Workbook};
+        let (row, col) = (MAX_ROWS - 1, MAX_COLS - 1);
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(row, col, Cell::from_input("corner"))
+            .unwrap();
+        let path = tmp_path("last-cell.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let xml = sheet_xml(&path);
+        assert!(
+            xml.contains(r#"r="XFD1048576""#),
+            "sheet XML must contain the XFD1048576 cell reference; got: {xml}"
+        );
+        let back = load_workbook(&path).expect("load must succeed");
+        assert_eq!(
+            back.sheets[0].get(row, col).value,
+            Value::Text("corner".to_string()),
+            "the last Excel-grid cell must survive save + open"
+        );
+        assert_eq!(back.sheets[0].iter_cells().count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_keeps_cells_past_the_old_address_cap() {
+        // #117 資料遺失迴歸：舊上限 10,000×256 之後的格曾各自被讀／寫略過。
+        use crate::model::Workbook;
+        for (name, row, col) in [
+            ("past-old-row.xlsx", 10_000, 0),
+            ("past-old-col.xlsx", 0, 256),
+        ] {
+            let mut wb = Workbook::new();
+            wb.sheets[0]
+                .set(row, col, Cell::from_input("kept"))
+                .unwrap();
+            let path = tmp_path(name);
+            save_workbook(&wb, &path).expect("save must succeed");
+            let back = load_workbook(&path).expect("load must succeed");
+            assert_eq!(
+                back.sheets[0].get(row, col).value,
+                Value::Text("kept".to_string()),
+                "{name}: cell ({row},{col}) must survive save + open"
+            );
+            assert_eq!(back.sheets[0].iter_cells().count(), 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn xlsx_keeps_the_last_row_and_last_column() {
+        // #117 驗收：單獨在 0-based 第 1,048,575 列或第 16,383 欄有值的檔案
+        // 可載入、存回。兩軸分開存檔，避免 calamine 的 bounding box 展開。
+        use crate::model::{MAX_COLS, MAX_ROWS, Workbook};
+        for (name, row, col, want_ref) in [
+            ("last-row.xlsx", MAX_ROWS - 1, 0, r#"r="A1048576""#),
+            ("last-col.xlsx", 0, MAX_COLS - 1, r#"r="XFD1""#),
+        ] {
+            let mut wb = Workbook::new();
+            wb.sheets[0]
+                .set(row, col, Cell::from_input("last"))
+                .unwrap();
+            let path = tmp_path(name);
+            save_workbook(&wb, &path).expect("save must succeed");
+            let xml = sheet_xml(&path);
+            assert!(
+                xml.contains(want_ref),
+                "{name}: sheet XML must contain {want_ref}; got: {xml}"
+            );
+            let back = load_workbook(&path).expect("load must succeed");
+            assert_eq!(
+                back.sheets[0].get(row, col).value,
+                Value::Text("last".to_string()),
+                "{name}: cell ({row},{col}) must survive save + open"
+            );
+            assert_eq!(back.sheets[0].iter_cells().count(), 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual acceptance: 50,000 x 300 sparse workbook (~0.5 GB calamine peak)"]
+    fn sparse_50k_by_300_workbook_roundtrips_losslessly() {
+        // #117 驗收（不進一般 CI）：50,000 列 × 300 欄的稀疏簿完整載入、
+        // 存回後逐格比對。calamine 依 bounding box 配置 dense range
+        // （Range::from_sparse），開檔峰值約 0.5 GB（ADR-0024）。
+        use crate::model::Workbook;
+        use std::collections::HashMap;
+        let mut wb = Workbook::new();
+        let mut expected: HashMap<(usize, usize), String> = HashMap::new();
+        // 四角。
+        for (i, (r, c)) in [(0, 0), (0, 299), (49_999, 0), (49_999, 299)]
+            .into_iter()
+            .enumerate()
+        {
+            let text = format!("corner{i}");
+            wb.sheets[0]
+                .set(r, c, Cell::from_input(&text))
+                .expect("in bounds");
+            expected.insert((r, c), text);
+        }
+        // 數千個散格（決定性、不鋪滿 1,500 萬格）。
+        for i in 0..3_000usize {
+            let row = (i * 37) % 50_000;
+            let col = (i * 91) % 300;
+            let text = format!("v{i}");
+            wb.sheets[0]
+                .set(row, col, Cell::from_input(&text))
+                .expect("in bounds");
+            expected.insert((row, col), text);
+        }
+        let path = tmp_path("sparse-50k.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let back = load_workbook(&path).expect("load must succeed");
+        let mut seen = 0usize;
+        for ((row, col), cell) in back.sheets[0].iter_cells() {
+            let want = expected
+                .get(&(row, col))
+                .unwrap_or_else(|| panic!("unexpected non-empty cell at ({row},{col})"));
+            assert_eq!(
+                cell.value,
+                Value::Text(want.clone()),
+                "cell ({row},{col}) must round-trip"
+            );
+            seen += 1;
+        }
+        assert_eq!(
+            seen,
+            expected.len(),
+            "every non-empty cell must survive the round trip"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

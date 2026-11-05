@@ -2000,21 +2000,55 @@ mod tests {
         assert_eq!(value_at(&wb, "B10"), Value::Bool(true));
     }
 
+    #[test]
+    fn formula_accepts_the_full_excel_grid_and_rejects_beyond_it() {
+        // #117：grid 內每個位址都有效（含 XFD1048576）；0-based 第 1,048,576
+        // 列／第 16,384 欄起仍回 `#REF!`。
+        let mut wb = wb_with(&[
+            ("A1", "1"),
+            ("A1048576", "2"),
+            ("XFD1", "3"),
+            ("B1", "=A1048576"),
+            ("B2", "=XFD1"),
+            ("B3", "=SUM(A1:A1048576)"),
+            ("B4", "=A1048577"),
+            ("B5", "=XFE1"),
+            ("B6", "=SUM(A1:A1048577)"),
+            ("B7", "=XFD1048576"),
+        ]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(2.0));
+        assert_eq!(value_at(&wb, "B2"), Value::Number(3.0));
+        assert_eq!(
+            value_at(&wb, "B3"),
+            Value::Number(3.0),
+            "SUM over the whole column must see the used cells"
+        );
+        assert_eq!(value_at(&wb, "B4"), Value::Error(CellError::Ref));
+        assert_eq!(value_at(&wb, "B5"), Value::Error(CellError::Ref));
+        assert_eq!(value_at(&wb, "B6"), Value::Error(CellError::Ref));
+        assert_eq!(
+            value_at(&wb, "B7"),
+            Value::Empty,
+            "the last grid cell is a valid empty reference"
+        );
+    }
+
     // ── 範圍稀疏求值（#115） ─────────────────────────────
 
     #[test]
     fn range_functions_over_blank_heavy_rectangle_stay_correct() {
-        // A1:A10000 只有三個已用格；範圍函數結果與逐座標展開相同。
+        // A1:A1048576 只有三個已用格；範圍函數結果與逐座標展開相同。
         let mut wb = wb_with(&[
             ("A1", "1"),
-            ("A5000", "2"),
-            ("A10000", "3"),
-            ("B1", "=SUM(A1:A10000)"),
-            ("B2", "=AVERAGE(A1:A10000)"),
-            ("B3", "=COUNT(A1:A10000)"),
-            ("B4", "=COUNTA(A1:A10000)"),
-            ("B5", "=MIN(A1:A10000)"),
-            ("B6", "=MAX(A1:A10000)"),
+            ("A524288", "2"),
+            ("A1048576", "3"),
+            ("B1", "=SUM(A1:A1048576)"),
+            ("B2", "=AVERAGE(A1:A1048576)"),
+            ("B3", "=COUNT(A1:A1048576)"),
+            ("B4", "=COUNTA(A1:A1048576)"),
+            ("B5", "=MIN(A1:A1048576)"),
+            ("B6", "=MAX(A1:A1048576)"),
         ]);
         recalc_all(&mut wb);
         assert_eq!(value_at(&wb, "B1"), Value::Number(6.0));
@@ -2031,9 +2065,9 @@ mod tests {
         let mut wb = wb_with(&[
             ("A1", "5"),
             ("A2", "=1/0"),
-            ("B1", "=SUM(A1:A10000)"),
-            ("B2", "=COUNT(A1:A10000)"),
-            ("B3", "=COUNTA(A1:A10000)"),
+            ("B1", "=SUM(A1:A1048576)"),
+            ("B2", "=COUNT(A1:A1048576)"),
+            ("B3", "=COUNTA(A1:A1048576)"),
         ]);
         recalc_all(&mut wb);
         assert_eq!(value_at(&wb, "B1"), Value::Error(CellError::Div0));
@@ -2062,7 +2096,7 @@ mod tests {
         let mut wb = Workbook::new();
         wb.sheets[0].set(0, 0, Cell::from_input("1")).unwrap();
         wb.sheets[0].set(4999, 0, Cell::from_input("2")).unwrap();
-        let Expr::Func(_, args) = parse("=SUM(A1:A10000)").expect("SUM parses") else {
+        let Expr::Func(_, args) = parse("=SUM(A1:A1048576)").expect("SUM parses") else {
             panic!("SUM must parse as a function");
         };
         let ctx = Ctx {
@@ -2072,7 +2106,7 @@ mod tests {
         let flat = flatten_args(&args, &ctx).expect("SUM args flatten");
         assert!(
             flat.len() <= 3,
-            "範圍求值必須只走已用格（2 格 + 1 空白哨兵），不得展開 10000 個位址：got {}",
+            "範圍求值必須只走已用格（2 格 + 1 空白哨兵），不得展開 1048576 個位址：got {}",
             flat.len()
         );
         assert_eq!(numeric_list(&flat).unwrap(), vec![1.0, 2.0]);
@@ -3127,9 +3161,11 @@ mod tests {
         assert_eq!(shifted("=S!A1", 0, -1), "=#REF!");
         assert_eq!(shifted("=A1", -1, 0), "=#REF!");
         assert_eq!(shifted("=SUM(A1:B2)", 0, -1), "=SUM(#REF!)");
-        // 欄／列上限。
-        assert_eq!(shifted("=IV1", 0, 1), "=#REF!");
-        assert_eq!(shifted("=A10000", 1, 0), "=#REF!");
+        // #117：最後一格仍在 grid 內，再往外才 `#REF!`。
+        assert_eq!(shifted("=XFC1", 0, 1), "=XFD1");
+        assert_eq!(shifted("=A1048575", 1, 0), "=A1048576");
+        assert_eq!(shifted("=XFD1", 0, 1), "=#REF!");
+        assert_eq!(shifted("=A1048576", 1, 0), "=#REF!");
     }
 
     /// 依 AST 順序收集參照座標：單格 `(col,row,col,row)`，範圍 `(sc,sr,ec,er)`。

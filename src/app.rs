@@ -476,12 +476,12 @@ impl AppState {
         self.unsaved = commit::file_content(&self.workbook) != self.saved_content;
     }
 
-    /// 列數（spec 上限）。
+    /// 位址空間的列數（Excel grid；ADR-0024）。
     pub fn row_count(&self) -> usize {
         MAX_ROWS
     }
 
-    /// 欄數（spec 上限）。
+    /// 位址空間的欄數（Excel grid；ADR-0024）。
     pub fn col_count(&self) -> usize {
         MAX_COLS
     }
