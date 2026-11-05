@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # Agent skills (installed locally, reproducible via skills-lock.json)
 .agents/
+
+# Python bytecode from the PTY acceptance cases
+__pycache__/

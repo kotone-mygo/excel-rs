@@ -53,6 +53,16 @@ Run `./scripts/check.sh` from the repo root; the pre-commit hook and CI run the
 same command. If hooks are not active in a clone, run
 `git config core.hooksPath .githooks`.
 
+## Rendered-screen acceptance
+
+`TestBackend` assertions cannot see layout, wrap, spill or overlay bugs.
+`./scripts/pty_accept.py <case>` drives the debug binary in tmux and checks the
+captured pane; start a case from `scripts/pty_cases/smoke.py`, and read the
+screen with its `cell`/`row`/`status`/`columns` helpers.
+
+Run it before closing a spec that changes what the terminal draws, and cite the
+case path from the ADR's acceptance note.
+
 ## Landing the spec
 
 Finish by reporting the integration branch and closing the tickets. Merging to
