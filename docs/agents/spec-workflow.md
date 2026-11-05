@@ -44,8 +44,13 @@ suite as the characterization contract for behaviour-preserving refactors.
 
 Before implementing a spec, write `.scratch/<spec>/CHECKLIST.md` with its
 Implementation Decisions, Testing Decisions and explicit deletions as tickable
-lines. Give it to every implementer and to the Spec reviewer; the reviewer
-reports any unticked line.
+lines, grouped by ticket. Give it to every implementer and to the Spec reviewer;
+the reviewer reports any unticked line.
+
+The implementer ticks the lines it covered, in the primary worktree's copy,
+before reporting done — while the rename or the changed approach is still in
+view. Ticking stays with the implementers; the orchestrator reads what is left
+with `grep -c '^- \[ \]'`.
 
 ## Checks
 
