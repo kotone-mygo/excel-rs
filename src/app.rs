@@ -810,21 +810,22 @@ impl AppState {
         self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
     }
 
-    /// 作用中工作表的使用範圍 `(top, left, bottom, right)`；空表回 `None`。
+    /// 最後使用列（空表回第 1 列）。
     ///
     /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
-    fn used_range(&self) -> Option<(usize, usize, usize, usize)> {
-        self.workbook.sheets[self.sheet].used_range()
-    }
-
-    /// 最後使用列（空表回第 1 列）。
     fn last_used_row(&self) -> usize {
-        self.used_range().map_or(0, |(_, _, bottom, _)| bottom)
+        self.workbook.sheets[self.sheet]
+            .used_range()
+            .map_or(0, |(_, _, bottom, _)| bottom)
     }
 
     /// 最後使用欄（空表回 A 欄）。
+    ///
+    /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
     fn last_used_col(&self) -> usize {
-        self.used_range().map_or(0, |(_, _, _, right)| right)
+        self.workbook.sheets[self.sheet]
+            .used_range()
+            .map_or(0, |(_, _, _, right)| right)
     }
 
     /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
