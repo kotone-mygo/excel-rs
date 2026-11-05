@@ -288,10 +288,62 @@ fn visible_cols_for_sheet(grid_width: u16, left: usize, sheet: &Worksheet) -> us
     count.max(1)
 }
 
+/// 離屏溢出前綴掃描的左下界（含）：`left` 左側仍可能需要檢視的最左欄。
+///
+/// 掃描只需要看可能有顯示文字的欄與作用中欄：使用範圍由稀疏格推導，左緣
+/// 之下沒有內容；游標與 Visual 選取是唯一可能落在使用範圍外的作用中欄
+/// （ADR-0008 的阻擋規則），所以左下界取三者的最小值。三者都不在 `left`
+/// 左側時回傳 `left`，呼叫端不必掃描——成本隨內容，不隨位址空間寬度
+/// （ADR-0024 的效能契約）。
+pub fn spill_scan_start(
+    sheet: &Worksheet,
+    left: usize,
+    row: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    selection: Option<(usize, usize, usize, usize)>,
+) -> usize {
+    let used_left = sheet
+        .used_range()
+        .map(|(_, used_left, _, _)| used_left)
+        .unwrap_or(usize::MAX);
+    let cursor_floor = if row == cursor_row {
+        cursor_col
+    } else {
+        usize::MAX
+    };
+    let selection_floor = match selection {
+        Some((top, sel_left, bottom, _)) if row >= top && row <= bottom => sel_left,
+        _ => usize::MAX,
+    };
+    left.min(used_left).min(cursor_floor).min(selection_floor)
+}
+
+/// 由游標欄反向長出視窗，回傳仍塞得下的最左原點（游標整欄可見）。
+///
+/// 與 [`visible_cols_for_sheet`] 同一寬度預算，但從游標欄往左累加，成本隨
+/// 可見欄數而非欄號——遠端游標不再逐欄右移試預算（舊迴圈最多 [`MAX_COLS`]
+/// 次）。結果等於「保留最多左側脈絡」的最小原點；單欄永遠可見
+/// （`visible_cols_for_sheet` 的 `count.max(1)`）。
+fn window_left_for_cursor(grid_width: u16, cursor_col: usize, sheet: &Worksheet) -> usize {
+    let mut budget = grid_width.saturating_sub(GRID_OVERHEAD_W);
+    let mut left = cursor_col;
+    for c in (0..=cursor_col).rev() {
+        let cost = col_draw_cost(sheet.col_width(c));
+        if cost > budget {
+            break;
+        }
+        budget -= cost;
+        left = c;
+    }
+    left
+}
+
 /// 左錨定 + 游標整欄可見：由現 `left` 推新 `left`（寬度預算制）。
 ///
 /// - `cursor_col < left` → 直接跳到 `cursor_col`。
-/// - `cursor_col` 在 `[left, left+count(left))` 外 → `left` 右移直到游標整欄可見。
+/// - `cursor_col` 在 `[left, left+count(left))` 外 → `left` 右移到仍塞得下
+///   游標的最小原點（[`window_left_for_cursor`]，不逐欄掃描位址空間）。
 /// - 收窄/加寬未擠掉游標時 `left` 不動，右側由 `visible_cols_for_sheet` 動態補欄/擠欄。
 fn left_for_sheet(
     grid_width: u16,
@@ -299,22 +351,18 @@ fn left_for_sheet(
     current_left: usize,
     sheet: &Worksheet,
 ) -> usize {
-    let mut left = current_left.min(cursor_col);
+    let left = current_left.min(cursor_col);
     if cursor_col < left {
         return cursor_col;
     }
-    // 右緣超出：右移 left 直到游標落入預算窗內（`count>=1` 保證終止）。
-    for _ in 0..MAX_COLS {
-        let cnt = visible_cols_for_sheet(grid_width, left, sheet);
-        if cursor_col < left.saturating_add(cnt) {
-            break;
-        }
-        if left >= cursor_col {
-            break;
-        }
-        left = left.saturating_add(1);
+    // 現有原點已塞得下游標：維持左錨定（不震盪）。
+    if cursor_col < left.saturating_add(visible_cols_for_sheet(grid_width, left, sheet)) {
+        return left;
     }
-    left.min(cursor_col.min(MAX_COLS.saturating_sub(1)))
+    // 右緣超出：直接由游標欄反向累加，取仍塞得下的最左原點。
+    window_left_for_cursor(grid_width, cursor_col, sheet)
+        .max(left)
+        .min(cursor_col.min(MAX_COLS.saturating_sub(1)))
 }
 
 /// 該列可見欄是否含格內換行；編輯中格以緩衝取代模型內容（#49）。
@@ -1392,5 +1440,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spill_scan_start_is_bounded_by_used_range_not_address_space() {
+        use crate::model::Cell;
+
+        let left = MAX_COLS - 5;
+        let mut ws = Worksheet::new("S");
+        // 空表：原點左側既無內容也無作用中欄，掃描起點等於原點（不做任何事）。
+        assert_eq!(spill_scan_start(&ws, left, 5, 0, 0, None), left);
+
+        // 內容在遠端 C 欄：掃描從 C 起，而不是走到第 0 欄。
+        let c = MAX_COLS - 30;
+        ws.set(3, c, Cell::from_input("source")).unwrap();
+        assert_eq!(spill_scan_start(&ws, left, 5, 0, 0, None), c);
+
+        // 使用範圍整個在原點右側：原點左側無內容，仍不掃描。
+        let mut right = Worksheet::new("S");
+        right.set(0, left + 2, Cell::from_input("x")).unwrap();
+        assert_eq!(spill_scan_start(&right, left, 5, 0, 0, None), left);
+
+        // 游標在原點左側時仍是作用中欄（自由捲動）；在原點內則不縮小下界。
+        assert_eq!(spill_scan_start(&ws, left, 0, 0, 0, None), 0);
+        assert_eq!(spill_scan_start(&ws, left, 5, 0, left, None), c);
+    }
+
+    #[test]
+    fn spill_scan_start_keeps_active_columns_left_of_used_range() {
+        use crate::model::Cell;
+
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 100, Cell::from_input("x")).unwrap();
+        let left = 90;
+        // 游標列：離屏游標欄（20）比使用範圍左緣更左，仍是作用中欄。
+        assert_eq!(spill_scan_start(&ws, left, 5, 5, 20, None), 20);
+        // 其他列：游標不在該列，沒有作用中欄。
+        assert_eq!(spill_scan_start(&ws, left, 6, 5, 20, None), left);
+
+        // Visual 選取左緣（30）延伸到使用範圍左側，涵蓋的列都要納入。
+        let sel = Some((4, 30, 8, 120));
+        assert_eq!(spill_scan_start(&ws, left, 5, 5, 20, sel), 20);
+        assert_eq!(spill_scan_start(&ws, left, 6, 5, 20, sel), 30);
+        assert_eq!(spill_scan_start(&ws, left, 9, 5, 20, sel), left);
+    }
+
+    #[test]
+    fn remote_cursor_window_is_fitted_from_the_cursor_backwards() {
+        use crate::model::col_name;
+
+        let ws = Worksheet::new("S");
+        let last = MAX_COLS - 1;
+        // 80 欄終端：寬度預算 80-7=73，預設欄寬 12+1 間距 → 5 欄。游標在
+        // XFD 時最左原點是 XEZ（16379），由游標欄反向累加得出。
+        let left = window_left_for_cursor(80, last, &ws);
+        assert_eq!(left, MAX_COLS - 5);
+        assert_eq!(col_name(left), "XEZ");
+        assert_eq!(col_name(left + 4), "XFD");
+        // 左側空間足夠時保留四欄左側脈絡；到頂為 0。
+        assert_eq!(window_left_for_cursor(80, 10, &ws), 6);
+        assert_eq!(window_left_for_cursor(80, 0, &ws), 0);
+        // 預算塞不下任何欄時，游標欄本身仍可見（單欄下限）。
+        assert_eq!(window_left_for_cursor(0, 3, &ws), 3);
+
+        // 可見欄預算與右緣在同一份寬度預算內：遠端原點只量預算內的欄。
+        assert_eq!(visible_cols_for_sheet(80, left, &ws), 5);
+        assert_eq!(visible_cols_for_sheet(80, MAX_COLS - 1, &ws), 1);
+        assert_eq!(painted_end(left, 5), MAX_COLS);
+    }
+
+    #[test]
+    fn derive_slices_and_hits_at_xfd1048576() {
+        use crate::model::{Cell, col_name};
+
+        let mut ws = Worksheet::new("S");
+        ws.set(MAX_ROWS - 1, MAX_COLS - 1, Cell::from_input("corner"))
+            .unwrap();
+        let grid = Rect::new(0, 0, 80, 20);
+        let slice = derive(
+            &ws,
+            MAX_ROWS - 1,
+            MAX_COLS - 1,
+            true,
+            Viewport::default(),
+            grid.width,
+            grid.height,
+            false,
+            None,
+        );
+        let vp = slice.viewport;
+        // 切片：XFD 是最後可見欄、最後可見列是 1,048,576，不越界。
+        assert_eq!(vp.left + vp.cols, MAX_COLS);
+        assert_eq!(col_name(vp.left), "XEZ");
+        assert_eq!(col_name(vp.left + vp.cols - 1), "XFD");
+        assert_eq!(vp.top + slice.rows.len(), MAX_ROWS);
+        assert_eq!(slice.rows.len(), visible_lines(grid.height));
+        // 使用範圍與游標都在 XFD：原點左側沒有內容，溢出掃描不做任何事。
+        assert_eq!(
+            spill_scan_start(&ws, vp.left, MAX_ROWS - 1, MAX_ROWS - 1, MAX_COLS - 1, None),
+            vp.left
+        );
+
+        // 命中幾何與同一份切片同源：左上資料格是 XEZ1048560，最右欄是 XFD。
+        let hit = HitGeometry::from_slice(grid, &slice, &ws);
+        assert_eq!(hit_test(&hit, 7, 2), Some((vp.top, vp.left)));
+        assert_eq!(
+            hit_test(&hit, 70, 2),
+            Some((vp.top, MAX_COLS - 1)),
+            "rightmost visible column must hit XFD"
+        );
     }
 }

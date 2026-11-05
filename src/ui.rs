@@ -322,7 +322,17 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         let mut prefix: Vec<(String, u16, bool)> = Vec::new();
         if !row_wrapped && left > 0 {
             let mut found = false;
-            for c in (0..left.min(MAX_COLS)).rev() {
+            // #118：起點以使用範圍與作用中欄為界，不隨遠端欄號走到第 0 欄；
+            // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
+            let scan_start = crate::ui::viewport::spill_scan_start(
+                sheet,
+                left,
+                r,
+                state.cursor_row,
+                state.cursor_col,
+                sel,
+            );
+            for c in (scan_start..left.min(MAX_COLS)).rev() {
                 let text = cell_text(&sheet.get(r, c));
                 let active = active_at(c);
                 if !text.is_empty() {
