@@ -11541,6 +11541,20 @@ mod spill_left_tests {
             .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1))
     }
 
+    /// 畫面文字首次出現處的左上格座標（#118：遠端原點的命中點由畫面反推，
+    /// 不重用命中公式；欄名可為多位字母，故不適用 `screen_cell`）。
+    fn screen_text_position(h: &Harness, needle: &str) -> (u16, u16) {
+        let buf = h.terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            let row = row_text(buf, y);
+            if let Some(byte) = row.find(needle) {
+                let x = crate::text::display_width(&row[..byte]) as u16;
+                return (x, y);
+            }
+        }
+        panic!("{needle:?} must be on screen:\n{}", h.buffer_text());
+    }
+
     #[test]
     fn spill_off_left_at_left_two_continues_previous_slice() {
         let mut h = Harness::new(100, 20);
@@ -12099,6 +12113,82 @@ mod spill_left_tests {
         assert!(
             !line.contains("0123456789AB"),
             "B must not re-paste the source head:\n{text}"
+        );
+    }
+
+    #[test]
+    fn remote_origin_renders_xfd1048576_and_click_hits_drawn_cell() {
+        // #118：遠端原點（游標在最後一欄／列附近）切片與欄名正確；命中
+        // 幾何與同一幀畫出的格一致。
+        let mut h = Harness::new(100, 20);
+        let corner = (MAX_ROWS - 1, MAX_COLS - 1);
+        let neighbour = (MAX_ROWS - 1, MAX_COLS - 2);
+        put_text(&mut h, corner.0, corner.1, "corner");
+        put_text(&mut h, neighbour.0, neighbour.1, "nearby");
+        h.place_cursor(corner.0, corner.1);
+        h.render();
+        assert_eq!(
+            h.state.viewport().left + h.state.viewport().cols,
+            MAX_COLS,
+            "viewport must end at XFD"
+        );
+        let text = h.buffer_text();
+        assert!(text.contains("XFD"), "header must name XFD:\n{text}");
+        assert!(
+            text.contains("1048576"),
+            "row numbers must reach 1048576:\n{text}"
+        );
+        assert!(
+            text.contains("XFD1048576"),
+            "status must show the remote address:\n{text}"
+        );
+        assert!(
+            text.contains("corner") && text.contains("nearby"),
+            "remote cells must render:\n{text}"
+        );
+
+        // 點畫面反推的位置：游標落在畫出 nearby 的那一格。
+        let (x, y) = screen_text_position(&h, "nearby");
+        left_click(&mut h, x, y);
+        assert_eq!(h.state.cursor(), neighbour, "click must hit XFC1048576");
+
+        h.render();
+        let (x, y) = screen_text_position(&h, "corner");
+        left_click(&mut h, x, y);
+        assert_eq!(
+            h.state.cursor(),
+            corner,
+            "click must hit the drawn XFD1048576 cell"
+        );
+    }
+
+    #[test]
+    fn remote_origin_spill_off_left_matches_visible_slice() {
+        // #118：遠端欄號的離屏前綴仍按絕對欄位顯示正確片段（掃描以使用
+        // 範圍為界，不是從第 0 欄走過來）。
+        let mut h = Harness::new(100, 20);
+        let source_col = MAX_COLS - 8;
+        let left = MAX_COLS - 6;
+        put_text(
+            &mut h,
+            0,
+            source_col,
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        );
+        h.place_cursor(2, left);
+        stage_viewport_left(&mut h, left);
+        h.render();
+        assert_eq!(h.state.viewport().left, left, "source must stay off left");
+        let text = h.buffer_text();
+        assert!(text.contains("XFD"), "header must still name XFD:\n{text}");
+        let line = row_line(&text, 0);
+        assert!(
+            line.contains("OPQRSTUVWXYZ"),
+            "visible suffix must follow the absolute column:\n{text}"
+        );
+        assert!(
+            !line.contains("0123456789AB"),
+            "spill must not re-paste the source head:\n{text}"
         );
     }
 }
