@@ -24,9 +24,10 @@ Before spec or multi-agent work, read `docs/agents/spec-workflow.md`.
 
 ## Checks
 
-Run `./scripts/check.sh` for fmt, scoped clippy (including dead code) and
-tests. It falls back to the repo `target/` when the inherited
-`CARGO_TARGET_DIR` is read-only.
+Run `./scripts/check.sh` for fmt, clippy (`-D warnings`) and tests; the
+pre-commit hook and CI run the same command. Invoke cargo through
+`./scripts/cargo.sh` (`build`, `clippy`, `test`, `run`): the harness may export
+a read-only `CARGO_TARGET_DIR`, and a bare `cargo` then dies at the build lock.
 
 ## Commit Conventions
 

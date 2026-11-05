@@ -19,18 +19,15 @@ outside the repo).
 ## Worktrees
 
 `git worktree` checks out tracked files only. `.agents/` is gitignored, so a new
-worktree has no local skills and `Skill("tdd")` is unavailable there. Link the
-primary worktree's skills into each new worktree:
+worktree has no local skills and `Skill("tdd")` is unavailable there. Create
+worktrees with the repo script; it links the primary worktree's skills in and
+keeps `.git/info/exclude` current:
 
 ```sh
-primary=/path/to/excel-rs   # primary worktree
-worktree=$primary/.worktrees/52
-mkdir -p "$primary/.worktrees"
-git worktree add "$worktree" -b ticket/52-viewport-module integration/50-viewport
-ln -s "$primary/.agents" "$worktree/.agents"
+./scripts/worktree.sh add 52 viewport-module integration/50-viewport
+./scripts/worktree.sh rm 52        # -f when the worktree is dirty
 ```
 
-`.worktrees/` is not ignored by the repo; add it to `.git/info/exclude`.
 Notes stay in the primary worktree; pass their absolute path, do not copy them.
 If a skill is still unavailable, say so in the report and use the existing
 suite as the characterization contract for behaviour-preserving refactors.
@@ -52,7 +49,12 @@ reports any unticked line.
 
 ## Checks
 
-Run `./scripts/check.sh` from the repo root. The pre-commit hook uses it, and it
-falls back to the repo `target/` when the inherited `CARGO_TARGET_DIR` is
-read-only. If hooks are not active in a clone, run
+Run `./scripts/check.sh` from the repo root; the pre-commit hook and CI run the
+same command. If hooks are not active in a clone, run
 `git config core.hooksPath .githooks`.
+
+## Landing the spec
+
+Finish by reporting the integration branch and closing the tickets. Merging to
+`main` and pushing are the user's call: do them only when the request asked for
+them.
