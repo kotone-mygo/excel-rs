@@ -8,18 +8,26 @@
 //! LF／CRLF／單獨 CR 都是列分隔。UTF-8 逐欄位驗證，錯誤帶 byte offset。
 //! 檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」（#98），不剖析二進位內容。
 //!
-//! 上限（#97）：逐列讀入，不把整檔放進記憶體；讀到第 10,001 列即停並回報
-//! 列截斷，第 257 欄之後仍逐欄位驗證 UTF-8、內容丟棄並回報欄截斷。剛好
-//! 10,000 列／256 欄不算截斷（尾端換行不是新列；尾端逗號才是新欄）。
+//! 上限（#97、#116）：列／欄上限由呼叫端傳入，剖析器不讀模型常數；逐列
+//! 讀入，不把整檔放進記憶體。讀到第 `rows + 1` 列即停並回報列截斷，第
+//! `cols + 1` 欄之後仍逐欄位驗證 UTF-8、內容丟棄並回報欄截斷。剛好 `rows`
+//! 列／`cols` 欄不算截斷（尾端換行不是新列；尾端逗號才是新欄）。
 
 use std::io::BufRead;
-
-use crate::model::{MAX_COLS, MAX_ROWS};
 
 /// 檔首 ZIP magic（xlsx 等）：內容不是 CSV（#98）。
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 /// 檔首 OLE magic（xls 等）：內容不是 CSV（#98）。
 const OLE_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
+
+/// CSV 剖析上限（#116）：由呼叫端傳入，讓 production 與測試各自決定規模。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CsvLimits {
+    /// 最多收下的列數。
+    pub(crate) rows: usize,
+    /// 每列最多收下的欄位數；超出者仍驗證 UTF-8 後丟棄。
+    pub(crate) cols: usize,
+}
 
 /// CSV 讀取失敗：底層讀取錯誤、欄位不是 UTF-8，或檔首是二進位 magic。
 #[derive(Debug)]
@@ -34,20 +42,20 @@ pub(crate) enum CsvError {
 
 /// 剖析結果：已剖析的列與截斷旗標。
 pub(crate) struct CsvRows {
-    /// 已剖析的列；每列是欄位原文（不 `trim`），列數不超過 `MAX_ROWS`、
-    /// 每列欄數不超過 `MAX_COLS`。
+    /// 已剖析的列；每列是欄位原文（不 `trim`），列數不超過 `limits.rows`、
+    /// 每列欄數不超過 `limits.cols`。
     pub(crate) rows: Vec<Vec<String>>,
-    /// 檔案還有第 10,001 列，資料已被截斷。
+    /// 檔案還有第 `limits.rows + 1` 列，資料已被截斷。
     pub(crate) rows_truncated: bool,
-    /// 某列還有第 257 欄，資料已被截斷。
+    /// 某列還有第 `limits.cols + 1` 欄，資料已被截斷。
     pub(crate) cols_truncated: bool,
 }
 
-/// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標。
+/// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標；上限由呼叫端傳入。
 ///
 /// 檔首 4 個原始 byte 先驗 ZIP／OLE magic（#98，先於 BOM 剝除），之後才
 /// 逐列讀入；不會把整檔放進記憶體。
-pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
+pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<CsvRows, CsvError> {
     // 只看檔首 4 個原始 byte：二進位格式不進 CSV 剖析（ADR-0020）。
     let mut prefix = [0u8; 4];
     let mut prefix_len = 0;
@@ -98,13 +106,14 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
             }
         }
         while i < line.len() {
-            // 第 10,001 列的第一個 byte 出現即停；尾端換行只收掉第 10,000 列。
-            if !row_started && rows.len() == MAX_ROWS {
+            // 第 `limits.rows + 1` 列的第一個 byte 出現即停；尾端換行只收掉
+            // 第 `limits.rows` 列。
+            if !row_started && rows.len() == limits.rows {
                 rows_truncated = true;
                 break 'lines;
             }
             let byte = line[i];
-            // 所有欄位都先累積；超過 `MAX_COLS` 的由 `push_field` 驗證後丟棄。
+            // 所有欄位都先累積；超過 `limits.cols` 的由 `push_field` 驗證後丟棄。
             if in_quotes {
                 match byte {
                     b'"' => {
@@ -139,14 +148,26 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
                     i += 1;
                 }
                 b',' => {
-                    push_field(&mut fields, &mut field, field_start, &mut cols_truncated)?;
+                    push_field(
+                        &mut fields,
+                        &mut field,
+                        field_start,
+                        limits.cols,
+                        &mut cols_truncated,
+                    )?;
                     at_field_start = true;
                     row_started = true;
                     i += 1;
                     field_start = offset + i;
                 }
                 b'\r' | b'\n' => {
-                    push_field(&mut fields, &mut field, field_start, &mut cols_truncated)?;
+                    push_field(
+                        &mut fields,
+                        &mut field,
+                        field_start,
+                        limits.cols,
+                        &mut cols_truncated,
+                    )?;
                     rows.push(std::mem::take(&mut fields));
                     at_field_start = true;
                     row_started = false;
@@ -168,7 +189,13 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
         offset += line.len();
     }
     if row_started {
-        push_field(&mut fields, &mut field, field_start, &mut cols_truncated)?;
+        push_field(
+            &mut fields,
+            &mut field,
+            field_start,
+            limits.cols,
+            &mut cols_truncated,
+        )?;
         rows.push(fields);
     }
     Ok(CsvRows {
@@ -178,19 +205,20 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R) -> Result<CsvRows, CsvError> {
     })
 }
 
-/// 收下一個欄位；已滿 `MAX_COLS` 時仍驗證 UTF-8 後丟棄並記下欄截斷
+/// 收下一個欄位；已滿 `col_limit` 時仍驗證 UTF-8 後丟棄並記下欄截斷
 /// （後續欄位仍被消耗）。
 fn push_field(
     fields: &mut Vec<String>,
     field: &mut Vec<u8>,
     field_start: usize,
+    col_limit: usize,
     cols_truncated: &mut bool,
 ) -> Result<(), CsvError> {
-    if fields.len() < MAX_COLS {
+    if fields.len() < col_limit {
         fields.push(take_field(field, field_start)?);
     } else {
         // 超限欄位不進活頁簿，但仍是檔案內容：UTF-8 驗證不能跳過，否則
-        // 只出現在第 257 欄之後的編碼錯誤會靜默開起來。
+        // 只出現在欄上限之後的編碼錯誤會靜默開起來。
         take_field(field, field_start)?;
         *cols_truncated = true;
     }

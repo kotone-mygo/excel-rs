@@ -950,28 +950,30 @@ mod tests {
 
     #[test]
     fn out_of_bounds_references_become_bare_ref() {
+        // #117：倒數第二列／欄仍在 grid 內，移位後落到最後一格；最後一格
+        // 再往外才是越界。
         let mut wb = Workbook::new();
         wb.add_sheet("Data").unwrap();
-        set(&mut wb, 0, 0, 0, "=A10000");
-        set(&mut wb, 0, 0, 1, "=Sheet1!A10000");
-        set(&mut wb, 1, 0, 0, "=Sheet1!A9999:A10000");
+        set(&mut wb, 0, 0, 0, "=A1048575");
+        set(&mut wb, 0, 0, 1, "=Sheet1!A1048575:A1048576");
+        set(&mut wb, 1, 0, 0, "=Sheet1!A1048576");
         apply(&mut wb, change(0, Axis::Row, 0, StructuralKind::Insert)).unwrap();
-        assert_eq!(sheet_formulas(&wb, 0), vec!["=#REF!", "=#REF!"]);
         assert_eq!(
-            sheet_formulas(&wb, 1),
-            vec!["=#REF!"],
-            "範圍端點越界整段收成裸 #REF!"
+            sheet_formulas(&wb, 0),
+            vec!["=#REF!", "=A1048576"],
+            "倒數第二列移位後仍在 grid 內；尾端越界整段收成裸 #REF!"
         );
+        assert_eq!(sheet_formulas(&wb, 1), vec!["=#REF!"]);
 
         let mut wb = Workbook::new();
-        set(&mut wb, 0, 0, 0, "=IV1");
-        set(&mut wb, 0, 0, 1, "=Sheet1!IV1");
-        set(&mut wb, 0, 0, 2, "=IU1:IV1");
+        set(&mut wb, 0, 0, 0, "=XFC1");
+        set(&mut wb, 0, 0, 1, "=Sheet1!XFD1");
+        set(&mut wb, 0, 0, 2, "=XFC1:XFD1");
         apply(&mut wb, change(0, Axis::Col, 0, StructuralKind::Insert)).unwrap();
         assert_eq!(
             sheet_formulas(&wb, 0),
-            vec!["=#REF!", "=#REF!", "=#REF!"],
-            "欄越界（含範圍）一律裸 #REF!"
+            vec!["=#REF!", "=#REF!", "=XFD1"],
+            "倒數第二欄移位後仍在 grid 內；欄越界（含範圍）一律裸 #REF!"
         );
     }
 

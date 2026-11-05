@@ -6,8 +6,9 @@
 //!   10 函數 `SUM/AVERAGE/MIN/MAX/COUNT/COUNTA/IF/AND/OR/NOT`（大小寫無關）。
 //! - 求值：除零 `#DIV/0!`、循環圈 `#CIRC!`（自引用與互指整圈），
 //!   解析失敗 `#NAME?`（未知函數/裸名）或 `#VALUE!`（語法/型別），無效參照 `#REF!`。
-//! - 增量：`recalc` 以 petgraph `toposort` 排序依賴圖（單格節點、範圍展邊），
-//!   只重算提交接縫給的陳舊閉包，回傳 `evaluated` 計數供可觀測斷言。
+//! - 增量：`recalc` 以 petgraph `toposort` 排序依賴圖（單格節點、範圍只連矩形內
+//!   已用格與本輪清空的種子），只重算提交接縫給的陳舊閉包，回傳 `evaluated`
+//!   計數供可觀測斷言。
 //! - formualizer 僅作語義 oracle，不進依賴（ADR-0001）。
 
 use std::cell::RefCell;
@@ -20,7 +21,9 @@ use petgraph::algo::{tarjan_scc, toposort};
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
 
-use crate::model::{Address, CellError, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, col_name};
+use crate::model::{
+    Address, Cell, CellError, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, col_name,
+};
 
 // ── 錯誤 ──────────────────────────────────────────────
 
@@ -674,15 +677,26 @@ fn cell_value(ctx: &Ctx, addr: Address) -> Value {
         .clone()
 }
 
-/// 解析單格參照 → 位址（表名大小寫無關；失配/超界回 `None` 表 `#REF!`）。
-fn resolve_cell(ctx: &Ctx, r: &CellRef) -> Option<Address> {
-    let sheet = match &r.sheet {
-        None => ctx.default_sheet,
+/// 該位址目前在簿上是否為空白（無公式、值空）。
+fn is_blank_cell(workbook: &Workbook, addr: Address) -> bool {
+    addr.sheet < workbook.sheets.len()
+        && workbook.sheets[addr.sheet].get(addr.row, addr.col) == Cell::default()
+}
+
+/// 解析表前綴 → 表索引（無前綴用預設表；引號與大小寫正規化）。
+fn resolve_sheet_ref(ctx: &Ctx, name: Option<&str>) -> Option<usize> {
+    match name {
+        None => Some(ctx.default_sheet),
         Some(name) => {
             let norm = normalize_sheet_name(name);
-            resolve_sheet(ctx.workbook, &norm)?
+            resolve_sheet(ctx.workbook, &norm)
         }
-    };
+    }
+}
+
+/// 解析單格參照 → 位址（表名大小寫無關；失配/超界回 `None` 表 `#REF!`）。
+fn resolve_cell(ctx: &Ctx, r: &CellRef) -> Option<Address> {
+    let sheet = resolve_sheet_ref(ctx, r.sheet.as_deref())?;
     if sheet >= ctx.workbook.sheets.len() {
         return None;
     }
@@ -692,22 +706,58 @@ fn resolve_cell(ctx: &Ctx, r: &CellRef) -> Option<Address> {
     Some(Address::new(sheet, r.row, r.col))
 }
 
-/// 解析範圍 → 正規化 `(sheet, sc, sr, ec, er)`（失配回 `None`）。
-fn resolve_range(ctx: &Ctx, r: &RangeRef) -> Option<(usize, usize, usize, usize, usize)> {
-    let sheet = match &r.sheet {
-        None => ctx.default_sheet,
-        Some(name) => {
-            let norm = normalize_sheet_name(name);
-            resolve_sheet(ctx.workbook, &norm)?
+/// 解析後的範圍矩形（界線含兩端；表以索引表示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    sheet: usize,
+    sc: usize,
+    sr: usize,
+    ec: usize,
+    er: usize,
+}
+
+impl Rect {
+    /// 位址是否落在矩形內。
+    fn contains(&self, addr: Address) -> bool {
+        addr.sheet == self.sheet && self.contains_pos(addr.row, addr.col)
+    }
+
+    /// `(列, 欄)` 是否落在矩形內（過濾稀疏格時不必建 [`Address`]）。
+    fn contains_pos(&self, row: usize, col: usize) -> bool {
+        (self.sr..=self.er).contains(&row) && (self.sc..=self.ec).contains(&col)
+    }
+
+    /// 矩形格數。
+    fn area(&self) -> usize {
+        (self.er - self.sr + 1) * (self.ec - self.sc + 1)
+    }
+
+    /// 列優先的下一格；最後一格之後回超出矩形的位址。
+    fn successor(&self, row: usize, col: usize) -> (usize, usize) {
+        if col < self.ec {
+            (row, col + 1)
+        } else {
+            (row + 1, self.sc)
         }
-    };
+    }
+}
+
+/// 解析範圍 → 矩形（失配/超界回 `None`）。
+fn resolve_range(ctx: &Ctx, r: &RangeRef) -> Option<Rect> {
+    let sheet = resolve_sheet_ref(ctx, r.sheet.as_deref())?;
     if sheet >= ctx.workbook.sheets.len() {
         return None;
     }
     if r.sc >= MAX_COLS || r.ec >= MAX_COLS || r.sr >= MAX_ROWS || r.er >= MAX_ROWS {
         return None;
     }
-    Some((sheet, r.sc, r.sr, r.ec, r.er))
+    Some(Rect {
+        sheet,
+        sc: r.sc,
+        sr: r.sr,
+        ec: r.ec,
+        er: r.er,
+    })
 }
 
 /// 值 → 數字（Excel 寬容：空 0、布林 1/0、數字字串轉換；錯誤透傳，餘 `#VALUE!`）。
@@ -819,23 +869,55 @@ fn compare_values(a: &Value, b: &Value) -> Result<std::cmp::Ordering, CellError>
     Ok(type_rank(a).cmp(&type_rank(b)))
 }
 
-/// 展平函數引數（純量求值 + 範圍展值；`IF` 外皆先展平）。
+/// 展平函數引數（純量求值 + 範圍稀疏求值；`IF` 外皆先展平）。
 fn flatten_args(exprs: &[Expr], ctx: &Ctx) -> Result<Vec<Value>, CellError> {
     let mut out = Vec::new();
     for e in exprs {
         match e {
             Expr::Range(r) => {
-                let (sheet, sc, sr, ec, er) = resolve_range(ctx, r).ok_or(CellError::Ref)?;
-                for row in sr..=er {
-                    for col in sc..=ec {
-                        out.push(cell_value(ctx, Address::new(sheet, row, col)));
-                    }
-                }
+                let rect = resolve_range(ctx, r).ok_or(CellError::Ref)?;
+                flatten_range(ctx, rect, &mut out);
             }
             _ => out.push(eval_expr(e, ctx)?),
         }
     }
     Ok(out)
+}
+
+/// 把矩形內的已用格依列優先順序展平；成本與已用格數成正比，不隨面積成長。
+///
+/// 空白格不逐座標展開：矩形有空白時，只在「列優先順序的第一個空白位置」放
+/// 一個 [`Value::Empty`]。SUM／AVERAGE／MIN／MAX／COUNT／COUNTA 對空值不感
+/// 興趣，結果不變；COUNTA 不計空值，也不變；AND／OR 的既有語義（空值視
+/// false、`AND` 在空值短路）同樣保留——直接略過空白會讓 `AND(A1:A3)` 從
+/// FALSE 變成 TRUE，並讓原本被空白遮住的錯誤透出來。
+fn flatten_range(ctx: &Ctx, rect: Rect, out: &mut Vec<Value>) {
+    if rect.sr > rect.er || rect.sc > rect.ec {
+        return;
+    }
+    let mut used: Vec<((usize, usize), &Cell)> = ctx.workbook.sheets[rect.sheet]
+        .cells_in(rect.sr, rect.sc, rect.er, rect.ec)
+        .collect();
+    used.sort_unstable_by_key(|((row, col), _)| (*row, *col));
+    if used.is_empty() {
+        // 矩形至少一格（上面已排除反向界線），第一個座標就是空白。
+        out.push(Value::Empty);
+        return;
+    }
+    let used_count = used.len();
+    let mut cursor = (rect.sr, rect.sc);
+    let mut blank_pushed = false;
+    for ((row, col), cell) in used {
+        if (row, col) > cursor && !blank_pushed {
+            out.push(Value::Empty);
+            blank_pushed = true;
+        }
+        out.push(cell.value.clone());
+        cursor = rect.successor(row, col);
+    }
+    if !blank_pushed && used_count < rect.area() {
+        out.push(Value::Empty);
+    }
 }
 
 /// 數字聚合（`SUM` 語義：數字+布林，忽略空/文字/日期；錯誤透傳）。
@@ -1470,58 +1552,41 @@ pub struct RecalcStats {
     pub circ: usize,
 }
 
-/// 收集 AST 依賴（範圍展邊；失配表/超界不展，留待求值 `#REF!`）。
-fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mut Vec<Address>) {
+/// 收集 AST 依賴。單格照舊；範圍只列矩形內的已用格（含公式格），成本與已用
+/// 格數成正比，不為空白格逐座標展邊。
+///
+/// `ranges` 收集每個範圍矩形：矩形是範圍依賴的真正邊界，重算時用它判斷本輪
+/// 清空的種子（現在已空白、不在已用格內）涵蓋在哪個公式的範圍裡。依賴本身
+/// 仍只具體化已用格，空白格不建邊。
+fn collect_deps(expr: &Expr, ctx: &Ctx, out: &mut Vec<Address>, ranges: &mut Vec<Rect>) {
     match expr {
         Expr::Cell(r) => {
-            let sheet = match &r.sheet {
-                None => Some(default_sheet),
-                Some(n) => {
-                    let norm = normalize_sheet_name(n);
-                    resolve_sheet(workbook, &norm)
-                }
-            };
-            if let Some(s) = sheet
-                && r.col < MAX_COLS
-                && r.row < MAX_ROWS
-                && s < workbook.sheets.len()
-            {
-                out.push(Address::new(s, r.row, r.col));
+            if let Some(addr) = resolve_cell(ctx, r) {
+                out.push(addr);
             }
         }
         Expr::Range(r) => {
-            let sheet = match &r.sheet {
-                None => Some(default_sheet),
-                Some(n) => {
-                    let norm = normalize_sheet_name(n);
-                    resolve_sheet(workbook, &norm)
-                }
+            let Some(rect) = resolve_range(ctx, r) else {
+                return;
             };
-            if let Some(s) = sheet
-                && s < workbook.sheets.len()
-                && r.sc < MAX_COLS
-                && r.ec < MAX_COLS
-                && r.sr < MAX_ROWS
-                && r.er < MAX_ROWS
-            {
-                for row in r.sr..=r.er {
-                    for col in r.sc..=r.ec {
-                        out.push(Address::new(s, row, col));
-                    }
-                }
-            }
+            out.extend(
+                ctx.workbook.sheets[rect.sheet]
+                    .cells_in(rect.sr, rect.sc, rect.er, rect.ec)
+                    .map(|((row, col), _)| Address::new(rect.sheet, row, col)),
+            );
+            ranges.push(rect);
         }
         Expr::Func(_, args) => {
             for a in args {
-                collect_deps(a, default_sheet, workbook, out);
+                collect_deps(a, ctx, out, ranges);
             }
         }
         Expr::Binary(_, l, r) => {
-            collect_deps(l, default_sheet, workbook, out);
-            collect_deps(r, default_sheet, workbook, out);
+            collect_deps(l, ctx, out, ranges);
+            collect_deps(r, ctx, out, ranges);
         }
         Expr::Neg(e) | Expr::Pos(e) | Expr::Percent(e) => {
-            collect_deps(e, default_sheet, workbook, out);
+            collect_deps(e, ctx, out, ranges);
         }
         Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Name(_) => {}
     }
@@ -1531,8 +1596,9 @@ fn collect_deps(expr: &Expr, default_sheet: usize, workbook: &Workbook, out: &mu
 ///
 /// - 初陳舊 = 呼叫端交給引擎的 `seed` 位址集（提交接縫的差分種子；#66 起
 ///   不再讀任何格旗標）。
-/// - 依賴圖節點為單格、範圍展邊、跨表邊帶表 id；petgraph `toposort` 定序，
-///   `tarjan_scc` 找圈（自引用 + 互指整圈 `#CIRC!`）。
+/// - 依賴圖節點為單格、範圍只連矩形內已用格（本輪清空的種子另以範圍矩形補
+///   反向邊）、跨表邊帶表 id；petgraph `toposort` 定序，`tarjan_scc` 找圈
+///   （自引用 + 互指整圈 `#CIRC!`）。
 /// - 求值後清 `seed` 集，回傳實算數（增量可觀測）。
 pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcStats {
     // 1. 收集公式格（位址 → 原文 + 預設表）。
@@ -1557,19 +1623,35 @@ pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcSta
         };
     }
 
+    // 1b. 本輪已清空的種子：已用格掃描看不到它們，但範圍公式必須因它們重算
+    //     （清掉來源格→SUM 更新）。
+    let blank_seeds: Vec<Address> = initial
+        .iter()
+        .copied()
+        .filter(|addr| is_blank_cell(workbook, *addr))
+        .collect();
+
     // 2. 解析 + 依賴（解析失敗記 Name/Value，待直接標錯）。
     let mut asts: HashMap<Address, Expr> = HashMap::new();
     let mut parse_err: HashMap<Address, CellError> = HashMap::new();
     let mut deps: HashMap<Address, Vec<Address>> = HashMap::new();
+    // 每個公式的範圍矩形（範圍依賴的真正邊界；見步驟 3b）。
+    let mut formula_ranges: Vec<(Address, Rect)> = Vec::new();
     for (addr, raw, def_sheet) in &formulas {
+        let ctx = Ctx {
+            workbook: &*workbook,
+            default_sheet: *def_sheet,
+        };
         match parse(raw) {
             Ok(ast) => {
                 let mut d = Vec::new();
-                collect_deps(&ast, *def_sheet, workbook, &mut d);
+                let mut ranges = Vec::new();
+                collect_deps(&ast, &ctx, &mut d, &mut ranges);
                 // 去重（範圍自交、重複參照）。
                 d.sort_unstable_by_key(|a| (a.sheet, a.row, a.col));
                 d.dedup();
                 deps.insert(*addr, d);
+                formula_ranges.extend(ranges.into_iter().map(|rect| (*addr, rect)));
                 asts.insert(*addr, ast);
             }
             Err(_) => {
@@ -1587,6 +1669,17 @@ pub fn recalc(workbook: &mut Workbook, seed: &mut HashSet<Address>) -> RecalcSta
     for (f, ds) in &deps {
         for d in ds {
             rdeps.entry(*d).or_default().push(*f);
+        }
+    }
+
+    // 3b. 本輪清空的種子（現在已空白）不在依賴圖裡，但範圍矩形涵蓋它們。用
+    //     矩形判斷補上反向邊，讓「清掉來源格 → 範圍公式重算」與逐一展開時
+    //     一致；依賴本身仍只含已用格。
+    for seed in &blank_seeds {
+        for (formula, rect) in &formula_ranges {
+            if rect.contains(*seed) {
+                rdeps.entry(*seed).or_default().push(*formula);
+            }
         }
     }
 
@@ -1903,6 +1996,170 @@ mod tests {
         assert_eq!(value_at(&wb, "B8"), Value::Bool(true));
         assert_eq!(value_at(&wb, "B9"), Value::Bool(true));
         assert_eq!(value_at(&wb, "B10"), Value::Bool(true));
+    }
+
+    #[test]
+    fn formula_accepts_the_full_excel_grid_and_rejects_beyond_it() {
+        // #117：grid 內每個位址都有效（含 XFD1048576）；0-based 第 1,048,576
+        // 列／第 16,384 欄起仍回 `#REF!`。
+        let mut wb = wb_with(&[
+            ("A1", "1"),
+            ("A1048576", "2"),
+            ("XFD1", "3"),
+            ("B1", "=A1048576"),
+            ("B2", "=XFD1"),
+            ("B3", "=SUM(A1:A1048576)"),
+            ("B4", "=A1048577"),
+            ("B5", "=XFE1"),
+            ("B6", "=SUM(A1:A1048577)"),
+            ("B7", "=XFD1048576"),
+        ]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(2.0));
+        assert_eq!(value_at(&wb, "B2"), Value::Number(3.0));
+        assert_eq!(
+            value_at(&wb, "B3"),
+            Value::Number(3.0),
+            "SUM over the whole column must see the used cells"
+        );
+        assert_eq!(value_at(&wb, "B4"), Value::Error(CellError::Ref));
+        assert_eq!(value_at(&wb, "B5"), Value::Error(CellError::Ref));
+        assert_eq!(value_at(&wb, "B6"), Value::Error(CellError::Ref));
+        assert_eq!(
+            value_at(&wb, "B7"),
+            Value::Empty,
+            "the last grid cell is a valid empty reference"
+        );
+    }
+
+    // ── 範圍稀疏求值（#115） ─────────────────────────────
+
+    #[test]
+    fn range_functions_over_blank_heavy_rectangle_stay_correct() {
+        // A1:A1048576 只有三個已用格；範圍函數結果與逐座標展開相同。
+        let mut wb = wb_with(&[
+            ("A1", "1"),
+            ("A524288", "2"),
+            ("A1048576", "3"),
+            ("B1", "=SUM(A1:A1048576)"),
+            ("B2", "=AVERAGE(A1:A1048576)"),
+            ("B3", "=COUNT(A1:A1048576)"),
+            ("B4", "=COUNTA(A1:A1048576)"),
+            ("B5", "=MIN(A1:A1048576)"),
+            ("B6", "=MAX(A1:A1048576)"),
+        ]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(6.0));
+        assert_eq!(value_at(&wb, "B2"), Value::Number(2.0));
+        assert_eq!(value_at(&wb, "B3"), Value::Number(3.0));
+        assert_eq!(value_at(&wb, "B4"), Value::Number(3.0));
+        assert_eq!(value_at(&wb, "B5"), Value::Number(1.0));
+        assert_eq!(value_at(&wb, "B6"), Value::Number(3.0));
+    }
+
+    #[test]
+    fn range_error_values_propagate_over_blank_heavy_rectangle() {
+        // 矩形內大量空白不影響錯誤值透傳與 COUNT/COUNTA 的既有語義。
+        let mut wb = wb_with(&[
+            ("A1", "5"),
+            ("A2", "=1/0"),
+            ("B1", "=SUM(A1:A1048576)"),
+            ("B2", "=COUNT(A1:A1048576)"),
+            ("B3", "=COUNTA(A1:A1048576)"),
+        ]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Error(CellError::Div0));
+        assert_eq!(value_at(&wb, "B2"), Value::Number(1.0));
+        assert_eq!(value_at(&wb, "B3"), Value::Number(2.0));
+    }
+
+    #[test]
+    fn and_over_range_counts_blank_cells_as_false() {
+        // 既有語義：範圍中的空白格是 false，不是略過；`AND` 因此為 FALSE。
+        let mut wb = wb_with(&[
+            ("A1", "TRUE"),
+            ("B1", "=AND(A1:A3)"),
+            ("B2", "=AND(A1:A1)"),
+            ("B3", "=OR(A1:A3)"),
+        ]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Bool(false));
+        assert_eq!(value_at(&wb, "B2"), Value::Bool(true));
+        assert_eq!(value_at(&wb, "B3"), Value::Bool(true));
+    }
+
+    #[test]
+    fn range_evaluation_materializes_only_used_cells() {
+        // 結構性檢查（#115）：不得逐座標展開矩形；只列已用格（外加一個空白哨兵）。
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("1")).unwrap();
+        wb.sheets[0].set(4999, 0, Cell::from_input("2")).unwrap();
+        let Expr::Func(_, args) = parse("=SUM(A1:A1048576)").expect("SUM parses") else {
+            panic!("SUM must parse as a function");
+        };
+        let ctx = Ctx {
+            workbook: &wb,
+            default_sheet: 0,
+        };
+        let flat = flatten_args(&args, &ctx).expect("SUM args flatten");
+        assert!(
+            flat.len() <= 3,
+            "範圍求值必須只走已用格（2 格 + 1 空白哨兵），不得展開 1048576 個位址：got {}",
+            flat.len()
+        );
+        assert_eq!(numeric_list(&flat).unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn range_dependencies_cover_used_cells_only() {
+        // 結構性檢查（#115）：依賴只涵蓋矩形內已用格（含公式格），不為空白格展邊。
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("1")).unwrap();
+        wb.sheets[0].set(9, 0, Cell::from_input("=2")).unwrap();
+        let ast = parse("=SUM(A1:A10)").expect("SUM parses");
+        let ctx = Ctx {
+            workbook: &wb,
+            default_sheet: 0,
+        };
+        let mut deps = Vec::new();
+        let mut ranges = Vec::new();
+        collect_deps(&ast, &ctx, &mut deps, &mut ranges);
+        deps.sort_unstable_by_key(|a| (a.sheet, a.row, a.col));
+        assert_eq!(
+            deps,
+            vec![Address::new(0, 0, 0), Address::new(0, 9, 0)],
+            "依賴必須是矩形內的兩個已用格，不得包含其餘 8 個空白位址"
+        );
+    }
+
+    #[test]
+    fn clearing_a_cell_inside_a_range_recalculates_its_dependent() {
+        // 行為保持（#115）：種子中的空白格（剛被清掉）仍要觸發涵蓋它的範圍公式。
+        let mut wb = wb_with(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("B1", "=SUM(A1:A3)")]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(6.0));
+        wb.sheets[0].set(1, 0, Cell::default()).unwrap();
+        let mut seed = HashSet::from([Address::new(0, 1, 0)]);
+        let stats = recalc(&mut wb, &mut seed);
+        assert_eq!(stats.evaluated, 1);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(4.0));
+    }
+
+    #[test]
+    fn range_over_formula_cells_recalculates_in_dependency_order() {
+        // 矩形內含公式格：依賴涵蓋已用公式格，範圍公式在它們之後求值。
+        let mut wb = wb_with(&[
+            ("A1", "1"),
+            ("A2", "=A1+1"),
+            ("A3", "=A2+1"),
+            ("B1", "=SUM(A1:A3)"),
+        ]);
+        recalc_all(&mut wb);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(6.0));
+        wb.sheets[0].set(0, 0, Cell::from_input("10")).unwrap();
+        let mut seed = HashSet::from([Address::new(0, 0, 0)]);
+        recalc(&mut wb, &mut seed);
+        assert_eq!(value_at(&wb, "B1"), Value::Number(33.0));
     }
 
     // ── 函數表與錯誤說明（#82） ─────────────────────────
@@ -2902,9 +3159,11 @@ mod tests {
         assert_eq!(shifted("=S!A1", 0, -1), "=#REF!");
         assert_eq!(shifted("=A1", -1, 0), "=#REF!");
         assert_eq!(shifted("=SUM(A1:B2)", 0, -1), "=SUM(#REF!)");
-        // 欄／列上限。
-        assert_eq!(shifted("=IV1", 0, 1), "=#REF!");
-        assert_eq!(shifted("=A10000", 1, 0), "=#REF!");
+        // #117：最後一格仍在 grid 內，再往外才 `#REF!`。
+        assert_eq!(shifted("=XFC1", 0, 1), "=XFD1");
+        assert_eq!(shifted("=A1048575", 1, 0), "=A1048576");
+        assert_eq!(shifted("=XFD1", 0, 1), "=#REF!");
+        assert_eq!(shifted("=A1048576", 1, 0), "=#REF!");
     }
 
     /// 依 AST 順序收集參照座標：單格 `(col,row,col,row)`，範圍 `(sc,sr,ec,er)`。

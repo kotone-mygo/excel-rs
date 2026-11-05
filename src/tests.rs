@@ -2027,23 +2027,28 @@ fn single_g_cleared_by_other_key() {
 }
 
 #[test]
-fn big_g_goes_to_last_row_keeping_col() {
+fn big_g_goes_to_last_used_row_keeping_col() {
+    // #114：最後內容在 0-based 列 4,999 → `G` 到第 5,000 列，欄不變。
     let mut h = Harness::new(80, 20);
-    h.place_cursor(h.state.cursor().0, 2);
+    put_text(&mut h, 4_999, 2, "x");
+    h.place_cursor(0, 2);
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor(), (MAX_ROWS - 1, 2));
-    assert_eq!(h.state.cursor_a1(), "C10000");
+    assert_eq!(h.state.cursor(), (4_999, 2));
+    assert_eq!(h.state.cursor_a1(), "C5000");
 }
 
 #[test]
-fn zero_and_dollar_jump_row_ends() {
+fn zero_and_dollar_follow_used_range_row_ends() {
+    // #114：`$` 到最後使用欄 AB，列不變；`0` 回行首。
     let mut h = Harness::new(80, 20);
+    put_text(&mut h, 3, 27, "x");
+    h.place_cursor(3, 0);
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
-    assert_eq!(h.state.cursor_a1(), "IV1");
+    assert_eq!(h.state.cursor(), (3, 27));
+    assert_eq!(h.state.cursor_a1(), "AB4");
     h.press(KeyCode::Char('0'));
-    assert_eq!(h.state.cursor().1, 0);
-    assert_eq!(h.state.cursor_a1(), "A1");
+    assert_eq!(h.state.cursor(), (3, 0));
+    assert_eq!(h.state.cursor_a1(), "A4");
 }
 
 #[test]
@@ -2082,20 +2087,237 @@ fn grid_edges_never_panic_and_clamp() {
         h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
     }
     assert_eq!(h.state.cursor(), (0, 0));
-    // 右下超界夾取：$ 到末欄、G 到末列、再走不超界。
-    h.press(KeyCode::Char('$'));
-    h.press(KeyCode::Char('G'));
+    // 右下超界夾取：位置型操作（數字前綴方向鍵、半頁）走到位址空間邊界，
+    // 再走不超界。找內容的 `$`／`G` 已改以使用範圍為界（#114），不在此列。
+    press_digits(&mut h, "9999999");
+    h.press(KeyCode::Char('j'));
+    press_digits(&mut h, "9999999");
+    h.press(KeyCode::Char('l'));
     assert_eq!(h.state.cursor(), (MAX_ROWS - 1, MAX_COLS - 1));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    h.press(KeyCode::Char('w'));
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert_eq!(h.state.cursor(), (MAX_ROWS - 1, MAX_COLS - 1));
-    // 超界 `b`/`0`/`gg` 回界內亦不 panic。
+    // 超界 `0`/`gg` 回界內亦不 panic。
     h.press(KeyCode::Char('0'));
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor().0, 0);
+}
+
+// ---- Excel 全格位址空間（#117） ----
+
+#[test]
+fn cursor_and_scroll_clamp_to_the_excel_grid_edge() {
+    // #117：絕對移動（點擊等命令路徑）與自由捲動都夾在新的位址空間邊界。
+    let mut h = Harness::new(80, 20);
+    h.state.move_cursor_to(usize::MAX, usize::MAX);
+    assert_eq!(
+        h.state.cursor(),
+        (MAX_ROWS - 1, MAX_COLS - 1),
+        "absolute move must clamp to XFD1048576"
+    );
+
+    h.place_cursor(0, 0);
+    h.stage_viewport_anchor(0, MAX_COLS - 2);
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(h.state.viewport().left, MAX_COLS - 1);
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(
+        h.state.viewport().left,
+        MAX_COLS - 1,
+        "horizontal scroll must stop at the last column"
+    );
+
+    h.stage_viewport_anchor(MAX_ROWS - 2, 0);
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(
+        h.state.viewport().top,
+        MAX_ROWS - 1,
+        "vertical scroll must stop at the last row"
+    );
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.viewport().top, MAX_ROWS - 1);
+}
+
+#[test]
+fn remote_corner_edit_saves_and_reopens_at_xfd1048576() {
+    // #117：在最末格用鍵盤編輯，狀態列顯示完整位址，存檔後讀回同一格。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(MAX_ROWS - 1, MAX_COLS - 1);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "corner");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.cell_text(MAX_ROWS - 1, MAX_COLS - 1), "corner");
+    h.render();
+    let text = compact(&h.buffer_text());
+    assert!(
+        text.contains("XFD1048576"),
+        "status must show XFD1048576:\n{text}"
+    );
+
+    let path = tmp_xlsx("xfd-edit.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let back = crate::io::load_workbook(&path).expect("saved workbook must load");
+    assert_eq!(
+        back.sheets[0].get(MAX_ROWS - 1, MAX_COLS - 1).value,
+        crate::model::Value::Text("corner".to_string()),
+        "the edited last cell must round-trip through save/open"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn g_and_dollar_follow_remote_used_content() {
+    // #117：使用範圍導覽在遠端內容上仍正確（不是舊上限、也不是位址空間邊界）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 100_000, 300, "remote");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(
+        h.state.cursor(),
+        (100_000, 0),
+        "G must target the last used row"
+    );
+    h.press(KeyCode::Char('$'));
+    assert_eq!(
+        h.state.cursor(),
+        (100_000, 300),
+        "$ must target the last used column"
+    );
+    assert_eq!(h.state.cursor_a1(), "KO100001");
+}
+
+#[test]
+fn visual_paste_at_xfd1048576_keeps_only_the_corner() {
+    // #117：貼上夾取同時看列與欄；在最後一格只有左上角那一格落得進去。
+    let mut h = Harness::new(80, 20);
+    clipboard_2x2(&mut h);
+    h.place_cursor(MAX_ROWS - 1, MAX_COLS - 1);
+    h.press(KeyCode::Char('v')); // 1x1 selection at the last cell
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_text(MAX_ROWS - 1, MAX_COLS - 1), "1");
+    assert_eq!(
+        h.state.status(),
+        Some("已貼上 1 格"),
+        "only the corner cell lands"
+    );
+    assert_eq!(h.state.last_undo_label(), Some("貼上 1 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn formula_range_spans_the_whole_grid() {
+    // #117：grid 內最大範圍有效；#115 的稀疏求值讓它不逐座標展開。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "5");
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=SUM(A1:A1048576)");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.cell_text(0, 1), "5");
+
+    h.place_cursor(0, 2);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=A1048577");
+    h.press(KeyCode::Esc);
+    assert_eq!(
+        h.state.cell_text(0, 2),
+        "#REF!",
+        "one row past the grid must stay #REF!"
+    );
+}
+
+// ---- 使用範圍導覽（#114） ----
+
+#[test]
+fn empty_sheet_g_and_dollar_fall_back_to_first_row_and_a() {
+    // 空表的使用範圍不存在：`G` 回第 1 列、`$` 回 A 欄，皆不 underflow。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(5, 3);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 3),
+        "G must fall back to row 1 and keep the column"
+    );
+    h.press(KeyCode::Char('$'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "$ must fall back to column A and keep the row"
+    );
+    // `w` 的行末同一個「最後使用欄」邊界，空表回退 A 欄。
+    h.press(KeyCode::Char('w'));
+    assert_eq!(h.state.cursor(), (0, 0));
+}
+
+#[test]
+fn formula_cell_counts_as_content_but_view_state_does_not() {
+    // 使用範圍只認有值或有公式的格；欄寬、列高不算。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('>'));
+    h.press(KeyCode::Char('+'));
+    h.press(KeyCode::Char('G'));
+    h.press(KeyCode::Char('$'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "column width and row height are not content"
+    );
+
+    // 公式格（快取值仍是空）算內容：`G`／`$` 指向它。
+    put_cell(&mut h, 6, 4, "=1+1");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 6, "formula-only row is used");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor(), (6, 4), "formula-only column is used");
+}
+
+#[test]
+fn used_range_follows_delete_and_undo_redo() {
+    // 刪掉最遠的內容後 `G`／`$` 指向新的最後內容；undo／redo 即時反映。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 1, 1, "near");
+    put_text(&mut h, 10, 5, "far");
+    h.place_cursor(10, 5);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor(), (10, 5));
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor(), (10, 5));
+
+    h.press(KeyCode::Char('d')); // 剪下最遠的格。
+    assert_eq!(h.state.cell_text(10, 5), "");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 1, "G follows the new last used row");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor().1, 1, "$ follows the new last used column");
+
+    h.press(KeyCode::Char('u'));
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 10, "undo restores the used range");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor().1, 5, "undo restores the last used column");
+
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor().0, 1, "redo shrinks the used range again");
+    h.press(KeyCode::Char('$'));
+    assert_eq!(h.state.cursor().1, 1, "redo shrinks the last used column");
+}
+
+#[test]
+fn status_line_does_not_gain_used_range_field() {
+    // 狀態列不新增使用範圍顯示：遠端內容存在時格式與只有 A1 內容時相同。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 10, 3, "x");
+    h.render();
+    assert_eq!(
+        h.status_rows()[0],
+        "[N][vim:on] Sheet1!A1 [1/1]",
+        "status row must stay byte-identical"
+    );
 }
 
 fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
@@ -2567,12 +2789,12 @@ fn tall_row_keeps_cursor_visible_through_motions() {
         h.buffer_text()
     );
 
-    // `G` 到底（第 10,000 列）：游標列可見。
+    // `G` 到最後使用列（第 9 列）：游標列可見。
     h.press(KeyCode::Char('G'));
     h.render();
-    assert_eq!(h.state.cursor().0, crate::model::MAX_ROWS - 1);
+    assert_eq!(h.state.cursor().0, 8);
     assert!(
-        h.buffer_text().contains("10000"),
+        h.buffer_text().contains("MARKA9"),
         "G must keep cursor row visible:\n{}",
         h.buffer_text()
     );
@@ -2742,9 +2964,9 @@ fn w_jumps_to_next_word_start_on_same_row() {
     );
     h.press(KeyCode::Char('w'));
     assert_eq!(h.state.cursor().1, 5);
-    // 已無下個詞 → 行末夾取。
+    // 已無下個詞 → 夾到最後使用欄 F（#114）。
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
+    assert_eq!(h.state.cursor().1, 5);
 }
 
 #[test]
@@ -2785,12 +3007,16 @@ fn w_b_inside_word_and_on_blank_behave_like_vim() {
 }
 
 #[test]
-fn w_b_on_empty_row_clamp_without_panic() {
+fn w_b_on_empty_row_clamp_to_last_used_col_and_row_start() {
+    // #114：空列的水平邊界跟著使用範圍——`w` 夾到最後使用欄 H，
+    // `b` 仍夾到行首 A（行首語義不變）。
     let mut h = Harness::new(80, 20);
+    put_text(&mut h, 5, 7, "x");
+    h.place_cursor(0, 0);
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor().1, MAX_COLS - 1);
+    assert_eq!(h.state.cursor(), (0, 7), "w clamps to the last used column");
     h.press(KeyCode::Char('b'));
-    assert_eq!(h.state.cursor().1, 0);
+    assert_eq!(h.state.cursor(), (0, 0), "b clamps to the row start");
 }
 
 // ---- 半頁捲動與視窗跟隨 ----
@@ -2817,17 +3043,18 @@ fn ctrl_d_u_move_half_page_by_visible_lines() {
 #[test]
 fn viewport_follows_cursor_and_status_shows_address() {
     let mut h = Harness::new(80, 20);
+    put_text(&mut h, 200, 0, "END");
     h.render();
     assert_eq!((h.state.viewport().top, h.state.viewport().left), (0, 0));
-    // 跳到底：視窗原點跟著走，狀態列位址一致。
+    // 跳到最後使用列：視窗原點跟著走，狀態列位址一致。
     h.press(KeyCode::Char('G'));
     h.render();
     assert!(h.state.viewport().top > 0, "viewport must follow to bottom");
-    assert_eq!(h.state.viewport().top + h.state.viewport().lines, MAX_ROWS);
+    assert_eq!(h.state.viewport().top + h.state.viewport().lines, 201);
     let text = h.buffer_text();
     assert!(
-        text.contains("C10000") || text.contains("10000"),
-        "status must show bottom address, got:\n{text}"
+        text.contains("A201"),
+        "status must show the last used row, got:\n{text}"
     );
     // 回頂：視窗回到原點。
     h.press(KeyCode::Char('g'));
@@ -2835,7 +3062,7 @@ fn viewport_follows_cursor_and_status_shows_address() {
     h.render();
     assert_eq!(h.state.viewport().top, 0);
     let text2 = h.buffer_text();
-    assert!(text2.contains("A1") || text2.contains("C1"));
+    assert!(text2.contains("A1"));
 }
 
 #[test]
@@ -3712,15 +3939,16 @@ fn colon_e_opens_empty_single_row_and_uppercase_csv() {
 }
 
 #[test]
-fn colon_e_csv_truncated_rows_report_limit_and_load_10000() {
-    // #97（Seam 1）：10,001 列只載入前 10,000 列；狀態列明示列截斷，
-    // 第 10,001 列的資料不進活頁簿。
+fn colon_e_csv_truncated_rows_report_excel_grid_limit() {
+    // #117：第 1,048,577 列才截斷；狀態列顯示新上限，第 1,048,577 列不進
+    // 活頁簿。空列以 `\n` 串接，不逐列 format!（省記憶體也省時間）。
     use crate::model::Value;
-    let content: String = (0..=MAX_ROWS).map(|i| format!("r{i}\n")).collect();
+    let mut content = "\n".repeat(MAX_ROWS - 1);
+    content.push_str("last\noverflow\n");
     let path = write_csv_fixture("rows.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!("已開啟 {}（僅載入前 10000 列）", path.display());
+    let expected = format!("已開啟 {}（僅載入前 1048576 列）", path.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(
         !h.state.status().unwrap().contains("[+]"),
@@ -3728,17 +3956,17 @@ fn colon_e_csv_truncated_rows_report_limit_and_load_10000() {
     );
     assert_eq!(
         h.state.value(MAX_ROWS - 1, 0),
-        Value::Text(format!("r{}", MAX_ROWS - 1)),
-        "the 10,000th row must be loaded"
+        Value::Text("last".to_string()),
+        "the 1,048,576th row must be loaded"
     );
     assert_eq!(
         h.state.value(MAX_ROWS, 0),
         Value::Empty,
-        "the 10,001st row must not be loaded"
+        "the 1,048,577th row must not be loaded"
     );
     h.render();
     assert!(
-        h.status_rows()[0].contains("僅載入前 10000 列"),
+        h.status_rows()[0].contains("僅載入前 1048576 列"),
         "status row must show the row limit, got: {}",
         h.status_rows()[0]
     );
@@ -3746,8 +3974,8 @@ fn colon_e_csv_truncated_rows_report_limit_and_load_10000() {
 }
 
 #[test]
-fn colon_e_csv_truncated_columns_report_limit_and_load_256() {
-    // #97（Seam 1）：257 欄只載入前 256 欄；狀態列明示欄截斷，第 257 欄
+fn colon_e_csv_truncated_columns_report_excel_grid_limit() {
+    // #117：第 16,385 欄只載入前 16,384 欄；狀態列明示欄截斷，第 16,385 欄
     // 不進活頁簿，超出上限的內容仍被吃掉、下一列位置正確。
     use crate::model::Value;
     let wide: Vec<String> = (0..=MAX_COLS).map(|c| format!("c{c}")).collect();
@@ -3755,7 +3983,7 @@ fn colon_e_csv_truncated_columns_report_limit_and_load_256() {
     let path = write_csv_fixture("wide.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!("已開啟 {}（僅載入前 256 欄）", path.display());
+    let expected = format!("已開啟 {}（僅載入前 16384 欄）", path.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(!h.state.status().unwrap().contains("[+]"));
     assert_eq!(
@@ -3765,12 +3993,12 @@ fn colon_e_csv_truncated_columns_report_limit_and_load_256() {
     assert_eq!(
         h.state.value(0, MAX_COLS),
         Value::Empty,
-        "the 257th column must not be loaded"
+        "the 16,385th column must not be loaded"
     );
     assert_eq!(h.state.value(1, 0), Value::Text("after".to_string()));
     h.render();
     assert!(
-        h.status_rows()[0].contains("僅載入前 256 欄"),
+        h.status_rows()[0].contains("僅載入前 16384 欄"),
         "status row must show the column limit, got: {}",
         h.status_rows()[0]
     );
@@ -3779,32 +4007,34 @@ fn colon_e_csv_truncated_columns_report_limit_and_load_256() {
 
 #[test]
 fn colon_e_csv_truncated_rows_and_columns_report_both_limits() {
-    // #97（Seam 1）：列與欄同時超過上限時訊息同時列出兩者。
+    // #117：列與欄同時超過上限時訊息同時列出兩者。
     use crate::model::Value;
     let wide: Vec<String> = (0..=MAX_COLS).map(|c| format!("c{c}")).collect();
     let mut content = format!("{}\n", wide.join(","));
-    for i in 0..MAX_ROWS {
-        content.push_str(&format!("r{i}\n"));
-    }
+    content.push_str(&"\n".repeat(MAX_ROWS - 2));
+    content.push_str("last\noverflow\n");
     let path = write_csv_fixture("both.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!("已開啟 {}（僅載入前 10000 列、256 欄）", path.display());
+    let expected = format!("已開啟 {}（僅載入前 1048576 列、16384 欄）", path.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert_eq!(
         h.state.value(0, MAX_COLS - 1),
         Value::Text(format!("c{}", MAX_COLS - 1))
     );
     assert_eq!(h.state.value(0, MAX_COLS), Value::Empty);
-    assert!(h.state.value(MAX_ROWS - 1, 0) != Value::Empty);
+    assert_eq!(
+        h.state.value(MAX_ROWS - 1, 0),
+        Value::Text("last".to_string())
+    );
     assert_eq!(
         h.state.value(MAX_ROWS, 0),
         Value::Empty,
-        "the 10,001st row must not be loaded"
+        "the 1,048,577th row must not be loaded"
     );
     h.render();
     assert!(
-        h.status_rows()[0].contains("僅載入前 10000 列、256 欄"),
+        h.status_rows()[0].contains("僅載入前 1048576 列、16384 欄"),
         "status row must show both limits, got: {}",
         h.status_rows()[0]
     );
@@ -3813,8 +4043,9 @@ fn colon_e_csv_truncated_rows_and_columns_report_both_limits() {
 
 #[test]
 fn colon_e_csv_exact_limits_keep_status_unchanged() {
-    // #97（Seam 1）：剛好 10,000 列／256 欄不算截斷，狀態列與 #96 相同。
-    let rows: String = (0..MAX_ROWS).map(|i| format!("r{i}\n")).collect();
+    // #117：剛好 1,048,576 列／16,384 欄不算截斷，狀態列與 #96 相同。
+    let mut rows = "\n".repeat(MAX_ROWS - 1);
+    rows.push_str("last\n");
     let row_path = write_csv_fixture("exact-rows.csv", &rows);
     let wide: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
     let col_path = write_csv_fixture("exact-cols.csv", wide.join(","));
@@ -3824,14 +4055,18 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     assert_eq!(
         h.state.status(),
         Some(format!("已開啟 {}", row_path.display()).as_str()),
-        "exactly 10,000 rows must not be reported as truncated"
+        "exactly 1,048,576 rows must not be reported as truncated"
+    );
+    assert_eq!(
+        h.state.value(MAX_ROWS - 1, 0),
+        crate::model::Value::Text("last".to_string())
     );
 
     assert!(!type_cmd(&mut h, &format!("e {}", col_path.display())));
     assert_eq!(
         h.state.status(),
         Some(format!("已開啟 {}", col_path.display()).as_str()),
-        "exactly 256 columns must not be reported as truncated"
+        "exactly 16,384 columns must not be reported as truncated"
     );
     cleanup_csv_fixture(&row_path);
     cleanup_csv_fixture(&col_path);
@@ -4987,6 +5222,140 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// 存檔警告 fixture：A1 與 XFD1048576 各一格，bounding box 約 172 億格，
+/// 讓成功存檔的警告條件成立；存檔路徑與寫入結果由各測試決定。
+fn stage_oversized_save_workbook(h: &mut Harness) {
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+}
+
+#[test]
+fn colon_w_warns_when_used_range_may_exhaust_memory_on_reopen() {
+    // 只有 A1 與 XFD1048576 有內容：bounding box 約 172 億格，超過 2,000 萬
+    // 門檻；存檔仍成功，狀態列附加重新開啟的警告（ADR-0024）。80×24 終端
+    // 讓變動長度的路徑把狀態列右緣填滿：警告必須在裁切前，不能是尾端。
+    let mut h = Harness::new(80, 24);
+    stage_oversized_save_workbook(&mut h);
+    let path = tmp_xlsx("reopen-warning.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    assert!(path.exists(), "the warning must not block or fail the save");
+    assert!(
+        !h.state.is_dirty(),
+        "a successful save must update the baseline"
+    );
+    let expected = format!("已存檔（重新開啟可能耗盡記憶體）{}", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        rows[0].contains("重新開啟可能耗盡記憶體"),
+        "warning must survive the 80-column status row clip:\n{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  "),
+        "other status fields must stay unchanged:\n{}",
+        rows[0]
+    );
+    assert!(
+        !rows[0].contains("[+]"),
+        "saved document must not show the unsaved marker:\n{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_w_keeps_the_exact_existing_status_without_the_warning() {
+    // 一般活頁簿存檔：狀態訊息與改動前逐字相同，沒有新警告。
+    let mut h = Harness::new(200, 20);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    h.stage_cell(2, 2, ModelCell::from_input("=1+1"));
+    let path = tmp_xlsx("ordinary-save.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let expected = format!("已存檔 {}", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        !rows[0].contains("重新開啟可能耗盡記憶體"),
+        "ordinary save must not warn:\n{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].starts_with("[N][vim:on] Sheet1!A1 [1/1]  "),
+        "other status fields must stay unchanged:\n{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_w_failed_save_shows_no_reopen_warning() {
+    // 大 bounding box + 寫入失敗：錯誤照常顯示，但不得先出現重新開啟警告。
+    let mut h = Harness::new(200, 20);
+    stage_oversized_save_workbook(&mut h);
+    let path = tmp_xlsx("no-such-dir").join("failed.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let msg = h.state.status().expect("failed save must set status");
+    assert!(
+        msg.contains("寫入失敗"),
+        "failed save must surface the error: {msg}"
+    );
+    assert!(
+        !msg.contains("重新開啟可能耗盡記憶體"),
+        "failed save must not warn: {msg}"
+    );
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, MAX_COLS - 1),
+        "far",
+        "failed save must leave the workbook unchanged"
+    );
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        rows[0].contains("寫入失敗"),
+        "failure must render in the status row:\n{}",
+        rows[0]
+    );
+    assert!(
+        !rows[0].contains("重新開啟可能耗盡記憶體"),
+        "failure must not render the warning:\n{}",
+        rows[0]
+    );
+}
+
+#[test]
+fn colon_w_warns_for_oversized_used_range_on_any_sheet() {
+    // 檢查看全簿：重新開啟會讀每一張表，非作用中表過大也可能耗盡記憶體。
+    let mut h = Harness::new(200, 20);
+    h.state.add_sheet("Data");
+    h.stage_cell_in(1, 0, 0, ModelCell::from_input("other-near"));
+    h.stage_cell_in(1, MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
+    h.state.switch_to_sheet(0);
+    h.stage_cell(0, 0, ModelCell::from_input("near"));
+    let path = tmp_xlsx("any-sheet-warning.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
+    let msg = h.state.status().expect("save must set status");
+    assert!(
+        msg.contains("重新開啟可能耗盡記憶體"),
+        "oversized non-active sheet must warn: {msg}"
+    );
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        rows[0].contains("重新開啟可能耗盡記憶體"),
+        "warning must render in the status row:\n{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].contains("Sheet1!A1"),
+        "active sheet and cursor must stay unchanged:\n{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn colon_help_lists_commands_in_status() {
     let mut h = Harness::new(80, 20);
@@ -5622,6 +5991,90 @@ fn single_cell_yank_cut_paste_without_visual() {
     h.place_cursor(h.state.cursor().0, 3);
     h.press(KeyCode::Char('p'));
     assert_eq!(h.state.cell_text(0, 3), "solo");
+}
+
+#[test]
+fn whole_column_yank_to_last_row_copies_with_full_geometry() {
+    // #119：v + 1048576G 選整欄到最後一列，y 完成並回報完整選取尺寸；
+    // 剪貼簿只存已用格（稀疏結構由 model 單元測試釘住）。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "top");
+    put_cell(&mut h, 700_000, 0, "middle");
+    put_cell(&mut h, MAX_ROWS - 1, 0, "bottom");
+    put_cell(&mut h, 1, 1, "neighbour");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1048576");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+
+    h.press(KeyCode::Char('y'));
+
+    assert_eq!(h.state.status(), Some("已複製 1048576x1"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    let clip = h.state.clipboard().expect("y must fill the clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (MAX_ROWS, 1),
+        "copy geometry is the whole selection, not just the used rows"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "yank records no history");
+    assert_eq!(h.state.cell_text(1, 1), "neighbour", "yank writes nothing");
+}
+
+#[test]
+fn whole_column_cut_clears_only_used_cells_to_last_row() {
+    // #119：整欄 d 只清矩形內的已用格，矩形外不動；剪貼簿保留完整幾何，
+    // 狀態與 undo 標籤回報完整選取尺寸。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "top");
+    put_cell(&mut h, 700_000, 0, "middle");
+    put_cell(&mut h, MAX_ROWS - 1, 0, "bottom");
+    put_cell(&mut h, 0, 1, "keep-top");
+    put_cell(&mut h, MAX_ROWS - 1, 1, "keep-bottom");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1048576");
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+
+    h.press(KeyCode::Char('d'));
+
+    assert_eq!(h.state.status(), Some("已剪下 1048576x1"));
+    assert_eq!(h.state.last_undo_label(), Some("剪下 1048576x1"));
+    assert_eq!(h.state.undo_depth(), 1, "the whole cut is one commit");
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.cell_text(0, 0), "", "used cell at the top cleared");
+    assert_eq!(h.state.cell_text(700_000, 0), "", "used cell cleared");
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, 0),
+        "",
+        "used cell at the last row cleared"
+    );
+    assert_eq!(
+        h.state.cell_text(0, 1),
+        "keep-top",
+        "cells outside the cut rectangle stay"
+    );
+    assert_eq!(
+        h.state.cell_text(MAX_ROWS - 1, 1),
+        "keep-bottom",
+        "cells outside the cut rectangle stay at the last row"
+    );
+    let clip = h.state.clipboard().expect("cut must fill the clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (MAX_ROWS, 1),
+        "cut geometry is the whole selection"
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains(&compact("已剪下 1048576x1")),
+        "status line must show the cut completion:\n{}",
+        h.buffer_text()
+    );
 }
 
 // ---- 視覺貼上填滿選取（#100） ----
@@ -9836,11 +10289,11 @@ fn numeric_prefix_applies_to_arrow_keys_and_clamps() {
     h.press(KeyCode::Up);
     assert_eq!(h.state.cursor_a1(), "A1");
     // 超大數字夾取到底不 panic。
-    press_digits(&mut h, "99999");
+    press_digits(&mut h, "9999999");
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.cursor_a1(), "A10000");
+    assert_eq!(h.state.cursor_a1(), "A1048576");
     h.render();
-    press_digits(&mut h, "99999");
+    press_digits(&mut h, "9999999");
     h.press(KeyCode::Char('k'));
     assert_eq!(h.state.cursor_a1(), "A1");
 }
@@ -9848,9 +10301,11 @@ fn numeric_prefix_applies_to_arrow_keys_and_clamps() {
 #[test]
 fn bare_zero_goes_row_start_and_leading_zeros_are_decimal() {
     // #29：裸 0 仍為行首；30j 的 0 為數字；007j 等同 7。
+    // #114：`$` 先到最後使用欄 D。
     let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 3, "end");
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor_a1(), "IV1");
+    assert_eq!(h.state.cursor_a1(), "D1");
     h.press(KeyCode::Char('0'));
     assert_eq!(h.state.cursor_a1(), "A1");
     press_digits(&mut h, "007");
@@ -9986,7 +10441,8 @@ fn digits_inert_in_help_overlay_and_jk_still_scroll() {
 #[test]
 fn absolute_g_jumps_to_1based_row_keeping_col() {
     // #30：`290G` 到第 290 列且欄不變；`1G` 等同首列；
-    // 裸 `G` 到末列；`99999G` 夾取到末列不 panic。
+    // `99999G` 夾取到末列不 panic。
+    // #114：裸 `G` 到最後使用列——空表回退第 1 列。
     let mut h = Harness::new(80, 20);
     for _ in 0..4 {
         h.press(KeyCode::Char('l'));
@@ -10005,20 +10461,22 @@ fn absolute_g_jumps_to_1based_row_keeping_col() {
     h.press(KeyCode::Char('G'));
     assert_eq!(h.state.cursor_a1(), "E1");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor_a1(), "E10000");
+    assert_eq!(h.state.cursor_a1(), "E1");
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor_a1(), "E1");
-    press_digits(&mut h, "99999");
+    press_digits(&mut h, "9999999");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor_a1(), "E10000");
+    assert_eq!(h.state.cursor_a1(), "E1048576");
 }
 
 #[test]
 fn absolute_gg_jumps_to_1based_row_both_prefix_orders_and_zero_g() {
     // #30：`10gg` 到第 10 列且欄不變；`29gg` 與 `g29g` 皆到第 29 列；
     // `0G` 為先行首再到底（`0` 不起累）。
+    // #114：裸 `G` 的「到底」是最後使用列，故先放一格遠端內容。
     let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 100, 2, "end");
     for _ in 0..4 {
         h.press(KeyCode::Char('l'));
     }
@@ -10043,11 +10501,11 @@ fn absolute_gg_jumps_to_1based_row_both_prefix_orders_and_zero_g() {
     press_digits(&mut h, "29");
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor_a1(), "E29");
-    // `0G`：先行首（欄歸 0）再到底。
+    // `0G`：先行首（欄歸 0）再到底（最後使用列 100）。
     h.press(KeyCode::Char('0'));
     assert_eq!(h.state.cursor_a1(), "A29");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor_a1(), "A10000");
+    assert_eq!(h.state.cursor_a1(), "A101");
 }
 
 #[test]
@@ -10108,11 +10566,11 @@ fn word_prefix_stops_at_row_edge_without_changing_row() {
     // #31：同列撞行末或行首即停，不 panic 不換列。
     let mut h = Harness::new(80, 20);
     seed_word_row(&mut h);
-    // 撞行末：K1 之後已無詞首，5w 應停在行末 IV1 且列不變。
+    // 撞最後使用欄：K1 之後已無詞首，5w 應停在最後使用欄 K1 且列不變。
     h.place_cursor(0, 10);
     press_digits(&mut h, "5");
     h.press(KeyCode::Char('w'));
-    assert_eq!(h.state.cursor_a1(), "IV1");
+    assert_eq!(h.state.cursor_a1(), "K1");
     assert_eq!(h.state.cursor().0, 0);
     // 撞行首：A1 之上已無詞首，5b 應停在行首 A1 且列不變。
     h.place_cursor(0, 0);
@@ -10120,16 +10578,17 @@ fn word_prefix_stops_at_row_edge_without_changing_row() {
     h.press(KeyCode::Char('b'));
     assert_eq!(h.state.cursor_a1(), "A1");
     assert_eq!(h.state.cursor().0, 0);
-    // 超大數字飽和不 panic：全空列上 99999w 夾取行末、99999b 夾取行首。
+    // 超大數字飽和不 panic：有使用範圍的空列上 99999w 夾到最後使用欄、
+    // 99999b 夾到行首，列不變（#114）。
     let mut e = Harness::new(80, 20);
+    seed_word_row(&mut e);
+    e.place_cursor(1, 0);
     press_digits(&mut e, "99999");
     e.press(KeyCode::Char('w'));
-    assert_eq!(e.state.cursor_a1(), "IV1");
-    assert_eq!(e.state.cursor().0, 0);
+    assert_eq!(e.state.cursor(), (1, 10));
     press_digits(&mut e, "99999");
     e.press(KeyCode::Char('b'));
-    assert_eq!(e.state.cursor_a1(), "A1");
-    assert_eq!(e.state.cursor().0, 0);
+    assert_eq!(e.state.cursor(), (1, 0));
 }
 
 #[test]
@@ -10272,10 +10731,11 @@ fn nonrepeatable_misc_keys_discard_prefix_single_step() {
     h.press(KeyCode::Char('+'));
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A3");
-    // 3$ 行末一次（欄到末欄），後續 0 回行首。
+    // 3$ 行末一次（欄到最後使用欄 C），後續 0 回行首。
+    put_cell(&mut h, 2, 2, "x");
     press_digits(&mut h, "3");
     h.press(KeyCode::Char('$'));
-    assert_eq!(h.state.cursor_a1(), "IV3");
+    assert_eq!(h.state.cursor_a1(), "C3");
     h.press(KeyCode::Char('0'));
     assert_eq!(h.state.cursor_a1(), "A3");
     // 3 Ctrl-D 半頁只走半頁一次（非 3 倍），後續 j 單步。
@@ -11299,6 +11759,20 @@ mod spill_left_tests {
             .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1))
     }
 
+    /// 畫面文字首次出現處的左上格座標（#118：遠端原點的命中點由畫面反推，
+    /// 不重用命中公式；欄名可為多位字母，故不適用 `screen_cell`）。
+    fn screen_text_position(h: &Harness, needle: &str) -> (u16, u16) {
+        let buf = h.terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            let row = row_text(buf, y);
+            if let Some(byte) = row.find(needle) {
+                let x = crate::text::display_width(&row[..byte]) as u16;
+                return (x, y);
+            }
+        }
+        panic!("{needle:?} must be on screen:\n{}", h.buffer_text());
+    }
+
     #[test]
     fn spill_off_left_at_left_two_continues_previous_slice() {
         let mut h = Harness::new(100, 20);
@@ -11857,6 +12331,82 @@ mod spill_left_tests {
         assert!(
             !line.contains("0123456789AB"),
             "B must not re-paste the source head:\n{text}"
+        );
+    }
+
+    #[test]
+    fn remote_origin_renders_xfd1048576_and_click_hits_drawn_cell() {
+        // #118：遠端原點（游標在最後一欄／列附近）切片與欄名正確；命中
+        // 幾何與同一幀畫出的格一致。
+        let mut h = Harness::new(100, 20);
+        let corner = (MAX_ROWS - 1, MAX_COLS - 1);
+        let neighbour = (MAX_ROWS - 1, MAX_COLS - 2);
+        put_text(&mut h, corner.0, corner.1, "corner");
+        put_text(&mut h, neighbour.0, neighbour.1, "nearby");
+        h.place_cursor(corner.0, corner.1);
+        h.render();
+        assert_eq!(
+            h.state.viewport().left + h.state.viewport().cols,
+            MAX_COLS,
+            "viewport must end at XFD"
+        );
+        let text = h.buffer_text();
+        assert!(text.contains("XFD"), "header must name XFD:\n{text}");
+        assert!(
+            text.contains("1048576"),
+            "row numbers must reach 1048576:\n{text}"
+        );
+        assert!(
+            text.contains("XFD1048576"),
+            "status must show the remote address:\n{text}"
+        );
+        assert!(
+            text.contains("corner") && text.contains("nearby"),
+            "remote cells must render:\n{text}"
+        );
+
+        // 點畫面反推的位置：游標落在畫出 nearby 的那一格。
+        let (x, y) = screen_text_position(&h, "nearby");
+        left_click(&mut h, x, y);
+        assert_eq!(h.state.cursor(), neighbour, "click must hit XFC1048576");
+
+        h.render();
+        let (x, y) = screen_text_position(&h, "corner");
+        left_click(&mut h, x, y);
+        assert_eq!(
+            h.state.cursor(),
+            corner,
+            "click must hit the drawn XFD1048576 cell"
+        );
+    }
+
+    #[test]
+    fn remote_origin_spill_off_left_matches_visible_slice() {
+        // #118：遠端欄號的離屏前綴仍按絕對欄位顯示正確片段（掃描以使用
+        // 範圍為界，不是從第 0 欄走過來）。
+        let mut h = Harness::new(100, 20);
+        let source_col = MAX_COLS - 8;
+        let left = MAX_COLS - 6;
+        put_text(
+            &mut h,
+            0,
+            source_col,
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        );
+        h.place_cursor(2, left);
+        stage_viewport_left(&mut h, left);
+        h.render();
+        assert_eq!(h.state.viewport().left, left, "source must stay off left");
+        let text = h.buffer_text();
+        assert!(text.contains("XFD"), "header must still name XFD:\n{text}");
+        let line = row_line(&text, 0);
+        assert!(
+            line.contains("OPQRSTUVWXYZ"),
+            "visible suffix must follow the absolute column:\n{text}"
+        );
+        assert!(
+            !line.contains("0123456789AB"),
+            "spill must not re-paste the source head:\n{text}"
         );
     }
 }

@@ -16,6 +16,7 @@ use std::time::SystemTime;
 use calamine::{CellErrorType, Data, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
+use crate::csv::CsvLimits;
 use crate::model::{Cell, CellError, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Value, Workbook};
 use thiserror::Error;
 
@@ -145,24 +146,31 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
     Some((y, m, d))
 }
 
-/// CSV 載入的截斷旗標（#97）：超過模型上限時為 true。
+/// CSV 載入的截斷旗標（#97）：超過載入上限時為 true。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CsvTruncation {
-    /// 檔案還有第 10,001 列，只載入前 10,000 列。
+    /// 檔案還有未載入的列（超過呼叫端的列上限）。
     pub(crate) rows: bool,
-    /// 某列還有第 257 欄，只載入前 256 欄。
+    /// 某列還有未載入的欄（超過呼叫端的欄上限）。
     pub(crate) cols: bool,
 }
 
 /// 讀取檔案成工作簿 + CSV 截斷旗標（xlsx 恆為不截斷）。
 ///
 /// `app::open_path` 用這個入口把旗標組成狀態列訊息；復原與既有測試仍走
-/// [`load_workbook`]（只關心內容）。
+/// [`load_workbook`]（只關心內容）。CSV 的上限由這裡傳入模型的現行上限
+/// （#116）；#117 把模型上限換成 Excel 全格時只動這一處。
 pub(crate) fn load_workbook_with_truncation(
     path: &Path,
 ) -> Result<(Workbook, CsvTruncation), IoError> {
     if is_read_only_format(path) {
-        load_csv_workbook(path)
+        load_csv_workbook(
+            path,
+            CsvLimits {
+                rows: MAX_ROWS,
+                cols: MAX_COLS,
+            },
+        )
     } else {
         load_xlsx_workbook(path).map(|workbook| (workbook, CsvTruncation::default()))
     }
@@ -189,9 +197,11 @@ pub(crate) fn is_read_only_format(path: &Path) -> bool {
 pub(crate) const CSV_SAVE_TARGET_REASON: &str = "CSV 只能開啟，不能當存檔目標";
 
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
-fn load_csv_workbook(path: &Path) -> Result<(Workbook, CsvTruncation), IoError> {
+///
+/// `limits` 由呼叫端傳入（#116）：production 傳模型上限，邊界測試注入小上限。
+fn load_csv_workbook(path: &Path, limits: CsvLimits) -> Result<(Workbook, CsvTruncation), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
-    let parsed = crate::csv::read_rows(BufReader::new(file)).map_err(|e| match e {
+    let parsed = crate::csv::read_rows(BufReader::new(file), limits).map_err(|e| match e {
         crate::csv::CsvError::Io(e) => IoError::Read(e.to_string()),
         // 友善訊息分級（#98）：狀態列只看 Display，offset 留在 payload 進 log。
         crate::csv::CsvError::Utf8 { offset } => {
@@ -260,7 +270,8 @@ fn csv_sheet_name(path: &Path) -> String {
 ///
 /// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式。
 /// - 公式格保留檔案內快取值（重算由提交接縫負責）。
-/// - 超界格（>10k×256）跳過；超 32 表拒絕報錯（不靜默降級）。
+/// - 不略過任何格：位址空間就是 Excel grid（ADR-0024），模型 [`Worksheet::set`]
+///   是唯一的邊界；超 32 表拒絕報錯（不靜默降級）。
 fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
@@ -285,9 +296,6 @@ fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
         let (sr, sc) = (start.0 as usize, start.1 as usize);
         for (rr, cc, data) in range.cells() {
             let (row, col) = (sr + rr, sc + cc);
-            if row >= MAX_ROWS || col >= MAX_COLS {
-                continue;
-            }
             let v = data_to_value(data);
             if v != Value::Empty {
                 cached.insert((row, col), v);
@@ -298,9 +306,6 @@ fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
         let (fsr, fsc) = (fstart.0 as usize, fstart.1 as usize);
         for (rr, cc, f) in formulas.cells() {
             let (row, col) = (fsr + rr, fsc + cc);
-            if row >= MAX_ROWS || col >= MAX_COLS {
-                continue;
-            }
             if f.is_empty() {
                 continue;
             }
@@ -379,9 +384,6 @@ pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
             ws.set_name(&sh.name)
                 .map_err(|e| IoError::Write(e.to_string()))?;
             for ((row, col), cell) in sh.iter_cells() {
-                if row >= MAX_ROWS || col >= MAX_COLS {
-                    continue;
-                }
                 let (r, c) = (row as u32, col as u16);
                 if let Some(f) = &cell.formula
                     && Formula::is_formula_str(f.as_str())
@@ -597,59 +599,87 @@ mod tests {
         }
     }
 
+    /// xlsx 內 `xl/worksheets/sheet1.xml` 的文字（zip 檢查用，#117）。
+    fn sheet_xml(path: &Path) -> String {
+        use std::io::Read;
+        let file = std::fs::File::open(path).expect("open xlsx");
+        let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+        let mut xml = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .expect("sheet1.xml exists")
+            .read_to_string(&mut xml)
+            .expect("read sheet1.xml");
+        xml
+    }
+
+    /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
+    /// 位址空間上限建巨型 fixture。
+    const TEST_LIMITS: CsvLimits = CsvLimits { rows: 3, cols: 2 };
+
     #[test]
-    fn csv_row_limit_truncates_at_10000_and_reports_flag() {
-        // #97（Seam 2）：10,001 列的 CSV 只載入前 10,000 列，列截斷旗標為真；
-        // 截斷的資料不進活頁簿。
-        let content: String = (0..=MAX_ROWS).map(|i| format!("r{i}\n")).collect();
+    fn csv_row_limit_truncates_at_the_limit_and_reports_flag() {
+        // #97（Seam 2）、#116（注入小上限）：4 列只載入前 3 列，列截斷旗標
+        // 為真；截斷的資料不進活頁簿。
+        let content: String = (0..=TEST_LIMITS.rows).map(|i| format!("r{i}\n")).collect();
         let path = write_csv_fixture("rows.csv", content.as_bytes());
-        let (wb, truncation) = load_workbook_with_truncation(&path).expect("csv must load");
-        assert!(truncation.rows, "10,001 rows must report row truncation");
+        let (wb, truncation) = load_csv_workbook(&path, TEST_LIMITS).expect("csv must load");
+        assert!(
+            truncation.rows,
+            "{} rows must report row truncation",
+            TEST_LIMITS.rows + 1
+        );
         assert!(!truncation.cols, "a single column is never truncated");
         assert_eq!(
             wb.sheets[0].iter_cells().count(),
-            MAX_ROWS,
-            "only the first 10,000 rows may be loaded"
+            TEST_LIMITS.rows,
+            "only the first {} rows may be loaded",
+            TEST_LIMITS.rows
         );
         assert_eq!(
-            wb.sheets[0].get(MAX_ROWS - 1, 0).value,
-            Value::Text(format!("r{}", MAX_ROWS - 1)),
-            "the 10,000th row must be loaded"
+            wb.sheets[0].get(TEST_LIMITS.rows - 1, 0).value,
+            Value::Text(format!("r{}", TEST_LIMITS.rows - 1)),
+            "the last row within the limit must be loaded"
         );
         assert_eq!(
-            wb.sheets[0].get(MAX_ROWS, 0),
+            wb.sheets[0].get(TEST_LIMITS.rows, 0),
             Cell::default(),
-            "the 10,001st row must not enter the workbook"
+            "the row past the limit must not enter the workbook"
         );
         cleanup_csv_fixture(&path);
     }
 
     #[test]
-    fn csv_column_limit_keeps_first_256_and_still_reads_next_row() {
-        // #97（Seam 2）：257 欄的 CSV 只載入前 256 欄、欄截斷旗標為真；
-        // 超出上限的欄位仍要被吃掉，下一列才能落在正確的列號。
-        let wide: Vec<String> = (0..=MAX_COLS).map(|c| format!("c{c}")).collect();
+    fn csv_column_limit_keeps_first_columns_and_still_reads_next_row() {
+        // #97（Seam 2）、#116（注入小上限）：3 欄的 CSV 只載入前 2 欄、欄截斷
+        // 旗標為真；超出上限的欄位仍要被吃掉，下一列才能落在正確的列號。
+        let wide: Vec<String> = (0..=TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
         let path = write_csv_fixture(
             "wide.csv",
             format!("{}\nafter\n", wide.join(",")).as_bytes(),
         );
-        let (wb, truncation) = load_workbook_with_truncation(&path).expect("csv must load");
-        assert!(truncation.cols, "257 columns must report column truncation");
+        let (wb, truncation) = load_csv_workbook(&path, TEST_LIMITS).expect("csv must load");
+        assert!(
+            truncation.cols,
+            "{} columns must report column truncation",
+            TEST_LIMITS.cols + 1
+        );
         assert!(!truncation.rows, "two rows are not row truncation");
         assert_eq!(
             wb.sheets[0].iter_cells().count(),
-            MAX_COLS + 1,
-            "only the first 256 fields of row 0 may be stored, plus row 1"
+            TEST_LIMITS.cols + 1,
+            "only the first {} fields of row 0 may be stored, plus row 1",
+            TEST_LIMITS.cols
         );
         assert_eq!(
-            wb.sheets[0].get(0, MAX_COLS - 1).value,
-            Value::Text(format!("c{}", MAX_COLS - 1)),
-            "the 256th column must be loaded"
+            wb.sheets[0].get(0, TEST_LIMITS.cols - 1).value,
+            Value::Text(format!("c{}", TEST_LIMITS.cols - 1)),
+            "the last column within the limit must be loaded"
         );
         assert_eq!(
-            wb.sheets[0].get(0, MAX_COLS),
+            wb.sheets[0].get(0, TEST_LIMITS.cols),
             Cell::default(),
-            "the 257th column must not enter the workbook"
+            "the column past the limit must not enter the workbook"
         );
         assert_eq!(
             wb.sheets[0].get(1, 0).value,
@@ -661,90 +691,93 @@ mod tests {
 
     #[test]
     fn csv_both_limits_report_both_flags() {
-        // #97（Seam 2）：列與欄同時超過上限時兩個旗標都為真；只載入
-        // 10,000 列 × 256 欄。
-        let wide: Vec<String> = (0..=MAX_COLS).map(|c| format!("c{c}")).collect();
+        // #97（Seam 2）、#116（注入小上限）：列與欄同時超過上限時兩個旗標都
+        // 為真；只載入 3 列 × 2 欄。
+        let wide: Vec<String> = (0..=TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
         let mut content = format!("{}\n", wide.join(","));
-        for i in 0..MAX_ROWS {
+        for i in 0..TEST_LIMITS.rows {
             content.push_str(&format!("r{i}\n"));
         }
         let path = write_csv_fixture("both.csv", content.as_bytes());
-        let (wb, truncation) = load_workbook_with_truncation(&path).expect("csv must load");
+        let (wb, truncation) = load_csv_workbook(&path, TEST_LIMITS).expect("csv must load");
         assert!(truncation.rows && truncation.cols, "both flags must be set");
         assert_eq!(
             wb.sheets[0].iter_cells().count(),
-            MAX_COLS + MAX_ROWS - 1,
-            "the wide first row plus the next 9,999 one-field rows"
+            TEST_LIMITS.cols + TEST_LIMITS.rows - 1,
+            "the wide first row plus the next one-field rows"
         );
         assert_eq!(
-            wb.sheets[0].get(0, MAX_COLS - 1).value,
-            Value::Text(format!("c{}", MAX_COLS - 1))
+            wb.sheets[0].get(0, TEST_LIMITS.cols - 1).value,
+            Value::Text(format!("c{}", TEST_LIMITS.cols - 1))
         );
-        assert_eq!(wb.sheets[0].get(0, MAX_COLS), Cell::default());
-        assert!(wb.sheets[0].get(MAX_ROWS - 1, 0).value != Value::Empty);
+        assert_eq!(wb.sheets[0].get(0, TEST_LIMITS.cols), Cell::default());
+        assert!(wb.sheets[0].get(TEST_LIMITS.rows - 1, 0).value != Value::Empty);
         assert_eq!(
-            wb.sheets[0].get(MAX_ROWS, 0),
+            wb.sheets[0].get(TEST_LIMITS.rows, 0),
             Cell::default(),
-            "the 10,001st row must not enter the workbook"
+            "the row past the limit must not enter the workbook"
         );
         cleanup_csv_fixture(&path);
     }
 
     #[test]
     fn csv_exact_limits_are_not_truncated() {
-        // #97（Seam 2）：剛好 10,000 列／256 欄不算截斷；10,000 列結尾的
-        // 換行只是該列的結束，不是第 10,001 列。
-        let rows: String = (0..MAX_ROWS).map(|i| format!("r{i}\n")).collect();
+        // #97（Seam 2）、#116（注入小上限）：剛好 3 列／2 欄不算截斷；3 列
+        // 結尾的換行只是該列的結束，不是第 4 列。
+        let rows: String = (0..TEST_LIMITS.rows).map(|i| format!("r{i}\n")).collect();
         let row_path = write_csv_fixture("exact-rows.csv", rows.as_bytes());
         let (row_wb, row_flags) =
-            load_workbook_with_truncation(&row_path).expect("exact-rows csv must load");
+            load_csv_workbook(&row_path, TEST_LIMITS).expect("exact-rows csv must load");
         assert_eq!(row_flags, CsvTruncation::default());
-        assert_eq!(row_wb.sheets[0].iter_cells().count(), MAX_ROWS);
+        assert_eq!(row_wb.sheets[0].iter_cells().count(), TEST_LIMITS.rows);
         cleanup_csv_fixture(&row_path);
 
-        let wide: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
+        let wide: Vec<String> = (0..TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
         let col_path = write_csv_fixture("exact-cols.csv", wide.join(",").as_bytes());
         let (col_wb, col_flags) =
-            load_workbook_with_truncation(&col_path).expect("exact-cols csv must load");
+            load_csv_workbook(&col_path, TEST_LIMITS).expect("exact-cols csv must load");
         assert_eq!(col_flags, CsvTruncation::default());
-        assert_eq!(col_wb.sheets[0].iter_cells().count(), MAX_COLS);
+        assert_eq!(col_wb.sheets[0].iter_cells().count(), TEST_LIMITS.cols);
         assert_eq!(
-            col_wb.sheets[0].get(0, MAX_COLS - 1).value,
-            Value::Text(format!("c{}", MAX_COLS - 1))
+            col_wb.sheets[0].get(0, TEST_LIMITS.cols - 1).value,
+            Value::Text(format!("c{}", TEST_LIMITS.cols - 1))
         );
         cleanup_csv_fixture(&col_path);
     }
 
     #[test]
     fn csv_trailing_comma_adds_an_empty_field() {
-        // #95（Seam 2）：尾端逗號多一個空欄位；256 欄再加尾端逗號即為第 257
-        // 欄（欄截斷），255 欄加尾端逗號剛好 256 欄（不算截斷）。
-        let full: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
+        // #95（Seam 2）、#116（注入小上限）：尾端逗號多一個空欄位；2 欄再加
+        // 尾端逗號即為第 3 欄（欄截斷），1 欄加尾端逗號剛好 2 欄（不算截斷）。
+        let full: Vec<String> = (0..TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
         let overflow = write_csv_fixture(
-            "trailing-257.csv",
+            "trailing-over.csv",
             format!("{},\n", full.join(",")).as_bytes(),
         );
-        let (_, truncation) = load_workbook_with_truncation(&overflow).expect("csv must load");
+        let (_, truncation) = load_csv_workbook(&overflow, TEST_LIMITS).expect("csv must load");
         assert_eq!(
             truncation,
             CsvTruncation {
                 rows: false,
                 cols: true
             },
-            "a trailing comma after 256 fields must add a 257th (empty) field"
+            "a trailing comma after {} fields must add one more (empty) field",
+            TEST_LIMITS.cols
         );
         cleanup_csv_fixture(&overflow);
 
-        let exact: Vec<String> = (0..MAX_COLS - 1).map(|c| format!("c{c}")).collect();
+        let exact: Vec<String> = (0..TEST_LIMITS.cols - 1).map(|c| format!("c{c}")).collect();
         let fits = write_csv_fixture(
-            "trailing-256.csv",
+            "trailing-exact.csv",
             format!("{},\n", exact.join(",")).as_bytes(),
         );
-        let (_, truncation) = load_workbook_with_truncation(&fits).expect("csv must load");
+        let (_, truncation) = load_csv_workbook(&fits, TEST_LIMITS).expect("csv must load");
         assert_eq!(
             truncation,
             CsvTruncation::default(),
-            "a trailing comma after 255 fields is exactly 256 fields"
+            "a trailing comma after {} fields is exactly {} fields",
+            TEST_LIMITS.cols - 1,
+            TEST_LIMITS.cols
         );
         cleanup_csv_fixture(&fits);
     }
@@ -1031,15 +1064,15 @@ mod tests {
 
     #[test]
     fn csv_non_utf8_past_column_limit_is_rejected() {
-        // #95 審查（Seam 2）：第 257 欄之後仍逐欄位驗證 UTF-8；超限欄位的
-        // 非 UTF-8 必須讓開檔失敗（友善 Display、offset 留在 payload），
-        // 不是只記欄截斷就開起來。
-        let fields: Vec<&str> = vec!["x"; MAX_COLS];
+        // #95 審查（Seam 2）、#116（注入小上限）：欄上限之後仍逐欄位驗證
+        // UTF-8；超限欄位的非 UTF-8 必須讓開檔失敗（友善 Display、offset
+        // 留在 payload），不是只記欄截斷就開起來。
+        let fields: Vec<&str> = vec!["x"; TEST_LIMITS.cols];
         let mut content = fields.join(",").into_bytes();
         content.extend_from_slice(b",\xff\n");
         let invalid_at = content.len() - 2; // `\xff` 的位置（前面全是 ASCII）
         let path = write_csv_fixture("wide-invalid.csv", &content);
-        let err = load_workbook_with_truncation(&path)
+        let err = load_csv_workbook(&path, TEST_LIMITS)
             .expect_err("non-UTF-8 past the column limit must fail");
         assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
         match err {
@@ -1163,6 +1196,146 @@ mod tests {
                 "value mismatch at ({r},{c})"
             );
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_writes_and_reopens_the_last_excel_grid_cell() {
+        // #117 驗收：在 XFD1048576 有值的檔案寫得出、zip 的 sheet XML 帶該格
+        // 位址，且重新開啟後值還在（單一格，calamine 不會展開大矩形）。
+        use crate::model::{MAX_COLS, MAX_ROWS, Workbook};
+        let (row, col) = (MAX_ROWS - 1, MAX_COLS - 1);
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(row, col, Cell::from_input("corner"))
+            .unwrap();
+        let path = tmp_path("last-cell.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let xml = sheet_xml(&path);
+        assert!(
+            xml.contains(r#"r="XFD1048576""#),
+            "sheet XML must contain the XFD1048576 cell reference; got: {xml}"
+        );
+        let back = load_workbook(&path).expect("load must succeed");
+        assert_eq!(
+            back.sheets[0].get(row, col).value,
+            Value::Text("corner".to_string()),
+            "the last Excel-grid cell must survive save + open"
+        );
+        assert_eq!(back.sheets[0].iter_cells().count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_keeps_cells_past_the_old_address_cap() {
+        // #117 資料遺失迴歸：舊上限 10,000×256 之後的格曾各自被讀／寫略過。
+        use crate::model::Workbook;
+        for (name, row, col) in [
+            ("past-old-row.xlsx", 10_000, 0),
+            ("past-old-col.xlsx", 0, 256),
+        ] {
+            let mut wb = Workbook::new();
+            wb.sheets[0]
+                .set(row, col, Cell::from_input("kept"))
+                .unwrap();
+            let path = tmp_path(name);
+            save_workbook(&wb, &path).expect("save must succeed");
+            let back = load_workbook(&path).expect("load must succeed");
+            assert_eq!(
+                back.sheets[0].get(row, col).value,
+                Value::Text("kept".to_string()),
+                "{name}: cell ({row},{col}) must survive save + open"
+            );
+            assert_eq!(back.sheets[0].iter_cells().count(), 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn xlsx_keeps_the_last_row_and_last_column() {
+        // #117 驗收：單獨在 0-based 第 1,048,575 列或第 16,383 欄有值的檔案
+        // 可載入、存回。兩軸分開存檔，避免 calamine 的 bounding box 展開。
+        use crate::model::{MAX_COLS, MAX_ROWS, Workbook};
+        for (name, row, col, want_ref) in [
+            ("last-row.xlsx", MAX_ROWS - 1, 0, r#"r="A1048576""#),
+            ("last-col.xlsx", 0, MAX_COLS - 1, r#"r="XFD1""#),
+        ] {
+            let mut wb = Workbook::new();
+            wb.sheets[0]
+                .set(row, col, Cell::from_input("last"))
+                .unwrap();
+            let path = tmp_path(name);
+            save_workbook(&wb, &path).expect("save must succeed");
+            let xml = sheet_xml(&path);
+            assert!(
+                xml.contains(want_ref),
+                "{name}: sheet XML must contain {want_ref}; got: {xml}"
+            );
+            let back = load_workbook(&path).expect("load must succeed");
+            assert_eq!(
+                back.sheets[0].get(row, col).value,
+                Value::Text("last".to_string()),
+                "{name}: cell ({row},{col}) must survive save + open"
+            );
+            assert_eq!(back.sheets[0].iter_cells().count(), 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #117 驗收（不進一般 CI）：50,000 列 × 300 欄的稀疏簿完整載入、
+    /// 存回後逐格比對。calamine 依 bounding box 配置 dense range
+    /// （`Range::from_sparse`），開檔峰值約 0.5 GB（ADR-0024）。
+    ///
+    /// 實測（2026-11-05，`--release` test binary，`/usr/bin/time -v`）：
+    /// wall 0.35 s、peak RSS 479,944 KiB（約 469 MiB）。
+    #[test]
+    #[ignore = "manual acceptance: 50,000 x 300 sparse workbook (~0.5 GB calamine peak)"]
+    fn sparse_50k_by_300_workbook_roundtrips_losslessly() {
+        use crate::model::Workbook;
+        use std::collections::HashMap;
+        let mut wb = Workbook::new();
+        let mut expected: HashMap<(usize, usize), String> = HashMap::new();
+        // 四角。
+        for (i, (r, c)) in [(0, 0), (0, 299), (49_999, 0), (49_999, 299)]
+            .into_iter()
+            .enumerate()
+        {
+            let text = format!("corner{i}");
+            wb.sheets[0]
+                .set(r, c, Cell::from_input(&text))
+                .expect("in bounds");
+            expected.insert((r, c), text);
+        }
+        // 數千個散格（決定性、不鋪滿 1,500 萬格）。
+        for i in 0..3_000usize {
+            let row = (i * 37) % 50_000;
+            let col = (i * 91) % 300;
+            let text = format!("v{i}");
+            wb.sheets[0]
+                .set(row, col, Cell::from_input(&text))
+                .expect("in bounds");
+            expected.insert((row, col), text);
+        }
+        let path = tmp_path("sparse-50k.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let back = load_workbook(&path).expect("load must succeed");
+        let mut seen = 0usize;
+        for ((row, col), cell) in back.sheets[0].iter_cells() {
+            let want = expected
+                .get(&(row, col))
+                .unwrap_or_else(|| panic!("unexpected non-empty cell at ({row},{col})"));
+            assert_eq!(
+                cell.value,
+                Value::Text(want.clone()),
+                "cell ({row},{col}) must round-trip"
+            );
+            seen += 1;
+        }
+        assert_eq!(
+            seen,
+            expected.len(),
+            "every non-empty cell must survive the round trip"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
