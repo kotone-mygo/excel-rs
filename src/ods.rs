@@ -13,8 +13,8 @@ use std::path::Path;
 
 use calamine::{Data, Ods, Range, Reader};
 
-use crate::io::{IoError, LoadSummary};
-use crate::model::{Cell, MAX_SHEETS, Workbook, Worksheet};
+use crate::io::{IoError, LoadSummary, load_formula_cell};
+use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.ods` 成工作簿 + 載入摘要。
 pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
@@ -29,7 +29,7 @@ pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
     if names.len() > MAX_SHEETS {
         return Err(IoError::Read(format!("工作表超過上限 {MAX_SHEETS}")));
     }
-    let summary = LoadSummary::default();
+    let mut summary = LoadSummary::default();
     let mut out = Workbook { sheets: Vec::new() };
     for name in names {
         let mut ws = Worksheet::new(name.clone());
@@ -37,7 +37,7 @@ pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
         let start = values.start().unwrap_or((0, 0));
         for (row, col, data) in values.used_cells() {
             let value = data_to_value(data);
-            if value == crate::model::Value::Empty {
+            if value == Value::Empty {
                 continue;
             }
             let _ = ws.set(
@@ -49,14 +49,158 @@ pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
                 },
             );
         }
+        // 公式 range 的 `start()` 與值 range 各自獨立（SheetJS 的 fixture
+        // 就不同），不可沿用值的 offset。
+        let formulas: Range<String> = ods.worksheet_formula(&name).unwrap_or_default();
+        let formula_start = formulas.start().unwrap_or((0, 0));
+        for (row, col, raw) in formulas.used_cells() {
+            let (row, col) = (
+                formula_start.0 as usize + row,
+                formula_start.1 as usize + col,
+            );
+            let value = ws.get(row, col).value;
+            let cell =
+                load_formula_cell(value, Some(raw), Some(normalize_ods_formula), &mut summary);
+            let _ = ws.set(row, col, cell);
+        }
         out.sheets.push(ws);
     }
     Ok((out, summary))
 }
 
-/// calamine dense `Data` → 模型 [`crate::model::Value`]。
-fn data_to_value(data: &Data) -> crate::model::Value {
+/// calamine dense `Data` → 模型 [`Value`]。
+fn data_to_value(data: &Data) -> Value {
     crate::io::data_to_value(data)
+}
+
+/// ODS `table:formula` 原文 → 模型 A1 公式（含 `=`）。
+///
+/// 只做語法翻譯（#123 Out of Scope 的最小 ODF 子集）：去 `of:` 命名空間、
+/// 改寫 `[...]` 參照、`;`／`|` 換 `,`。`None` 只代表 ODF 參照語法本身壞掉
+/// （例如缺 `.` 或方括號沒關），解析成功與否一律交給
+/// [`load_formula_cell`] 的 `parse` 守門——正常化不在這裡重複判準。
+fn normalize_ods_formula(raw: &str) -> Option<String> {
+    let body = strip_formula_namespace(raw);
+    let text = if body.starts_with('=') {
+        body.to_string()
+    } else {
+        format!("={body}")
+    };
+    rewrite_references(&text)
+}
+
+/// 去掉公式原文的命名空間前綴（`of:=` → 空；其餘 `xxx:=` 同理）。
+fn strip_formula_namespace(raw: &str) -> &str {
+    let Some(pos) = raw.find(":=") else {
+        return raw;
+    };
+    let prefix = &raw[..pos];
+    if !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        &raw[pos + 2..]
+    } else {
+        raw
+    }
+}
+
+/// 把 ODF `[...]` 參照與 `;`／`|` 分隔符改寫成模型語法。
+///
+/// 字串常值內的 `;`、`|`、`[...]` 原樣保留（`""` 是字串內的跳脫引號）。
+fn rewrite_references(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut iter = text.char_indices().peekable();
+    let mut in_string = false;
+    while let Some((i, ch)) = iter.next() {
+        if ch == '"' {
+            out.push(ch);
+            if in_string && text[i + 1..].starts_with('"') {
+                out.push('"');
+                iter.next();
+            } else {
+                in_string = !in_string;
+            }
+            continue;
+        }
+        if !in_string && ch == '[' {
+            let rest = &text[i + 1..];
+            let end = rest.find(']')?;
+            out.push_str(&rewrite_reference(&rest[..end])?);
+            let close = i + 1 + end;
+            while let Some(&(j, _)) = iter.peek() {
+                iter.next();
+                if j == close {
+                    break;
+                }
+            }
+            continue;
+        }
+        if !in_string && (ch == ';' || ch == '|') {
+            out.push(',');
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+/// 改寫單一 `[...]`：`[.A1]` → `A1`、`[.A1:.B2]` → `A1:B2`、
+/// `[表.A1]` → `'表'!A1`。範圍兩端各自可有表定位子。
+fn rewrite_reference(inner: &str) -> Option<String> {
+    let mut parts = inner.split(':');
+    let first = rewrite_endpoint(parts.next()?)?;
+    let mut out = String::new();
+    push_endpoint(&mut out, &first);
+    if let Some(second) = parts.next() {
+        let second = rewrite_endpoint(second)?;
+        out.push(':');
+        push_endpoint(&mut out, &second);
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// ODF 參照的一端：`(表定位子, A1 參照)`；空定位子是同一張表。
+fn rewrite_endpoint(raw: &str) -> Option<(Option<String>, String)> {
+    let dot = raw.rfind('.')?;
+    let (locator, reference) = (&raw[..dot], &raw[dot + 1..]);
+    if reference.is_empty() {
+        return None;
+    }
+    let locator = locator.strip_prefix('$').unwrap_or(locator);
+    let sheet = if locator.is_empty() {
+        None
+    } else if locator.len() >= 2 && locator.starts_with('\'') && locator.ends_with('\'') {
+        Some(locator[1..locator.len() - 1].replace("''", "'"))
+    } else {
+        Some(locator.to_string())
+    };
+    Some((sheet, reference.to_string()))
+}
+
+/// 把一端寫進輸出：有表定位子就先寫表前綴。
+fn push_endpoint(out: &mut String, (sheet, reference): &(Option<String>, String)) {
+    if let Some(sheet) = sheet {
+        out.push_str(&sheet_prefix(sheet));
+    }
+    out.push_str(reference);
+}
+
+/// 表前綴：ASCII 簡單名沿用 `formula::format_sheet_prefix`，其餘（含 CJK）
+/// 一律加引號（`[表.A1]` → `'表'!A1`）。
+fn sheet_prefix(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        crate::formula::format_sheet_prefix(name)
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +214,60 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/ods")
             .join(name)
+    }
+
+    /// 專屬 temp 路徑（合成 ODS 用；檔名帶時間戳避免平行測試互撞）。
+    fn temp_path(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("excel-rs-ods-{nanos}-{name}"))
+    }
+
+    /// 以 zip 合成最小 `.ods`：mimetype、manifest、content 三個 part。
+    ///
+    /// `sheets` 是 `(表名, 該表 XML 內容)`；內容必須緊貼（calamine 對格子
+    /// 之間的空白 Text 節點會報 `Mismatch`）。
+    fn write_ods(path: &Path, sheets: &[(&str, &str)]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).expect("create ods");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("mimetype", options).expect("mimetype");
+        writer
+            .write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+            .expect("write mimetype");
+        writer
+            .start_file("META-INF/manifest.xml", options)
+            .expect("manifest");
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>"#,
+            )
+            .expect("write manifest");
+        let mut content = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" office:version="1.2"><office:body><office:spreadsheet>"#,
+        );
+        for (name, rows) in sheets {
+            content.push_str(&format!(
+                r#"<table:table table:name="{name}">{rows}</table:table>"#
+            ));
+        }
+        content.push_str("</office:spreadsheet></office:body></office:document-content>");
+        writer
+            .start_file("content.xml", options)
+            .expect("content.xml");
+        writer
+            .write_all(content.as_bytes())
+            .expect("write content.xml");
+        writer.finish().expect("finish ods");
     }
 
     #[test]
@@ -106,6 +304,143 @@ mod tests {
         // 第二張表從 A1 的下一列開始（range start 不是 (0,0)）：值要落在絕對
         // 位址，不因 offset 位移。
         assert_eq!(wb.sheets[1].get(1, 0).value, Value::Number(0.0));
+    }
+
+    #[test]
+    fn ods_formulas_are_normalized_to_a1_syntax() {
+        // #128 Seam 1：SheetJS 寫的 ODS 方言（`of:=`、`[.A1]`、`[.A1:.B2]`、
+        // `[.$A$1]`、跨表 `Other![.A1]`、`|` 分隔）全部翻成模型 A1 語法；
+        // 快取值保留。
+        let (wb, summary) = load_ods_workbook(&fixture("formulas.ods")).expect("ods must load");
+        let sheet = &wb.sheets[0];
+        let cases = [
+            (0, "=SUM(A1:B2)", Value::Number(10.0)),
+            (1, "=A1+B1", Value::Number(4.0)),
+            (2, "=Other!A1+1", Value::Number(8.0)),
+            (3, "=SUM(A1,B1)", Value::Number(4.0)),
+            (4, "=IF(A1>0,A2,B2)", Value::Number(2.0)),
+            (5, "=$A$1+$B$2", Value::Number(5.0)),
+        ];
+        for (row, want_formula, want_value) in cases {
+            assert_eq!(
+                sheet.get(row, 2).formula.as_ref().map(|f| f.as_str()),
+                Some(want_formula),
+                "row {} formula",
+                row + 1
+            );
+            assert_eq!(
+                sheet.get(row, 2).value,
+                want_value,
+                "row {} cached value",
+                row + 1
+            );
+        }
+        assert_eq!(
+            summary.dropped_formulas, 0,
+            "every formula in this fixture is computable"
+        );
+    }
+
+    #[test]
+    fn ods_normalizes_standard_odf_references() {
+        // #128：LibreOffice／ODF 標準方言——`[.A1:.B2]` 範圍、`[表.A1]` 跨表
+        // 加引號、`$` 絕對表、`[Sheet1.A1:.B2]` 只寫一次表定位子、`;` 參數
+        // 分隔，以及字串常值內的 `;`／`[...]` 不得被改寫。
+        let path = temp_path("odf-standard.ods");
+        write_ods(
+            &path,
+            &[
+                (
+                    "Data",
+                    concat!(
+                        r#"<table:table-row><table:table-cell table:formula="of:=SUM([.A1:.B2])" office:value-type="float" office:value="10"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:formula="of:=SUM([.A1];[.B1])" office:value-type="float" office:value="4"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:formula="of:=[表.A1]+1" office:value-type="float" office:value="8"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:formula="of:=[$Sheet1.A1]+1" office:value-type="float" office:value="2"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:formula="of:=SUM([Sheet1.A1:.B2])" office:value-type="float" office:value="6"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:formula="of:=IF([.A1]>0;&quot;a;b&quot;;&quot;c&quot;)" office:value-type="string" office:string-value="a;b"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:formula="of:=IF([.A1]>0;&quot;[.A1]&quot;;&quot;x&quot;)" office:value-type="string" office:string-value="[.A1]"/></table:table-row>"#,
+                    ),
+                ),
+                (
+                    "表",
+                    r#"<table:table-row><table:table-cell office:value-type="float" office:value="7"/></table:table-row>"#,
+                ),
+                (
+                    "Sheet1",
+                    concat!(
+                        r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#,
+                        r#"<table:table-row><table:table-cell table:number-columns-repeated="2" office:value-type="float" office:value="0"/><table:table-cell office:value-type="float" office:value="5"/></table:table-row>"#,
+                    ),
+                ),
+            ],
+        );
+        let (wb, summary) = load_ods_workbook(&path).expect("synthesized ods must load");
+        let sheet = &wb.sheets[0];
+        let formulas: Vec<Option<String>> = (0..7)
+            .map(|row| sheet.get(row, 0).formula.map(|f| f.as_str().to_string()))
+            .collect();
+        let expected = [
+            "=SUM(A1:B2)",
+            "=SUM(A1,B1)",
+            "='表'!A1+1",
+            "=Sheet1!A1+1",
+            "=SUM(Sheet1!A1:B2)",
+            "=IF(A1>0,\"a;b\",\"c\")",
+            "=IF(A1>0,\"[.A1]\",\"x\")",
+        ];
+        assert_eq!(
+            formulas,
+            expected.map(|f| Some(f.to_string())),
+            "standard ODF references must become A1 syntax"
+        );
+        assert_eq!(sheet.get(0, 0).value, Value::Number(10.0));
+        assert_eq!(sheet.get(5, 0).value, Value::Text("a;b".to_string()));
+        assert_eq!(
+            summary.dropped_formulas, 0,
+            "every synthesized formula is computable"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ods_keeps_parseable_formulas_and_drops_unparseable_ones() {
+        // #128 Seam 1：`issues.ods`（LibreOffice）的 `CONCATENATE` 可解析
+        // （未知函數在求值時才是 #NAME?，與 xlsx 路徑一致）→ 進模型；
+        // `$$OneRange` 具名參照解析不了 → 退回只有值並計數。
+        let (wb, summary) = load_ods_workbook(&fixture("issues.ods")).expect("ods must load");
+        let datatypes = &wb.sheets[0];
+        assert_eq!(
+            datatypes.get(2, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=CONCATENATE(\"a\",\"b\")")
+        );
+        assert_eq!(
+            datatypes.get(2, 0).value,
+            Value::Text("ab".to_string()),
+            "a dropped/formula cell keeps its cached value"
+        );
+        assert_eq!(
+            datatypes.get(3, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=A1>A2")
+        );
+        assert_eq!(datatypes.get(3, 0).value, Value::Bool(false));
+
+        // Sheet1 B1 的具名參照不是 A1 語法：value-only + 計數。
+        assert_eq!(wb.sheets[1].get(1, 0).formula, None);
+        assert_eq!(wb.sheets[1].get(1, 0).value, Value::Number(0.0));
+        assert_eq!(summary.dropped_formulas, 1);
+
+        // 模型不變式：每個留下的 Formula 都解析得動。
+        for ws in &wb.sheets {
+            for ((row, col), cell) in ws.iter_cells() {
+                if let Some(formula) = &cell.formula {
+                    assert!(
+                        crate::formula::parse(formula.as_str()).is_ok(),
+                        "unparseable formula reached the model at ({row},{col}): {formula}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
