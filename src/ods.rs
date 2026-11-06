@@ -444,6 +444,104 @@ mod tests {
     }
 
     #[test]
+    fn ods_loads_32_sheets_and_rejects_33() {
+        // #128：`MAX_SHEETS` 與 xlsx 一致——32 張照原順序載入，33 張拒絕
+        // 並說明原因（不靜默降級）。
+        let empty_sheets: Vec<(String, &str)> =
+            (1..=MAX_SHEETS).map(|i| (format!("S{i}"), "")).collect();
+        let refs: Vec<(&str, &str)> = empty_sheets
+            .iter()
+            .map(|(name, rows)| (name.as_str(), *rows))
+            .collect();
+        let ok_path = temp_path("32-sheets.ods");
+        write_ods(&ok_path, &refs);
+        let (wb, _) = load_ods_workbook(&ok_path).expect("32 sheets must load");
+        assert_eq!(wb.sheet_count(), MAX_SHEETS);
+        let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+        let expected: Vec<String> = (1..=MAX_SHEETS).map(|i| format!("S{i}")).collect();
+        assert_eq!(names, expected);
+        let _ = std::fs::remove_file(&ok_path);
+
+        let mut too_many: Vec<(String, &str)> = empty_sheets;
+        too_many.push(("S33".to_string(), ""));
+        let refs: Vec<(&str, &str)> = too_many
+            .iter()
+            .map(|(name, rows)| (name.as_str(), *rows))
+            .collect();
+        let bad_path = temp_path("33-sheets.ods");
+        write_ods(&bad_path, &refs);
+        let err = load_ods_workbook(&bad_path).expect_err("33 sheets must be rejected");
+        assert!(
+            err.to_string().contains("工作表超過上限 32"),
+            "expected the sheet-cap message, got: {err}"
+        );
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn ods_empty_sheet_stays_empty_while_other_sheets_load() {
+        // #128：沒有列的表留成空表，其他表照常載入、開檔不失敗。
+        let path = temp_path("empty-sheet.ods");
+        write_ods(
+            &path,
+            &[
+                (
+                    "Data",
+                    r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#,
+                ),
+                ("Blank", ""),
+                (
+                    "More",
+                    r#"<table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row>"#,
+                ),
+            ],
+        );
+        let (wb, _) = load_ods_workbook(&path).expect("empty sheet must not fail the open");
+        assert_eq!(wb.sheet_count(), 3);
+        assert_eq!(
+            wb.sheets[1].iter_cells().count(),
+            0,
+            "a sheet with no rows stays empty"
+        );
+        assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(1.0));
+        assert_eq!(wb.sheets[2].get(0, 0).value, Value::Number(2.0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ods_corrupt_sheet_fails_the_whole_open() {
+        // #128／M4：calamine 的 `Ods::new` 整本解析 content.xml，單表損壞
+        // 無法降級成空表——這裡釘住誠實行為（整個開檔失敗），不假造容忍。
+        let path = temp_path("corrupt-sheet.ods");
+        write_ods(
+            &path,
+            &[
+                (
+                    "Good",
+                    r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#,
+                ),
+                (
+                    "Broken",
+                    r#"<table:table-row><table:table-cell table:number-columns-repeated="x" office:value-type="float" office:value="2"/></table:table-row>"#,
+                ),
+            ],
+        );
+        let err = load_ods_workbook(&path).expect_err("a corrupt sheet fails Ods::new");
+        assert!(!err.to_string().is_empty(), "the open must report an error");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ods_password_protected_file_does_not_open() {
+        // #128／M5、#125：fixture 留在 repo 供 #125 分級訊息測試；本票先釘
+        // 「有密碼的檔不會被當成一般活頁簿默默開啟」。
+        assert!(
+            load_ods_workbook(&fixture("password_protected.ods")).is_err(),
+            "a password-protected ODS must not load as an ordinary workbook"
+        );
+    }
+
+    #[test]
     fn ods_dates_drop_the_time_part_and_durations_stay_text() {
         // #128：`date.ods` 的 `DateTimeIso("2021-01-01T10:10:10")` 只留日期
         // （既有 MVP 限制）；`DurationIso` 沿用既有映射成文字。
