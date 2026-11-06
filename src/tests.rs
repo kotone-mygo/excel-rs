@@ -3897,6 +3897,71 @@ fn colon_e_marks_read_only_formats_but_not_xlsx() {
     let _ = std::fs::remove_file(&writable);
 }
 
+// ---- xlsb 開啟（#127） ----
+
+/// `tests/fixtures/xlsb/<name>`（#127 提交的 fixture，測試不生成）。
+fn committed_xlsb(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/xlsb")
+        .join(name)
+}
+
+#[test]
+fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
+    // #127 app seam：xlsb 開得起來、狀態列帶未載入公式與唯讀提示；
+    // `:w out.xlsx` 寫出的內容等於目前活頁簿；`:w out.xlsb` 在寫檔前被拒，
+    // 來源檔與存檔目標都不變。
+    use crate::model::Value;
+    let path = committed_xlsb("formula_values.xlsb");
+    let bytes_before = std::fs::read(&path).expect("read xlsb fixture");
+    let mut h = Harness::new(200, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!(
+        "已開啟 {}（部分公式未載入 1 格；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert_eq!(h.state.value(0, 0), Value::Number(3.0));
+    assert_eq!(h.state.formula_text(0, 0), Some("=1+2".to_string()));
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("唯讀格式，存檔請用 :w <檔名>.xlsx"),
+        "status row must show the read-only hint, got: {}",
+        h.status_rows()[0]
+    );
+
+    let rejected = tmp_xlsx("from-xlsb.xlsb");
+    assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
+    assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
+    assert_eq!(
+        h.state.file_path(),
+        Some(path.as_path()),
+        "a rejected save must keep the xlsb save target"
+    );
+    assert!(!rejected.exists(), "a rejected target must not be written");
+
+    let out = tmp_xlsx("from-xlsb.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    let (back, _) = crate::io::load_workbook_with_truncation(&out)
+        .expect("the saved xlsx must reopen through the dispatcher");
+    assert_eq!(
+        back,
+        h.state.workbook_snapshot(),
+        "saving as xlsx must keep values and formula text"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("reread xlsb fixture"),
+        bytes_before,
+        "opening and saving must never modify the read-only source"
+    );
+    let _ = std::fs::remove_file(&out);
+}
+
 // ---- CSV 唯讀開啟（#95） ----
 
 #[test]
