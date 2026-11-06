@@ -202,6 +202,64 @@ mod tests {
     }
 
     #[test]
+    fn xls_rejects_more_than_32_sheets() {
+        // #126 驗收：33 張表的 BIFF 檔在讀格前就以與 xlsx 相同的訊息拒絕。
+        let err = load_workbook(&fixture("sheets33.xls")).expect_err("33 sheets must be rejected");
+        assert!(
+            err.to_string().contains("工作表超過上限 32"),
+            "expected the sheet-cap message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn xls_family_extensions_are_case_insensitive() {
+        // #126 驗收：`.XLS` 與 `.xlt`／`.xla` 都走 BIFF loader，內容與原檔
+        // 相同（副檔名只影響分派，不影響內容）。
+        let expected = load_workbook(&fixture("types.xls")).expect("types.xls must load");
+        let bytes = std::fs::read(fixture("types.xls")).expect("read fixture");
+        for name in ["DATA.XLS", "SHEET.XLT", "ADDIN.xla"] {
+            let path = tmp_path(name);
+            std::fs::write(&path, &bytes).expect("write copy");
+            let back = load_workbook(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(back, expected, "{name} must open like the .xls source");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn xls_corrupt_sheet_fails_the_whole_open() {
+        // #126／M4：calamine 的 `Xls::new` 一次解析整本；單張表損壞是整檔
+        // 開檔失敗，不是留空表。把第一張表的 Dimensions 記錄長度改成 12
+        // （合法值是 10 或 14），`Xls::new` 回 `Len`。這是誠實結果，不做
+        // xls 結構上做不到的單表容忍。
+        let bytes = std::fs::read(fixture("types.xls")).expect("read fixture");
+        let dimensions = [0x00, 0x02, 0x0E, 0x00];
+        let at = bytes
+            .windows(dimensions.len())
+            .position(|window| window == dimensions)
+            .expect("Dimensions record must exist in the fixture");
+        let mut corrupt = bytes;
+        corrupt[at + 2..at + 4].copy_from_slice(&[0x0C, 0x00]);
+        let path = tmp_path("corrupt-sheet.xls");
+        std::fs::write(&path, corrupt).expect("write corrupt copy");
+        let err = load_workbook(&path).expect_err("a corrupt sheet must fail the whole open");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !err.to_string().is_empty(),
+            "the open failure must keep a user-visible message"
+        );
+    }
+
+    /// 專屬 temp 路徑（測試平行執行，名稱帶奈秒）。
+    fn tmp_path(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("excel-rs-xls-{nanos}-{name}"))
+    }
+
+    #[test]
     fn xls_unparseable_formula_falls_back_to_the_cached_value() {
         // #126 驗收：非空但解析失敗的公式不進模型，該格退回只有值，並計入
         // 載入摘要；同一張表的其他公式照常保留。
