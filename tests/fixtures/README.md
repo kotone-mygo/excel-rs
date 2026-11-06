@@ -57,6 +57,17 @@ curl -fsSLO "$base/xls_formula.xls" && mv xls_formula.xls formulas.xls
 curl -fsSLO "$base/password_protected.xls"
 ```
 
+**SHA-256** — `types.xls`
+`8ab5ecee53f5241ac85dfbeac1e57054b9bd126ebb454f10fa806bf3fb1636e8`,
+`sheets33.xls`
+`633825339685440f2c4f9e7d4f4ea9c9ff0121c3f5d1b02c613f18124c784a24`,
+`date_1904.xls`
+`331aa4058647a509cac802f988becde2c3963e7b6f34397585842e3e1d68fbfd`,
+`formulas.xls`
+`553f0417bacbb34c7755cbe7334ecc63f850cb099d02af503143a9c679278a87`,
+`password_protected.xls`
+`e7b4a9beb82f2297fcefa690eafc711d64fd162972ff3d2653e85c69e89bb1a4`.
+
 SheetJS 0.18.5 cannot write BIFF formulas, date number formats, the 1904 flag
 or password protection (its xls writer drops all four), so the formula, 1904
 date and password fixtures must come from the calamine corpus. Tests derive the
@@ -81,8 +92,36 @@ where sheet names and cell coordinates are all the tests need.
 | `xlsb/date_1904.xlsb` | same corpus, `tests/date_1904.xlsb` | same `curl -sfL …/tests/date_1904.xlsb -o …` | same upstream commit; 1904 date system; sha256 `afc2478a94822c624c44291c8455c172d6d45cc7828849f0168950b9230cb7d8` |
 | `xlsb/any_sheets.xlsb` | same corpus, `tests/any_sheets.xlsb` | same `curl -sfL …/tests/any_sheets.xlsb -o …` | same upstream commit; its `Chart` sheet fails per sheet (`Io(UnexpectedEof)`) while the open succeeds; sha256 `ad645571475f1e30875610fc51ad7726d8b7af296850135bc593e15ead0e28c6` |
 | `xlsb/password_protected.xlsb` | same corpus, `tests/password_protected.xlsb` | same `curl -sfL …/tests/password_protected.xlsb -o …` | same upstream commit; OLE container with an `EncryptedPackage` stream, so the password tier must win over the container-mismatch tier; sha256 `f790bbce8ccad2a6f3d58f85b830d625a46924d49e356ac51d862bc18d3a938d` |
-| `xlsb/sheets33.xlsb` | generated with SheetJS `xlsx@0.18.5` from `.scratch/123-multi-format/fixture-gen/gen.js` (`sheets33` branch) | `cd .scratch/123-multi-format/fixture-gen && npm_config_cache=../npm-cache npm i xlsx@0.18.5 && node gen.js sheets33` | `xlsx@0.18.5`; 33 named sheets; sha256 `0bfd3b35733afefa15afcf8c3ba51cfdc2e0d24df34ba3313eb34b5a432220c6` |
-| `xlsb/sparse.xlsb` | generated with SheetJS `xlsx@0.18.5` from `.scratch/123-multi-format/fixture-gen/sparse.js` | `cd .scratch/123-multi-format/fixture-gen && node sparse.js` | `xlsx@0.18.5`; `!ref A1:ZZ10000` with cells at A1, B2 and ZZ10000; sha256 `bf59f324fcee32f2a7a12b5224a75b950db1dd3da4032427d3462622ead39682` |
+| `xlsb/sheets33.xlsb` | generated with SheetJS `xlsx@0.18.5`; snippet below | `node - <<'JS'` snippet below (`sheets33.xlsb`) | `xlsx@0.18.5`; 33 named sheets; sha256 `0bfd3b35733afefa15afcf8c3ba51cfdc2e0d24df34ba3313eb34b5a432220c6` |
+| `xlsb/sparse.xlsb` | generated with SheetJS `xlsx@0.18.5`; snippet below | `node - <<'JS'` snippet below (`sparse.xlsb`) | `xlsx@0.18.5`; `!ref A1:ZZ10000` with cells at A1, B2 and ZZ10000; sha256 `bf59f324fcee32f2a7a12b5224a75b950db1dd3da4032427d3462622ead39682` |
+
+The two SheetJS-generated workbooks are reproducible with this self-contained
+snippet (there is no other generator dependency; the committed bytes match its
+output byte-for-byte):
+
+```sh
+mkdir -p /tmp/xlsb-fixtures && cd /tmp/xlsb-fixtures
+npm init -y >/dev/null && npm i xlsx@0.18.5
+node - <<'JS'
+const XLSX = require('xlsx');
+
+const many = XLSX.utils.book_new();
+for (let i = 1; i <= 33; i++) {
+  XLSX.utils.book_append_sheet(many, XLSX.utils.aoa_to_sheet([[`S${i}`, i]]), `S${i}`);
+}
+XLSX.writeFile(many, 'sheets33.xlsb', { bookType: 'xlsb' });
+
+const sparse = {
+  '!ref': 'A1:ZZ10000',
+  A1: { t: 'n', v: 1 },
+  B2: { t: 's', v: 'mid' },
+  ZZ10000: { t: 'n', v: 2 },
+};
+const wb = XLSX.utils.book_new();
+XLSX.utils.book_append_sheet(wb, sparse, 'Sparse');
+XLSX.writeFile(wb, 'sparse.xlsb', { bookType: 'xlsb' });
+JS
+```
 
 The mismatch test writes an 8-byte OLE header to a temp `.xlsb` (same technique
 as the xls/ods sections); no separate binary is committed for it. These files
