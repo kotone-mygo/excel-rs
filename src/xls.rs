@@ -5,9 +5,12 @@
 //! `Xls::new` 就整本解析；本檔只負責把 dense range 的 `start` 偏移換成絕對
 //! 位址、把值與公式寫進模型，不在 `io` 成長 loader 程式碼。
 //!
-//! 政策沿用 xlsx loader：表名與順序照檔、`> MAX_SHEETS` 拒絕、單表讀不動
-//! 留空表、空簿兜底一張 `Sheet1`。錯誤分級（密碼／容器不符／通用）由 #125
-//! 在分派層與 [`classify_reader_error`] 統一處理，本檔不複製判斷。
+//! 政策沿用 xlsx loader：表名與順序照檔、`> MAX_SHEETS` 拒絕、空簿兜底
+//! 一張 `Sheet1`。逐表 `worksheet_range` 的錯誤仍留成空表，但 BIFF 在
+//! `Xls::new` 就整本解析，實務上單表損壞會讓整個開檔失敗（M4）——這是 xls
+//! 結構上做不到單表容忍的誠實結果，不做假的逐表復原。錯誤分級（密碼／
+//! 容器不符／通用）由 #125 在分派層與 [`classify_reader_error`] 統一處理，
+//! 本檔不複製判斷。
 
 use std::io::BufReader;
 use std::path::Path;
