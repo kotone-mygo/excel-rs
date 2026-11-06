@@ -15,18 +15,21 @@ use std::path::Path;
 
 use calamine::{Data, Ods, Range, Reader};
 
-use crate::io::{IoError, LoadSummary, load_formula_cell};
+use crate::io::{IoError, LoadSummary, classify_reader_error, load_formula_cell};
 use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.ods` 成工作簿 + 載入摘要。
 ///
-/// 錯誤分級（密碼／副檔名不符／通用）由 #125 在分派層統一處理；這裡只把
-/// calamine 的 `Debug` 詳細放進 [`IoError::Parse`] 的 payload 供判讀與 log。
+/// 密碼錯誤經共用的 [`classify_reader_error`] 升成一級原因（#125）；其餘
+/// 讀取失敗是 [`IoError::Parse`]，「副檔名與內容不符」由 `io` 的分派層依
+/// 檔首容器升級，這裡不重複判。calamine 的 `Debug` 詳細一律留在 payload
+/// 供判讀與 log。
 pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut ods: Ods<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file))
-            .map_err(|e| IoError::Parse(format!("{e:?}")))?;
+        calamine::open_workbook_from_rs(BufReader::new(file)).map_err(|e| {
+            classify_reader_error(matches!(&e, calamine::OdsError::Password), format!("{e:?}"))
+        })?;
     let names = ods.sheet_names();
     if names.is_empty() {
         return Ok((Workbook::new(), LoadSummary::default()));
@@ -537,13 +540,39 @@ mod tests {
     }
 
     #[test]
-    fn ods_password_protected_file_does_not_open() {
-        // #128／M5、#125：fixture 留在 repo 供 #125 分級訊息測試；本票先釘
-        // 「有密碼的檔不會被當成一般活頁簿默默開啟」。
+    fn ods_password_protected_file_reports_the_password_message() {
+        // #128／#125 Seam 1：calamine 的 `OdsError::Password` 經共用分類升成
+        // 一級原因；狀態列只看到使用者訊息。
+        let error = crate::io::load_workbook_with_truncation(&fixture("password_protected.ods"))
+            .expect_err("a password-protected ODS must not load");
         assert!(
-            load_ods_workbook(&fixture("password_protected.ods")).is_err(),
-            "a password-protected ODS must not load as an ordinary workbook"
+            matches!(error, IoError::Password(_)),
+            "expected the password tier, got: {error:?}"
         );
+        assert_eq!(error.to_string(), "檔案有密碼保護，無法開啟");
+    }
+
+    #[test]
+    fn ods_with_an_ole_container_reports_the_mismatch_message() {
+        // #128／#125 Seam 1：副檔名說 ods（ZIP），檔首是 OLE → 讀取器失敗後
+        // 由分派層升級成「內容不是 ods」。用 loader seam，不自己嗅檔首。
+        let path = temp_path("disguised.ods");
+        std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
+            .expect("write OLE-headed .ods");
+        let error = crate::io::load_workbook_with_truncation(&path)
+            .expect_err("an OLE container named .ods must not load");
+        match &error {
+            IoError::Mismatch { format, detail } => {
+                assert_eq!(*format, "ods");
+                assert!(
+                    detail.contains("OLE"),
+                    "the log detail must keep the container kind: {detail}"
+                );
+            }
+            other => panic!("expected the mismatch tier, got: {other:?}"),
+        }
+        assert_eq!(error.to_string(), "內容不是 ods（副檔名與內容不符？）");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
