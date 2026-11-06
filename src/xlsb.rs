@@ -8,22 +8,27 @@
 //!   守門。沒有快取值的公式格仍保留（值為空）。
 //! - 表序、`MAX_SHEETS`、單表讀取失敗留空表、讀不動就整表留空的容忍政策
 //!   都與 xlsx 串流路徑相同；`.xlsb` 是唯讀格式（#124）。
+//! - 錯誤分級（密碼／容器不符／通用）由 #125 在分派層與
+//!   [`classify_reader_error`] 統一處理，這裡不複製判斷。
 
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
-use calamine::{Reader, Xlsb};
+use calamine::{Reader, Xlsb, XlsbError};
 
-use crate::io::{IoError, LoadSummary, data_ref_to_value, load_formula_cell};
+use crate::io::{
+    IoError, LoadSummary, classify_reader_error, data_ref_to_value, load_formula_cell,
+};
 use crate::model::{MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.xlsb` 成工作簿 + 載入摘要。
 pub(crate) fn load_xlsb_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsb<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file))
-            .map_err(|e| IoError::Parse(format!("{e:?}")))?;
+        calamine::open_workbook_from_rs(BufReader::new(file)).map_err(|e| {
+            classify_reader_error(matches!(&e, XlsbError::Password), format!("{e:?}"))
+        })?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok((Workbook::new(), LoadSummary::default()));
@@ -310,6 +315,52 @@ mod tests {
                 "{source}: values and formula text must survive the xlsx save"
             );
             let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn xlsb_password_protected_file_reports_password() {
+        // #127／#125 Seam 1：加密的 xlsb 是 OLE 容器；calamine 回
+        // `XlsbError::Password` 後由共用分類升成一級原因，容器矛盾不得
+        // 蓋過密碼訊息。讀取器細節留在 payload 供 log。
+        let err = crate::io::load_workbook_with_truncation(&fixture("password_protected.xlsb"))
+            .expect_err("a password-protected xlsb must not load");
+        assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
+        match err {
+            IoError::Password(detail) => assert!(
+                detail.contains("Password"),
+                "the reader detail must stay in the payload, got: {detail}"
+            ),
+            other => panic!("expected a password error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn xlsb_with_ole_content_reports_a_container_mismatch() {
+        // #127／#125 Seam 1：副檔名說 xlsb（ZIP），檔首是 OLE → 讀取器
+        // 失敗後由分派層升級成「內容不是 xlsb」。容器判斷留在 `io`，
+        // loader 不自己嗅檔首。
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("excel-rs-xlsb-{nanos}-ole-disguised.xlsb"));
+        std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
+            .expect("write OLE-headed .xlsb");
+        let err = crate::io::load_workbook_with_truncation(&path)
+            .expect_err("OLE content named .xlsb must not load");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(err.to_string(), "內容不是 xlsb（副檔名與內容不符？）");
+        match err {
+            IoError::Mismatch { format, detail } => {
+                assert_eq!(format, "xlsb");
+                assert!(
+                    detail.contains("OLE"),
+                    "the container magic must stay in the payload, got: {detail}"
+                );
+            }
+            other => panic!("expected a container mismatch, got {other:?}"),
         }
     }
 }

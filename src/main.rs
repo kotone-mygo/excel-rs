@@ -10,6 +10,7 @@ mod format;
 mod formula;
 mod io;
 mod model;
+mod ods;
 mod path;
 mod structural;
 #[cfg(test)]
@@ -17,6 +18,7 @@ mod tests;
 mod text;
 mod ui;
 mod vim;
+mod xls;
 mod xlsb;
 
 use std::io as std_io;

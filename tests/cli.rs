@@ -198,7 +198,7 @@ fn zip_disguised_csv_exits_one_with_not_csv_message() {
         out.stderr
     );
     assert!(
-        !out.stderr.contains("不是有效的 xlsx"),
+        !out.stderr.contains("不是有效的活頁簿"),
         "stderr: {}",
         out.stderr
     );
