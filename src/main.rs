@@ -17,6 +17,7 @@ mod tests;
 mod text;
 mod ui;
 mod vim;
+mod xlsb;
 
 use std::io as std_io;
 use std::path::PathBuf;

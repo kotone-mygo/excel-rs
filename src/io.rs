@@ -2,8 +2,9 @@
 //!
 //! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。
 //!
-//! - 讀：依副檔名分派（#124）；目前 CSV 走自寫 reader，其餘（含未知副檔名）
-//!   走 calamine 的 xlsx 串流 reader（值 + 公式字串，樣式/圖表丟棄）。
+//! - 讀：依副檔名分派（#124）；`.csv` 走自寫 reader、`.xlsb` 走兩趟串流
+//!   cells reader（#127），其餘（含未知副檔名）走 calamine 的 xlsx 串流
+//!   reader；值 + 公式字串進模型，樣式/圖表丟棄。
 //! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
 //!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
@@ -69,7 +70,7 @@ impl IoError {
 /// 串流 API 逐格借用活頁簿的 shared strings（`SharedString`），映射規則與
 /// 舊 dense `Data` 路徑逐項相同（ADR-0025）：xlsx 的字串格永遠是文字，不跑
 /// CSV 的欄位分類（ADR-0026）。
-fn data_ref_to_value(data: &DataRef<'_>) -> Value {
+pub(crate) fn data_ref_to_value(data: &DataRef<'_>) -> Value {
     match data {
         DataRef::Empty => Value::Empty,
         DataRef::Int(i) => Value::Number(*i as f64),
@@ -176,9 +177,9 @@ pub(crate) struct LoadSummary {
 /// 讀取檔案成工作簿 + 載入摘要（非 CSV 的截斷恆為 false）。
 ///
 /// `app::open_path` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
-/// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：目前
-/// 只有 `.csv` 離開 OOXML 路徑，其餘（含未知副檔名）照舊當 OOXML 試；
-/// #126–#128 在此接上 xls／xlsb／ods reader。
+/// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：`.csv`
+/// 與 `.xlsb`（#127）已離開 OOXML 路徑，其餘（含未知副檔名）照舊當 OOXML 試；
+/// #126／#128 在此接上 xls／ods reader。
 pub(crate) fn load_workbook_with_truncation(
     path: &Path,
 ) -> Result<(Workbook, LoadSummary), IoError> {
@@ -199,7 +200,8 @@ pub(crate) fn load_workbook_with_truncation(
                 },
             )
         }),
-        // #126–#128 接上 xls／xlsb／ods；在那之前與未知副檔名一樣試 OOXML。
+        // #126／#128 接上 xls／ods；在那之前與未知副檔名一樣試 OOXML。
+        FileFormat::Xlsb => crate::xlsb::load_xlsb_workbook(path),
         _ => load_xlsx_workbook(path).map(|workbook| (workbook, LoadSummary::default())),
     }
 }
