@@ -3833,7 +3833,7 @@ fn colon_e_opens_csv_and_resets_document() {
     assert_eq!(
         h.state.value(1, 1),
         crate::model::Value::Number(42.0),
-        "display-unchanged numeric field must be a number"
+        "a numeric field must be a number under field classification"
     );
     let opened_status = format!("已開啟 {}", path.display());
     assert_eq!(h.state.status(), Some(opened_status.as_str()));
@@ -3870,21 +3870,26 @@ fn colon_e_opens_csv_and_resets_document() {
 }
 
 #[test]
-fn colon_e_csv_types_and_quoted_newline_render() {
-    // #96（Seam 1）：型別只採「顯示不變」；`=` 不會變公式格；
-    // 引號內 CRLF 正規化成 LF 並在 grid 上顯示為多行。
+fn colon_e_csv_types_by_value_and_quoted_newline_render() {
+    // #121（ADR-0026）：欄位分類值優先，拼法不阻擋型別；`=` 不會變公式格；
+    // 前導零仍是文字；引號內 CRLF 正規化成 LF 並在 grid 上顯示為多行。
     use crate::model::Value;
     let path = write_csv_fixture(
         "types.csv",
-        "42,00123,1.50,true,=SUM(A1:A3),2024-01-02,TRUE\n\
+        "6.00,00123,1.50,true,=SUM(A1:A3),2024-01-02,TRUE,42\n\
          note,\"line1\r\nline2\"\n",
     );
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    assert_eq!(h.state.value(0, 0), Value::Number(42.0));
+    assert_eq!(h.state.value(0, 0), Value::Number(6.0));
+    assert_eq!(
+        h.state.cell_text(0, 0),
+        "6",
+        "6.00 must render as 6, not its original spelling"
+    );
     assert_eq!(h.state.value(0, 1), Value::Text("00123".to_string()));
-    assert_eq!(h.state.value(0, 2), Value::Text("1.50".to_string()));
-    assert_eq!(h.state.value(0, 3), Value::Text("true".to_string()));
+    assert_eq!(h.state.value(0, 2), Value::Number(1.5));
+    assert_eq!(h.state.value(0, 3), Value::Bool(true));
     assert_eq!(h.state.value(0, 4), Value::Text("=SUM(A1:A3)".to_string()));
     assert_eq!(
         h.state.formula_text(0, 4),
@@ -3893,7 +3898,17 @@ fn colon_e_csv_types_and_quoted_newline_render() {
     );
     assert_eq!(h.state.value(0, 5), Value::Date("2024-01-02".to_string()));
     assert_eq!(h.state.value(0, 6), Value::Bool(true));
+    assert_eq!(h.state.value(0, 7), Value::Number(42.0));
     assert_eq!(h.state.value(1, 1), Value::Text("line1\nline2".to_string()));
+
+    // A1 is a real number now: an inserted formula over it computes 12.
+    h.place_cursor(2, 1);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=A1*2");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.value(2, 1), Value::Number(12.0));
+    assert_eq!(h.state.cell_text(2, 1), "12");
+
     h.render();
     let text = h.buffer_text();
     let line1 = text
