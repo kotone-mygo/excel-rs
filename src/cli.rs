@@ -389,11 +389,11 @@ mod tests {
     #[test]
     fn app_error_keeps_the_open_failure_path_once() {
         let path = PathBuf::from("book.xlsx");
-        let app_error = format!("開啟失敗：{}：不是有效的 xlsx", path.display());
+        let app_error = format!("開啟失敗：{}：不是有效的活頁簿", path.display());
         let err = StartupError::from_app_error(&path, app_error);
         assert_eq!(
             err.to_string(),
-            format!("excel-rs: 開啟失敗：{}：不是有效的 xlsx", path.display())
+            format!("excel-rs: 開啟失敗：{}：不是有效的活頁簿", path.display())
         );
     }
 

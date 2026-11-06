@@ -38,9 +38,9 @@ pub enum IoError {
     /// 寫入失敗。
     #[error("寫入失敗：{0}")]
     Write(String),
-    /// 解析失敗（損壞或非 xlsx）：Display 只給使用者可見的友善字串，
-    /// calamine 細節留在 payload 供呼叫端寫 log（#91）。
-    #[error("不是有效的 xlsx")]
+    /// 解析失敗（損壞或非活頁簿）：Display 只給使用者可見的通用字串，
+    /// calamine 細節留在 payload 供呼叫端寫 log（#91、#125）。
+    #[error("不是有效的活頁簿")]
     Parse(String),
     /// CSV 欄位不是 UTF-8（#98）：Display 只給使用者可見的友善字串，
     /// byte offset 留在 payload 供呼叫端寫 log。
@@ -1264,17 +1264,17 @@ mod tests {
 
     #[test]
     fn parse_error_display_is_friendly_without_backend_detail() {
-        // #91：損壞／非 xlsx 的 Display 只給友善字串，calamine 細節留在 payload
-        // 供呼叫端寫 log，不上狀態列。
+        // #91、#125：損壞／非活頁簿內容（含未知副檔名）的 Display 只給通用
+        // 一句，calamine 細節留在 payload 供呼叫端寫 log，不上狀態列。
         let path = tmp_path("not-xlsx.txt");
         std::fs::write(&path, "this is not an xlsx").expect("write corrupt fixture");
         let err = load_workbook(&path).expect_err("garbage must not parse");
-        assert_eq!(err.to_string(), "不是有效的 xlsx");
+        assert_eq!(err.to_string(), "不是有效的活頁簿");
         match err {
             IoError::Parse(detail) => {
                 assert!(!detail.is_empty(), "calamine detail must be kept for log");
                 assert!(
-                    !detail.starts_with("不是有效的 xlsx"),
+                    !detail.starts_with("不是有效的活頁簿"),
                     "payload must be the raw detail, not the friendly text"
                 );
             }

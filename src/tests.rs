@@ -4831,7 +4831,7 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
         (format!("e {dir_slash}"), format!("無效的檔名：{dir_slash}")),
         (
             format!("e {}", corrupt.display()),
-            format!("開啟失敗：{}：不是有效的 xlsx", corrupt.display()),
+            format!("開啟失敗：{}：不是有效的活頁簿", corrupt.display()),
         ),
     ];
     for (cmd, want) in cases {
@@ -8274,7 +8274,7 @@ fn user_errors_surface_in_status_and_log() {
     assert!(!type_cmd(&mut h_open, &format!("e! {}", corrupt.display())));
     assert_eq!(
         h_open.state.status(),
-        Some(format!("開啟失敗：{}：不是有效的 xlsx", corrupt.display()).as_str()),
+        Some(format!("開啟失敗：{}：不是有效的活頁簿", corrupt.display()).as_str()),
         "parse failure must surface only the friendly message"
     );
     // log 檔含三類錯誤各一行以上。
@@ -8293,7 +8293,7 @@ fn user_errors_surface_in_status_and_log() {
     );
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
-            && !line.contains("不是有效的 xlsx")
+            && !line.contains("不是有效的活頁簿")
             && !line.ends_with('：')),
         "log must keep the backend detail for parse failures, got:\n{log_text}"
     );
