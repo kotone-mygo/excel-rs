@@ -4,9 +4,11 @@
 //!   再寫進稀疏 [`Worksheet`]；日期沿用既有 ISO 前 10 碼規則（時間丟棄）。
 //! - 公式：`worksheet_formula` 是另一個 range（`start()` 與值 range 各自
 //!   獨立），先經 [`normalize_ods_formula`] 把 ODF 方言翻成 A1 語法，再交給
-//!   [`crate::io::load_formula_cell`] 這道唯一守門；不能算的公式退回只有值
+//!   [`crate::io::load_formula_cell`] 這道唯一守門；解析不了的公式退回只有值
 //!   並計入 [`LoadSummary::dropped_formulas`]。
-//! - 表序、`MAX_SHEETS`、單表容忍與其他格式一致。
+//! - 表序與 `MAX_SHEETS` 與其他格式一致。ODS 在 `Ods::new` 就整本解析
+//!   content.xml，單表損壞會讓整個開檔失敗（M4）；逐表 `unwrap_or_default`
+//!   仍保留，但實務上只涵蓋找不到表的 API 錯誤。
 
 use std::io::BufReader;
 use std::path::Path;
@@ -17,6 +19,9 @@ use crate::io::{IoError, LoadSummary, load_formula_cell};
 use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.ods` 成工作簿 + 載入摘要。
+///
+/// 錯誤分級（密碼／副檔名不符／通用）由 #125 在分派層統一處理；這裡只把
+/// calamine 的 `Debug` 詳細放進 [`IoError::Parse`] 的 payload 供判讀與 log。
 pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut ods: Ods<BufReader<std::fs::File>> =
@@ -78,7 +83,7 @@ fn data_to_value(data: &Data) -> Value {
 /// 只做語法翻譯（#123 Out of Scope 的最小 ODF 子集）：去 `of:` 命名空間、
 /// 改寫 `[...]` 參照、`;`／`|` 換 `,`。`None` 只代表 ODF 參照語法本身壞掉
 /// （例如缺 `.` 或方括號沒關），解析成功與否一律交給
-/// [`load_formula_cell`] 的 `parse` 守門——正常化不在這裡重複判準。
+/// [`load_formula_cell`] 的 `parse` 守門——正規化不在這裡重複判準。
 fn normalize_ods_formula(raw: &str) -> Option<String> {
     let body = strip_formula_namespace(raw);
     let text = if body.starts_with('=') {
