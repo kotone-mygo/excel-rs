@@ -3733,6 +3733,13 @@ fn tmp_xlsx(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("excel-rs-18-{nanos}-{name}"))
 }
 
+/// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。
+fn committed_fixture(relative: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(relative)
+}
+
 /// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
 fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
     let path = tmp_xlsx("baseline.xlsx");
@@ -8350,6 +8357,27 @@ fn user_errors_surface_in_status_and_log() {
             && line.contains(&disguised_text)
             && line.contains("ZIP")),
         "log must keep the csv magic detail, got:\n{log_text}"
+    );
+    // #125：密碼保護是一級訊息；讀取器細節（`Password`）只進 log。
+    let password = committed_fixture("errors/password_protected.xlsx");
+    let mut h_password = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_password,
+        &format!("e! {}", password.display())
+    ));
+    assert_eq!(
+        h_password.state.status(),
+        Some(format!("開啟失敗：{}：檔案有密碼保護，無法開啟", password.display()).as_str()),
+        "password failure must surface only the friendly message"
+    );
+    let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+    let password_text = password.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&password_text)
+            && line.contains("Password")
+            && !line.contains("檔案有密碼保護")),
+        "log must keep the password detail, got:\n{log_text}"
     );
     // 狀態列渲染含錯誤（一行）。
     h.render();

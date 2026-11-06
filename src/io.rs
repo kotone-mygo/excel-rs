@@ -14,7 +14,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use calamine::{CellErrorType, DataRef, Reader, Xlsx};
+use calamine::{CellErrorType, DataRef, Reader, Xlsx, XlsxError};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
@@ -42,6 +42,10 @@ pub enum IoError {
     /// calamine 細節留在 payload 供呼叫端寫 log（#91、#125）。
     #[error("不是有效的活頁簿")]
     Parse(String),
+    /// 讀取器回報密碼保護（#125）：Display 只給一級原因，讀取器細節留在
+    /// payload 供呼叫端寫 log。
+    #[error("檔案有密碼保護，無法開啟")]
+    Password(String),
     /// CSV 欄位不是 UTF-8（#98）：Display 只給使用者可見的友善字串，
     /// byte offset 留在 payload 供呼叫端寫 log。
     #[error("不是 UTF-8 文字（僅支援 UTF-8 CSV）")]
@@ -56,11 +60,25 @@ impl IoError {
     /// 底層細節（供 `app::open_path` 寫 log）；`Display` 只給使用者看。
     pub(crate) fn log_detail(&self) -> Option<&str> {
         match self {
-            Self::Parse(detail) | Self::CsvNotUtf8(detail) | Self::CsvNotCsv(detail) => {
-                Some(detail)
-            }
+            Self::Parse(detail)
+            | Self::Password(detail)
+            | Self::CsvNotUtf8(detail)
+            | Self::CsvNotCsv(detail) => Some(detail),
             Self::Read(_) | Self::Write(_) => None,
         }
+    }
+}
+
+/// 讀取器的錯誤分類（#125）：密碼保護一級，其餘是通用解析失敗。
+///
+/// calamine 的四個 reader 各有自己的 `Password` 變體、沒有共同的 wrapper，
+/// 所以由呼叫端比對自己的 error enum 後把結果帶進來；#126–#128 的 reader
+/// 沿用這裡，不各自複製 `if password`。
+pub(crate) fn classify_reader_error(password: bool, detail: String) -> IoError {
+    if password {
+        IoError::Password(detail)
+    } else {
+        IoError::Parse(detail)
     }
 }
 
@@ -333,8 +351,9 @@ fn csv_sheet_name(path: &Path) -> String {
 fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file))
-            .map_err(|e| IoError::Parse(format!("{e:?}")))?;
+        calamine::open_workbook_from_rs(BufReader::new(file)).map_err(|e| {
+            classify_reader_error(matches!(&e, XlsxError::Password), format!("{e:?}"))
+        })?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok(Workbook::new());
@@ -615,6 +634,13 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("excel-rs-io-{nanos}-{name}"))
+    }
+
+    /// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。
+    fn committed_fixture(relative: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(relative)
     }
 
     /// 在專屬 temp 目錄寫一個 `.csv` fixture：檔名可控（供工作表名斷言）。
@@ -1281,6 +1307,22 @@ mod tests {
             other => panic!("expected parse error, got {other:?}"),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn password_protected_xlsx_reports_password_and_keeps_detail_for_log() {
+        // #125（Seam 1）：calamine 的 `XlsxError::Password` 升成一級原因；
+        // 讀取器細節（`Password`）留在 payload 供 app 寫 log，不上狀態列。
+        let path = committed_fixture("errors/password_protected.xlsx");
+        let err = load_workbook(&path).expect_err("password-protected xlsx must not load");
+        assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
+        match err {
+            IoError::Password(detail) => assert!(
+                detail.contains("Password"),
+                "payload must keep the reader detail, got: {detail}"
+            ),
+            other => panic!("expected password error, got {other:?}"),
+        }
     }
 
     #[test]
