@@ -9,7 +9,7 @@
 //! 一張 `Sheet1`。逐表 `worksheet_range` 的錯誤仍留成空表，但 BIFF 在
 //! `Xls::new` 就整本解析，實務上單表損壞會讓整個開檔失敗（M4）——這是 xls
 //! 結構上做不到單表容忍的誠實結果，不做假的逐表復原。錯誤分級（密碼／
-//! 容器不符／通用）由 #125 在分派層與 [`classify_reader_error`] 統一處理，
+//! 容器不符／通用）由 #125 在分派層與共用的 [`open_reader`] 統一處理，
 //! 本檔不複製判斷。
 
 use std::io::BufReader;
@@ -17,22 +17,23 @@ use std::path::Path;
 
 use calamine::{Reader, Xls, XlsError};
 
-use crate::io::{IoError, LoadSummary, classify_reader_error, data_to_value, load_formula_cell};
+use crate::io::{
+    IoError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
+};
 use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.xls`／`.xlt`／`.xla` 成工作簿與載入摘要。
 pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
-    let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xls<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file)).map_err(|e| {
-            classify_reader_error(matches!(&e, XlsError::Password), format!("{e:?}"))
+        open_reader(path, calamine::open_workbook_from_rs, |e| {
+            matches!(e, XlsError::Password)
         })?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok((Workbook::new(), LoadSummary::default()));
     }
     if names.len() > MAX_SHEETS {
-        return Err(IoError::Read(format!("工作表超過上限 {MAX_SHEETS}")));
+        return Err(too_many_sheets_error());
     }
     let mut out = Workbook { sheets: Vec::new() };
     let mut summary = LoadSummary::default();
@@ -80,24 +81,14 @@ pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
         }
         out.sheets.push(ws);
     }
-    if out.sheets.is_empty() {
-        return Ok((Workbook::new(), summary));
-    }
     Ok((out, summary))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{load_workbook, load_workbook_with_truncation};
+    use crate::io::{committed_fixture, load_workbook, load_workbook_with_summary};
     use crate::model::{CellError, Formula, Value};
-
-    /// 提交進 repo 的 `.xls` fixture（`tests/fixtures/xls/`）。
-    fn fixture(name: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/xls")
-            .join(name)
-    }
 
     fn sheet_names(workbook: &Workbook) -> Vec<&str> {
         workbook
@@ -112,7 +103,7 @@ mod tests {
         // #126 驗收：SheetJS 產生的已知內容檔（數值／文字／布林／錯誤）與
         // 多表名稱、順序；空表留成空表。期望值是 fixture 的輸入內容，不是
         // 從程式重算。
-        let wb = load_workbook(&fixture("types.xls")).expect("types.xls must load");
+        let wb = load_workbook(&committed_fixture("xls/types.xls")).expect("types.xls must load");
         assert_eq!(sheet_names(&wb), ["Sheet1", "Other", "Empty"]);
 
         let ws = &wb.sheets[0];
@@ -141,7 +132,8 @@ mod tests {
     fn xls_maps_1904_dates_without_a_four_year_shift() {
         // #126 驗收：1904 日期系統（calamine 的 MIT `date_1904.xls`）。
         // 序號 42735 在 1904 系統是 2021-01-01；若誤用 1900 基準會差 1462 天。
-        let wb = load_workbook(&fixture("date_1904.xls")).expect("date_1904.xls must load");
+        let wb = load_workbook(&committed_fixture("xls/date_1904.xls"))
+            .expect("date_1904.xls must load");
         let ws = &wb.sheets[0];
         assert_eq!(ws.get(0, 0).value, Value::Date("2021-01-01".to_string()));
         assert_eq!(ws.get(0, 1).value, Value::Number(15.0));
@@ -155,7 +147,7 @@ mod tests {
         // `start`（資料 (0,0)、公式 (1,0)）；公式須依絕對位址併進 A2:A4，
         // 不是從資料 range 的偏移猜。快取值照檔案呈現。
         let (wb, summary) =
-            load_workbook_with_truncation(&fixture("formulas.xls")).expect("must load");
+            load_workbook_with_summary(&committed_fixture("xls/formulas.xls")).expect("must load");
         assert_eq!(summary.dropped_formulas, 0);
 
         let ws = &wb.sheets[0];
@@ -188,7 +180,7 @@ mod tests {
     fn corrupt_first_formula_fixture() -> std::path::PathBuf {
         // A1*2 的 rgce：PtgRef A1、PtgInt 2、PtgMul。
         const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
-        let mut bytes = std::fs::read(fixture("formulas.xls")).expect("read fixture");
+        let mut bytes = std::fs::read(committed_fixture("xls/formulas.xls")).expect("read fixture");
         let at = bytes
             .windows(TOKENS.len())
             .position(|window| window == TOKENS)
@@ -209,7 +201,8 @@ mod tests {
     #[test]
     fn xls_rejects_more_than_32_sheets() {
         // #126 驗收：33 張表的 BIFF 檔在讀格前就以與 xlsx 相同的訊息拒絕。
-        let err = load_workbook(&fixture("sheets33.xls")).expect_err("33 sheets must be rejected");
+        let err = load_workbook(&committed_fixture("xls/sheets33.xls"))
+            .expect_err("33 sheets must be rejected");
         assert!(
             err.to_string().contains("工作表超過上限 32"),
             "expected the sheet-cap message, got: {err}"
@@ -220,8 +213,9 @@ mod tests {
     fn xls_family_extensions_are_case_insensitive() {
         // #126 驗收：`.XLS` 與 `.xlt`／`.xla` 都走 BIFF loader，內容與原檔
         // 相同（副檔名只影響分派，不影響內容）。
-        let expected = load_workbook(&fixture("types.xls")).expect("types.xls must load");
-        let bytes = std::fs::read(fixture("types.xls")).expect("read fixture");
+        let expected =
+            load_workbook(&committed_fixture("xls/types.xls")).expect("types.xls must load");
+        let bytes = std::fs::read(committed_fixture("xls/types.xls")).expect("read fixture");
         for name in ["DATA.XLS", "SHEET.XLT", "ADDIN.xla"] {
             let path = tmp_path(name);
             std::fs::write(&path, &bytes).expect("write copy");
@@ -237,7 +231,7 @@ mod tests {
         // 開檔失敗，不是留空表。把第一張表的 Dimensions 記錄長度改成 12
         // （合法值是 10 或 14），`Xls::new` 回 `Len`。這是誠實結果，不做
         // xls 結構上做不到的單表容忍。
-        let bytes = std::fs::read(fixture("types.xls")).expect("read fixture");
+        let bytes = std::fs::read(committed_fixture("xls/types.xls")).expect("read fixture");
         let dimensions = [0x00, 0x02, 0x0E, 0x00];
         let at = bytes
             .windows(dimensions.len())
@@ -269,7 +263,7 @@ mod tests {
         // #126 驗收：非空但解析失敗的公式不進模型，該格退回只有值，並計入
         // 載入摘要；同一張表的其他公式照常保留。
         let path = corrupt_first_formula_fixture();
-        let (wb, summary) = load_workbook_with_truncation(&path).expect("open must succeed");
+        let (wb, summary) = load_workbook_with_summary(&path).expect("open must succeed");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(summary.dropped_formulas, 1);
@@ -293,7 +287,7 @@ mod tests {
     fn xls_password_protected_file_reports_password() {
         // #126 驗收（#125 分級）：BIFF 的 FilePass 由 calamine 回
         // `XlsError::Password`，loader 升成一級密碼訊息，細節留在 payload。
-        let err = load_workbook(&fixture("password_protected.xls"))
+        let err = load_workbook(&committed_fixture("xls/password_protected.xls"))
             .expect_err("password-protected xls must not load");
         assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
         match err {
@@ -335,7 +329,7 @@ mod tests {
     fn xls_empty_workbook_falls_back_to_a_sheet1() {
         // #126：沒有 BoundSheet8 的 BIFF 檔 calamine 開得起來但 `sheet_names()`
         // 是空的；沿用 xlsx loader 的兜底，回一張空的 `Sheet1`，不是零表簿。
-        let mut bytes = std::fs::read(fixture("types.xls")).expect("read fixture");
+        let mut bytes = std::fs::read(committed_fixture("xls/types.xls")).expect("read fixture");
         let mut patched = 0;
         let mut offset = 0;
         while offset + 4 <= bytes.len() {

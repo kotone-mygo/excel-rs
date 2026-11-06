@@ -8,8 +8,8 @@
 //!   守門。沒有快取值的公式格仍保留（值為空）。
 //! - 表序、`MAX_SHEETS`、單表讀取失敗留空表、讀不動就整表留空的容忍政策
 //!   都與 xlsx 串流路徑相同；`.xlsb` 是唯讀格式（#124）。
-//! - 錯誤分級（密碼／容器不符／通用）由 #125 在分派層與
-//!   [`classify_reader_error`] 統一處理，這裡不複製判斷。
+//! - 錯誤分級（密碼／容器不符／通用）由 #125 在分派層與共用的
+//!   [`crate::io::open_reader`] 統一處理，這裡不複製判斷。
 
 use std::collections::HashMap;
 use std::io::BufReader;
@@ -18,23 +18,22 @@ use std::path::Path;
 use calamine::{Reader, Xlsb, XlsbError};
 
 use crate::io::{
-    IoError, LoadSummary, classify_reader_error, data_ref_to_value, load_formula_cell,
+    IoError, LoadSummary, data_ref_to_value, load_formula_cell, open_reader, too_many_sheets_error,
 };
 use crate::model::{MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.xlsb` 成工作簿 + 載入摘要。
 pub(crate) fn load_xlsb_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
-    let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsb<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file)).map_err(|e| {
-            classify_reader_error(matches!(&e, XlsbError::Password), format!("{e:?}"))
+        open_reader(path, calamine::open_workbook_from_rs, |e| {
+            matches!(e, XlsbError::Password)
         })?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok((Workbook::new(), LoadSummary::default()));
     }
     if names.len() > MAX_SHEETS {
-        return Err(IoError::Read(format!("工作表超過上限 {MAX_SHEETS}")));
+        return Err(too_many_sheets_error());
     }
     let mut summary = LoadSummary::default();
     let mut out = Workbook { sheets: Vec::new() };
@@ -101,22 +100,16 @@ fn read_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::committed_fixture;
     use crate::model::Value;
-    use std::path::PathBuf;
-
-    /// `tests/fixtures/xlsb/<name>`（提交的 fixture，測試不生成）。
-    fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/xlsb")
-            .join(name)
-    }
 
     #[test]
     fn xlsb_loads_values_dates_formulas_and_sheet_order() {
         // #127 Seam 1：`issues.xlsb` 是 calamine 的 MIT fixture，六張表；
         // 值型別（數字／字串／布林／日期）與 A1 公式原文照 xlsx 政策映射。
-        let (wb, summary) = crate::io::load_workbook_with_truncation(&fixture("issues.xlsb"))
-            .expect("issues.xlsb must load through the dispatcher");
+        let (wb, summary) =
+            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
+                .expect("issues.xlsb must load through the dispatcher");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
         assert_eq!(
             names,
@@ -158,9 +151,9 @@ mod tests {
         // #127 Seam 1：calamine 的 `formula_values.xlsb` 三格都是公式格；
         // `User(_xlfn.CONCAT,…)` 不是引擎語法 → 退回只有值並計數；
         // 另外兩格保留公式原文（補 `=` 頭）與快取值。
-        let path = fixture("formula_values.xlsb");
+        let path = committed_fixture("xlsb/formula_values.xlsb");
         let (wb, summary) =
-            crate::io::load_workbook_with_truncation(&path).expect("formula_values must load");
+            crate::io::load_workbook_with_summary(&path).expect("formula_values must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "formula_vals");
 
@@ -188,13 +181,6 @@ mod tests {
         assert_eq!(sheet.get(2, 0).value, Value::Bool(false));
 
         assert_eq!(summary.dropped_formulas, 1);
-        assert_eq!(
-            crate::app::opened_status(&path, &summary),
-            format!(
-                "已開啟 {}（部分公式未載入 1 格；唯讀格式，存檔請用 :w <檔名>.xlsx）",
-                path.display()
-            )
-        );
     }
 
     #[test]
@@ -202,8 +188,9 @@ mod tests {
         // #127 Seam 1：`date_1904.xlsb` 的 serial 42735 是 2021-01-01（1904
         // 系統），不是 1900 系統的 2017-01-01。轉換由 calamine 的
         // `ExcelDateTime` 帶入，loader 不再手動加 1462 天。
-        let (wb, _) = crate::io::load_workbook_with_truncation(&fixture("date_1904.xlsb"))
-            .expect("date_1904.xlsb must load");
+        let (wb, _) =
+            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/date_1904.xlsb"))
+                .expect("date_1904.xlsb must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.get(0, 0).value, Value::Date("2021-01-01".to_string()));
         assert_eq!(sheet.get(0, 1).value, Value::Number(15.0));
@@ -217,8 +204,9 @@ mod tests {
         // 走提交接縫的 recalc，A4 必須變 TRUE。
         use crate::model::Cell;
 
-        let (mut wb, _) = crate::io::load_workbook_with_truncation(&fixture("issues.xlsb"))
-            .expect("issues.xlsb must load");
+        let (mut wb, _) =
+            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
+                .expect("issues.xlsb must load");
         assert_eq!(wb.sheets[0].get(3, 0).value, Value::Bool(false));
 
         wb.sheets[0]
@@ -237,8 +225,9 @@ mod tests {
     fn xlsb_unreadable_sheet_opens_as_an_empty_sheet() {
         // #127 Seam 1：`any_sheets.xlsb` 的 Chart 表讀到一半 `UnexpectedEof`；
         // 該表留空、其他表照常載入，開檔不失敗（xlsb 的 lazy reader 才做得到）。
-        let (wb, _) = crate::io::load_workbook_with_truncation(&fixture("any_sheets.xlsb"))
-            .expect("a broken sheet must not fail the open");
+        let (wb, _) =
+            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/any_sheets.xlsb"))
+                .expect("a broken sheet must not fail the open");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
         assert_eq!(names, ["Visible", "Hidden", "VeryHidden", "Chart"]);
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Number(1.0));
@@ -264,7 +253,7 @@ mod tests {
     fn xlsb_rejects_more_than_32_sheets() {
         // #127 Seam 1：工作表上限沿用模型常數與 xlsx 的訊息；33 表在看格
         // 之前就被拒絕（SheetJS 的 xlsb 值不可靠不影響這條）。
-        let err = crate::io::load_workbook_with_truncation(&fixture("sheets33.xlsb"))
+        let err = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sheets33.xlsb"))
             .expect_err("33 sheets must be rejected");
         assert!(
             err.to_string().contains("工作表超過上限 32"),
@@ -278,8 +267,9 @@ mod tests {
         // 萬格），實際只有三格。串流路徑只把這三格寫進模型；`iter_cells`
         // 的格數就是行為證據，dense range 會展開整個矩形並留下七百万個
         // 空位（本測試不量記憶體，形狀由 code review 確認）。
-        let (wb, summary) = crate::io::load_workbook_with_truncation(&fixture("sparse.xlsb"))
-            .expect("sparse.xlsb must load");
+        let (wb, summary) =
+            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
+                .expect("sparse.xlsb must load");
         assert_eq!(wb.sheet_count(), 1);
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "Sparse");
@@ -303,8 +293,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         for source in ["issues.xlsb", "formula_values.xlsb"] {
-            let (wb, _) = crate::io::load_workbook_with_truncation(&fixture(source))
-                .unwrap_or_else(|e| panic!("{source} must load: {e}"));
+            let (wb, _) = crate::io::load_workbook_with_summary(&committed_fixture(&format!(
+                "xlsb/{source}"
+            )))
+            .unwrap_or_else(|e| panic!("{source} must load: {e}"));
             let out = std::env::temp_dir().join(format!("excel-rs-xlsb-{nanos}-{source}.xlsx"));
             crate::io::save_workbook(&wb, &out)
                 .unwrap_or_else(|e| panic!("{source} must save as xlsx: {e}"));
@@ -323,8 +315,10 @@ mod tests {
         // #127／#125 Seam 1：加密的 xlsb 是 OLE 容器；calamine 回
         // `XlsbError::Password` 後由共用分類升成一級原因，容器矛盾不得
         // 蓋過密碼訊息。讀取器細節留在 payload 供 log。
-        let err = crate::io::load_workbook_with_truncation(&fixture("password_protected.xlsb"))
-            .expect_err("a password-protected xlsb must not load");
+        let err = crate::io::load_workbook_with_summary(&committed_fixture(
+            "xlsb/password_protected.xlsb",
+        ))
+        .expect_err("a password-protected xlsb must not load");
         assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
         match err {
             IoError::Password(detail) => assert!(
@@ -347,7 +341,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("excel-rs-xlsb-{nanos}-ole-disguised.xlsb"));
         std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
             .expect("write OLE-headed .xlsb");
-        let err = crate::io::load_workbook_with_truncation(&path)
+        let err = crate::io::load_workbook_with_summary(&path)
             .expect_err("OLE content named .xlsb must not load");
         let _ = std::fs::remove_file(&path);
 

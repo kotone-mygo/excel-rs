@@ -50,12 +50,12 @@ pub(crate) struct CsvRows {
 
 /// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標；上限由呼叫端傳入。
 ///
-/// 檔首 8 個原始 byte 先驗 ZIP／OLE magic（#98、#124，先於 BOM 剝除），之後
-/// 才逐列讀入；不會把整檔放進記憶體。
+/// 檔首判斷容器用的 byte 數（`Container::HEAD_LEN`）：先驗 ZIP／OLE magic
+/// （#98、#124，先於 BOM 剝除），之後才逐列讀入；不會把整檔放進記憶體。
 pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<CsvRows, CsvError> {
-    // 只看檔首 8 個原始 byte：二進位格式不進 CSV 剖析（ADR-0020）。OLE magic
-    // 是 8 bytes，ZIP magic 的前 4 bytes 已足夠。
-    let mut prefix = [0u8; 8];
+    // 只看檔首 `Container::HEAD_LEN` 個原始 byte：二進位格式不進 CSV 剖析
+    // （ADR-0020）。OLE magic 佔滿 8 bytes，ZIP magic 的前 4 bytes 已足夠。
+    let mut prefix = [0u8; Container::HEAD_LEN];
     let mut prefix_len = 0;
     while prefix_len < prefix.len() {
         match input.read(&mut prefix[prefix_len..]) {

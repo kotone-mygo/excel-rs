@@ -21,6 +21,9 @@ const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const OLE_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 impl Container {
+    /// 檔首判斷需要的 byte 數（ZIP 4、OLE 8；#125）。
+    pub(crate) const HEAD_LEN: usize = 8;
+
     /// 由檔首 bytes 判斷容器：不是已知的二進位 magic 就是 `Text`。
     ///
     /// 只有 ZIP 與 OLE 兩個 magic 可辨；其餘內容（含其他二進位檔）一律
@@ -147,17 +150,6 @@ impl Format {
         }
     }
 
-    /// 是否走 OOXML reader：五個 OOXML 副檔名與未知副檔名。
-    ///
-    /// 未知副檔名是「當 OOXML 試」的既有行為（#123 US7），不是內容嗅探。
-    #[allow(dead_code)]
-    pub(crate) fn is_ooxml(path: &Path) -> bool {
-        matches!(
-            Self::from_path(path),
-            Self::Xlsx | Self::Xlsm | Self::Xltx | Self::Xltm | Self::Xlam | Self::Unknown
-        )
-    }
-
     /// 存檔目標能不能寫：只有 `.xlsx`（不分大小寫）。
     pub(crate) fn is_save_target(path: &Path) -> bool {
         Self::from_path(path) == Self::Xlsx
@@ -175,6 +167,9 @@ impl Format {
 /// `app`（`:w`、`:new`）、`cli`（啟動缺檔）與 `-h`／`:help` 共用同一句；
 /// 需要路徑的呼叫端自己接上。
 pub(crate) const SAVE_TARGET_REASON: &str = "只有 .xlsx 能存";
+
+/// 唯讀格式開啟後的存檔指引（#124）：狀態列提示與測試共用同一句。
+pub(crate) const READ_ONLY_SAVE_HINT: &str = "唯讀格式，存檔請用 :w <檔名>.xlsx";
 
 #[cfg(test)]
 mod tests {
@@ -260,19 +255,6 @@ mod tests {
         assert_eq!(format("a.dat").label(), None);
         assert_eq!(format("a.txt").label(), None);
         assert_eq!(format("a").label(), None);
-    }
-
-    #[test]
-    fn is_ooxml_covers_the_family_and_unknown_extensions() {
-        // #124：五個 OOXML 副檔名與未知副檔名（當 OOXML 試）都是 true。
-        for path in [
-            "a.xlsx", "a.xlsm", "a.xltx", "a.xltm", "a.xlam", "a.dat", "a", "a.txt",
-        ] {
-            assert!(Format::is_ooxml(Path::new(path)), "{path}");
-        }
-        for path in ["a.xls", "a.xlt", "a.xla", "a.xlsb", "a.ods", "a.csv"] {
-            assert!(!Format::is_ooxml(Path::new(path)), "{path}");
-        }
     }
 
     #[test]
