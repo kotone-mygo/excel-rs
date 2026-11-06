@@ -161,15 +161,27 @@ pub(crate) struct CsvTruncation {
     pub(crate) cols: bool,
 }
 
-/// 讀取檔案成工作簿 + CSV 截斷旗標（xlsx 恆為不截斷）。
+/// 開啟後的載入摘要（#124）：CSV 截斷與未載入的公式格數。
 ///
-/// `app::open_path` 用這個入口把旗標組成狀態列訊息；復原與既有測試仍走
+/// `app` 的狀態列組裝只看這個型別；#126–#128 的 reader 用
+/// [`load_formula_cell`] 填 `dropped_formulas`，不必各自回傳旗標。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LoadSummary {
+    /// CSV 載入上限造成的截斷。
+    pub(crate) truncation: CsvTruncation,
+    /// 空字串、無法正規化或解析失敗，因而沒進模型的公式格數。
+    pub(crate) dropped_formulas: usize,
+}
+
+/// 讀取檔案成工作簿 + 載入摘要（非 CSV 的截斷恆為 false）。
+///
+/// `app::open_path` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
 /// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：目前
 /// 只有 `.csv` 離開 OOXML 路徑，其餘（含未知副檔名）照舊當 OOXML 試；
 /// #126–#128 在此接上 xls／xlsb／ods reader。
 pub(crate) fn load_workbook_with_truncation(
     path: &Path,
-) -> Result<(Workbook, CsvTruncation), IoError> {
+) -> Result<(Workbook, LoadSummary), IoError> {
     match FileFormat::from_path(path) {
         FileFormat::Csv => load_csv_workbook(
             path,
@@ -177,9 +189,18 @@ pub(crate) fn load_workbook_with_truncation(
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
-        ),
+        )
+        .map(|(workbook, truncation)| {
+            (
+                workbook,
+                LoadSummary {
+                    truncation,
+                    dropped_formulas: 0,
+                },
+            )
+        }),
         // #126–#128 接上 xls／xlsb／ods；在那之前與未知副檔名一樣試 OOXML。
-        _ => load_xlsx_workbook(path).map(|workbook| (workbook, CsvTruncation::default())),
+        _ => load_xlsx_workbook(path).map(|workbook| (workbook, LoadSummary::default())),
     }
 }
 
@@ -187,6 +208,56 @@ pub(crate) fn load_workbook_with_truncation(
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
     load_workbook_with_truncation(path).map(|(workbook, _)| workbook)
+}
+
+/// 由原始公式文字建公式格：模型「有公式就一定能算」的唯一守門（#124）。
+///
+/// `raw` 為空或 `None` → 只有值的普通格。非空先經 `normalize`（`None` 代表
+/// 原文照收），補上模型要求的 `=` 後交給 [`crate::formula::parse`]；解析成功
+/// 才建 [`Formula`]，失敗（或正規化回 `None`）退回只有值並把
+/// `summary.dropped_formulas` 加一。#126–#128 的 reader 一律穿過這裡，不各自
+/// 驗證公式。
+#[allow(dead_code)]
+pub(crate) fn load_formula_cell(
+    value: Value,
+    raw: Option<&str>,
+    normalize: Option<fn(&str) -> Option<String>>,
+    summary: &mut LoadSummary,
+) -> Cell {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Cell {
+            formula: None,
+            value,
+        };
+    };
+    let normalized = match normalize {
+        Some(normalize) => normalize(raw),
+        None => Some(raw.to_string()),
+    };
+    let Some(text) = normalized else {
+        summary.dropped_formulas += 1;
+        return Cell {
+            formula: None,
+            value,
+        };
+    };
+    let formula = if text.starts_with('=') {
+        text
+    } else {
+        format!("={text}")
+    };
+    if crate::formula::parse(&formula).is_ok() {
+        Cell {
+            formula: Some(Formula::new(formula)),
+            value,
+        }
+    } else {
+        summary.dropped_formulas += 1;
+        Cell {
+            formula: None,
+            value,
+        }
+    }
 }
 
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
@@ -1258,6 +1329,90 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_summary_wraps_csv_truncation_flags() {
+        // #124：載入摘要取代裸 tuple 的截斷旗標；小檔不截斷，目前沒有
+        // reader 會填 dropped_formulas。
+        let path = write_csv_fixture("summary.csv", b"a,b\n1,2\n");
+        let (_, summary) = load_workbook_with_truncation(&path).expect("csv must load");
+        assert_eq!(summary, LoadSummary::default());
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn load_formula_cell_is_the_single_formula_gate() {
+        // #124 共用接縫（#126–#128 使用）：空/缺公式 → 只有值；可解析 →
+        // 補 `=` 的公式格；不可解析或正規化失敗 → 只有值並計入摘要。
+        let mut summary = LoadSummary::default();
+
+        let value_only = load_formula_cell(Value::Number(3.0), None, None, &mut summary);
+        assert_eq!(
+            value_only,
+            Cell {
+                formula: None,
+                value: Value::Number(3.0)
+            }
+        );
+        let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
+        assert_eq!(empty_raw, value_only);
+        assert_eq!(
+            summary.dropped_formulas, 0,
+            "empty raw is not a dropped formula"
+        );
+
+        let parsed = load_formula_cell(Value::Number(3.0), Some("A1+1"), None, &mut summary);
+        assert_eq!(
+            parsed.formula.as_ref().map(|f| f.as_str()),
+            Some("=A1+1"),
+            "a raw formula gets the model's = prefix"
+        );
+        assert_eq!(parsed.value, Value::Number(3.0));
+        assert_eq!(summary.dropped_formulas, 0);
+
+        let unparseable = load_formula_cell(
+            Value::Text("cached".to_string()),
+            Some("NOPE("),
+            None,
+            &mut summary,
+        );
+        assert_eq!(
+            unparseable,
+            Cell {
+                formula: None,
+                value: Value::Text("cached".to_string())
+            },
+            "an unparseable formula falls back to the cached value"
+        );
+        assert_eq!(summary.dropped_formulas, 1);
+
+        fn strip_ods(raw: &str) -> Option<String> {
+            let stripped = raw.strip_prefix("of:=").unwrap_or(raw);
+            Some(stripped.to_string())
+        }
+        let normalized = load_formula_cell(
+            Value::Number(2.0),
+            Some("of:=1+1"),
+            Some(strip_ods),
+            &mut summary,
+        );
+        assert_eq!(
+            normalized.formula.as_ref().map(|f| f.as_str()),
+            Some("=1+1"),
+            "the normalizer decides the formula text"
+        );
+        let normalizer_failed = load_formula_cell(
+            Value::Number(2.0),
+            Some("of:=1+1"),
+            Some(|_| None),
+            &mut summary,
+        );
+        assert_eq!(normalizer_failed.formula, None);
+        assert_eq!(
+            summary.dropped_formulas, 2,
+            "a failed normalization also counts as dropped"
+        );
     }
 
     #[test]

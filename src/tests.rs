@@ -3783,6 +3783,14 @@ fn cleanup_csv_fixture(path: &std::path::Path) {
     }
 }
 
+/// 非 xlsx 的開啟訊息（#124）：`已開啟 <路徑>` 加唯讀存檔提示。
+fn read_only_status(path: &std::path::Path) -> String {
+    format!(
+        "已開啟 {}（唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    )
+}
+
 /// xlsx zip 內某個 part 的文字（`:w` 型別驗收用）。
 fn xlsx_part(path: &std::path::Path, name: &str) -> String {
     use std::io::Read;
@@ -3805,6 +3813,88 @@ fn xlsx_cell<'a>(xml: &'a str, reference: &str) -> &'a str {
         .unwrap_or_else(|| panic!("cell {reference} missing; got: {xml}"));
     let end = xml[start..].find("</c>").expect("cell element closes") + 4;
     &xml[start..start + end]
+}
+
+// ---- 多格式開啟（#124） ----
+
+#[test]
+fn opened_status_assembles_truncation_formula_and_read_only_notices() {
+    // #124（Seam 1）：提示只有一組括號、以 `；` 分隔；xlsx 不加提示。
+    use crate::io::{CsvTruncation, LoadSummary};
+
+    let plain = LoadSummary::default();
+    assert_eq!(
+        crate::app::opened_status(std::path::Path::new("book.xlsx"), &plain),
+        "已開啟 book.xlsx"
+    );
+    assert_eq!(
+        crate::app::opened_status(std::path::Path::new("data.csv"), &plain),
+        "已開啟 data.csv（唯讀格式，存檔請用 :w <檔名>.xlsx）"
+    );
+    let truncated = LoadSummary {
+        truncation: CsvTruncation {
+            rows: true,
+            cols: false,
+        },
+        dropped_formulas: 0,
+    };
+    assert_eq!(
+        crate::app::opened_status(std::path::Path::new("data.csv"), &truncated),
+        "已開啟 data.csv（僅載入前 1048576 列；唯讀格式，存檔請用 :w <檔名>.xlsx）"
+    );
+    let formula_only = LoadSummary {
+        truncation: CsvTruncation::default(),
+        dropped_formulas: 2,
+    };
+    assert_eq!(
+        crate::app::opened_status(std::path::Path::new("data.ods"), &formula_only),
+        "已開啟 data.ods（部分公式未載入 2 格；唯讀格式，存檔請用 :w <檔名>.xlsx）"
+    );
+    let everything = LoadSummary {
+        truncation: CsvTruncation {
+            rows: true,
+            cols: true,
+        },
+        dropped_formulas: 3,
+    };
+    assert_eq!(
+        crate::app::opened_status(std::path::Path::new("data.xls"), &everything),
+        "已開啟 data.xls（僅載入前 1048576 列、16384 欄；部分公式未載入 3 格；唯讀格式，存檔請用 :w <檔名>.xlsx）"
+    );
+}
+
+#[test]
+fn colon_e_marks_read_only_formats_but_not_xlsx() {
+    // #124（app seam）：非 .xlsx 開啟後狀態列帶唯讀存檔提示；.xlsx 沒有。
+    let read_only = write_open_fixture("family.xlsm");
+    let writable = write_open_fixture("plain.xlsx");
+    let mut h = Harness::new(200, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", read_only.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(read_only_status(&read_only).as_str())
+    );
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("唯讀格式，存檔請用 :w <檔名>.xlsx"),
+        "status row must show the read-only hint, got: {}",
+        h.status_rows()[0]
+    );
+
+    assert!(!type_cmd(&mut h, &format!("e {}", writable.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已開啟 {}", writable.display()).as_str())
+    );
+    h.render();
+    assert!(
+        !h.status_rows()[0].contains("唯讀格式"),
+        "xlsx must not show the read-only hint, got: {}",
+        h.status_rows()[0]
+    );
+    let _ = std::fs::remove_file(&read_only);
+    let _ = std::fs::remove_file(&writable);
 }
 
 // ---- CSV 唯讀開啟（#95） ----
@@ -3859,7 +3949,7 @@ fn colon_e_opens_csv_and_resets_document() {
         crate::model::Value::Number(42.0),
         "a numeric field must be a number under field classification"
     );
-    let opened_status = format!("已開啟 {}", path.display());
+    let opened_status = read_only_status(&path);
     assert_eq!(h.state.status(), Some(opened_status.as_str()));
     assert_eq!(
         std::fs::read(&path).expect("read csv after open"),
@@ -3906,10 +3996,7 @@ fn colon_e_opens_empty_single_row_and_uppercase_csv() {
     assert_eq!(h.state.sheet_name(0), Some("empty"));
     assert_eq!(h.state.cell(0, 0), crate::model::Cell::default());
     assert!(!h.state.is_dirty());
-    assert_eq!(
-        h.state.status(),
-        Some(format!("已開啟 {}", empty.display()).as_str())
-    );
+    assert_eq!(h.state.status(), Some(read_only_status(&empty).as_str()));
 
     assert!(!type_cmd(&mut h, &format!("e {}", single.display())));
     assert_eq!(h.state.value(0, 0), Value::Text("only".to_string()));
@@ -3933,7 +4020,10 @@ fn colon_e_csv_truncated_rows_report_excel_grid_limit() {
     let path = write_csv_fixture("rows.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!("已開啟 {}（僅載入前 1048576 列）", path.display());
+    let expected = format!(
+        "已開啟 {}（僅載入前 1048576 列；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    );
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(
         !h.state.status().unwrap().contains("[+]"),
@@ -3968,7 +4058,10 @@ fn colon_e_csv_truncated_columns_report_excel_grid_limit() {
     let path = write_csv_fixture("wide.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!("已開啟 {}（僅載入前 16384 欄）", path.display());
+    let expected = format!(
+        "已開啟 {}（僅載入前 16384 欄；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    );
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(!h.state.status().unwrap().contains("[+]"));
     assert_eq!(
@@ -4001,7 +4094,10 @@ fn colon_e_csv_truncated_rows_and_columns_report_both_limits() {
     let path = write_csv_fixture("both.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!("已開啟 {}（僅載入前 1048576 列、16384 欄）", path.display());
+    let expected = format!(
+        "已開啟 {}（僅載入前 1048576 列、16384 欄；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    );
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert_eq!(
         h.state.value(0, MAX_COLS - 1),
@@ -4039,7 +4135,7 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     assert!(!type_cmd(&mut h, &format!("e {}", row_path.display())));
     assert_eq!(
         h.state.status(),
-        Some(format!("已開啟 {}", row_path.display()).as_str()),
+        Some(read_only_status(&row_path).as_str()),
         "exactly 1,048,576 rows must not be reported as truncated"
     );
     assert_eq!(
@@ -4050,7 +4146,7 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     assert!(!type_cmd(&mut h, &format!("e {}", col_path.display())));
     assert_eq!(
         h.state.status(),
-        Some(format!("已開啟 {}", col_path.display()).as_str()),
+        Some(read_only_status(&col_path).as_str()),
         "exactly 16,384 columns must not be reported as truncated"
     );
     cleanup_csv_fixture(&row_path);
@@ -4296,10 +4392,7 @@ fn colon_e_bang_forces_csv_open_when_dirty() {
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.undo_depth(), 0);
     assert_eq!(h.state.redo_depth(), 0);
-    assert_eq!(
-        h.state.status(),
-        Some(format!("已開啟 {}", path.display()).as_str())
-    );
+    assert_eq!(h.state.status(), Some(read_only_status(&path).as_str()));
     cleanup_csv_fixture(&path);
 }
 

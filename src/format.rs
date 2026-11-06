@@ -139,6 +139,12 @@ impl Format {
     pub(crate) fn is_save_target(path: &Path) -> bool {
         Self::from_path(path) == Self::Xlsx
     }
+
+    /// 唯讀格式：不是存檔目標就是唯讀；只有開啟提示會用（存檔守衛用
+    /// [`Self::is_save_target`]）。
+    pub(crate) fn is_read_only(path: &Path) -> bool {
+        !Self::is_save_target(path)
+    }
 }
 
 /// 唯讀格式不能當存檔目標的使用者原因（#124）。
@@ -235,6 +241,16 @@ mod tests {
         ] {
             assert!(!Format::is_save_target(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn read_only_is_everything_but_xlsx() {
+        // #124：唯讀判定收斂成「不是 .xlsx」，只給開啟提示用。
+        for path in ["a.xlsm", "a.xls", "a.xlsb", "a.ods", "a.csv", "a.dat", "a"] {
+            assert!(Format::is_read_only(Path::new(path)), "{path}");
+        }
+        assert!(!Format::is_read_only(Path::new("a.xlsx")));
+        assert!(!Format::is_read_only(Path::new("A.XLSX")));
     }
 
     #[test]

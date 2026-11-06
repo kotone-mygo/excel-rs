@@ -153,15 +153,30 @@ fn half_page_step(visible: usize) -> isize {
     (visible.max(1) / 2).max(1) as isize
 }
 
-/// CSV 截斷提示（#97）：附加在開啟成功訊息後；無截斷時空字串。
+/// 開啟成功訊息（#124）：`已開啟 <路徑>` 加一組提示。
 ///
-/// 上限文字取自模型常數，避免狀態列與實際載入上限漂移。
-fn csv_truncation_notice(truncation: crate::io::CsvTruncation) -> String {
+/// 提示依序為 CSV 截斷、未載入公式數、唯讀存檔提示，全部收在同一組括號
+/// 並以 `；` 分隔；沒有提示時（xlsx）與舊訊息相同。上限文字取自模型常數，
+/// 避免狀態列與實際載入上限漂移。
+pub(crate) fn opened_status(path: &Path, summary: &crate::io::LoadSummary) -> String {
+    let mut notices: Vec<String> = Vec::new();
+    let truncation = summary.truncation;
     match (truncation.rows, truncation.cols) {
-        (true, true) => format!("（僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄）"),
-        (true, false) => format!("（僅載入前 {MAX_ROWS} 列）"),
-        (false, true) => format!("（僅載入前 {MAX_COLS} 欄）"),
-        (false, false) => String::new(),
+        (true, true) => notices.push(format!("僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄")),
+        (true, false) => notices.push(format!("僅載入前 {MAX_ROWS} 列")),
+        (false, true) => notices.push(format!("僅載入前 {MAX_COLS} 欄")),
+        (false, false) => {}
+    }
+    if summary.dropped_formulas > 0 {
+        notices.push(format!("部分公式未載入 {} 格", summary.dropped_formulas));
+    }
+    if crate::format::Format::is_read_only(path) {
+        notices.push("唯讀格式，存檔請用 :w <檔名>.xlsx".to_string());
+    }
+    if notices.is_empty() {
+        format!("已開啟 {}", path.display())
+    } else {
+        format!("已開啟 {}（{}）", path.display(), notices.join("；"))
     }
 }
 
@@ -2868,19 +2883,14 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let (workbook, truncation) =
-            crate::io::load_workbook_with_truncation(path).map_err(|e| {
-                if let Some(detail) = e.log_detail() {
-                    append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
-                }
-                format!("開啟失敗：{}：{e}", path.display())
-            })?;
+        let (workbook, summary) = crate::io::load_workbook_with_truncation(path).map_err(|e| {
+            if let Some(detail) = e.log_detail() {
+                append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+            }
+            format!("開啟失敗：{}：{e}", path.display())
+        })?;
         self.replace_document(workbook, Some(path.to_path_buf()));
-        self.set_status(format!(
-            "已開啟 {}{}",
-            path.display(),
-            csv_truncation_notice(truncation)
-        ));
+        self.set_status(opened_status(path, &summary));
         Ok(())
     }
 
