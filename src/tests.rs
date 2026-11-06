@@ -4058,16 +4058,15 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
 }
 
 #[test]
-fn colon_w_refuses_csv_target_and_saves_xlsx_as_new_target() {
-    // #96（Seam 1）：CSV 唯讀。`:w` 在 CSV 文件上不寫檔、提示另存；
-    // 任何文件 `:w out.csv` 被拒且存檔目標不變；`:w out.xlsx` 另存成功。
+fn colon_w_refuses_non_xlsx_targets_and_saves_xlsx_as_new_target() {
+    // #124（Seam 1）：存檔目標只認 .xlsx。`:w`／`:wq` 對非 .xlsx 目標在寫檔
+    // 前拒絕，活頁簿與存檔目標不變；`:w out.xlsx` 另存成功。
     use crate::model::Value;
     let csv = write_csv_fixture("data.csv", "a,b\n1,2\n");
     let bytes_before = std::fs::read(&csv).expect("read csv fixture");
     let dir = csv.parent().expect("fixture has a dir").to_path_buf();
-    let out_csv = dir.join("out.csv");
     let out_xlsx = dir.join("out.xlsx");
-    let msg = "CSV 唯讀，請用 :w <檔名>.xlsx 另存";
+    let msg = crate::format::SAVE_TARGET_REASON;
 
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
@@ -4088,17 +4087,34 @@ fn colon_w_refuses_csv_target_and_saves_xlsx_as_new_target() {
     );
     assert!(!h.state.is_dirty());
 
-    // 任何文件 `:w <x>.csv`：拒絕，且不得先換存檔目標才失敗。
-    assert!(!type_cmd(&mut h, &format!("w {}", out_csv.display())));
-    assert_eq!(h.state.status(), Some(msg));
-    assert_eq!(
-        h.state.file_path(),
-        Some(csv.as_path()),
-        "rejected save-as must not move the save target"
-    );
-    assert!(!out_csv.exists(), "rejected save-as must not create a file");
+    // 任何文件 `:w <非 xlsx>`：拒絕，且不得先換存檔目標才失敗。
+    for target in [
+        dir.join("out.csv"),
+        dir.join("out.xls"),
+        dir.join("out.txt"),
+        dir.join("no-extension"),
+    ] {
+        assert!(
+            !type_cmd(&mut h, &format!("w {}", target.display())),
+            "{}",
+            target.display()
+        );
+        assert_eq!(h.state.status(), Some(msg), "{}", target.display());
+        assert_eq!(
+            h.state.file_path(),
+            Some(csv.as_path()),
+            "rejected save-as must not move the save target: {}",
+            target.display()
+        );
+        assert!(
+            !target.exists(),
+            "rejected save-as must not create a file: {}",
+            target.display()
+        );
+    }
 
-    // `:wq <x>.csv` 同樣拒絕，不離開。
+    // `:wq <非 xlsx>` 同樣拒絕，不離開。
+    let out_csv = dir.join("out.csv");
     assert!(!type_cmd(&mut h, &format!("wq {}", out_csv.display())));
     assert_eq!(h.state.status(), Some(msg));
     assert_eq!(h.state.file_path(), Some(csv.as_path()));
@@ -4120,14 +4136,14 @@ fn colon_w_refuses_csv_target_and_saves_xlsx_as_new_target() {
     assert_eq!(back.sheets[0].name, "data");
     assert_eq!(back.sheets[0].get(0, 0).value, Value::Text("a".to_string()));
     assert_eq!(back.sheets[0].get(1, 1).value, Value::Number(2.0));
-    // 存檔後 `:w` 走新目標，不再被 CSV 守衛擋。
+    // 存檔後 `:w` 走新目標，不再被守衛擋。
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(
         h.state.status(),
         Some(format!("已存檔 {}", out_xlsx.display()).as_str())
     );
 
-    // 存檔目標不是 CSV 的文件，`:w <x>.csv` 同樣被拒且目標不變。
+    // 存檔目標不是 xlsx 的文件，`:w <非 xlsx>` 同樣被拒且目標不變。
     let mut fresh = Harness::new(80, 20);
     let previous = dir.join("previous.xlsx");
     fresh.stage_file_path(previous.clone());
@@ -4135,14 +4151,16 @@ fn colon_w_refuses_csv_target_and_saves_xlsx_as_new_target() {
     type_str(&mut fresh, "draft");
     fresh.press(KeyCode::Esc);
     assert!(fresh.state.is_dirty());
-    assert!(!type_cmd(&mut fresh, &format!("w {}", out_csv.display())));
-    assert_eq!(fresh.state.status(), Some(msg));
-    assert_eq!(
-        fresh.state.file_path(),
-        Some(previous.as_path()),
-        "rejected save-as must not move a non-CSV target either"
-    );
-    assert!(fresh.state.is_dirty(), "rejected save must stay dirty");
+    for target in [&out_csv, &dir.join("draft.xls")] {
+        assert!(!type_cmd(&mut fresh, &format!("w {}", target.display())));
+        assert_eq!(fresh.state.status(), Some(msg));
+        assert_eq!(
+            fresh.state.file_path(),
+            Some(previous.as_path()),
+            "rejected save-as must not move a non-CSV target either"
+        );
+        assert!(fresh.state.is_dirty(), "rejected save must stay dirty");
+    }
     cleanup_csv_fixture(&csv);
 }
 
@@ -4171,37 +4189,66 @@ fn colon_w_saves_csv_open_workbook_with_sanitized_sheet_name() {
 }
 
 #[test]
-fn colon_new_rejects_csv_target_and_keeps_document() {
-    // #96（Seam 1）：`.csv` 不能當新檔的存檔目標；文件、存檔目標不變。
+fn colon_new_rejects_non_xlsx_target_and_keeps_document() {
+    // #124（Seam 1）：只有 .xlsx 能當新檔的存檔目標；文件、存檔目標不變，
+    // `:new!` 也不能繞過。
     let existing_csv = write_csv_fixture("taken.csv", "a\n");
     let dir = existing_csv
         .parent()
         .expect("fixture has a dir")
         .to_path_buf();
-    let new_csv = dir.join("new.csv");
     let new_xlsx = dir.join("new.xlsx");
     let mut h = Harness::new(120, 20);
     put_cell(&mut h, 0, 0, "keep");
     let before = h.state.workbook_snapshot();
 
-    let msg = format!("CSV 只能開啟，不能當存檔目標：{}", new_csv.display());
-    assert!(!type_cmd(&mut h, &format!("new {}", new_csv.display())));
-    assert_eq!(h.state.status(), Some(msg.as_str()));
-    assert_eq!(
-        h.state.workbook_snapshot(),
-        before,
-        "document must not change"
+    for target in [
+        dir.join("new.csv"),
+        dir.join("data.xls"),
+        dir.join("data.txt"),
+        dir.join("data"),
+    ] {
+        let msg = format!(
+            "{}：{}",
+            crate::format::SAVE_TARGET_REASON,
+            target.display()
+        );
+        assert!(
+            !type_cmd(&mut h, &format!("new {}", target.display())),
+            "{}",
+            target.display()
+        );
+        assert_eq!(h.state.status(), Some(msg.as_str()), "{}", target.display());
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "document must not change: {}",
+            target.display()
+        );
+        assert_eq!(
+            h.state.file_path(),
+            None,
+            "save target must not change: {}",
+            target.display()
+        );
+        assert!(
+            !target.exists(),
+            "rejected :new must not write a file: {}",
+            target.display()
+        );
+
+        // `:new!` 不能繞過存檔目標守衛。
+        assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
+        assert_eq!(h.state.status(), Some(msg.as_str()));
+        assert_eq!(h.state.workbook_snapshot(), before);
+    }
+
+    // 已存在的非 xlsx 也給存檔目標訊息，不先報「檔案已存在」。
+    let msg_existing = format!(
+        "{}：{}",
+        crate::format::SAVE_TARGET_REASON,
+        existing_csv.display()
     );
-    assert_eq!(h.state.file_path(), None, "save target must not change");
-    assert!(!new_csv.exists(), "rejected :new must not write a file");
-
-    // `:new!` 不能繞過 CSV 守衛。
-    assert!(!type_cmd(&mut h, &format!("new! {}", new_csv.display())));
-    assert_eq!(h.state.status(), Some(msg.as_str()));
-    assert_eq!(h.state.workbook_snapshot(), before);
-
-    // 已存在的 `.csv` 也給 CSV 訊息，不先報「檔案已存在」。
-    let msg_existing = format!("CSV 只能開啟，不能當存檔目標：{}", existing_csv.display());
     assert!(!type_cmd(
         &mut h,
         &format!("new {}", existing_csv.display())
@@ -4209,7 +4256,7 @@ fn colon_new_rejects_csv_target_and_keeps_document() {
     assert_eq!(h.state.status(), Some(msg_existing.as_str()));
     assert_eq!(h.state.workbook_snapshot(), before);
 
-    // 非 CSV 新檔不受影響。
+    // `.xlsx` 新檔不受影響。
     assert!(!type_cmd(&mut h, &format!("new {}", new_xlsx.display())));
     assert_eq!(h.state.file_path(), Some(new_xlsx.as_path()));
     assert_eq!(
@@ -4303,7 +4350,7 @@ fn colon_e_reports_binary_csv_and_keeps_document() {
     // #98（Seam 1）：檔首是 ZIP／OLE magic 的 `.csv` 顯示「內容不是 CSV」；
     // 目前文件、存檔目標與未存檔狀態都不變。
     let zip = write_csv_fixture("zip-disguised.csv", b"PK\x03\x04rest");
-    let ole = write_csv_fixture("ole-disguised.csv", b"\xD0\xCF\x11\xE0rest");
+    let ole = write_csv_fixture("ole-disguised.csv", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest");
     let target = tmp_xlsx("before-binary.xlsx");
     let mut h = Harness::new(120, 20);
     h.press(KeyCode::Char('i'));
@@ -4341,19 +4388,25 @@ fn colon_e_reports_binary_csv_and_keeps_document() {
 }
 
 #[test]
-fn colon_help_explains_csv_is_read_only() {
-    // #96（Seam 1）：`:help` 說清楚 `.csv` 可開啟、不可寫回。
+fn colon_help_says_only_xlsx_can_be_saved() {
+    // #124（Seam 1）：`:help` 不再只說 `.csv` 唯讀，改說存檔只認 .xlsx；
+    // 完整格式清單留給 #129。
     let mut h = Harness::new(320, 30);
     assert!(!type_cmd(&mut h, "help"));
     let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [".csv", "可開", "不可寫回"] {
-        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
-    }
+    assert!(
+        msg.contains(crate::format::SAVE_TARGET_REASON),
+        ":help must carry the shared save-target reason, got: {msg}"
+    );
+    assert!(
+        !msg.contains("不可寫回"),
+        ":help must drop the CSV-only note, got: {msg}"
+    );
     h.render();
     let text = h.buffer_text();
     assert!(
-        compact(&text).contains(&compact("不可寫回")),
-        ":help must render the CSV read-only note:\n{text}"
+        compact(&text).contains(&compact(crate::format::SAVE_TARGET_REASON)),
+        ":help must render the save-target rule:\n{text}"
     );
 }
 
@@ -4921,6 +4974,8 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
     let before = h.state.workbook_snapshot();
     let existing = tmp_xlsx("new-existing-target.xlsx");
     std::fs::write(&existing, b"placeholder").expect("write existing fixture");
+    let existing_dir = tmp_xlsx("new-existing-dir.xlsx");
+    std::fs::create_dir_all(&existing_dir).expect("create existing directory fixture");
     let missing_dir = std::env::temp_dir().join(format!(
         "excel-rs-new-{}-missing",
         std::time::SystemTime::now()
@@ -4942,13 +4997,11 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
             format!("new {}", existing.display()),
             format!("檔案已存在：{}（用 :e 開啟）", existing.display()),
         ),
-        // 既有目錄（沒有結尾分隔符）仍走「檔案已存在」，不是「無效檔名」。
+        // 既有目錄（沒有結尾分隔符、檔名帶 .xlsx）仍走「檔案已存在」，
+        // 不是「無效檔名」。
         (
-            format!("new {}", existing.parent().unwrap().display()),
-            format!(
-                "檔案已存在：{}（用 :e 開啟）",
-                existing.parent().unwrap().display()
-            ),
+            format!("new {}", existing_dir.display()),
+            format!("檔案已存在：{}（用 :e 開啟）", existing_dir.display()),
         ),
         (
             format!("new {}", missing_target.display()),
@@ -4987,6 +5040,7 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
         ":new must not overwrite an existing target"
     );
     let _ = std::fs::remove_file(&existing);
+    let _ = std::fs::remove_dir_all(&existing_dir);
     let _ = std::fs::remove_file(&fixture);
 }
 

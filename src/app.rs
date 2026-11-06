@@ -2809,11 +2809,11 @@ impl AppState {
         self.save_to(&path)
     }
 
-    /// 存檔到指定路徑：唯讀格式（`.csv`）不寫檔；只有寫出成功才把存檔目標
+    /// 存檔到指定路徑：只有 `.xlsx` 能寫（#124）；只有寫出成功才把存檔目標
     /// 換過去、才更新未存檔基準（ADR-0020）。
     fn save_to(&mut self, path: &Path) -> Result<(), String> {
-        if crate::io::is_read_only_format(path) {
-            return Err("CSV 唯讀，請用 :w <檔名>.xlsx 另存".to_string());
+        if !crate::format::Format::is_save_target(path) {
+            return Err(crate::format::SAVE_TARGET_REASON.to_string());
         }
         crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
             .map_err(|e| e.to_string())?;
@@ -2893,10 +2893,10 @@ impl AppState {
             if !crate::path::has_file_name(target) {
                 return Err(format!("無效的檔名：{}", target.display()));
             }
-            if crate::io::is_read_only_format(target) {
+            if !crate::format::Format::is_save_target(target) {
                 return Err(format!(
                     "{}：{}",
-                    crate::io::CSV_SAVE_TARGET_REASON,
+                    crate::format::SAVE_TARGET_REASON,
                     target.display()
                 ));
             }
@@ -3074,16 +3074,16 @@ impl AppState {
             }
             "q!" => true,
             "help" => {
-                self.set_status(
+                self.set_status(format!(
                     ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
-                     Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
-                     ? 按鍵綁定一覽"
-                        .to_string(),
-                );
+                     Ctrl-Alt-O 切換 | {} | :help 說明 | \
+                     ? 按鍵綁定一覽",
+                    crate::format::SAVE_TARGET_REASON
+                ));
                 false
             }
             "set" => {

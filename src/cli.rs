@@ -98,8 +98,8 @@ where
 
 /// 依檔案系統把啟動請求解析成可執行的 [`Startup`]（`#93`；會碰檔案系統）。
 ///
-/// 位置參數有有效檔名且存在→[`Startup::Open`]；不存在且屬唯讀格式（`.csv`）
-/// →[`StartupError`]（不能當新檔的存檔目標）；其餘不存在者父目錄存在才
+/// 位置參數有有效檔名且存在→[`Startup::Open`]；不存在且不是 `.xlsx` 存檔
+/// 目標→[`StartupError`]（不能當新檔的存檔目標）；其餘不存在者父目錄存在才
 /// [`Startup::NewAt`]，否則 [`StartupError`]。無效檔名一律錯誤；空父目錄
 /// （裸檔名）視為 cwd。
 pub fn resolve_startup(invocation: Invocation) -> Result<Startup, StartupError> {
@@ -111,10 +111,10 @@ pub fn resolve_startup(invocation: Invocation) -> Result<Startup, StartupError> 
     }
 }
 
-/// 位置參數的路徑解析：有效檔名且存在→開啟；不存在且屬唯讀格式→錯誤；
+/// 位置參數的路徑解析：有效檔名且存在→開啟；不存在且不是 `.xlsx`→錯誤；
 /// 其餘不存在者父目錄存在才是新檔目標。
 ///
-/// 路徑級錯誤（無效檔名、唯讀格式的缺檔、缺父目錄）在這裡先擋，不進 app；
+/// 路徑級錯誤（無效檔名、非 xlsx 的缺檔、缺父目錄）在這裡先擋，不進 app；
 /// 因此 [`StartupError::from_app_error`] 只會看到 app 的「開啟失敗」。
 fn resolve_file(path: PathBuf) -> Result<Startup, StartupError> {
     if !crate::path::has_file_name(&path) {
@@ -123,12 +123,12 @@ fn resolve_file(path: PathBuf) -> Result<Startup, StartupError> {
     if path.exists() {
         return Ok(Startup::Open(path));
     }
-    // `.csv` 只能開啟、不能寫回（ADR-0020），缺檔時不能變成「新檔＋存檔
-    // 目標」；在進 app 前就擋，啟動訊息中的路徑只出現一次。
-    if crate::io::is_read_only_format(&path) {
+    // 存檔目標只認 `.xlsx`（#124）：其他格式只能開啟，缺檔時不能變成
+    // 「新檔＋存檔目標」；在進 app 前就擋，啟動訊息中的路徑只出現一次。
+    if !crate::format::Format::is_save_target(&path) {
         return Err(StartupError::new(
             path,
-            crate::io::CSV_SAVE_TARGET_REASON.to_string(),
+            crate::format::SAVE_TARGET_REASON.to_string(),
         ));
     }
     if let Some(parent) = crate::path::missing_parent(&path) {
@@ -184,9 +184,8 @@ excel-rs — 終端機試算表（Vim 風格操控）
 用法：excel-rs [檔案]
 
 引數：
-  <檔案>  開啟既有的 xlsx，或開啟 `.csv`（只能讀取、不能寫回；存檔請用
-          :w <檔名>.xlsx）。路徑不存在時，建立以該路徑為存檔目標的新檔
-          （父目錄須存在；`.csv` 不能當存檔目標）
+  <檔案>  開啟既有的檔案，或建立以該路徑為存檔目標的新檔（父目錄須存在）。
+          其他格式為唯讀，存檔請用 :w <檔名>.xlsx；只有 .xlsx 能存
 
 選項：
   -h, --help     顯示此說明
@@ -258,31 +257,49 @@ mod tests {
 
     #[test]
     fn missing_file_in_existing_directory_becomes_new_at() {
+        // #124：缺檔的存檔目標只認 .xlsx，副檔名不分大小寫。
         let dir = unique_temp_path("resolve-new");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("book.xlsx");
-        let resolved = resolve_startup(Invocation::File(path.clone()));
-        assert_eq!(resolved, Ok(Startup::NewAt(path)));
+        for name in ["book.xlsx", "BOOK.XLSX"] {
+            let path = dir.join(name);
+            let resolved = resolve_startup(Invocation::File(path.clone()));
+            assert_eq!(resolved, Ok(Startup::NewAt(path)), "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn missing_csv_is_a_startup_error_not_a_new_target() {
-        // #99：`.csv` 是唯讀格式，不能當新檔的存檔目標；啟動解析就要擋，
-        // 且訊息中的路徑只出現一次。
-        let dir = unique_temp_path("resolve-csv-missing");
+    fn missing_non_xlsx_targets_are_startup_errors_not_new_targets() {
+        // #124：`.csv`／`.xls`／`.txt`／無副檔名都不能當新檔的存檔目標；
+        // 啟動解析就擋，訊息中的路徑只出現一次，也不建立檔案。
+        let dir = unique_temp_path("resolve-non-xlsx");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("data.csv");
-        let err = resolve_startup(Invocation::File(path.clone())).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "excel-rs: 開啟失敗：{}：CSV 只能開啟，不能當存檔目標",
-                path.display()
-            )
-        );
-        assert!(!path.exists(), "resolution must not create the target");
+        for name in ["data.csv", "data.xls", "data.txt", "data"] {
+            let path = dir.join(name);
+            let err = resolve_startup(Invocation::File(path.clone())).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "excel-rs: 開啟失敗：{}：{}",
+                    path.display(),
+                    crate::format::SAVE_TARGET_REASON
+                ),
+                "{name}"
+            );
+            assert!(!path.exists(), "resolution must not create {name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn help_states_the_xlsx_only_save_rule() {
+        // #124：`-h` 不再只說 `.csv` 唯讀，改說存檔只認 .xlsx；完整格式
+        // 清單留給 #129。
+        assert!(
+            HELP.contains(crate::format::SAVE_TARGET_REASON),
+            "HELP must carry the shared save-target reason: {HELP}"
+        );
+        assert!(!HELP.contains("不能寫回"), "HELP: {HELP}");
     }
 
     #[test]
@@ -303,7 +320,12 @@ mod tests {
 
     #[test]
     fn bare_filename_uses_the_current_directory_as_parent() {
-        let path = unique_temp_path("bare.xlsx");
+        // 裸檔名（無目錄）的父目錄是 cwd；#124 之後缺檔目標只認 .xlsx。
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = PathBuf::from(format!("excel-rs-cli-bare-{nanos}.xlsx"));
         assert!(!path.exists(), "fixture must not exist");
         let resolved = resolve_startup(Invocation::File(path.clone()));
         assert_eq!(resolved, Ok(Startup::NewAt(path)));

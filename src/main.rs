@@ -6,6 +6,7 @@ mod commit;
 mod config;
 mod csv;
 mod editor;
+mod format;
 mod formula;
 mod io;
 mod model;

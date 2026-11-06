@@ -2,7 +2,8 @@
 //!
 //! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。
 //!
-//! - 讀：calamine 讀 xlsx（值 + 公式字串，樣式/圖表丟棄）。
+//! - 讀：依副檔名分派（#124）；目前 CSV 走自寫 reader，其餘（含未知副檔名）
+//!   走 calamine 的 xlsx 串流 reader（值 + 公式字串，樣式/圖表丟棄）。
 //! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
 //!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
@@ -17,6 +18,7 @@ use calamine::{CellErrorType, DataRef, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
+use crate::format::Format as FileFormat;
 use crate::model::{Cell, CellError, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Value, Workbook};
 use thiserror::Error;
 
@@ -162,21 +164,22 @@ pub(crate) struct CsvTruncation {
 /// 讀取檔案成工作簿 + CSV 截斷旗標（xlsx 恆為不截斷）。
 ///
 /// `app::open_path` 用這個入口把旗標組成狀態列訊息；復原與既有測試仍走
-/// [`load_workbook`]（只關心內容）。CSV 的上限由這裡傳入模型的現行上限
-/// （#116）；#117 把模型上限換成 Excel 全格時只動這一處。
+/// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：目前
+/// 只有 `.csv` 離開 OOXML 路徑，其餘（含未知副檔名）照舊當 OOXML 試；
+/// #126–#128 在此接上 xls／xlsb／ods reader。
 pub(crate) fn load_workbook_with_truncation(
     path: &Path,
 ) -> Result<(Workbook, CsvTruncation), IoError> {
-    if is_read_only_format(path) {
-        load_csv_workbook(
+    match FileFormat::from_path(path) {
+        FileFormat::Csv => load_csv_workbook(
             path,
             CsvLimits {
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
-        )
-    } else {
-        load_xlsx_workbook(path).map(|workbook| (workbook, CsvTruncation::default()))
+        ),
+        // #126–#128 接上 xls／xlsb／ods；在那之前與未知副檔名一樣試 OOXML。
+        _ => load_xlsx_workbook(path).map(|workbook| (workbook, CsvTruncation::default())),
     }
 }
 
@@ -185,20 +188,6 @@ pub(crate) fn load_workbook_with_truncation(
 pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
     load_workbook_with_truncation(path).map(|(workbook, _)| workbook)
 }
-
-/// 存檔目標是否屬唯讀格式（ADR-0020）：目前只有 `.csv`，不分大小寫。
-///
-/// 唯讀判定只有這一處；載入分派、存檔守衛與新檔守衛共用。
-pub(crate) fn is_read_only_format(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
-}
-
-/// 唯讀格式不能當存檔目標的使用者原因（ADR-0020）。
-///
-/// `app` 與 `cli` 共用同一句，路徑由呼叫端接上：`app` 接 `<原因>：<路徑>`，
-/// `cli` 只傳原因、由 `StartupError` 的 Display 接一次路徑。
-pub(crate) const CSV_SAVE_TARGET_REASON: &str = "CSV 只能開啟，不能當存檔目標";
 
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
 ///
@@ -1166,7 +1155,7 @@ mod tests {
             ("zip-disguised.csv", b"PK\x03\x04rest".as_slice(), "ZIP"),
             (
                 "ole-disguised.csv",
-                b"\xD0\xCF\x11\xE0rest".as_slice(),
+                b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest".as_slice(),
                 "OLE",
             ),
         ] {
@@ -1269,6 +1258,43 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ooxml_family_extensions_open_like_xlsx() {
+        // #124：`.xlsm/.xltx/.xltm/.xlam` 走同一條 xlsx 串流 reader，內容與
+        // 同檔名的 `.xlsx` 一致；副檔名不分大小寫；未知副檔名照舊當 OOXML 試。
+        use crate::model::Workbook;
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("hello")).unwrap();
+        wb.sheets[0].set(1, 0, Cell::from_input("21")).unwrap();
+        wb.sheets[0].set(1, 1, Cell::from_input("=A2*2")).unwrap();
+        wb.add_sheet("Other").unwrap();
+        wb.sheets[1].set(0, 0, Cell::from_input("second")).unwrap();
+        let mut seed = crate::formula::all_formula_seed(&wb);
+        crate::formula::recalc(&mut wb, &mut seed);
+        let xlsx = tmp_path("family.xlsx");
+        save_workbook(&wb, &xlsx).expect("write xlsx fixture");
+        let expected = load_workbook(&xlsx).expect("xlsx fixture must load");
+        let bytes = std::fs::read(&xlsx).expect("read xlsx fixture bytes");
+        for name in [
+            "family.xlsm",
+            "family.XLSM",
+            "family.xltx",
+            "family.xltm",
+            "family.xlam",
+            "family.Xlsx",
+            "mystery.dat",
+            "no-extension",
+        ] {
+            let path = tmp_path(name);
+            std::fs::write(&path, &bytes).expect("write OOXML copy");
+            let back = load_workbook(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(back, expected, "{name} must open like the .xlsx source");
+            assert_eq!(back.sheets.len(), 2, "{name}: sheet count");
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_file(&xlsx);
     }
 
     #[test]

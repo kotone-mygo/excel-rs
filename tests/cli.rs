@@ -82,37 +82,37 @@ fn help_flags_exit_zero_and_point_to_help() {
             out.stdout
         );
         assert!(
-            out.stdout.contains(".csv"),
-            "{flag} stdout must mention .csv: {}",
+            out.stdout.contains(".xlsx"),
+            "{flag} stdout must mention .xlsx: {}",
             out.stdout
         );
         assert!(
-            out.stdout.contains("不能寫回"),
-            "{flag} stdout must explain CSV is read-only: {}",
+            out.stdout.contains("只有 .xlsx 能存"),
+            "{flag} stdout must explain only .xlsx can be saved: {}",
             out.stdout
         );
     }
 }
 
 #[test]
-fn missing_csv_exits_one_before_the_tui_with_the_path_once() {
-    // #99：`.csv` 不能當存檔目標；啟動就拒絕（run 的 10 秒逾時釘住不進 TUI）。
-    let dir = unique_temp_dir("missing-csv");
-    let path = dir.join("missing.csv");
-    let out = run([path.as_os_str()]);
-    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
-    let expected = format!(
-        "excel-rs: 開啟失敗：{}：CSV 只能開啟，不能當存檔目標",
-        path.display()
-    );
-    assert_eq!(out.stderr.trim_end(), expected);
-    assert_eq!(
-        occurrences(&out.stderr, &path.display().to_string()),
-        1,
-        "path must appear once: {}",
-        out.stderr
-    );
-    assert!(!path.exists(), "startup must not create a CSV target");
+fn missing_non_xlsx_exits_one_before_the_tui_with_the_path_once() {
+    // #124：只有 .xlsx 能當存檔目標；缺檔的 .csv／.xls／.txt／無副檔名在
+    // 啟動就拒絕（run 的 10 秒逾時釘住不進 TUI）。
+    let dir = unique_temp_dir("missing-non-xlsx");
+    for name in ["missing.csv", "missing.xls", "missing.txt", "plain"] {
+        let path = dir.join(name);
+        let out = run([path.as_os_str()]);
+        assert_eq!(out.code, Some(1), "{name} stderr: {}", out.stderr);
+        let expected = format!("excel-rs: 開啟失敗：{}：只有 .xlsx 能存", path.display());
+        assert_eq!(out.stderr.trim_end(), expected, "{name}");
+        assert_eq!(
+            occurrences(&out.stderr, &path.display().to_string()),
+            1,
+            "{name}: path must appear once: {}",
+            out.stderr
+        );
+        assert!(!path.exists(), "startup must not create {name}");
+    }
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 
