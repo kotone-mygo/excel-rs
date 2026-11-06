@@ -3791,6 +3791,13 @@ fn read_only_status(path: &std::path::Path) -> String {
     )
 }
 
+/// 提交進 repo 的 `.xls` fixture（`tests/fixtures/xls/`，#126）。
+fn xls_fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/xls")
+        .join(name)
+}
+
 /// xlsx zip 內某個 part 的文字（`:w` 型別驗收用）。
 fn xlsx_part(path: &std::path::Path, name: &str) -> String {
     use std::io::Read;
@@ -3895,6 +3902,137 @@ fn colon_e_marks_read_only_formats_but_not_xlsx() {
     );
     let _ = std::fs::remove_file(&read_only);
     let _ = std::fs::remove_file(&writable);
+}
+
+// ---- xls 讀取（#126） ----
+
+#[test]
+fn colon_e_opens_xls_with_values_formulas_and_read_only_notice() {
+    // #126（app seam）：`.xls` 開啟後值與公式進模型；狀態列顯示唯讀提示，
+    // 公式列顯示 `=A1*2` 原文。
+    use crate::model::Value;
+    let path = xls_fixture("formulas.xls");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    assert_eq!(h.state.status(), Some(read_only_status(&path).as_str()));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.sheet_name(1), Some("Sheet2"));
+    assert_eq!(h.state.value(0, 0), Value::Number(10.0));
+    h.place_cursor(1, 0);
+    assert_eq!(h.state.formula_text(1, 0), Some("=A1*2".to_string()));
+    assert_eq!(h.state.value(1, 0), Value::Number(20.0));
+    h.render();
+    assert_eq!(
+        h.status_rows()[1],
+        "=A1*2",
+        "the formula line must show the BIFF formula with its = prefix"
+    );
+    assert!(
+        h.status_rows()[0].contains("唯讀格式，存檔請用 :w <檔名>.xlsx"),
+        "status row must show the read-only hint, got: {}",
+        h.status_rows()[0]
+    );
+}
+
+#[test]
+fn colon_e_xls_edit_recalcs_dependent_formulas() {
+    // #126 驗收：開啟後改 A1，依賴它的 BIFF 公式經提交接縫重算；跨表
+    // `Sheet2!A1` 參照也正確。
+    use crate::model::Value;
+    let path = xls_fixture("formulas.xls");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    edit_commit(&mut h, 0, 0, "5");
+    assert_eq!(h.state.value(0, 0), Value::Number(5.0));
+    assert_eq!(h.state.value(1, 0), Value::Number(10.0), "A2 = A1*2");
+    assert_eq!(
+        h.state.value(2, 0),
+        Value::Number(110.0),
+        "A3 = 2*Sheet2!A1 must not change"
+    );
+    assert_eq!(
+        h.state.value(3, 0),
+        Value::Number(60.0),
+        "A4 = A1+Sheet2!A1 must use the edited A1"
+    );
+    assert_eq!(h.state.formula_text(1, 0), Some("=A1*2".to_string()));
+}
+
+/// 把 `formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成未定義
+/// 的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...` 佔位字串。
+fn corrupt_xls_formula_fixture(dst: &std::path::Path) {
+    const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
+    let mut bytes = std::fs::read(xls_fixture("formulas.xls")).expect("read fixture");
+    let at = bytes
+        .windows(TOKENS.len())
+        .position(|window| window == TOKENS)
+        .expect("A1*2 token stream must exist in the fixture");
+    bytes[at] = 0xFF;
+    std::fs::write(dst, bytes).expect("write corrupt formula fixture");
+}
+
+#[test]
+fn colon_e_xls_unparseable_formula_reports_a_partial_load() {
+    // #126 驗收：解析不了的非空公式不進模型、該格退回值，狀態列在唯讀
+    // 提示旁顯示「部分公式未載入 1 格」。
+    use crate::model::Value;
+    let path = tmp_xlsx("unparseable.xls");
+    corrupt_xls_formula_fixture(&path);
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（部分公式未載入 1 格；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+                path.display()
+            )
+            .as_str()
+        )
+    );
+    h.place_cursor(1, 0);
+    assert_eq!(h.state.formula_text(1, 0), None);
+    assert_eq!(h.state.value(1, 0), Value::Number(20.0));
+    assert_eq!(h.state.formula_text(2, 0), Some("=2*Sheet2!A1".to_string()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
+    // #126 驗收：開 `.xls` 後 `:w out.xlsx` 成功、另存後再開值與可解析公式
+    // 一致；`:w out.xls` 被既有存檔守衛拒絕且不建檔。
+    let path = xls_fixture("formulas.xls");
+    let original = crate::io::load_workbook(&path).expect("fixture must load");
+    let out = tmp_xlsx("xls-roundtrip.xlsx");
+    let rejected = tmp_xlsx("xls-rejected.xls");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
+    assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(
+        !rejected.exists(),
+        "a rejected .xls target must not be written"
+    );
+
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    assert!(!h.state.is_dirty());
+
+    let reopened = crate::io::load_workbook(&out).expect("saved xlsx must reopen");
+    assert_eq!(
+        reopened, original,
+        "values, formulas and sheet order must survive the xls -> xlsx save"
+    );
+    let _ = std::fs::remove_file(&out);
 }
 
 // ---- CSV 唯讀開啟（#95） ----
