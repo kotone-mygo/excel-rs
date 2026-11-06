@@ -6,22 +6,24 @@
 //! 位址、把值與公式寫進模型，不在 `io` 成長 loader 程式碼。
 //!
 //! 政策沿用 xlsx loader：表名與順序照檔、`> MAX_SHEETS` 拒絕、單表讀不動
-//! 留空表、空簿兜底一張 `Sheet1`。
+//! 留空表、空簿兜底一張 `Sheet1`。錯誤分級（密碼／容器不符／通用）由 #125
+//! 在分派層與 [`classify_reader_error`] 統一處理，本檔不複製判斷。
 
 use std::io::BufReader;
 use std::path::Path;
 
-use calamine::{Reader, Xls};
+use calamine::{Reader, Xls, XlsError};
 
-use crate::io::{IoError, LoadSummary, data_to_value, load_formula_cell};
+use crate::io::{IoError, LoadSummary, classify_reader_error, data_to_value, load_formula_cell};
 use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.xls`／`.xlt`／`.xla` 成工作簿與載入摘要。
 pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xls<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file))
-            .map_err(|e| IoError::Parse(format!("{e:?}")))?;
+        calamine::open_workbook_from_rs(BufReader::new(file)).map_err(|e| {
+            classify_reader_error(matches!(&e, XlsError::Password), format!("{e:?}"))
+        })?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok((Workbook::new(), LoadSummary::default()));
@@ -282,5 +284,47 @@ mod tests {
             Some("=2*Sheet2!A1"),
             "other formulas on the same sheet must survive"
         );
+    }
+
+    #[test]
+    fn xls_password_protected_file_reports_password() {
+        // #126 驗收（#125 分級）：BIFF 的 FilePass 由 calamine 回
+        // `XlsError::Password`，loader 升成一級密碼訊息，細節留在 payload。
+        let err = load_workbook(&fixture("password_protected.xls"))
+            .expect_err("password-protected xls must not load");
+        assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
+        match err {
+            IoError::Password(detail) => assert!(
+                detail.contains("Password"),
+                "the reader detail must stay in the payload, got: {detail}"
+            ),
+            other => panic!("expected a password error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn xls_with_zip_content_reports_a_container_mismatch() {
+        // #126 驗收（#125 分級）：`.xls` 內容其實是 ZIP（xlsx）時，分派層的
+        // 容器矛盾把通用解析失敗升級成「內容不是 xls」；細節只進 log。
+        let source = tmp_path("source.xlsx");
+        crate::io::save_workbook(&Workbook::new(), &source).expect("write xlsx source");
+        let bytes = std::fs::read(&source).expect("read xlsx source");
+        let disguised = tmp_path("disguised.xls");
+        std::fs::write(&disguised, bytes).expect("write ZIP-disguised xls");
+        let err = load_workbook(&disguised).expect_err("ZIP content named .xls must not load");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&disguised);
+
+        assert_eq!(err.to_string(), "內容不是 xls（副檔名與內容不符？）");
+        match err {
+            IoError::Mismatch { format, detail } => {
+                assert_eq!(format, "xls");
+                assert!(
+                    detail.contains("ZIP"),
+                    "the container magic must stay in the payload, got: {detail}"
+                );
+            }
+            other => panic!("expected a container mismatch, got {other:?}"),
+        }
     }
 }
