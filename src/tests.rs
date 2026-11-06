@@ -15338,3 +15338,132 @@ fn range_edit_preview_does_not_change_layout() {
         w.buffer_text()
     );
 }
+
+// ---- ODS 開啟與公式（#128） ----
+
+/// `tests/fixtures/ods/<name>`（提交的 ODS fixture）。
+fn ods_fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ods")
+        .join(name)
+}
+
+#[test]
+fn colon_e_opens_ods_with_a1_formula_in_the_formula_line_and_recalcs() {
+    // #128（Seam 2）：ODS 的 `of:=` 方言不進公式欄；開檔後改依賴會重算，
+    // 公式欄仍是 A1 語法。
+    use crate::model::Value;
+    let mut h = Harness::new(120, 20);
+    let path = ods_fixture("formulas.ods");
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.status(), Some(read_only_status(&path).as_str()));
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.sheet_name(1), Some("Other"));
+
+    // 公式欄顯示正規化後的 A1 語法（不是 `of:=SUM([.A1:.B2])`）。
+    h.place_cursor(0, 2);
+    assert_eq!(h.state.formula_text(0, 2), Some("=SUM(A1:B2)".to_string()));
+    h.render();
+    assert!(
+        h.status_rows()[1].contains("=SUM(A1:B2)"),
+        "formula line must show A1 syntax, got: {}",
+        h.status_rows()[1]
+    );
+    // 跨表公式也正規化（SheetJS 方言 `Other![.A1]`）。
+    assert_eq!(h.state.formula_text(2, 2), Some("=Other!A1+1".to_string()));
+    assert_eq!(
+        h.state.value(0, 2),
+        Value::Number(10.0),
+        "the file's cached value loads before any recalc"
+    );
+
+    // 改 A1（1 → 10）後 C1 重算：10+3+2+4 = 19。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('a'));
+    h.press(KeyCode::Char('0'));
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.value(0, 0), Value::Number(10.0));
+    assert_eq!(h.state.value(0, 2), Value::Number(19.0));
+    h.place_cursor(0, 2);
+    h.render();
+    assert!(
+        h.buffer_text().contains("19"),
+        "the grid must show the recalced formula"
+    );
+    assert!(
+        h.status_rows()[1].contains("=SUM(A1:B2)"),
+        "the formula line keeps A1 syntax after recalc"
+    );
+}
+
+#[test]
+fn colon_e_ods_reports_dropped_formulas_in_the_open_notice() {
+    // #128：解析不了的 ODS 公式退回只有值，狀態列以既有括號組提示。
+    let mut h = Harness::new(200, 20);
+    let path = ods_fixture("issues.ods");
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!(
+        "已開啟 {}（部分公式未載入 1 格；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("部分公式未載入 1 格"),
+        "status row must expose the dropped formula count, got: {}",
+        h.status_rows()[0]
+    );
+}
+
+#[test]
+fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
+    // #128（Seam 2）：ODS 只能讀；`:w out.ods` 被拒，`:w out.xlsx` 寫出
+    // 正規化後的公式與快取值。
+    use crate::model::Value;
+    let mut h = Harness::new(200, 20);
+    let path = ods_fixture("formulas.ods");
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("excel-rs-ods-save-{stamp}"));
+    std::fs::create_dir_all(&dir).expect("create save dir");
+    let out_ods = dir.join("out.ods");
+    assert!(!type_cmd(&mut h, &format!("w {}", out_ods.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(crate::format::SAVE_TARGET_REASON),
+        "a .ods save target is refused with the shared reason"
+    );
+    assert!(!out_ods.exists(), "the refused save must not create a file");
+
+    let out_xlsx = dir.join("out.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_xlsx.display()).as_str())
+    );
+    let back = crate::io::load_workbook(&out_xlsx).expect("saved xlsx must load");
+    assert_eq!(back.sheet_count(), 2);
+    assert_eq!(back.sheets[0].name, "Sheet1");
+    assert_eq!(back.sheets[1].name, "Other");
+    assert_eq!(
+        back.sheets[0]
+            .get(0, 2)
+            .formula
+            .map(|f| f.as_str().to_string()),
+        Some("=SUM(A1:B2)".to_string()),
+        "the A1 formula must survive the save"
+    );
+    assert_eq!(back.sheets[0].get(0, 2).value, Value::Number(10.0));
+    assert_eq!(
+        back.sheets[0]
+            .get(2, 2)
+            .formula
+            .map(|f| f.as_str().to_string()),
+        Some("=Other!A1+1".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
