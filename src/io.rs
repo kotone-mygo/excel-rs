@@ -999,8 +999,11 @@ mod tests {
 
     #[test]
     fn csv_field_types_survive_save_as_xlsx() {
-        // #121 驗收：存成 xlsx 後欄位以分類後的型別寫出，不是重新猜字串。
-        let path = write_csv_fixture("save-types.csv", b"6.00,00123,true,=SUM(A1:A3)\n");
+        // #121 驗收：存成 xlsx 後每個欄位都以分類後的型別寫出，不是重新猜字串。
+        let path = write_csv_fixture(
+            "save-types.csv",
+            b"6.00,00123,1.50,true,=SUM(A1:A3),2024-01-02,42\n",
+        );
         let wb = load_workbook(&path).expect("typed csv must load");
         let out = tmp_path("field-types.xlsx");
         save_workbook(&wb, &out).expect("save must succeed");
@@ -1021,15 +1024,30 @@ mod tests {
             shared.contains("00123"),
             "the string cell must keep the leading zero; got: {shared}"
         );
-        let boolean = cell_xml(&xml, "C1");
+        let spelled = cell_xml(&xml, "C1");
+        assert!(
+            spelled.contains("<v>1.5</v>") && !spelled.contains("t=\"s\""),
+            "1.50 must be written as a numeric cell; got: {spelled}"
+        );
+        let boolean = cell_xml(&xml, "D1");
         assert!(
             boolean.contains("t=\"b\"") && boolean.contains("<v>1</v>"),
             "true must be written as a boolean cell; got: {boolean}"
         );
-        let formula_text = cell_xml(&xml, "D1");
+        let formula_text = cell_xml(&xml, "E1");
         assert!(
             formula_text.contains("t=\"s\"") && !formula_text.contains("<f>"),
             "a `=` field must stay a string cell, never a formula; got: {formula_text}"
+        );
+        let date = cell_xml(&xml, "F1");
+        assert!(
+            date.contains("<v>45293</v>") && !date.contains("t=\"s\""),
+            "2024-01-02 must be written as a date serial; got: {date}"
+        );
+        let plain = cell_xml(&xml, "G1");
+        assert!(
+            plain.contains("<v>42</v>") && !plain.contains("t=\"s\""),
+            "42 must be written as a numeric cell; got: {plain}"
         );
         let _ = std::fs::remove_file(&out);
         cleanup_csv_fixture(&path);
