@@ -21,3 +21,13 @@ committed binaries are what the tests read.
 ## xlsb
 
 ## ods
+
+## errors
+
+| fixture | source | generation command | version |
+|---|---|---|---|
+| `errors/password_protected.xlsx` | `tafia/calamine` test corpus (MIT, Copyright 2016 Johann Tuffe), `tests/password_protected.xlsx` at commit `4c11648704d85aae22c7f9cfe8e589596cc91ef3` | `gh api 'repos/tafia/calamine/contents/tests/password_protected.xlsx?ref=4c11648704d85aae22c7f9cfe8e589596cc91ef3' --jq .content \| base64 -d > tests/fixtures/errors/password_protected.xlsx` | fetched 2026-11-06; calamine 0.36.1 opens it as `XlsxError::Password`; sha256 `caae96225a5fbe2f33b0224d638de88ba37700e1af5f14e3b95a7e92aa96453f` |
+
+The file is an OLE/CFB container with an `EncryptedPackage` stream, so its head
+is `D0 CF 11 E0…` even though the extension is `.xlsx`. The password tier must
+win over the container-mismatch tier (issue #125).
