@@ -66,7 +66,7 @@ impl IoError {
 ///
 /// 串流 API 逐格借用活頁簿的 shared strings（`SharedString`），映射規則與
 /// 舊 dense `Data` 路徑逐項相同（ADR-0025）：xlsx 的字串格永遠是文字，不跑
-/// CSV 的「顯示不變」重分類（ADR-0020）。
+/// CSV 的欄位分類（ADR-0026）。
 fn data_ref_to_value(data: &DataRef<'_>) -> Value {
     match data {
         DataRef::Empty => Value::Empty,
@@ -202,6 +202,9 @@ pub(crate) const CSV_SAVE_TARGET_REASON: &str = "CSV 只能開啟，不能當存
 
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
 ///
+/// 欄位型別由 [`Cell::from_field`] 判定（ADR-0026）：拼法不阻擋型別，前導零、
+/// 超過 15 位有效數字與 `=` 起頭留文字。
+///
 /// `limits` 由呼叫端傳入（#116）：production 傳模型上限，邊界測試注入小上限。
 fn load_csv_workbook(path: &Path, limits: CsvLimits) -> Result<(Workbook, CsvTruncation), IoError> {
     let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
@@ -222,7 +225,7 @@ fn load_csv_workbook(path: &Path, limits: CsvLimits) -> Result<(Workbook, CsvTru
             if field.is_empty() {
                 continue;
             }
-            let _ = ws.set(row, col, csv_cell(field));
+            let _ = ws.set(row, col, Cell::from_field(field));
         }
     }
     let truncation = CsvTruncation {
@@ -230,22 +233,6 @@ fn load_csv_workbook(path: &Path, limits: CsvLimits) -> Result<(Workbook, CsvTru
         cols: parsed.cols_truncated,
     };
     Ok((Workbook { sheets: vec![ws] }, truncation))
-}
-
-/// CSV 欄位 → 儲存格（ADR-0020「顯示不變」）：先跑鍵入分類，只有重新渲染的
-/// 字串等於未 `trim` 的欄位原文才採用該型別；其餘留文字。CSV 永不產生公式，
-/// 有效位數超過 15 也留文字（沿用既有精度門檻）。
-fn csv_cell(field: &str) -> Cell {
-    let typed = Cell::from_input(field);
-    if typed.formula.is_none() && typed.value.to_string() == field && !typed.loses_precision(field)
-    {
-        typed
-    } else {
-        Cell {
-            formula: None,
-            value: Value::Text(field.to_string()),
-        }
-    }
 }
 
 /// 工作表名＝檔名去副檔名：`[]:*?/\` 換 `_`、截到 31 個字元（Excel 上限，
@@ -590,18 +577,33 @@ mod tests {
         }
     }
 
-    /// xlsx 內 `xl/worksheets/sheet1.xml` 的文字（zip 檢查用，#117）。
-    fn sheet_xml(path: &Path) -> String {
+    /// xlsx zip 內某個 part 的文字（zip 檢查用）。
+    fn xlsx_part(path: &Path, name: &str) -> String {
         use std::io::Read;
         let file = std::fs::File::open(path).expect("open xlsx");
         let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
         let mut xml = String::new();
         archive
-            .by_name("xl/worksheets/sheet1.xml")
-            .expect("sheet1.xml exists")
+            .by_name(name)
+            .unwrap_or_else(|_| panic!("{name} exists"))
             .read_to_string(&mut xml)
-            .expect("read sheet1.xml");
+            .expect("read xlsx part");
         xml
+    }
+
+    /// xlsx 內 `xl/worksheets/sheet1.xml` 的文字（zip 檢查用，#117）。
+    fn sheet_xml(path: &Path) -> String {
+        xlsx_part(path, "xl/worksheets/sheet1.xml")
+    }
+
+    /// sheet XML 內某一格的完整 `<c ...>...</c>` 元素。
+    fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
+        let open = format!(r#"<c r="{reference}""#);
+        let start = xml.find(&open).unwrap_or_else(|| {
+            panic!("cell {reference} missing; got: {xml}");
+        });
+        let end = xml[start..].find("</c>").expect("cell element closes") + 4;
+        &xml[start..start + end]
     }
 
     /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
@@ -928,14 +930,14 @@ mod tests {
     }
 
     #[test]
-    fn csv_fields_adopt_types_only_when_display_unchanged() {
-        // #96（Seam 2）：先跑 `Cell::from_input`，只有重新渲染的字串等於未 `trim`
-        // 原文才採用型別；有效位數 > 15 留文字；CSV 永不產生公式格。
+    fn csv_fields_classify_by_value_not_by_display() {
+        // #121（ADR-0026）：拼法不再阻擋型別；前導零、精度與 `=` 起頭留文字，
+        // `'` 是資料。欄位周邊空白不再保留（`"   "` 是空格子）。
         let path = write_csv_fixture(
             "types.csv",
-            b"42,-3.5,2024-01-02,TRUE,00123,1.50\n\
+            b"42,-3.5,2024-01-02,TRUE,00123,6.00\n\
               1e5,true,=SUM(A1:A3),10000000000000000000,,\"   \"\n\
-              1000000000000000\n",
+              1000000000000000,'123, 42 \n",
         );
         let wb = load_workbook(&path).expect("typed csv must load");
         let ws = &wb.sheets[0];
@@ -944,9 +946,22 @@ mod tests {
         assert_eq!(ws.get(0, 2).value, Value::Date("2024-01-02".to_string()));
         assert_eq!(ws.get(0, 3).value, Value::Bool(true));
         assert_eq!(ws.get(0, 4).value, Value::Text("00123".to_string()));
-        assert_eq!(ws.get(0, 5).value, Value::Text("1.50".to_string()));
-        assert_eq!(ws.get(1, 0).value, Value::Text("1e5".to_string()));
-        assert_eq!(ws.get(1, 1).value, Value::Text("true".to_string()));
+        assert_eq!(
+            ws.get(0, 5).value,
+            Value::Number(6.0),
+            "a spelling difference must not keep 6.00 as text"
+        );
+        assert_eq!(
+            ws.get(0, 5).value.to_string(),
+            "6",
+            "6.00 must render without the trailing zeros"
+        );
+        assert_eq!(
+            ws.get(1, 0).value,
+            Value::Number(100000.0),
+            "1e5 is a number, not text"
+        );
+        assert_eq!(ws.get(1, 1).value, Value::Bool(true));
         assert_eq!(ws.get(1, 2).value, Value::Text("=SUM(A1:A3)".to_string()));
         assert_eq!(
             ws.get(1, 2).formula,
@@ -961,14 +976,80 @@ mod tests {
         assert_eq!(ws.get(1, 4).value, Value::Empty);
         assert_eq!(
             ws.get(1, 5).value,
-            Value::Text("   ".to_string()),
-            "whitespace-only field must stay text"
+            Value::Empty,
+            "whitespace-only field must classify to an empty cell"
         );
         assert_eq!(
             ws.get(2, 0).value,
             Value::Text("1000000000000000".to_string()),
             "16 significant digits must stay text"
         );
+        assert_eq!(
+            ws.get(2, 1).value,
+            Value::Text("'123".to_string()),
+            "a leading quote is data, not a text escape"
+        );
+        assert_eq!(
+            ws.get(2, 2).value,
+            Value::Number(42.0),
+            "a field keeps classifying after the trimmed whitespace is dropped"
+        );
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_field_types_survive_save_as_xlsx() {
+        // #121 驗收：存成 xlsx 後每個欄位都以分類後的型別寫出，不是重新猜字串。
+        let path = write_csv_fixture(
+            "save-types.csv",
+            b"6.00,00123,1.50,true,=SUM(A1:A3),2024-01-02,42\n",
+        );
+        let wb = load_workbook(&path).expect("typed csv must load");
+        let out = tmp_path("field-types.xlsx");
+        save_workbook(&wb, &out).expect("save must succeed");
+        let xml = sheet_xml(&out);
+
+        let number = cell_xml(&xml, "A1");
+        assert!(
+            number.contains("<v>6</v>") && !number.contains("t=\"s\""),
+            "6.00 must be written as a numeric cell; got: {number}"
+        );
+        let text = cell_xml(&xml, "B1");
+        assert!(
+            text.contains("t=\"s\""),
+            "00123 must be written as a string cell; got: {text}"
+        );
+        let shared = xlsx_part(&out, "xl/sharedStrings.xml");
+        assert!(
+            shared.contains("00123"),
+            "the string cell must keep the leading zero; got: {shared}"
+        );
+        let spelled = cell_xml(&xml, "C1");
+        assert!(
+            spelled.contains("<v>1.5</v>") && !spelled.contains("t=\"s\""),
+            "1.50 must be written as a numeric cell; got: {spelled}"
+        );
+        let boolean = cell_xml(&xml, "D1");
+        assert!(
+            boolean.contains("t=\"b\"") && boolean.contains("<v>1</v>"),
+            "true must be written as a boolean cell; got: {boolean}"
+        );
+        let formula_text = cell_xml(&xml, "E1");
+        assert!(
+            formula_text.contains("t=\"s\"") && !formula_text.contains("<f>"),
+            "a `=` field must stay a string cell, never a formula; got: {formula_text}"
+        );
+        let date = cell_xml(&xml, "F1");
+        assert!(
+            date.contains("<v>45293</v>") && !date.contains("t=\"s\""),
+            "2024-01-02 must be written as a date serial; got: {date}"
+        );
+        let plain = cell_xml(&xml, "G1");
+        assert!(
+            plain.contains("<v>42</v>") && !plain.contains("t=\"s\""),
+            "42 must be written as a numeric cell; got: {plain}"
+        );
+        let _ = std::fs::remove_file(&out);
         cleanup_csv_fixture(&path);
     }
 
@@ -1275,7 +1356,7 @@ mod tests {
 
     #[test]
     fn xlsx_text_is_never_reclassified_by_csv_rules() {
-        // #113 characterization：ADR-0020 的「顯示不變」重分類只適用 CSV。
+        // #113 characterization：CSV 的欄位分類（ADR-0026）只適用 CSV。
         // xlsx 的字串格即使長得像數字、布林或公式，讀回仍是文字、沒有公式。
         use crate::model::Workbook;
         let texts = ["42", "00123", "1e5", "TRUE", "=SUM(A1:A2)"];

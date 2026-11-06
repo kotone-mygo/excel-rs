@@ -267,6 +267,47 @@ impl Cell {
         Self::text(s)
     }
 
+    /// 由檔案欄位建儲存格（ADR-0026 欄位分類）：跑鍵入分類，只有三道守門退回
+    /// 文字——多餘前導零、超過 15 位有效數字、`=` 起頭；`'` 在欄位裡是資料。
+    ///
+    /// 與 [`Self::from_input`] 的差別是明文規則，不是巧合：欄位沒有預覽也沒有
+    /// 文字逃生口，所以 `'` 不剝前綴、`=` 不建公式格，退回時存未 `trim` 原文。
+    pub fn from_field(s: &str) -> Self {
+        let trimmed = s.trim();
+        // 欄位的 `'` 不是文字逃生口；`=` 起頭是資料（CSV injection）。
+        if s.starts_with('\'') || Formula::is_formula_str(trimmed) {
+            return Self::text(s);
+        }
+        let cell = Self::from_input(s);
+        if cell.loses_precision(s)
+            || (matches!(cell.value, Value::Number(_)) && Self::has_redundant_leading_zero(trimmed))
+        {
+            return Self::text(s);
+        }
+        cell
+    }
+
+    /// 數值欄位的整數部分有多餘前導零（`00123`、`00.5`、`-007`、`00`）。`0`、
+    /// `0.5`、`0e5`、`.5` 不是；前導零是識別碼的一部分，毀掉沒有逃生口
+    /// （ADR-0026）。補零年份的日期是日期，不是數值，不經這道守門。
+    fn has_redundant_leading_zero(literal: &str) -> bool {
+        let mantissa = Self::literal_mantissa(literal);
+        let integer = mantissa.split('.').next().unwrap_or(mantissa);
+        integer.len() >= 2 && integer.starts_with('0')
+    }
+
+    /// 去正負號、取指數之前的尾數；呼叫端負責 `trim`。
+    fn literal_mantissa(literal: &str) -> &str {
+        let literal = literal
+            .strip_prefix('+')
+            .or_else(|| literal.strip_prefix('-'))
+            .unwrap_or(literal);
+        match literal.find(['e', 'E']) {
+            Some(exponent) => &literal[..exponent],
+            None => literal,
+        }
+    }
+
     /// 鍵入字面值是否會失去精度：數字值且有效位數超過 15（ADR-0018）。
     ///
     /// 判準是有效位數，不是字串比對——`00123`、`1.50`、`1e5` 只是換寫法，
@@ -280,15 +321,7 @@ impl Cell {
     /// 字面值的有效位數：trim → 去正負號 → 取指數尾數 → 去小數點 → 去前導零
     /// → 去小數部分尾端零。整數尾端零仍算位數（`1000000000000000` 是 16 位）。
     fn significant_digits(input: &str) -> usize {
-        let literal = input.trim();
-        let literal = literal
-            .strip_prefix('+')
-            .or_else(|| literal.strip_prefix('-'))
-            .unwrap_or(literal);
-        let mantissa = match literal.find(['e', 'E']) {
-            Some(exponent) => &literal[..exponent],
-            None => literal,
-        };
+        let mantissa = Self::literal_mantissa(input.trim());
         let mut digits = Vec::new();
         let mut fraction_len = 0usize;
         let mut after_point = false;
@@ -1285,6 +1318,109 @@ mod tests {
     fn from_input_lone_quote_is_empty_cell() {
         // #88：`'` 之後為空 → 空儲存格（不是空字串文字值）。
         assert_eq!(Cell::from_input("'"), Cell::default());
+    }
+
+    #[test]
+    fn from_field_accepts_spellings_without_display_equality() {
+        // #121（ADR-0026）：拼法不阻擋型別；只有前導零、精度與公式留文字。
+        for (field, want) in [
+            ("6.00", Value::Number(6.0)),
+            ("1.50", Value::Number(1.5)),
+            ("1e5", Value::Number(100000.0)),
+            ("+42", Value::Number(42.0)),
+            (".5", Value::Number(0.5)),
+            ("5.", Value::Number(5.0)),
+            (" 42 ", Value::Number(42.0)),
+            ("42", Value::Number(42.0)),
+            ("true", Value::Bool(true)),
+            ("TRUE", Value::Bool(true)),
+            ("tRuE", Value::Bool(true)),
+            ("false", Value::Bool(false)),
+            ("2024-01-02", Value::Date("2024-01-02".to_string())),
+            ("2024-01-02 ", Value::Date("2024-01-02".to_string())),
+            // 前導零守門只針對數值；補零年份的日期仍是日期。
+            ("0001-01-01", Value::Date("0001-01-01".to_string())),
+        ] {
+            assert_eq!(Cell::from_field(field).value, want, "field {field:?}");
+        }
+        assert_eq!(Cell::from_field("   "), Cell::default());
+        assert_eq!(Cell::from_field(""), Cell::default());
+    }
+
+    #[test]
+    fn from_field_keeps_redundant_leading_zeros_as_text() {
+        // #121（ADR-0026）：整數部分長度 ≥ 2 且以 0 開頭是識別碼，原樣留文字。
+        for field in ["00123", "00.5", "-007", "00", "+00123", " 00123 "] {
+            assert_eq!(
+                Cell::from_field(field),
+                Cell {
+                    formula: None,
+                    value: Value::Text(field.to_string()),
+                },
+                "field {field:?} must stay verbatim text"
+            );
+        }
+        // 只有一個 0 的整數部分不是多餘前導零。
+        for (field, want) in [
+            ("0", Value::Number(0.0)),
+            ("0.5", Value::Number(0.5)),
+            ("0e5", Value::Number(0.0)),
+            (".5", Value::Number(0.5)),
+            ("1e5", Value::Number(100000.0)),
+        ] {
+            assert_eq!(Cell::from_field(field).value, want, "field {field:?}");
+        }
+    }
+
+    #[test]
+    fn from_field_keeps_more_than_15_significant_digits_as_text() {
+        // #121（ADR-0026）：沿用鍵入精度門檻，不另寫一套。
+        for field in [
+            "12345678901234567890",
+            "1000000000000000",
+            "10000000000000000000",
+        ] {
+            assert_eq!(
+                Cell::from_field(field),
+                Cell {
+                    formula: None,
+                    value: Value::Text(field.to_string()),
+                },
+                "field {field:?} must stay verbatim text"
+            );
+        }
+    }
+
+    #[test]
+    fn from_field_never_creates_formula_cells() {
+        // #121（ADR-0026）：`=` 起頭是 CSV injection，永不變公式格、原樣留文字。
+        for field in ["=SUM(A1:A3)", " =SUM(A1:A3)"] {
+            let cell = Cell::from_field(field);
+            assert_eq!(cell.formula, None, "field {field:?} must not be a formula");
+            assert_eq!(cell.value, Value::Text(field.to_string()));
+        }
+    }
+
+    #[test]
+    fn from_field_keeps_quote_as_data() {
+        // #121（ADR-0026）：`'` 是鍵入語法，CSV 欄位裡是資料，不剝前綴。
+        for field in ["'123", "'", "'=A1", "' 123 "] {
+            assert_eq!(
+                Cell::from_field(field),
+                Cell {
+                    formula: None,
+                    value: Value::Text(field.to_string()),
+                },
+                "field {field:?} must keep its quote"
+            );
+        }
+    }
+
+    #[test]
+    fn from_input_still_accepts_typed_leading_zeros() {
+        // #121：鍵入分類不受欄位分類影響；手打 `00123` 仍是數字 123。
+        assert_eq!(Cell::from_input("00123").value, Value::Number(123.0));
+        assert_eq!(Cell::from_input("6.00").value, Value::Number(6.0));
     }
 
     #[test]

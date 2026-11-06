@@ -27,8 +27,8 @@ calamine 0.36 的 `Xlsx::worksheet_cells_reader`／
 - **型別語意不變**：`DataRef` 照舊 `Data` 的規則映射（Int/Float→Number、
   String/SharedString→Text、Bool、DateTime→Date、DateTimeIso 前 10 碼判日期、
   DurationIso→Text、Error、Empty）；日期判定繼續用 calamine 的 styles。xlsx
-  字串不跑 `Cell::from_input`：ADR-0020 的「顯示不變」重分類仍只適用 CSV，
-  `42`、`TRUE`、`=SUM(A1:A2)` 在 xlsx 裡維持文字。
+  字串不跑 `Cell::from_input`／`Cell::from_field`：CSV 的欄位分類（ADR-0026）
+  只適用 CSV，`42`、`TRUE`、`=SUM(A1:A2)` 在 xlsx 裡維持文字。
 - **公式語意不變**：calamine 回傳的公式原文不帶 `=`，寫進 `Formula` 前補上；
   空公式字串視為沒有公式（快取值非空仍是值格）。公式格保留檔案內快取值，快取
   為空也保留公式格。shared formula 的展開仍由 calamine 依串流順序完成（anchor

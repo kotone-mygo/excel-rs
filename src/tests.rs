@@ -3783,6 +3783,30 @@ fn cleanup_csv_fixture(path: &std::path::Path) {
     }
 }
 
+/// xlsx zip 內某個 part 的文字（`:w` 型別驗收用）。
+fn xlsx_part(path: &std::path::Path, name: &str) -> String {
+    use std::io::Read;
+    let file = std::fs::File::open(path).expect("open xlsx");
+    let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+    let mut text = String::new();
+    archive
+        .by_name(name)
+        .unwrap_or_else(|_| panic!("{name} exists"))
+        .read_to_string(&mut text)
+        .expect("read xlsx part");
+    text
+}
+
+/// sheet1.xml 內某一格的完整 `<c ...>...</c>` 元素。
+fn xlsx_cell<'a>(xml: &'a str, reference: &str) -> &'a str {
+    let open = format!(r#"<c r="{reference}""#);
+    let start = xml
+        .find(&open)
+        .unwrap_or_else(|| panic!("cell {reference} missing; got: {xml}"));
+    let end = xml[start..].find("</c>").expect("cell element closes") + 4;
+    &xml[start..start + end]
+}
+
 // ---- CSV 唯讀開啟（#95） ----
 
 #[test]
@@ -3833,7 +3857,7 @@ fn colon_e_opens_csv_and_resets_document() {
     assert_eq!(
         h.state.value(1, 1),
         crate::model::Value::Number(42.0),
-        "display-unchanged numeric field must be a number"
+        "a numeric field must be a number under field classification"
     );
     let opened_status = format!("已開啟 {}", path.display());
     assert_eq!(h.state.status(), Some(opened_status.as_str()));
@@ -3867,45 +3891,6 @@ fn colon_e_opens_csv_and_resets_document() {
     );
     cleanup_csv_fixture(&path);
     let _ = std::fs::remove_file(&baseline);
-}
-
-#[test]
-fn colon_e_csv_types_and_quoted_newline_render() {
-    // #96（Seam 1）：型別只採「顯示不變」；`=` 不會變公式格；
-    // 引號內 CRLF 正規化成 LF 並在 grid 上顯示為多行。
-    use crate::model::Value;
-    let path = write_csv_fixture(
-        "types.csv",
-        "42,00123,1.50,true,=SUM(A1:A3),2024-01-02,TRUE\n\
-         note,\"line1\r\nline2\"\n",
-    );
-    let mut h = Harness::new(200, 20);
-    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    assert_eq!(h.state.value(0, 0), Value::Number(42.0));
-    assert_eq!(h.state.value(0, 1), Value::Text("00123".to_string()));
-    assert_eq!(h.state.value(0, 2), Value::Text("1.50".to_string()));
-    assert_eq!(h.state.value(0, 3), Value::Text("true".to_string()));
-    assert_eq!(h.state.value(0, 4), Value::Text("=SUM(A1:A3)".to_string()));
-    assert_eq!(
-        h.state.formula_text(0, 4),
-        None,
-        "CSV must never produce a formula cell"
-    );
-    assert_eq!(h.state.value(0, 5), Value::Date("2024-01-02".to_string()));
-    assert_eq!(h.state.value(0, 6), Value::Bool(true));
-    assert_eq!(h.state.value(1, 1), Value::Text("line1\nline2".to_string()));
-    h.render();
-    let text = h.buffer_text();
-    let line1 = text
-        .lines()
-        .position(|line| line.contains("line1"))
-        .expect("grid must show the first quoted line");
-    let line2 = text
-        .lines()
-        .position(|line| line.contains("line2"))
-        .expect("grid must show the second quoted line");
-    assert_ne!(line1, line2, "in-cell LF must render as multiple lines");
-    cleanup_csv_fixture(&path);
 }
 
 #[test]
@@ -4403,6 +4388,99 @@ fn colon_w_failed_write_keeps_save_target() {
     );
     assert!(h.state.is_dirty(), "failed write must stay dirty");
     let _ = std::fs::remove_file(&previous);
+}
+
+// ---- CSV 欄位分類（#121） ----
+
+#[test]
+fn colon_e_csv_types_by_value_and_quoted_newline_render() {
+    // #121（ADR-0026）：欄位分類值優先，拼法不阻擋型別；`=` 不會變公式格；
+    // 前導零仍是文字；引號內 CRLF 正規化成 LF 並在 grid 上顯示為多行。
+    use crate::model::Value;
+    let path = write_csv_fixture(
+        "types.csv",
+        "6.00,00123,1.50,true,=SUM(A1:A3),2024-01-02,TRUE,42\n\
+         note,\"line1\r\nline2\"\n",
+    );
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.value(0, 0), Value::Number(6.0));
+    assert_eq!(
+        h.state.cell_text(0, 0),
+        "6",
+        "6.00 must render as 6, not its original spelling"
+    );
+    assert_eq!(h.state.value(0, 1), Value::Text("00123".to_string()));
+    assert_eq!(h.state.value(0, 2), Value::Number(1.5));
+    assert_eq!(h.state.value(0, 3), Value::Bool(true));
+    assert_eq!(
+        h.state.cell_text(0, 3),
+        "TRUE",
+        "a CSV `true` field must render as TRUE"
+    );
+    assert_eq!(h.state.value(0, 4), Value::Text("=SUM(A1:A3)".to_string()));
+    assert_eq!(
+        h.state.formula_text(0, 4),
+        None,
+        "CSV must never produce a formula cell"
+    );
+    assert_eq!(h.state.value(0, 5), Value::Date("2024-01-02".to_string()));
+    assert_eq!(h.state.value(0, 6), Value::Bool(true));
+    assert_eq!(h.state.value(0, 7), Value::Number(42.0));
+    assert_eq!(h.state.value(1, 1), Value::Text("line1\nline2".to_string()));
+
+    // A1 is a real number now: an inserted formula over it computes 12.
+    h.place_cursor(2, 1);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=A1*2");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.value(2, 1), Value::Number(12.0));
+    assert_eq!(h.state.cell_text(2, 1), "12");
+
+    h.render();
+    let text = h.buffer_text();
+    let line1 = text
+        .lines()
+        .position(|line| line.contains("line1"))
+        .expect("grid must show the first quoted line");
+    let line2 = text
+        .lines()
+        .position(|line| line.contains("line2"))
+        .expect("grid must show the second quoted line");
+    assert_ne!(line1, line2, "in-cell LF must render as multiple lines");
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_csv_w_saves_classified_types_as_xlsx_cells() {
+    // #121 驗收：`:w out.xlsx` 之後 6.00 是數值格、00123 是字串格（zip 檢查）。
+    let csv = write_csv_fixture("save-types.csv", "6.00,00123\n");
+    let out = csv.parent().expect("fixture has a dir").join("out.xlsx");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+
+    let xml = xlsx_part(&out, "xl/worksheets/sheet1.xml");
+    let a1 = xlsx_cell(&xml, "A1");
+    assert!(
+        a1.contains("<v>6</v>") && !a1.contains("t=\"s\""),
+        "6.00 must be written as a numeric cell; got: {a1}"
+    );
+    let b1 = xlsx_cell(&xml, "B1");
+    assert!(
+        b1.contains("t=\"s\""),
+        "00123 must be written as a string cell; got: {b1}"
+    );
+    let shared = xlsx_part(&out, "xl/sharedStrings.xml");
+    assert!(
+        shared.contains("00123"),
+        "the string cell must keep the leading zero; got: {shared}"
+    );
+    cleanup_csv_fixture(&csv);
 }
 
 // ---- :e 開啟既有活頁簿與標題列（#90） ----
