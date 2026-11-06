@@ -67,6 +67,8 @@ pub struct RenderState<'a> {
     pub cmd_buffer: Option<&'a [char]>,
     /// 命令列 / 搜尋文字游標（字元索引）。
     pub cmd_cursor: usize,
+    /// 搜尋比對大小寫敏感（#122；輸入列右端指示與命中訊息共用）。
+    pub case_sensitive: bool,
     /// 未存檔變更（狀態列尾 ` [+]` 標記）。
     pub unsaved: bool,
     /// 存檔目標的檔名（basename；`None` 表示未命名，標題列用，#91）。
@@ -572,7 +574,21 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         };
         let mut spans = vec![Span::raw(prefix)];
         spans.extend(edit_line(buf, state.cmd_cursor).spans);
+        // #122：右端大小寫指示，提前算輸入列寬（尾端游標格佔 1 欄）判斷是否放得下。
+        let indicator = case_indicator(state.case_sensitive);
+        let input_width = prefix.len()
+            + display_width(&buf.iter().collect::<String>())
+            + usize::from(state.cmd_cursor >= buf.len());
         frame.render_widget(Paragraph::new(Line::from(spans)), status_area);
+        // #122：指示只在搜尋輸入；整段放不下（含 1 欄間隔）就整個省略，不擠輸入文字。
+        if state.mode == Mode::Search
+            && input_width + 1 + display_width(&indicator) <= status_area.width as usize
+        {
+            frame.render_widget(
+                Paragraph::new(Line::from(indicator)).alignment(ratatui::layout::Alignment::Right),
+                status_area,
+            );
+        }
         return;
     }
     // 公式列（#83）與公式提示列（#84）：狀態區第 2、3 列各一行，依終端顯示寬
@@ -586,6 +602,16 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         ratatui::text::Line::from(hint_line),
     ]);
     frame.render_widget(Paragraph::new(lines), status_area);
+}
+
+/// 搜尋大小寫標記（#122）：`aa` 不敏感、`Aa` 敏感；命中訊息與輸入列共用。
+pub fn case_marker(case_sensitive: bool) -> &'static str {
+    if case_sensitive { "Aa" } else { "aa" }
+}
+
+/// 搜尋輸入列右端指示（`[aa]`／`[Aa]`，#122；寬度由顯示寬量測）。
+pub fn case_indicator(case_sensitive: bool) -> String {
+    format!("[{}]", case_marker(case_sensitive))
 }
 
 /// 左對齊右補空格至目標顯示寬（#26 直欄對齊；寬度經共用 `text` 量測）。

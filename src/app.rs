@@ -383,6 +383,8 @@ pub struct AppState {
     cmd_cursor: usize,
     /// 上次搜尋字串（`n`/`N` 走訪依據，作用中工作表即時重算）。
     search_query: Option<String>,
+    /// 搜尋比對大小寫敏感（預設不敏感；session 狀態，`Alt+C`／`:set case` 切換，#122）。
+    case_sensitive: bool,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
     help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
@@ -446,6 +448,7 @@ impl AppState {
             cmd_buffer: Vec::new(),
             cmd_cursor: 0,
             search_query: None,
+            case_sensitive: false,
             help_visible: false,
             help_scroll: 0,
             help_vis_lines: crate::ui::overlay_visible_lines(20),
@@ -676,6 +679,12 @@ impl AppState {
     #[cfg(test)]
     pub fn search_query(&self) -> Option<&str> {
         self.search_query.as_deref()
+    }
+
+    /// 搜尋大小寫敏感（測試查詢；預設不敏感）。
+    #[cfg(test)]
+    pub fn case_sensitive(&self) -> bool {
+        self.case_sensitive
     }
 
     /// 活頁簿複本（測試查詢；只用於整體不變式的前後比較）。
@@ -2627,6 +2636,9 @@ impl AppState {
     }
 
     /// 當前工作表的值命中（列主序；空查詢回空）。
+    ///
+    /// 不敏感（預設）時兩邊做 Unicode 小寫再比對（ADR-0027）：不正規化、不套
+    /// locale、非完整 case folding。
     fn search_matches(&self, query: &str) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         if query.is_empty() {
@@ -2636,8 +2648,19 @@ impl AppState {
             Some(ws) => ws,
             None => return out,
         };
+        let needle = if self.case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
         for ((row, col), cell) in ws.iter_cells() {
-            if crate::ui::cell_text(cell).contains(query) {
+            let text = crate::ui::cell_text(cell);
+            let text = if self.case_sensitive {
+                text
+            } else {
+                text.to_lowercase()
+            };
+            if text.contains(&needle) {
                 out.push((row, col));
             }
         }
@@ -2655,11 +2678,19 @@ impl AppState {
         if q.is_empty() {
             return false;
         }
-        let hits = self.search_matches(&q);
+        self.search_query = Some(q.clone());
+        self.seek_search(&q);
+        false
+    }
+
+    /// 以查詢重算首命中並跳轉（`Enter` 與 Normal `Alt+C` 共用，#122）。
+    ///
+    /// 命中：游標（含）之後首個，否則繞回第一；無命中：游標不動並提示。
+    fn seek_search(&mut self, q: &str) {
+        let hits = self.search_matches(q);
         if hits.is_empty() {
-            self.search_query = Some(q.clone());
             self.set_status(format!("無命中：{q}"));
-            return false;
+            return;
         }
         let (cr, cc) = (self.cursor_row, self.cursor_col);
         let pos = hits
@@ -2669,9 +2700,47 @@ impl AppState {
         let (nr, nc) = hits[pos];
         self.cursor_row = nr;
         self.cursor_col = nc;
-        self.search_query = Some(q.clone());
-        self.set_status(format!("搜尋「{q}」 {}/{}", pos + 1, hits.len()));
-        false
+        let status = self.hit_status(q, pos, hits.len());
+        self.set_status(status);
+    }
+
+    /// 命中訊息（`搜尋「q」(aa) x/y`；`Enter`、`Alt+C`、`n`／`N` 共用，#122）。
+    fn hit_status(&self, q: &str, index: usize, len: usize) -> String {
+        format!(
+            "搜尋「{q}」({}) {}/{}",
+            crate::ui::case_marker(self.case_sensitive),
+            index + 1,
+            len
+        )
+    }
+
+    /// 搜尋大小寫模式訊息（`:set case`／無查詢的 `Alt+C`）。
+    fn case_status(&self) -> String {
+        format!(
+            "大小寫敏感：{}",
+            if self.case_sensitive { "開" } else { "關" }
+        )
+    }
+
+    /// `Alt+C` 在 Normal：翻轉大小寫並以已提交查詢立即重算（#122）。
+    ///
+    /// 無已提交查詢時只顯示模式；有查詢時走與 `Enter` 相同的定位規則。
+    fn toggle_search_case(&mut self) {
+        self.case_sensitive = !self.case_sensitive;
+        match self.search_query.clone() {
+            Some(q) => self.seek_search(&q),
+            None => {
+                let status = self.case_status();
+                self.set_status(status);
+            }
+        }
+    }
+
+    /// 設定搜尋大小寫敏感（`:set case on|off`；只設定不重算，#122）。
+    fn set_case_sensitive(&mut self, sensitive: bool) {
+        self.case_sensitive = sensitive;
+        let status = self.case_status();
+        self.set_status(status);
     }
 
     /// `n`/`N` 走訪（`dir = +1/-1`，含繞回；游標不在命中上則就近接續）。
@@ -2714,7 +2783,8 @@ impl AppState {
         let (nr, nc) = hits[next];
         self.cursor_row = nr;
         self.cursor_col = nc;
-        self.set_status(format!("搜尋「{q}」 {}/{}", next + 1, len));
+        let status = self.hit_status(&q, next, len);
+        self.set_status(status);
     }
 
     /// 進入命令列（`:`）。
@@ -2853,8 +2923,12 @@ impl AppState {
             ["vim", "off"] => self.set_vim(false),
             ["mouse", "on"] => self.set_mouse(true),
             ["mouse", "off"] => self.set_mouse(false),
+            ["case", "on"] => self.set_case_sensitive(true),
+            ["case", "off"] => self.set_case_sensitive(false),
             _ => {
-                self.report_error("用法：:set vim on|off | :set mouse on|off".to_string());
+                self.report_error(
+                    "用法：:set vim on|off | :set mouse on|off | :set case on|off".to_string(),
+                );
             }
         }
     }
@@ -3004,7 +3078,8 @@ impl AppState {
                     ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
-                     :set vim on|off、:set mouse on|off 切換 | / 搜尋 n/N 走訪 | \
+                     :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
+                     / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
                      Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
                      ? 按鍵綁定一覽"
                         .to_string(),
@@ -3068,6 +3143,13 @@ impl AppState {
                 return self.exec_command(&text);
             }
             Some(CmdlineAction::Cancel) => self.cancel_cmdline(),
+            // `Alt+C`（#122）：只有搜尋輸入且 Vim 開啟才翻旗標；命令列忽略。
+            // 只翻選項、不重算不移動游標，`Enter` 才以新模式執行。
+            Some(CmdlineAction::ToggleCase) if self.mode == Mode::Search && self.vim_enabled => {
+                self.case_sensitive = !self.case_sensitive;
+            }
+            // 命令列輸入或 vim 關閉：忽略。
+            Some(CmdlineAction::ToggleCase) => {}
             None => {}
         }
         false
@@ -3192,6 +3274,10 @@ impl AppState {
             Some(NormalAction::SearchPrev) => {
                 self.discard_count();
                 self.search_step(-1);
+            }
+            Some(NormalAction::ToggleSearchCase) => {
+                self.discard_count();
+                self.toggle_search_case();
             }
             // 開關已於 `handle_key` 的 Ctrl-Alt-O 預攔，此 arm 僅為窮舉。
             Some(NormalAction::ToggleVim) => self.discard_count(),
@@ -3838,6 +3924,7 @@ impl AppState {
                 .map(|block| (block.top, block.left, block.bottom, block.right)),
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
+            case_sensitive: self.case_sensitive,
             unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,

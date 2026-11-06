@@ -101,6 +101,8 @@ pub enum NormalAction {
     SearchNext,
     /// `N` 上個搜尋命中（#18；需 vim 開啟）。
     SearchPrev,
+    /// `Alt+C` 切換搜尋大小寫敏感（#122；僅 Normal，需 vim 開啟）。
+    ToggleSearchCase,
     /// `Ctrl-Alt-O` 切換 Vim 開關（#18；vim 開關無關）。
     ToggleVim,
     /// `u` 復原（#19；vim 開關無關，Visual 先退選取）。
@@ -210,6 +212,8 @@ pub enum CmdlineAction {
     Confirm,
     /// `Esc` / `Ctrl-C` 取消。
     Cancel,
+    /// `Alt+C` 切換搜尋大小寫敏感（#122；僅搜尋輸入）。
+    ToggleCase,
 }
 
 /// 將命令列 / 搜尋輸入按鍵譯為編輯命令（`None` = 忽略）。
@@ -218,6 +222,7 @@ pub enum CmdlineAction {
 /// - `Enter`：需無 `CONTROL`/`ALT` 才執行（#49：修飾鍵不誤送）。
 /// - `Backspace` / `Left` / `Right`：需無 `CONTROL`/`ALT`。
 /// - `Char('c'/'C') + CONTROL`（不可混 `ALT`）：取消。
+/// - `Char('c'/'C') + ALT`（不可混 `CONTROL`）：切換搜尋大小寫（#122）。
 /// - 其餘 `Char`：需無 `CONTROL`/`ALT` 才視為輸入（含中文 queries）。
 /// - `Up`/`Down` 等：`None`。
 pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<CmdlineAction> {
@@ -254,6 +259,9 @@ pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<Cmdlin
     if let KeyCode::Char(ch) = code {
         if ctrl && !alt && (ch == 'c' || ch == 'C') {
             return Some(CmdlineAction::Cancel);
+        }
+        if alt && !ctrl && (ch == 'c' || ch == 'C') {
+            return Some(CmdlineAction::ToggleCase);
         }
         if ctrl || alt {
             return None;
@@ -347,6 +355,14 @@ pub fn translate_normal(
     }
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let alt = mods.contains(KeyModifiers::ALT);
+    // Alt-C 搜尋大小寫切換（#122）：只在 Normal；Visual、Insert 忽略。
+    if mode == Mode::Normal
+        && alt
+        && !ctrl
+        && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        return Some(NormalAction::ToggleSearchCase);
+    }
     // Ctrl-U / Ctrl-D 半頁（只認 CONTROL，不可混 ALT）。
     if ctrl && !alt {
         match code {
@@ -1022,6 +1038,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "N",
             action: "上個命中",
             desc: "搜尋走訪",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: "Alt+C",
+            action: "大小寫切換",
+            desc: "搜尋比對大小寫敏感開關",
             needs_vim: true,
         },
     ]
@@ -1771,6 +1794,62 @@ mod tests {
     }
 
     #[test]
+    fn alt_c_toggles_search_case_only_in_normal_and_search_input() {
+        // #122：Alt+C 需 Vim 開啟；Normal 與搜尋輸入各自譯出切換動作。
+        use NormalAction as A;
+        let alt = KeyModifiers::ALT;
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('c'), alt),
+            Some(A::ToggleSearchCase)
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('C'), alt),
+            Some(A::ToggleSearchCase)
+        );
+        // Visual、vim 關閉、混 Ctrl、Insert 皆不認。
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('c'), alt),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Normal, false, KeyCode::Char('c'), alt),
+            None
+        );
+        assert_eq!(
+            translate_normal(
+                Mode::Normal,
+                true,
+                KeyCode::Char('c'),
+                alt | KeyModifiers::CONTROL
+            ),
+            None
+        );
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('c'), alt),
+            None
+        );
+        // 命令列／搜尋輸入：Alt+C 譯出 ToggleCase（僅搜尋輸入由 app 採用）。
+        use CmdlineAction as C;
+        assert_eq!(
+            translate_commandline(KeyCode::Char('c'), alt),
+            Some(C::ToggleCase)
+        );
+        assert_eq!(
+            translate_commandline(KeyCode::Char('C'), alt),
+            Some(C::ToggleCase)
+        );
+        assert_eq!(
+            translate_commandline(KeyCode::Char('c'), alt | KeyModifiers::CONTROL),
+            None
+        );
+        // 裸 `c` 仍是輸入字元。
+        assert_eq!(
+            translate_commandline(KeyCode::Char('c'), KeyModifiers::empty()),
+            Some(C::Type('c'))
+        );
+    }
+
+    #[test]
     fn help_directory_covers_all_variants_and_combos() {
         // #22 次切面：目錄真相源覆蓋測試。遍歷所有 Normal / Insert /
         // 命令列動作變體與組合鍵第二鍵，缺寫即失敗，防目錄與轉譯漂移。
@@ -1827,6 +1906,7 @@ mod tests {
                 NormalAction::EnterSearch => has("/"),
                 NormalAction::SearchNext => has("n"),
                 NormalAction::SearchPrev => has("N"),
+                NormalAction::ToggleSearchCase => has("Alt+C"),
                 NormalAction::ToggleVim => has("Ctrl-Alt-O"),
                 NormalAction::Undo => has("u"),
                 NormalAction::Redo => has("Ctrl-R"),
@@ -1863,6 +1943,7 @@ mod tests {
             NormalAction::EnterSearch,
             NormalAction::SearchNext,
             NormalAction::SearchPrev,
+            NormalAction::ToggleSearchCase,
             NormalAction::ToggleVim,
             NormalAction::Undo,
             NormalAction::Redo,
@@ -1928,6 +2009,7 @@ mod tests {
                 CmdlineAction::MoveRight => has("→"),
                 CmdlineAction::Confirm => has("Enter"),
                 CmdlineAction::Cancel => has("Esc") && has("Ctrl-C"),
+                CmdlineAction::ToggleCase => has("Alt+C"),
             }
         }
         for a in [
@@ -1937,6 +2019,7 @@ mod tests {
             CmdlineAction::MoveRight,
             CmdlineAction::Confirm,
             CmdlineAction::Cancel,
+            CmdlineAction::ToggleCase,
         ] {
             assert!(
                 cmdline_covered(a, entries),
