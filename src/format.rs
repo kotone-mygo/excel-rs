@@ -111,7 +111,6 @@ impl Format {
     }
 
     /// 這個格式預期的檔首容器；未知副檔名沒有預期（當 OOXML 試）。
-    #[allow(dead_code)]
     pub(crate) fn expected_container(self) -> Option<Container> {
         match self {
             Self::Xlsx
