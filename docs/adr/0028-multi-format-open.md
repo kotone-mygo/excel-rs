@@ -16,7 +16,7 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 ## Decisions
 
 - **副檔名 → reader（不分大小寫）**：`Format::from_path` 以
-  `eq_ignore_ascii_case` 判副檔名，`io::load_workbook_with_truncation` 依此
+  `eq_ignore_ascii_case` 判副檔名，`io::load_workbook_with_summary` 依此
   分派。`.xltx`／`.xltm` 不在 calamine 的自動對照表，但內容是合法 OOXML
   套件，我們的對照表直接收它們。
 
@@ -87,12 +87,12 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
   `tests/fixtures/README.md`。xlsb 的串流形狀以 code review 與 fixture 行為
   確認，不做 RSS 量測。改動終端繪製的驗收另見「實機驗證」。
 
-- **說明文字**：`-h`（`cli::HELP`）列出全部 11 個副檔名
-  （`.xlsx .xlsm .xltx .xltm .xlam .xls .xlt .xla .xlsb .ods .csv`）與
-  「只有 .xlsx 能存」。`:help` 仍是一行狀態列（狀態列只截斷、不換行），
-  完整清單放不下，所以完整清單住 `-h`；`:help` 開頭以
-  `支援格式見 -h；只有 .xlsx 能存` 指路。兩者都說存檔規則，格式清單可從
-  `:help` 找到（US27）。README 目前沒有使用說明，沒有另一份要同步的文字。
+- **說明文字**：`-h`（`cli::HELP`）與 `:help` 都列出全部 11 個副檔名
+  （`xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv`）並說
+  「只有 .xlsx 能存」。`:help` 是一行狀態列（只截斷、不換行），所以清單
+  以緊湊形式放在訊息開頭：`xlsx/…/csv；只有 .xlsx 能存 | …`，100 欄終端
+  的前段就看得到清單與存檔規則，完整說明仍住 `-h`（US27）。README 目前
+  沒有使用說明，沒有另一份要同步的文字。
 
 ## Considered Options
 
@@ -149,8 +149,9 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 - 巨集不執行：`.xlsm`／`.xltm`／`.xlam` 只讀 OOXML 內容，不執行 VBA。
 - 隱藏工作表照舊載入（calamine 的 `sheet_names` 含隱藏表）；autosave 仍未
   接線，不受來源格式影響（US33、US34）。
-- 說明文字分工：`-h` 拿完整清單，`:help` 是單行狀態列並以
-  `支援格式見 -h；只有 .xlsx 能存` 指路；狀態列只截斷、不換行。
+- 說明文字分工：`-h` 與 `:help` 都列 11 個副檔名並說「只有 .xlsx 能存」；
+  `:help` 是單行狀態列，清單與規則放訊息開頭（100 欄可見），其餘命令接在
+  後面，狀態列只截斷、不換行。
 - 詞彙表 **支援格式**、**唯讀格式**、**開啟**、**存檔目標** 與實作一致
   （#124 已改寫，#129 終檢）；本 ADR 是 `docs/adr/` 第一支以多格式開啟為
   主題的決策。

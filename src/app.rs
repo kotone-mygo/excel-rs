@@ -171,7 +171,7 @@ pub(crate) fn opened_status(path: &Path, summary: &crate::io::LoadSummary) -> St
         notices.push(format!("部分公式未載入 {} 格", summary.dropped_formulas));
     }
     if crate::format::Format::is_read_only(path) {
-        notices.push("唯讀格式，存檔請用 :w <檔名>.xlsx".to_string());
+        notices.push(crate::format::READ_ONLY_SAVE_HINT.to_string());
     }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())
@@ -2883,7 +2883,7 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let (workbook, summary) = crate::io::load_workbook_with_truncation(path).map_err(|e| {
+        let (workbook, summary) = crate::io::load_workbook_with_summary(path).map_err(|e| {
             if let Some(detail) = e.log_detail() {
                 append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
             }
@@ -3085,7 +3085,8 @@ impl AppState {
             "q!" => true,
             "help" => {
                 self.set_status(format!(
-                    "支援格式見 -h；{} | :w [路徑] 存檔 | :e [路徑] 開啟 | \
+                    "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
+                     :w [路徑] 存檔 | :e [路徑] 開啟 | \
                      :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \

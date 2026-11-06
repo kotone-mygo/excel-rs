@@ -295,8 +295,8 @@ mod tests {
 
     #[test]
     fn help_states_the_xlsx_only_save_rule() {
-        // #129：`-h` 列齊全部支援副檔名並說只有 .xlsx 能存；`:help` 的
-        // 單行狀態列以「支援格式見 -h」指路（見 src/tests.rs）。
+        // #129：`-h` 列齊全部支援副檔名並說只有 .xlsx 能存；`:help` 也把
+        // 同一份清單放在狀態列開頭（見 src/tests.rs）。
         assert!(
             HELP.contains(crate::format::SAVE_TARGET_REASON),
             "HELP must carry the shared save-target reason: {HELP}"
