@@ -3733,6 +3733,13 @@ fn tmp_xlsx(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("excel-rs-18-{nanos}-{name}"))
 }
 
+/// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。
+fn committed_fixture(relative: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(relative)
+}
+
 /// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
 fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
     let path = tmp_xlsx("baseline.xlsx");
@@ -4033,6 +4040,81 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
         "values, formulas and sheet order must survive the xls -> xlsx save"
     );
     let _ = std::fs::remove_file(&out);
+}
+
+// ---- 開檔失敗分級（#125） ----
+
+#[test]
+fn open_failures_are_classified_and_keep_the_document() {
+    // #125（app seam）：容器不符、密碼保護與通用損壞各自一級訊息；每一種
+    // 失敗都不換目前文件、不動存檔目標與未存檔狀態，狀態列不含讀取器原文。
+    let ole_as_xlsx = tmp_xlsx("ole-named.xlsx");
+    std::fs::write(&ole_as_xlsx, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
+        .expect("write OLE fixture");
+    let text_as_xlsx = tmp_xlsx("text-named.xlsx");
+    std::fs::write(&text_as_xlsx, "this is not an xlsx").expect("write text fixture");
+    let unknown = tmp_xlsx("mystery.dat");
+    std::fs::write(&unknown, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
+        .expect("write unknown-extension fixture");
+    let password = committed_fixture("errors/password_protected.xlsx");
+
+    let cases = [
+        (
+            ole_as_xlsx.clone(),
+            format!(
+                "開啟失敗：{}：內容不是 xlsx（副檔名與內容不符？）",
+                ole_as_xlsx.display()
+            ),
+        ),
+        (
+            text_as_xlsx.clone(),
+            format!("開啟失敗：{}：不是有效的活頁簿", text_as_xlsx.display()),
+        ),
+        (
+            unknown.clone(),
+            format!("開啟失敗：{}：不是有效的活頁簿", unknown.display()),
+        ),
+        (
+            password.clone(),
+            format!("開啟失敗：{}：檔案有密碼保護，無法開啟", password.display()),
+        ),
+    ];
+
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep me");
+    h.press(KeyCode::Esc);
+    assert!(h.state.is_dirty(), "setup: the open document must be dirty");
+    let before = h.state.workbook_snapshot();
+    for (path, want) in cases {
+        assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+        assert_eq!(
+            h.state.status(),
+            Some(want.as_str()),
+            "{} must surface only the classified reason",
+            path.display()
+        );
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "{} must keep the current document",
+            path.display()
+        );
+        assert_eq!(
+            h.state.file_path(),
+            None,
+            "{} must keep the save target",
+            path.display()
+        );
+        assert!(
+            h.state.is_dirty(),
+            "{} must keep the unsaved state",
+            path.display()
+        );
+    }
+    let _ = std::fs::remove_file(&ole_as_xlsx);
+    let _ = std::fs::remove_file(&text_as_xlsx);
+    let _ = std::fs::remove_file(&unknown);
 }
 
 // ---- CSV 唯讀開啟（#95） ----
@@ -4969,7 +5051,7 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
         (format!("e {dir_slash}"), format!("無效的檔名：{dir_slash}")),
         (
             format!("e {}", corrupt.display()),
-            format!("開啟失敗：{}：不是有效的 xlsx", corrupt.display()),
+            format!("開啟失敗：{}：不是有效的活頁簿", corrupt.display()),
         ),
     ];
     for (cmd, want) in cases {
@@ -8412,7 +8494,7 @@ fn user_errors_surface_in_status_and_log() {
     assert!(!type_cmd(&mut h_open, &format!("e! {}", corrupt.display())));
     assert_eq!(
         h_open.state.status(),
-        Some(format!("開啟失敗：{}：不是有效的 xlsx", corrupt.display()).as_str()),
+        Some(format!("開啟失敗：{}：不是有效的活頁簿", corrupt.display()).as_str()),
         "parse failure must surface only the friendly message"
     );
     // log 檔含三類錯誤各一行以上。
@@ -8431,7 +8513,7 @@ fn user_errors_surface_in_status_and_log() {
     );
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
-            && !line.contains("不是有效的 xlsx")
+            && !line.contains("不是有效的活頁簿")
             && !line.ends_with('：')),
         "log must keep the backend detail for parse failures, got:\n{log_text}"
     );
@@ -8488,6 +8570,76 @@ fn user_errors_surface_in_status_and_log() {
             && line.contains(&disguised_text)
             && line.contains("ZIP")),
         "log must keep the csv magic detail, got:\n{log_text}"
+    );
+    // #125：密碼保護是一級訊息；讀取器細節（`Password`）只進 log。
+    let password = committed_fixture("errors/password_protected.xlsx");
+    let mut h_password = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_password,
+        &format!("e! {}", password.display())
+    ));
+    assert_eq!(
+        h_password.state.status(),
+        Some(format!("開啟失敗：{}：檔案有密碼保護，無法開啟", password.display()).as_str()),
+        "password failure must surface only the friendly message"
+    );
+    let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+    let password_text = password.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&password_text)
+            && line.contains("Password")
+            && !line.contains("檔案有密碼保護")),
+        "log must keep the password detail, got:\n{log_text}"
+    );
+    // #125：mismatch 的檔首 magic 與通用失敗的 reader 原文都只進 log。
+    let ole_named_xlsx = dir.join("ole-named.xlsx");
+    std::fs::write(&ole_named_xlsx, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest").unwrap();
+    let mut h_ole = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_ole,
+        &format!("e! {}", ole_named_xlsx.display())
+    ));
+    assert_eq!(
+        h_ole.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：內容不是 xlsx（副檔名與內容不符？）",
+                ole_named_xlsx.display()
+            )
+            .as_str()
+        ),
+        "container mismatch must surface only the friendly message"
+    );
+    let text_named_xlsx = dir.join("text-named.xlsx");
+    std::fs::write(&text_named_xlsx, "not a workbook").unwrap();
+    let mut h_text = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_text,
+        &format!("e! {}", text_named_xlsx.display())
+    ));
+    assert_eq!(
+        h_text.state.status(),
+        Some(format!("開啟失敗：{}：不是有效的活頁簿", text_named_xlsx.display()).as_str()),
+        "a text head must not be treated as a container mismatch"
+    );
+    let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+    let ole_named_text = ole_named_xlsx.display().to_string();
+    let text_named_text = text_named_xlsx.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&ole_named_text)
+            && line.contains("OLE")
+            && line.contains("Zip")
+            && !line.contains("副檔名與內容不符")),
+        "log must keep the mismatch head and reader detail, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&text_named_text)
+            && !line.contains("不是有效的活頁簿")
+            && !line.ends_with('：')),
+        "log must keep the generic reader detail, got:\n{log_text}"
     );
     // 狀態列渲染含錯誤（一行）。
     h.render();
@@ -15475,4 +15627,133 @@ fn range_edit_preview_does_not_change_layout() {
         "wrapped row height must stay derived from real content:\n{}",
         w.buffer_text()
     );
+}
+
+// ---- ODS 開啟與公式（#128） ----
+
+/// `tests/fixtures/ods/<name>`（提交的 ODS fixture）。
+fn ods_fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ods")
+        .join(name)
+}
+
+#[test]
+fn colon_e_opens_ods_with_a1_formula_in_the_formula_line_and_recalcs() {
+    // #128（Seam 2）：ODS 的 `of:=` 方言不進公式欄；開檔後改依賴會重算，
+    // 公式欄仍是 A1 語法。
+    use crate::model::Value;
+    let mut h = Harness::new(120, 20);
+    let path = ods_fixture("formulas.ods");
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.status(), Some(read_only_status(&path).as_str()));
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    assert_eq!(h.state.sheet_name(1), Some("Other"));
+
+    // 公式欄顯示正規化後的 A1 語法（不是 `of:=SUM([.A1:.B2])`）。
+    h.place_cursor(0, 2);
+    assert_eq!(h.state.formula_text(0, 2), Some("=SUM(A1:B2)".to_string()));
+    h.render();
+    assert!(
+        h.status_rows()[1].contains("=SUM(A1:B2)"),
+        "formula line must show A1 syntax, got: {}",
+        h.status_rows()[1]
+    );
+    // 跨表公式也正規化（SheetJS 方言 `Other![.A1]`）。
+    assert_eq!(h.state.formula_text(2, 2), Some("=Other!A1+1".to_string()));
+    assert_eq!(
+        h.state.value(0, 2),
+        Value::Number(10.0),
+        "the file's cached value loads before any recalc"
+    );
+
+    // 改 A1（1 → 10）後 C1 重算：10+3+2+4 = 19。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('a'));
+    h.press(KeyCode::Char('0'));
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.value(0, 0), Value::Number(10.0));
+    assert_eq!(h.state.value(0, 2), Value::Number(19.0));
+    h.place_cursor(0, 2);
+    h.render();
+    assert!(
+        h.buffer_text().contains("19"),
+        "the grid must show the recalced formula"
+    );
+    assert!(
+        h.status_rows()[1].contains("=SUM(A1:B2)"),
+        "the formula line keeps A1 syntax after recalc"
+    );
+}
+
+#[test]
+fn colon_e_ods_reports_dropped_formulas_in_the_open_notice() {
+    // #128：解析不了的 ODS 公式退回只有值，狀態列以既有括號組提示。
+    let mut h = Harness::new(200, 20);
+    let path = ods_fixture("issues.ods");
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!(
+        "已開啟 {}（部分公式未載入 1 格；唯讀格式，存檔請用 :w <檔名>.xlsx）",
+        path.display()
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    assert!(
+        h.status_rows()[0].contains("部分公式未載入 1 格"),
+        "status row must expose the dropped formula count, got: {}",
+        h.status_rows()[0]
+    );
+}
+
+#[test]
+fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
+    // #128（Seam 2）：ODS 只能讀；`:w out.ods` 被拒，`:w out.xlsx` 寫出
+    // 正規化後的公式與快取值。
+    use crate::model::Value;
+    let mut h = Harness::new(200, 20);
+    let path = ods_fixture("formulas.ods");
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("excel-rs-ods-save-{stamp}"));
+    std::fs::create_dir_all(&dir).expect("create save dir");
+    let out_ods = dir.join("out.ods");
+    assert!(!type_cmd(&mut h, &format!("w {}", out_ods.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(crate::format::SAVE_TARGET_REASON),
+        "a .ods save target is refused with the shared reason"
+    );
+    assert!(!out_ods.exists(), "the refused save must not create a file");
+
+    let out_xlsx = dir.join("out.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_xlsx.display()).as_str())
+    );
+    let back = crate::io::load_workbook(&out_xlsx).expect("saved xlsx must load");
+    assert_eq!(back.sheet_count(), 2);
+    assert_eq!(back.sheets[0].name, "Sheet1");
+    assert_eq!(back.sheets[1].name, "Other");
+    assert_eq!(
+        back.sheets[0]
+            .get(0, 2)
+            .formula
+            .map(|f| f.as_str().to_string()),
+        Some("=SUM(A1:B2)".to_string()),
+        "the A1 formula must survive the save"
+    );
+    assert_eq!(back.sheets[0].get(0, 2).value, Value::Number(10.0));
+    assert_eq!(
+        back.sheets[0]
+            .get(2, 2)
+            .formula
+            .map(|f| f.as_str().to_string()),
+        Some("=Other!A1+1".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
