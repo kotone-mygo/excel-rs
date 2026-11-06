@@ -91,6 +91,16 @@ fn help_flags_exit_zero_and_point_to_help() {
             "{flag} stdout must explain only .xlsx can be saved: {}",
             out.stdout
         );
+        // #129：`-h` 是完整格式清單的家；全部支援副檔名都要出現。
+        for extension in [
+            "xlsx", "xlsm", "xltx", "xltm", "xlam", "xls", "xlt", "xla", "xlsb", "ods", "csv",
+        ] {
+            assert!(
+                out.stdout.contains(&format!(".{extension}")),
+                "{flag} stdout must list .{extension}: {}",
+                out.stdout
+            );
+        }
     }
 }
 

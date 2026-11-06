@@ -185,13 +185,15 @@ excel-rs — 終端機試算表（Vim 風格操控）
 
 引數：
   <檔案>  開啟既有的檔案，或建立以該路徑為存檔目標的新檔（父目錄須存在）。
-          其他格式為唯讀，存檔請用 :w <檔名>.xlsx；只有 .xlsx 能存
+
+支援格式：.xlsx .xlsm .xltx .xltm .xlam .xls .xlt .xla .xlsb .ods .csv
+  以上皆可開啟；只有 .xlsx 能存，其他格式為唯讀，存檔請用 :w <檔名>.xlsx
 
 選項：
   -h, --help     顯示此說明
   -V, --version  顯示版本
 
-在 app 內輸入 :help 查看完整說明。
+在 app 內輸入 :help 查看指令摘要；支援格式見本說明。
 ";
 
 #[cfg(test)]
@@ -293,13 +295,21 @@ mod tests {
 
     #[test]
     fn help_states_the_xlsx_only_save_rule() {
-        // #124：`-h` 不再只說 `.csv` 唯讀，改說存檔只認 .xlsx；完整格式
-        // 清單留給 #129。
+        // #129：`-h` 列齊全部支援副檔名並說只有 .xlsx 能存；`:help` 的
+        // 單行狀態列以「支援格式見 -h」指路（見 src/tests.rs）。
         assert!(
             HELP.contains(crate::format::SAVE_TARGET_REASON),
             "HELP must carry the shared save-target reason: {HELP}"
         );
         assert!(!HELP.contains("不能寫回"), "HELP: {HELP}");
+        for extension in [
+            "xlsx", "xlsm", "xltx", "xltm", "xlam", "xls", "xlt", "xla", "xlsb", "ods", "csv",
+        ] {
+            assert!(
+                HELP.contains(&format!(".{extension}")),
+                "HELP must list .{extension}: {HELP}"
+            );
+        }
     }
 
     #[test]
