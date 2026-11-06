@@ -10,6 +10,7 @@ mod format;
 mod formula;
 mod io;
 mod model;
+mod ods;
 mod path;
 mod structural;
 #[cfg(test)]

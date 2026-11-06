@@ -14,7 +14,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use calamine::{CellErrorType, DataRef, Reader, Xlsx};
+use calamine::{CellErrorType, Data, DataRef, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
@@ -72,48 +72,87 @@ impl IoError {
 fn data_ref_to_value(data: &DataRef<'_>) -> Value {
     match data {
         DataRef::Empty => Value::Empty,
-        DataRef::Int(i) => Value::Number(*i as f64),
-        DataRef::Float(f) => {
-            if f.is_finite() {
-                Value::Number(*f)
-            } else {
-                Value::Text(f.to_string())
-            }
-        }
-        DataRef::String(s) => Value::Text(crate::text::normalize_line_endings(s)),
-        DataRef::SharedString(s) => Value::Text(crate::text::normalize_line_endings(s)),
+        DataRef::Int(i) => int_value(*i),
+        DataRef::Float(f) => float_value(*f),
+        DataRef::String(s) => text_value(s),
+        DataRef::SharedString(s) => text_value(s),
         DataRef::Bool(b) => Value::Bool(*b),
-        DataRef::DateTime(dt) => {
-            let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
-            // MVP 只存日期（`YYYY-MM-DD`，無時區）；時間丟棄。
-            let s = format!("{y:04}-{m:02}-{d:02}");
-            if crate::model::is_valid_date(&s) {
-                Value::Date(s)
-            } else {
-                Value::Text(s)
-            }
-        }
-        DataRef::DateTimeIso(s) => {
-            // ISO 前綴 `YYYY-MM-DD` 為日期，其餘為字串。
-            if s.len() >= 10 {
-                let cand = &s[..10];
-                if crate::model::is_valid_date(cand) {
-                    return Value::Date(cand.to_string());
-                }
-            }
-            Value::Text(s.clone())
-        }
+        DataRef::DateTime(dt) => datetime_value(dt),
+        DataRef::DateTimeIso(s) => datetime_iso_value(s),
         DataRef::DurationIso(s) => Value::Text(s.clone()),
-        DataRef::Error(e) => Value::Error(match e {
-            CellErrorType::Div0 => CellError::Div0,
-            CellErrorType::Name => CellError::Name,
-            CellErrorType::Ref => CellError::Ref,
-            CellErrorType::Value => CellError::Value,
-            // 模型僅五種錯誤（Div0/Circ/Name/Value/Ref）；
-            // Excel 餘類（NA/Null/Num/GettingData）歸一般值錯。
-            _ => CellError::Value,
-        }),
+        DataRef::Error(e) => error_value(e),
     }
+}
+
+/// calamine dense `Data` → 模型 [`Value`]（xls／ods 的 dense reader 共用，#128）。
+///
+/// 與 [`data_ref_to_value`] 逐項相同，只差 dense `Data` 沒有 `SharedString`。
+pub(crate) fn data_to_value(data: &Data) -> Value {
+    match data {
+        Data::Empty => Value::Empty,
+        Data::Int(i) => int_value(*i),
+        Data::Float(f) => float_value(*f),
+        Data::String(s) => text_value(s),
+        Data::Bool(b) => Value::Bool(*b),
+        Data::DateTime(dt) => datetime_value(dt),
+        Data::DateTimeIso(s) => datetime_iso_value(s),
+        Data::DurationIso(s) => Value::Text(s.clone()),
+        Data::Error(e) => error_value(e),
+    }
+}
+
+/// 整數格 → 數字（模型的數字一律 `f64`）。
+fn int_value(i: i64) -> Value {
+    Value::Number(i as f64)
+}
+
+/// 浮點格 → 數字；非有限值（Excel 無 NaN/Inf）退為文字。
+fn float_value(f: f64) -> Value {
+    if f.is_finite() {
+        Value::Number(f)
+    } else {
+        Value::Text(f.to_string())
+    }
+}
+
+/// 字串格 → 文字（換行正規化；xlsx 不跑 CSV 的欄位分類）。
+fn text_value(s: &str) -> Value {
+    Value::Text(crate::text::normalize_line_endings(s))
+}
+
+/// Excel 日期序列 → 日期（MVP 只存 `YYYY-MM-DD`，時間丟棄）。
+fn datetime_value(dt: &calamine::ExcelDateTime) -> Value {
+    let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
+    let s = format!("{y:04}-{m:02}-{d:02}");
+    if crate::model::is_valid_date(&s) {
+        Value::Date(s)
+    } else {
+        Value::Text(s)
+    }
+}
+
+/// ISO 日期字串 → 日期（前 10 碼 `YYYY-MM-DD`）或原文（ODS／xlsx ISO 格）。
+fn datetime_iso_value(s: &str) -> Value {
+    if s.len() >= 10 {
+        let cand = &s[..10];
+        if crate::model::is_valid_date(cand) {
+            return Value::Date(cand.to_string());
+        }
+    }
+    Value::Text(s.to_string())
+}
+
+/// calamine 錯誤格 → 模型五種錯誤之一。
+fn error_value(e: &CellErrorType) -> Value {
+    Value::Error(match e {
+        CellErrorType::Div0 => CellError::Div0,
+        CellErrorType::Name => CellError::Name,
+        CellErrorType::Ref => CellError::Ref,
+        CellErrorType::Value => CellError::Value,
+        // 模型僅五種錯誤（Div0/Circ/Name/Value/Ref）；
+        // Excel 餘類（NA/Null/Num/GettingData）歸一般值錯。
+        _ => CellError::Value,
+    })
 }
 
 /// 模型 [`Value`] → 公式結果字串（供 `rust_xlsxwriter` 以 `t` 分流）。
@@ -200,6 +239,7 @@ pub(crate) fn load_workbook_with_truncation(
             )
         }),
         // #126–#128 接上 xls／xlsb／ods；在那之前與未知副檔名一樣試 OOXML。
+        FileFormat::Ods => crate::ods::load_ods_workbook(path),
         _ => load_xlsx_workbook(path).map(|workbook| (workbook, LoadSummary::default())),
     }
 }
