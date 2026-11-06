@@ -2,8 +2,9 @@
 //!
 //! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。
 //!
-//! - 讀：依副檔名分派（#124）；目前 CSV 走自寫 reader，其餘（含未知副檔名）
-//!   走 calamine 的 xlsx 串流 reader（值 + 公式字串，樣式/圖表丟棄）。
+//! - 讀：依副檔名分派（#124）；CSV 走自寫 reader，`.xls` 家族走 calamine
+//!   的 BIFF reader（#126），其餘（含未知副檔名）走 calamine 的 xlsx 串流
+//!   reader（值 + 公式字串，樣式/圖表丟棄）。
 //! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
 //!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
@@ -14,7 +15,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use calamine::{CellErrorType, DataRef, Reader, Xlsx};
+use calamine::{CellErrorType, Data, DataRef, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
@@ -116,6 +117,25 @@ fn data_ref_to_value(data: &DataRef<'_>) -> Value {
     }
 }
 
+/// calamine dense `Data` → 模型 [`Value`]（#126 的 xls／#128 的 ods 共用）。
+///
+/// `Data` 比串流路徑的 `DataRef` 少了 `SharedString`；逐項轉回 `DataRef`
+/// 後交給 [`data_ref_to_value`]，型別映射只留一份。
+pub(crate) fn data_to_value(data: &Data) -> Value {
+    let data_ref = match data {
+        Data::Int(i) => DataRef::Int(*i),
+        Data::Float(f) => DataRef::Float(*f),
+        Data::String(s) => DataRef::String(s.clone()),
+        Data::Bool(b) => DataRef::Bool(*b),
+        Data::DateTime(dt) => DataRef::DateTime(*dt),
+        Data::DateTimeIso(s) => DataRef::DateTimeIso(s.clone()),
+        Data::DurationIso(s) => DataRef::DurationIso(s.clone()),
+        Data::Error(e) => DataRef::Error(e.clone()),
+        Data::Empty => DataRef::Empty,
+    };
+    data_ref_to_value(&data_ref)
+}
+
 /// 模型 [`Value`] → 公式結果字串（供 `rust_xlsxwriter` 以 `t` 分流）。
 ///
 /// - 數字 → `42`（無 `t`，數值）。
@@ -199,7 +219,9 @@ pub(crate) fn load_workbook_with_truncation(
                 },
             )
         }),
-        // #126–#128 接上 xls／xlsb／ods；在那之前與未知副檔名一樣試 OOXML。
+        // #126：BIFF 家族走 dense＋formula range 的專用 loader。
+        FileFormat::Xls | FileFormat::Xlt | FileFormat::Xla => crate::xls::load_xls_workbook(path),
+        // #127–#128 接上 xlsb／ods；在那之前與未知副檔名一樣試 OOXML。
         _ => load_xlsx_workbook(path).map(|workbook| (workbook, LoadSummary::default())),
     }
 }
