@@ -3904,6 +3904,81 @@ fn colon_e_marks_read_only_formats_but_not_xlsx() {
     let _ = std::fs::remove_file(&writable);
 }
 
+// ---- 開檔失敗分級（#125） ----
+
+#[test]
+fn open_failures_are_classified_and_keep_the_document() {
+    // #125（app seam）：容器不符、密碼保護與通用損壞各自一級訊息；每一種
+    // 失敗都不換目前文件、不動存檔目標與未存檔狀態，狀態列不含讀取器原文。
+    let ole_as_xlsx = tmp_xlsx("ole-named.xlsx");
+    std::fs::write(&ole_as_xlsx, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
+        .expect("write OLE fixture");
+    let text_as_xlsx = tmp_xlsx("text-named.xlsx");
+    std::fs::write(&text_as_xlsx, "this is not an xlsx").expect("write text fixture");
+    let unknown = tmp_xlsx("mystery.dat");
+    std::fs::write(&unknown, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
+        .expect("write unknown-extension fixture");
+    let password = committed_fixture("errors/password_protected.xlsx");
+
+    let cases = [
+        (
+            ole_as_xlsx.clone(),
+            format!(
+                "開啟失敗：{}：內容不是 xlsx（副檔名與內容不符？）",
+                ole_as_xlsx.display()
+            ),
+        ),
+        (
+            text_as_xlsx.clone(),
+            format!("開啟失敗：{}：不是有效的活頁簿", text_as_xlsx.display()),
+        ),
+        (
+            unknown.clone(),
+            format!("開啟失敗：{}：不是有效的活頁簿", unknown.display()),
+        ),
+        (
+            password.clone(),
+            format!("開啟失敗：{}：檔案有密碼保護，無法開啟", password.display()),
+        ),
+    ];
+
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep me");
+    h.press(KeyCode::Esc);
+    assert!(h.state.is_dirty(), "setup: the open document must be dirty");
+    let before = h.state.workbook_snapshot();
+    for (path, want) in cases {
+        assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+        assert_eq!(
+            h.state.status(),
+            Some(want.as_str()),
+            "{} must surface only the classified reason",
+            path.display()
+        );
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "{} must keep the current document",
+            path.display()
+        );
+        assert_eq!(
+            h.state.file_path(),
+            None,
+            "{} must keep the save target",
+            path.display()
+        );
+        assert!(
+            h.state.is_dirty(),
+            "{} must keep the unsaved state",
+            path.display()
+        );
+    }
+    let _ = std::fs::remove_file(&ole_as_xlsx);
+    let _ = std::fs::remove_file(&text_as_xlsx);
+    let _ = std::fs::remove_file(&unknown);
+}
+
 // ---- CSV 唯讀開啟（#95） ----
 
 #[test]
@@ -8378,6 +8453,55 @@ fn user_errors_surface_in_status_and_log() {
             && line.contains("Password")
             && !line.contains("檔案有密碼保護")),
         "log must keep the password detail, got:\n{log_text}"
+    );
+    // #125：mismatch 的檔首 magic 與通用失敗的 reader 原文都只進 log。
+    let ole_named_xlsx = dir.join("ole-named.xlsx");
+    std::fs::write(&ole_named_xlsx, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest").unwrap();
+    let mut h_ole = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_ole,
+        &format!("e! {}", ole_named_xlsx.display())
+    ));
+    assert_eq!(
+        h_ole.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：內容不是 xlsx（副檔名與內容不符？）",
+                ole_named_xlsx.display()
+            )
+            .as_str()
+        ),
+        "container mismatch must surface only the friendly message"
+    );
+    let text_named_xlsx = dir.join("text-named.xlsx");
+    std::fs::write(&text_named_xlsx, "not a workbook").unwrap();
+    let mut h_text = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_text,
+        &format!("e! {}", text_named_xlsx.display())
+    ));
+    assert_eq!(
+        h_text.state.status(),
+        Some(format!("開啟失敗：{}：不是有效的活頁簿", text_named_xlsx.display()).as_str()),
+        "a text head must not be treated as a container mismatch"
+    );
+    let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
+    let ole_named_text = ole_named_xlsx.display().to_string();
+    let text_named_text = text_named_xlsx.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&ole_named_text)
+            && line.contains("OLE")
+            && line.contains("Zip")
+            && !line.contains("副檔名與內容不符")),
+        "log must keep the mismatch head and reader detail, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&text_named_text)
+            && !line.contains("不是有效的活頁簿")
+            && !line.ends_with('：')),
+        "log must keep the generic reader detail, got:\n{log_text}"
     );
     // 狀態列渲染含錯誤（一行）。
     h.render();

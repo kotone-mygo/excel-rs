@@ -75,6 +75,9 @@ pub(crate) enum Format {
 }
 
 impl Format {
+    /// CSV 的格式標籤（#125）：既有「內容不是 CSV」訊息用大寫。
+    pub(crate) const CSV_LABEL: &'static str = "CSV";
+
     /// 由路徑副檔名判定格式（ASCII 大小寫無關）。
     pub(crate) fn from_path(path: &Path) -> Self {
         let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
@@ -120,6 +123,27 @@ impl Format {
             | Self::Ods => Some(Container::Zip),
             Self::Xls | Self::Xlt | Self::Xla => Some(Container::Ole),
             Self::Csv => Some(Container::Text),
+            Self::Unknown => None,
+        }
+    }
+
+    /// 使用者可見的格式標籤（#125）：mismatch 訊息說「內容不是 <標籤>」。
+    ///
+    /// 標籤取自副檔名；CSV 沿用既有訊息的大寫。未知副檔名沒有可宣稱的
+    /// 格式（也沒有預期容器），回 `None`。
+    pub(crate) fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Xlsx => Some("xlsx"),
+            Self::Xlsm => Some("xlsm"),
+            Self::Xltx => Some("xltx"),
+            Self::Xltm => Some("xltm"),
+            Self::Xlam => Some("xlam"),
+            Self::Xls => Some("xls"),
+            Self::Xlt => Some("xlt"),
+            Self::Xla => Some("xla"),
+            Self::Xlsb => Some("xlsb"),
+            Self::Ods => Some("ods"),
+            Self::Csv => Some(Self::CSV_LABEL),
             Self::Unknown => None,
         }
     }
@@ -213,6 +237,30 @@ mod tests {
         assert_eq!(format("a.csv").expected_container(), Some(Container::Text));
         assert_eq!(format("a.dat").expected_container(), None);
         assert_eq!(format("a").expected_container(), None);
+    }
+
+    #[test]
+    fn labels_follow_the_extension_for_mismatch_messages() {
+        // #125：mismatch 訊息說「內容不是 <副檔名>」；CSV 沿用既有大寫，
+        // 未知副檔名沒有標籤。
+        for (path, label) in [
+            ("a.xlsx", "xlsx"),
+            ("A.XLSM", "xlsm"),
+            ("a.xltx", "xltx"),
+            ("a.xltm", "xltm"),
+            ("a.xlam", "xlam"),
+            ("a.xls", "xls"),
+            ("a.xlt", "xlt"),
+            ("a.xla", "xla"),
+            ("a.xlsb", "xlsb"),
+            ("a.ods", "ods"),
+            ("a.csv", "CSV"),
+        ] {
+            assert_eq!(format(path).label(), Some(label), "{path}");
+        }
+        assert_eq!(format("a.dat").label(), None);
+        assert_eq!(format("a.txt").label(), None);
+        assert_eq!(format("a").label(), None);
     }
 
     #[test]
