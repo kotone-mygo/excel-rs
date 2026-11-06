@@ -46,7 +46,7 @@ strings, a boolean, an ISO date, LibreOffice formulas
 the named-range formula is unparseable and is dropped).
 `date.ods` — ISO date/time and duration cells (the time part is dropped,
 durations stay text). `password_protected.ods` — the password-protected
-tier (message owned by #125).
+tier (`檔案有密碼保護，無法開啟`, #125).
 
 ### `formulas.ods`
 
