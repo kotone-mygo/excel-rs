@@ -4767,8 +4767,8 @@ fn colon_e_reports_binary_csv_and_keeps_document() {
 
 #[test]
 fn colon_help_says_only_xlsx_can_be_saved() {
-    // #124（Seam 1）：`:help` 不再只說 `.csv` 唯讀，改說存檔只認 .xlsx；
-    // 完整格式清單留給 #129。
+    // #129（Seam 2）：`:help` 是單行狀態列，完整格式清單住 `-h`（ADR-0028）；
+    // 狀態列開頭以「支援格式見 -h」指路，並帶著共用的存檔規則。
     let mut h = Harness::new(320, 30);
     assert!(!type_cmd(&mut h, "help"));
     let msg = h.state.status().unwrap_or_default().to_string();
@@ -4776,6 +4776,11 @@ fn colon_help_says_only_xlsx_can_be_saved() {
         msg.contains(crate::format::SAVE_TARGET_REASON),
         ":help must carry the shared save-target reason, got: {msg}"
     );
+    assert!(
+        msg.contains("支援格式見 -h"),
+        ":help must point at -h for the full format list, got: {msg}"
+    );
+    assert!(!msg.contains('\n'), ":help must stay a single status line");
     assert!(
         !msg.contains("不可寫回"),
         ":help must drop the CSV-only note, got: {msg}"
@@ -5821,8 +5826,10 @@ fn colon_help_lists_commands_in_status() {
     h.render();
     let text = h.buffer_text();
     let compact: String = text.chars().filter(|c| *c != ' ').collect();
+    // #129：狀態列只截斷、不換行；80 欄看得到開頭的格式指路與第一條命令，
+    // 完整命令清單已在 `state.status()` 斷言。
     assert!(
-        compact.contains(":wq") || text.contains(":wq"),
+        compact.contains("支援格式見-h") && compact.contains(":w"),
         "help must render in status bar:\n{text}"
     );
 }
@@ -9315,13 +9322,11 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     );
     h.render();
     let text = h.buffer_text();
+    let compact: String = text.chars().filter(|c| *c != ' ').collect();
+    // #129：`-h` 指路與存檔規則放在訊息開頭，80 欄的狀態列就看得到；
+    // 完整命令清單與 `?` 指引已在 `state.status()` 斷言。
     assert!(
-        text.contains(":wq")
-            || text
-                .chars()
-                .filter(|c| *c != ' ')
-                .collect::<String>()
-                .contains(":wq"),
+        compact.contains("支援格式見-h") && compact.contains("只有.xlsx能存"),
         "help must render in status bar:\n{text}"
     );
 
