@@ -279,25 +279,33 @@ impl Cell {
             return Self::text(s);
         }
         let cell = Self::from_input(s);
-        if cell.loses_precision(s) || Self::has_redundant_leading_zero(trimmed) {
+        if cell.loses_precision(s)
+            || (matches!(cell.value, Value::Number(_)) && Self::has_redundant_leading_zero(trimmed))
+        {
             return Self::text(s);
         }
         cell
     }
 
-    /// 整數部分有多餘前導零（`00123`、`00.5`、`-007`、`00`）。`0`、`0.5`、
-    /// `0e5`、`.5` 不是；前導零是識別碼的一部分，毀掉沒有逃生口（ADR-0026）。
+    /// 數值欄位的整數部分有多餘前導零（`00123`、`00.5`、`-007`、`00`）。`0`、
+    /// `0.5`、`0e5`、`.5` 不是；前導零是識別碼的一部分，毀掉沒有逃生口
+    /// （ADR-0026）。補零年份的日期是日期，不是數值，不經這道守門。
     fn has_redundant_leading_zero(literal: &str) -> bool {
+        let mantissa = Self::literal_mantissa(literal);
+        let integer = mantissa.split('.').next().unwrap_or(mantissa);
+        integer.len() >= 2 && integer.starts_with('0')
+    }
+
+    /// 去正負號、取指數之前的尾數；呼叫端負責 `trim`。
+    fn literal_mantissa(literal: &str) -> &str {
         let literal = literal
             .strip_prefix('+')
             .or_else(|| literal.strip_prefix('-'))
             .unwrap_or(literal);
-        let mantissa = match literal.find(['e', 'E']) {
+        match literal.find(['e', 'E']) {
             Some(exponent) => &literal[..exponent],
             None => literal,
-        };
-        let integer = mantissa.split('.').next().unwrap_or(mantissa);
-        integer.len() >= 2 && integer.starts_with('0')
+        }
     }
 
     /// 鍵入字面值是否會失去精度：數字值且有效位數超過 15（ADR-0018）。
@@ -313,15 +321,7 @@ impl Cell {
     /// 字面值的有效位數：trim → 去正負號 → 取指數尾數 → 去小數點 → 去前導零
     /// → 去小數部分尾端零。整數尾端零仍算位數（`1000000000000000` 是 16 位）。
     fn significant_digits(input: &str) -> usize {
-        let literal = input.trim();
-        let literal = literal
-            .strip_prefix('+')
-            .or_else(|| literal.strip_prefix('-'))
-            .unwrap_or(literal);
-        let mantissa = match literal.find(['e', 'E']) {
-            Some(exponent) => &literal[..exponent],
-            None => literal,
-        };
+        let mantissa = Self::literal_mantissa(input.trim());
         let mut digits = Vec::new();
         let mut fraction_len = 0usize;
         let mut after_point = false;
@@ -1338,6 +1338,8 @@ mod tests {
             ("false", Value::Bool(false)),
             ("2024-01-02", Value::Date("2024-01-02".to_string())),
             ("2024-01-02 ", Value::Date("2024-01-02".to_string())),
+            // 前導零守門只針對數值；補零年份的日期仍是日期。
+            ("0001-01-01", Value::Date("0001-01-01".to_string())),
         ] {
             assert_eq!(Cell::from_field(field).value, want, "field {field:?}");
         }
