@@ -13,8 +13,8 @@ use std::path::Path;
 
 use calamine::{Reader, Xls};
 
-use crate::io::{IoError, LoadSummary, data_to_value};
-use crate::model::{Cell, MAX_SHEETS, Workbook, Worksheet};
+use crate::io::{IoError, LoadSummary, data_to_value, load_formula_cell};
+use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.xls`／`.xlt`／`.xla` 成工作簿與載入摘要。
 pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
@@ -30,12 +30,25 @@ pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
         return Err(IoError::Read(format!("工作表超過上限 {MAX_SHEETS}")));
     }
     let mut out = Workbook { sheets: Vec::new() };
+    let mut summary = LoadSummary::default();
     for name in names {
         // 單表讀取失敗留成空表，開檔不失敗（沿用 xlsx loader 的容忍政策）。
         let Ok(range) = xl.worksheet_range(&name) else {
             out.sheets.push(Worksheet::new(name));
             continue;
         };
+        // 公式 range 有自己的 `start`（與資料 range 無關）；先換算成絕對位址
+        // 再用來與值格 join。
+        let formulas = xl.worksheet_formula(&name).unwrap_or_default();
+        let mut pending: std::collections::HashMap<(u32, u32), &str> = Default::default();
+        if let Some((start_row, start_col)) = formulas.start() {
+            for (row, col, raw) in formulas.used_cells() {
+                pending.insert(
+                    (start_row + row as u32, start_col + col as u32),
+                    raw.as_str(),
+                );
+            }
+        }
         let mut ws = Worksheet::new(name);
         let start = range.start();
         for (row, col, data) in range.used_cells() {
@@ -44,28 +57,35 @@ pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
                 continue;
             };
             let (row, col) = (start_row + row as u32, start_col + col as u32);
-            let _ = ws.set(
-                row as usize,
-                col as usize,
-                Cell {
+            let cell = match pending.remove(&(row, col)) {
+                // 公式原文一律走 `io::load_formula_cell`（空字串已由
+                // `used_cells` 略過）：可解析才進模型，否則退回只有值並計數。
+                Some(raw) => load_formula_cell(value, Some(raw), None, &mut summary),
+                None => Cell {
                     formula: None,
                     value,
                 },
-            );
+            };
+            let _ = ws.set(row as usize, col as usize, cell);
+        }
+        // 快取值為空的公式格也要保留公式（與 xlsx loader 一致）。
+        for ((row, col), raw) in pending {
+            let cell = load_formula_cell(Value::Empty, Some(raw), None, &mut summary);
+            let _ = ws.set(row as usize, col as usize, cell);
         }
         out.sheets.push(ws);
     }
     if out.sheets.is_empty() {
-        return Ok((Workbook::new(), LoadSummary::default()));
+        return Ok((Workbook::new(), summary));
     }
-    Ok((out, LoadSummary::default()))
+    Ok((out, summary))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::load_workbook;
-    use crate::model::{CellError, Value};
+    use crate::io::{load_workbook, load_workbook_with_truncation};
+    use crate::model::{CellError, Formula, Value};
 
     /// 提交進 repo 的 `.xls` fixture（`tests/fixtures/xls/`）。
     fn fixture(name: &str) -> std::path::PathBuf {
@@ -122,5 +142,87 @@ mod tests {
         assert_eq!(ws.get(0, 1).value, Value::Number(15.0));
         assert_eq!(ws.get(1, 0).value, Value::Date("2021-01-02".to_string()));
         assert_eq!(ws.get(1, 1).value, Value::Number(16.0));
+    }
+
+    #[test]
+    fn xls_merges_formulas_by_absolute_address() {
+        // #126 驗收：calamine MIT `xls_formula.xls` 的公式 range 有獨立
+        // `start`（資料 (0,0)、公式 (1,0)）；公式須依絕對位址併進 A2:A4，
+        // 不是從資料 range 的偏移猜。快取值照檔案呈現。
+        let (wb, summary) =
+            load_workbook_with_truncation(&fixture("formulas.xls")).expect("must load");
+        assert_eq!(summary.dropped_formulas, 0);
+
+        let ws = &wb.sheets[0];
+        for (row, value) in [(0, 10.0), (1, 20.0), (2, 110.0), (3, 65.0)] {
+            assert_eq!(ws.get(row, 0).value, Value::Number(value), "A{}", row + 1);
+        }
+        assert_eq!(
+            ws.get(1, 0),
+            Cell {
+                formula: Some(Formula::new("=A1*2")),
+                value: Value::Number(20.0),
+            }
+        );
+        assert_eq!(
+            ws.get(2, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=2*Sheet2!A1"),
+            "cross-sheet formula must keep calamine's A1 text with an = prefix"
+        );
+        assert_eq!(
+            ws.get(3, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=A1+Sheet2!A1")
+        );
+        assert_eq!(wb.sheets[1].get(0, 0).value, Value::Number(55.0));
+        assert_eq!(wb.sheets[1].get(0, 0).formula, None);
+    }
+
+    /// 把 `formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成
+    /// 未定義的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...`
+    /// 佔位字串。回傳 temp 檔路徑。
+    fn corrupt_first_formula_fixture() -> std::path::PathBuf {
+        // A1*2 的 rgce：PtgRef A1、PtgInt 2、PtgMul。
+        const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
+        let mut bytes = std::fs::read(fixture("formulas.xls")).expect("read fixture");
+        let at = bytes
+            .windows(TOKENS.len())
+            .position(|window| window == TOKENS)
+            .expect("A1*2 token stream must exist in the fixture");
+        bytes[at] = 0xFF;
+        let path = std::env::temp_dir().join(format!(
+            "excel-rs-xls-unparseable-{}-{}.xls",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).expect("write corrupted fixture");
+        path
+    }
+
+    #[test]
+    fn xls_unparseable_formula_falls_back_to_the_cached_value() {
+        // #126 驗收：非空但解析失敗的公式不進模型，該格退回只有值，並計入
+        // 載入摘要；同一張表的其他公式照常保留。
+        let path = corrupt_first_formula_fixture();
+        let (wb, summary) = load_workbook_with_truncation(&path).expect("open must succeed");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(summary.dropped_formulas, 1);
+        let ws = &wb.sheets[0];
+        assert_eq!(
+            ws.get(1, 0),
+            Cell {
+                formula: None,
+                value: Value::Number(20.0),
+            },
+            "the unparseable formula's cell must keep only its cached value"
+        );
+        assert_eq!(
+            ws.get(2, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=2*Sheet2!A1"),
+            "other formulas on the same sheet must survive"
+        );
     }
 }
