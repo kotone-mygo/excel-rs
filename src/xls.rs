@@ -330,4 +330,33 @@ mod tests {
             other => panic!("expected a container mismatch, got {other:?}"),
         }
     }
+
+    #[test]
+    fn xls_empty_workbook_falls_back_to_a_sheet1() {
+        // #126：沒有 BoundSheet8 的 BIFF 檔 calamine 開得起來但 `sheet_names()`
+        // 是空的；沿用 xlsx loader 的兜底，回一張空的 `Sheet1`，不是零表簿。
+        let mut bytes = std::fs::read(fixture("types.xls")).expect("read fixture");
+        let mut patched = 0;
+        let mut offset = 0;
+        while offset + 4 <= bytes.len() {
+            if bytes[offset..offset + 2] == [0x85, 0x00] {
+                let len = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+                if (6..=40).contains(&len) && offset + 4 + len <= bytes.len() {
+                    // 把 BoundSheet8 換成未定義記錄：工作表清單變空。
+                    bytes[offset..offset + 2].copy_from_slice(&[0x00, 0x00]);
+                    patched += 1;
+                }
+            }
+            offset += 1;
+        }
+        assert!(patched > 0, "fixture must contain BoundSheet8 records");
+        let path = tmp_path("no-sheets.xls");
+        std::fs::write(&path, bytes).expect("write zero-sheet fixture");
+        let wb = load_workbook(&path).expect("a zero-sheet BIFF must still open");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(wb.sheet_count(), 1);
+        assert_eq!(wb.sheets[0].name, "Sheet1");
+        assert_eq!(wb.sheets[0].iter_cells().count(), 0);
+    }
 }
