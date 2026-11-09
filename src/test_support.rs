@@ -271,16 +271,12 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
     // 前導 `:` 進命令列，逐字輸入，`Enter` 執行；回傳是否離開。
     h.press(KeyCode::Char(':'));
     assert_eq!(h.state.mode(), Mode::CommandLine);
-    for ch in s.chars() {
-        h.press(KeyCode::Char(ch));
-    }
+    type_str(h, s);
     h.press(KeyCode::Enter)
 }
 
 pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
-    for ch in digits.chars() {
-        h.press(KeyCode::Char(ch));
-    }
+    type_str(h, digits);
 }
 
 /// 依序按 `g`、`=` 觸發自動適寬（#43）。

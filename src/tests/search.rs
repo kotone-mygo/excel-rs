@@ -434,9 +434,7 @@ fn type_search(h: &mut Harness, s: &str) {
     // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
     h.press(KeyCode::Char('/'));
     assert_eq!(h.state.mode(), Mode::Search);
-    for ch in s.chars() {
-        h.press(KeyCode::Char(ch));
-    }
+    type_str(h, s);
     h.press(KeyCode::Enter);
     assert_eq!(h.state.mode(), Mode::Normal);
 }
