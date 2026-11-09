@@ -153,15 +153,30 @@ fn half_page_step(visible: usize) -> isize {
     (visible.max(1) / 2).max(1) as isize
 }
 
-/// CSV 截斷提示（#97）：附加在開啟成功訊息後；無截斷時空字串。
+/// 開啟成功訊息（#124）：`已開啟 <路徑>` 加一組提示。
 ///
-/// 上限文字取自模型常數，避免狀態列與實際載入上限漂移。
-fn csv_truncation_notice(truncation: crate::io::CsvTruncation) -> String {
+/// 提示依序為 CSV 截斷、未載入公式數、唯讀存檔提示，全部收在同一組括號
+/// 並以 `；` 分隔；沒有提示時（xlsx）與舊訊息相同。上限文字取自模型常數，
+/// 避免狀態列與實際載入上限漂移。
+fn opened_status(path: &Path, summary: &crate::io::LoadSummary) -> String {
+    let mut notices: Vec<String> = Vec::new();
+    let truncation = summary.truncation;
     match (truncation.rows, truncation.cols) {
-        (true, true) => format!("（僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄）"),
-        (true, false) => format!("（僅載入前 {MAX_ROWS} 列）"),
-        (false, true) => format!("（僅載入前 {MAX_COLS} 欄）"),
-        (false, false) => String::new(),
+        (true, true) => notices.push(format!("僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄")),
+        (true, false) => notices.push(format!("僅載入前 {MAX_ROWS} 列")),
+        (false, true) => notices.push(format!("僅載入前 {MAX_COLS} 欄")),
+        (false, false) => {}
+    }
+    if summary.dropped_formulas > 0 {
+        notices.push(format!("部分公式未載入 {} 格", summary.dropped_formulas));
+    }
+    if crate::format::Format::is_read_only(path) {
+        notices.push(crate::format::READ_ONLY_SAVE_HINT.to_string());
+    }
+    if notices.is_empty() {
+        format!("已開啟 {}", path.display())
+    } else {
+        format!("已開啟 {}（{}）", path.display(), notices.join("；"))
     }
 }
 
@@ -2809,11 +2824,11 @@ impl AppState {
         self.save_to(&path)
     }
 
-    /// 存檔到指定路徑：唯讀格式（`.csv`）不寫檔；只有寫出成功才把存檔目標
+    /// 存檔到指定路徑：只有 `.xlsx` 能寫（#124）；只有寫出成功才把存檔目標
     /// 換過去、才更新未存檔基準（ADR-0020）。
     fn save_to(&mut self, path: &Path) -> Result<(), String> {
-        if crate::io::is_read_only_format(path) {
-            return Err("CSV 唯讀，請用 :w <檔名>.xlsx 另存".to_string());
+        if !crate::format::Format::is_save_target(path) {
+            return Err(crate::format::SAVE_TARGET_REASON.to_string());
         }
         crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
             .map_err(|e| e.to_string())?;
@@ -2868,19 +2883,14 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let (workbook, truncation) =
-            crate::io::load_workbook_with_truncation(path).map_err(|e| {
-                if let Some(detail) = e.log_detail() {
-                    append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
-                }
-                format!("開啟失敗：{}：{e}", path.display())
-            })?;
+        let (workbook, summary) = crate::io::load_workbook_with_summary(path).map_err(|e| {
+            if let Some(detail) = e.log_detail() {
+                append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+            }
+            format!("開啟失敗：{}：{e}", path.display())
+        })?;
         self.replace_document(workbook, Some(path.to_path_buf()));
-        self.set_status(format!(
-            "已開啟 {}{}",
-            path.display(),
-            csv_truncation_notice(truncation)
-        ));
+        self.set_status(opened_status(path, &summary));
         Ok(())
     }
 
@@ -2893,10 +2903,10 @@ impl AppState {
             if !crate::path::has_file_name(target) {
                 return Err(format!("無效的檔名：{}", target.display()));
             }
-            if crate::io::is_read_only_format(target) {
+            if !crate::format::Format::is_save_target(target) {
                 return Err(format!(
                     "{}：{}",
-                    crate::io::CSV_SAVE_TARGET_REASON,
+                    crate::format::SAVE_TARGET_REASON,
                     target.display()
                 ));
             }
@@ -3074,16 +3084,18 @@ impl AppState {
             }
             "q!" => true,
             "help" => {
-                self.set_status(
-                    ":w [路徑] 存檔 | :e [路徑] 開啟 | :q 離開 | :wq [路徑] 存檔離開 | \
+                self.set_status(format!(
+                    "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
+                     :w [路徑] 存檔 | :e [路徑] 開啟 | \
+                     :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
-                     Ctrl-Alt-O 切換 | .csv 可開、不可寫回 | :help 說明 | \
-                     ? 按鍵綁定一覽"
-                        .to_string(),
-                );
+                     Ctrl-Alt-O 切換 | :help 說明 | \
+                     ? 按鍵綁定一覽",
+                    crate::format::SAVE_TARGET_REASON
+                ));
                 false
             }
             "set" => {

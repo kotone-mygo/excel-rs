@@ -15,10 +15,7 @@
 
 use std::io::BufRead;
 
-/// 檔首 ZIP magic（xlsx 等）：內容不是 CSV（#98）。
-const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
-/// 檔首 OLE magic（xls 等）：內容不是 CSV（#98）。
-const OLE_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
+use crate::format::Container;
 
 /// CSV 剖析上限（#116）：由呼叫端傳入，讓 production 與測試各自決定規模。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,11 +50,12 @@ pub(crate) struct CsvRows {
 
 /// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標；上限由呼叫端傳入。
 ///
-/// 檔首 4 個原始 byte 先驗 ZIP／OLE magic（#98，先於 BOM 剝除），之後才
-/// 逐列讀入；不會把整檔放進記憶體。
+/// 檔首判斷容器用的 byte 數（`Container::HEAD_LEN`）：先驗 ZIP／OLE magic
+/// （#98、#124，先於 BOM 剝除），之後才逐列讀入；不會把整檔放進記憶體。
 pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<CsvRows, CsvError> {
-    // 只看檔首 4 個原始 byte：二進位格式不進 CSV 剖析（ADR-0020）。
-    let mut prefix = [0u8; 4];
+    // 只看檔首 `Container::HEAD_LEN` 個原始 byte：二進位格式不進 CSV 剖析
+    // （ADR-0020）。OLE magic 佔滿 8 bytes，ZIP magic 的前 4 bytes 已足夠。
+    let mut prefix = [0u8; Container::HEAD_LEN];
     let mut prefix_len = 0;
     while prefix_len < prefix.len() {
         match input.read(&mut prefix[prefix_len..]) {
@@ -68,7 +66,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<C
         }
     }
     let prefix = &prefix[..prefix_len];
-    if let Some(magic) = binary_magic(prefix) {
+    if let Some(magic) = Container::from_head(prefix).log_label() {
         return Err(CsvError::NotCsv { magic });
     }
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -223,17 +221,6 @@ fn push_field(
         *cols_truncated = true;
     }
     Ok(())
-}
-
-/// 檔首是 ZIP（`PK\x03\x04`）或 OLE（`\xD0\xCF\x11\xE0`）就回傳 log 標籤。
-fn binary_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(ZIP_MAGIC) {
-        Some("ZIP（PK\\x03\\x04）")
-    } else if bytes.starts_with(OLE_MAGIC) {
-        Some("OLE（D0 CF 11 E0）")
-    } else {
-        None
-    }
 }
 
 /// 取出欄位文字並清空緩衝；非 UTF-8 回帶來源 offset 的錯誤。

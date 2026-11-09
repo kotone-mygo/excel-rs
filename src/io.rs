@@ -2,7 +2,10 @@
 //!
 //! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。
 //!
-//! - 讀：calamine 讀 xlsx（值 + 公式字串，樣式/圖表丟棄）。
+//! - 讀：依副檔名分派（#124）；CSV 走自寫 reader，`.xls` 家族走 calamine
+//!   的 BIFF reader（#126），`.xlsb` 走兩趟串流 cells reader（#127），其餘
+//!   （含未知副檔名）走 calamine 的 xlsx 串流 reader；值 + 公式字串進模型，
+//!   樣式/圖表丟棄。
 //! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
 //!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
@@ -13,10 +16,11 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use calamine::{CellErrorType, DataRef, Reader, Xlsx};
+use calamine::{CellErrorType, Data, DataRef, Reader, Xlsx, XlsxError};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
+use crate::format::{Container, Format as FileFormat};
 use crate::model::{Cell, CellError, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Value, Workbook};
 use thiserror::Error;
 
@@ -36,30 +40,74 @@ pub enum IoError {
     /// 寫入失敗。
     #[error("寫入失敗：{0}")]
     Write(String),
-    /// 解析失敗（損壞或非 xlsx）：Display 只給使用者可見的友善字串，
-    /// calamine 細節留在 payload 供呼叫端寫 log（#91）。
-    #[error("不是有效的 xlsx")]
+    /// 解析失敗（損壞或非活頁簿）：Display 只給使用者可見的通用字串，
+    /// calamine 細節留在 payload 供呼叫端寫 log（#91、#125）。
+    #[error("不是有效的活頁簿")]
     Parse(String),
+    /// 讀取器回報密碼保護（#125）：Display 只給一級原因，讀取器細節留在
+    /// payload 供呼叫端寫 log。
+    #[error("檔案有密碼保護，無法開啟")]
+    Password(String),
     /// CSV 欄位不是 UTF-8（#98）：Display 只給使用者可見的友善字串，
     /// byte offset 留在 payload 供呼叫端寫 log。
     #[error("不是 UTF-8 文字（僅支援 UTF-8 CSV）")]
     CsvNotUtf8(String),
-    /// CSV 檔首是 ZIP／OLE magic，其實不是 CSV（#98）：Display 只給友善
-    /// 長句，magic 類型留在 payload 供呼叫端寫 log。
-    #[error("內容不是 CSV（副檔名與內容不符？）")]
-    CsvNotCsv(String),
+    /// 檔首容器與副檔名預期不符（#125）：Display 只說哪個格式不是，
+    /// 檔首 magic 與讀取器細節留在 payload 供呼叫端寫 log。
+    #[error("內容不是 {format}（副檔名與內容不符？）")]
+    Mismatch {
+        /// 副檔名的格式標籤（`Format::label`）。
+        format: &'static str,
+        /// 檔首 magic 與讀取器細節，只進 log。
+        detail: String,
+    },
 }
 
 impl IoError {
     /// 底層細節（供 `app::open_path` 寫 log）；`Display` 只給使用者看。
     pub(crate) fn log_detail(&self) -> Option<&str> {
         match self {
-            Self::Parse(detail) | Self::CsvNotUtf8(detail) | Self::CsvNotCsv(detail) => {
-                Some(detail)
-            }
+            Self::Parse(detail)
+            | Self::Password(detail)
+            | Self::CsvNotUtf8(detail)
+            | Self::Mismatch { detail, .. } => Some(detail),
             Self::Read(_) | Self::Write(_) => None,
         }
     }
+}
+
+/// 讀取器的錯誤分類（#125）：密碼保護一級，其餘是通用解析失敗。
+///
+/// calamine 的四個 reader 各有自己的 `Password` 變體、沒有共同的 wrapper，
+/// 所以由呼叫端比對自己的 error enum 後把結果帶進來；#126–#128 的 reader
+/// 沿用這裡，不各自複製 `if password`。
+pub(crate) fn classify_reader_error(password: bool, detail: String) -> IoError {
+    if password {
+        IoError::Password(detail)
+    } else {
+        IoError::Parse(detail)
+    }
+}
+
+/// 開檔並交給 calamine reader（#126–#128 共用）：`File::open` 的 I/O 錯誤與
+/// reader 的密碼分類只有這一份。
+///
+/// 四個 calamine reader 各有一個 `Password` 變體、沒有共同的 wrapper，
+/// 所以由呼叫端以 `is_password` 比對自己的 error enum；`open` 只做
+/// `open_workbook_from_rs`。
+pub(crate) fn open_reader<T, E, F, P>(path: &Path, open: F, is_password: P) -> Result<T, IoError>
+where
+    E: std::fmt::Debug,
+    F: FnOnce(BufReader<std::fs::File>) -> Result<T, E>,
+    P: FnOnce(&E) -> bool,
+{
+    let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
+    open(BufReader::new(file)).map_err(|e| classify_reader_error(is_password(&e), format!("{e:?}")))
+}
+
+/// 工作表數超過模型上限的使用者訊息（#126–#128 共用同一句）。
+pub(crate) fn too_many_sheets_error() -> IoError {
+    IoError::Read(format!("工作表超過上限 {MAX_SHEETS}"))
 }
 
 /// calamine `DataRef` → 模型 [`Value`]（樣式丟棄，只留值語義）。
@@ -67,51 +115,90 @@ impl IoError {
 /// 串流 API 逐格借用活頁簿的 shared strings（`SharedString`），映射規則與
 /// 舊 dense `Data` 路徑逐項相同（ADR-0025）：xlsx 的字串格永遠是文字，不跑
 /// CSV 的欄位分類（ADR-0026）。
-fn data_ref_to_value(data: &DataRef<'_>) -> Value {
+pub(crate) fn data_ref_to_value(data: &DataRef<'_>) -> Value {
     match data {
         DataRef::Empty => Value::Empty,
-        DataRef::Int(i) => Value::Number(*i as f64),
-        DataRef::Float(f) => {
-            if f.is_finite() {
-                Value::Number(*f)
-            } else {
-                Value::Text(f.to_string())
-            }
-        }
-        DataRef::String(s) => Value::Text(crate::text::normalize_line_endings(s)),
-        DataRef::SharedString(s) => Value::Text(crate::text::normalize_line_endings(s)),
+        DataRef::Int(i) => int_value(*i),
+        DataRef::Float(f) => float_value(*f),
+        DataRef::String(s) => text_value(s),
+        DataRef::SharedString(s) => text_value(s),
         DataRef::Bool(b) => Value::Bool(*b),
-        DataRef::DateTime(dt) => {
-            let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
-            // MVP 只存日期（`YYYY-MM-DD`，無時區）；時間丟棄。
-            let s = format!("{y:04}-{m:02}-{d:02}");
-            if crate::model::is_valid_date(&s) {
-                Value::Date(s)
-            } else {
-                Value::Text(s)
-            }
-        }
-        DataRef::DateTimeIso(s) => {
-            // ISO 前綴 `YYYY-MM-DD` 為日期，其餘為字串。
-            if s.len() >= 10 {
-                let cand = &s[..10];
-                if crate::model::is_valid_date(cand) {
-                    return Value::Date(cand.to_string());
-                }
-            }
-            Value::Text(s.clone())
-        }
+        DataRef::DateTime(dt) => datetime_value(dt),
+        DataRef::DateTimeIso(s) => datetime_iso_value(s),
         DataRef::DurationIso(s) => Value::Text(s.clone()),
-        DataRef::Error(e) => Value::Error(match e {
-            CellErrorType::Div0 => CellError::Div0,
-            CellErrorType::Name => CellError::Name,
-            CellErrorType::Ref => CellError::Ref,
-            CellErrorType::Value => CellError::Value,
-            // 模型僅五種錯誤（Div0/Circ/Name/Value/Ref）；
-            // Excel 餘類（NA/Null/Num/GettingData）歸一般值錯。
-            _ => CellError::Value,
-        }),
+        DataRef::Error(e) => error_value(e),
     }
+}
+
+/// calamine dense `Data` → 模型 [`Value`]（xls／ods 的 dense reader 共用，#128）。
+///
+/// 與 [`data_ref_to_value`] 逐項相同，只差 dense `Data` 沒有 `SharedString`。
+pub(crate) fn data_to_value(data: &Data) -> Value {
+    match data {
+        Data::Empty => Value::Empty,
+        Data::Int(i) => int_value(*i),
+        Data::Float(f) => float_value(*f),
+        Data::String(s) => text_value(s),
+        Data::Bool(b) => Value::Bool(*b),
+        Data::DateTime(dt) => datetime_value(dt),
+        Data::DateTimeIso(s) => datetime_iso_value(s),
+        Data::DurationIso(s) => Value::Text(s.clone()),
+        Data::Error(e) => error_value(e),
+    }
+}
+
+/// 整數格 → 數字（模型的數字一律 `f64`）。
+fn int_value(i: i64) -> Value {
+    Value::Number(i as f64)
+}
+
+/// 浮點格 → 數字；非有限值（Excel 無 NaN/Inf）退為文字。
+fn float_value(f: f64) -> Value {
+    if f.is_finite() {
+        Value::Number(f)
+    } else {
+        Value::Text(f.to_string())
+    }
+}
+
+/// 字串格 → 文字（換行正規化；xlsx 不跑 CSV 的欄位分類）。
+fn text_value(s: &str) -> Value {
+    Value::Text(crate::text::normalize_line_endings(s))
+}
+
+/// Excel 日期序列 → 日期（MVP 只存 `YYYY-MM-DD`，時間丟棄）。
+fn datetime_value(dt: &calamine::ExcelDateTime) -> Value {
+    let (y, m, d, _, _, _, _) = dt.to_ymd_hms_milli();
+    let s = format!("{y:04}-{m:02}-{d:02}");
+    if crate::model::is_valid_date(&s) {
+        Value::Date(s)
+    } else {
+        Value::Text(s)
+    }
+}
+
+/// ISO 日期字串 → 日期（前 10 碼 `YYYY-MM-DD`）或原文（ODS／xlsx ISO 格）。
+fn datetime_iso_value(s: &str) -> Value {
+    if s.len() >= 10 {
+        let cand = &s[..10];
+        if crate::model::is_valid_date(cand) {
+            return Value::Date(cand.to_string());
+        }
+    }
+    Value::Text(s.to_string())
+}
+
+/// calamine 錯誤格 → 模型五種錯誤之一。
+fn error_value(e: &CellErrorType) -> Value {
+    Value::Error(match e {
+        CellErrorType::Div0 => CellError::Div0,
+        CellErrorType::Name => CellError::Name,
+        CellErrorType::Ref => CellError::Ref,
+        CellErrorType::Value => CellError::Value,
+        // 模型僅五種錯誤（Div0/Circ/Name/Value/Ref）；
+        // Excel 餘類（NA/Null/Num/GettingData）歸一般值錯。
+        _ => CellError::Value,
+    })
 }
 
 /// 模型 [`Value`] → 公式結果字串（供 `rust_xlsxwriter` 以 `t` 分流）。
@@ -159,46 +246,178 @@ pub(crate) struct CsvTruncation {
     pub(crate) cols: bool,
 }
 
-/// 讀取檔案成工作簿 + CSV 截斷旗標（xlsx 恆為不截斷）。
+/// 開啟後的載入摘要（#124）：CSV 截斷與未載入的公式格數。
 ///
-/// `app::open_path` 用這個入口把旗標組成狀態列訊息；復原與既有測試仍走
-/// [`load_workbook`]（只關心內容）。CSV 的上限由這裡傳入模型的現行上限
-/// （#116）；#117 把模型上限換成 Excel 全格時只動這一處。
-pub(crate) fn load_workbook_with_truncation(
-    path: &Path,
-) -> Result<(Workbook, CsvTruncation), IoError> {
-    if is_read_only_format(path) {
-        load_csv_workbook(
+/// `app` 的狀態列組裝只看這個型別；#126–#128 的 reader 用
+/// [`load_formula_cell`] 填 `dropped_formulas`，不必各自回傳旗標。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LoadSummary {
+    /// CSV 載入上限造成的截斷。
+    pub(crate) truncation: CsvTruncation,
+    /// 空字串、無法正規化或解析失敗，因而沒進模型的公式格數。
+    pub(crate) dropped_formulas: usize,
+}
+
+/// 讀取檔案成工作簿 + 載入摘要（非 CSV 的截斷恆為 false）。
+///
+/// `app::open_path` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
+/// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：
+/// CSV、xls 家族、xlsb 與 ODS 各有 reader，其餘（含未知副檔名）照舊當
+/// OOXML 試。
+pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
+    let format = FileFormat::from_path(path);
+    if format == FileFormat::Csv {
+        return load_csv_workbook(
             path,
             CsvLimits {
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
         )
-    } else {
-        load_xlsx_workbook(path).map(|workbook| (workbook, CsvTruncation::default()))
+        .map(|(workbook, truncation)| {
+            (
+                workbook,
+                LoadSummary {
+                    truncation,
+                    dropped_formulas: 0,
+                },
+            )
+        });
+    }
+    // #125：交給 reader 前先看檔首容器，但只記下「與副檔名預期矛盾」這個
+    // 事實；它是失敗後的備援選擇器，不是硬閘門。加密的 OOXML 本身就是 OLE
+    // 容器，必須先讓 reader 有機會回報密碼。
+    let contradicted = contradictory_container(path, format)?;
+    // #126–#128：xls 家族走 BIFF dense＋formula range，xlsb 走兩趟串流
+    // cells reader，ods 走 ODS reader；其餘（含未知副檔名）照舊當 OOXML 試。
+    let loaded = match format {
+        FileFormat::Xlsb => crate::xlsb::load_xlsb_workbook(path),
+        FileFormat::Ods => crate::ods::load_ods_workbook(path),
+        FileFormat::Xls | FileFormat::Xlt | FileFormat::Xla => crate::xls::load_xls_workbook(path),
+        _ => load_xlsx_workbook(path).map(|workbook| (workbook, LoadSummary::default())),
+    };
+    loaded.map_err(|error| escalate_container_mismatch(error, format, contradicted))
+}
+
+/// 檔首 `Container::HEAD_LEN` bytes 判容器（#125）：與 `csv` 的二進位防呆共用同一個
+/// [`Container::from_head`] 判讀；這裡是檔案端的入口。
+fn sniff_container(path: &Path) -> Result<Container, IoError> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
+    let mut head = [0u8; Container::HEAD_LEN];
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(IoError::Read(e.to_string())),
+        }
+    }
+    Ok(Container::from_head(&head[..filled]))
+}
+
+/// 檔首與副檔名預期矛盾時回傳實際容器（#125）；否則 `None`。
+///
+/// 只有可辨識的 ZIP／OLE 與預期不同才算矛盾：`Text` 只是「偵測不到二進位
+/// magic」，可能是文字也可能是認不得的二進位，交給 reader 判定（否則純文字
+/// 命名成 `.xlsx` 會誤報副檔名與內容不符）。未知副檔名沒有預期，不讀檔首、
+/// 也不比對。
+fn contradictory_container(path: &Path, format: FileFormat) -> Result<Option<Container>, IoError> {
+    let Some(expected) = format.expected_container() else {
+        return Ok(None);
+    };
+    let actual = sniff_container(path)?;
+    Ok((actual != Container::Text && actual != expected).then_some(actual))
+}
+
+/// 讀取器失敗後的容器矛盾升級（#125）。
+///
+/// 只有 [`IoError::Parse`] 會升級：reader 說「讀不懂」，而檔首又與副檔名
+/// 預期不符，才是「內容不是 <格式>」。密碼錯誤永遠優先（加密的 OOXML 是
+/// OLE，與 `.xlsx` 的 ZIP 預期矛盾，但那要說「有密碼」，不是「副檔名不符」）。
+fn escalate_container_mismatch(
+    error: IoError,
+    format: FileFormat,
+    contradicted: Option<Container>,
+) -> IoError {
+    let IoError::Parse(detail) = error else {
+        return error;
+    };
+    let (Some(actual), Some(label)) = (contradicted, format.label()) else {
+        return IoError::Parse(detail);
+    };
+    IoError::Mismatch {
+        format: label,
+        detail: format!(
+            "檔首是 {}，與副檔名 .{label} 的預期不符；讀取器：{detail}",
+            actual
+                .log_label()
+                .expect("a contradictory container is always binary")
+        ),
     }
 }
 
-/// 讀取檔案成工作簿：`.csv`（不分大小寫）走 CSV 讀取器，其餘走 calamine。
+/// 讀取檔案成工作簿：依副檔名分派（CSV／xls／xlsx；其餘當 OOXML 試）。
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, IoError> {
-    load_workbook_with_truncation(path).map(|(workbook, _)| workbook)
+    load_workbook_with_summary(path).map(|(workbook, _)| workbook)
 }
 
-/// 存檔目標是否屬唯讀格式（ADR-0020）：目前只有 `.csv`，不分大小寫。
+/// 由原始公式文字建公式格：非 xlsx reader 的唯一公式驗證點，也是
+/// `dropped_formulas` 的唯一生產者（#124）。
 ///
-/// 唯讀判定只有這一處；載入分派、存檔守衛與新檔守衛共用。
-pub(crate) fn is_read_only_format(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+/// xlsx 串流路徑（ADR-0025）仍直接建 `Formula::new`、不經過這裡——#123 的
+/// 公式驗證範圍刻意只涵蓋非 xlsx（「非 xlsx 的公式先正規化再交給既有
+/// parser 驗證」），xlsx 的載入行為不變。
+///
+/// `raw` 為空或 `None` → 只有值的普通格。非空先經 `normalize`（`None` 代表
+/// 原文照收），補上模型要求的 `=` 後交給 [`crate::formula::parse`]；解析成功
+/// 才建 [`Formula`]，失敗（或正規化回 `None`）退回只有值並把
+/// `summary.dropped_formulas` 加一。#126–#128 的 reader 一律穿過這裡，不各自
+/// 驗證公式。
+pub(crate) fn load_formula_cell(
+    value: Value,
+    raw: Option<&str>,
+    normalize: Option<fn(&str) -> Option<String>>,
+    summary: &mut LoadSummary,
+) -> Cell {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Cell {
+            formula: None,
+            value,
+        };
+    };
+    let normalized = match normalize {
+        Some(normalize) => normalize(raw),
+        None => Some(raw.to_string()),
+    };
+    let Some(text) = normalized else {
+        summary.dropped_formulas += 1;
+        return Cell {
+            formula: None,
+            value,
+        };
+    };
+    let formula = if text.starts_with('=') {
+        text
+    } else {
+        format!("={text}")
+    };
+    if crate::formula::parse(&formula).is_ok() {
+        Cell {
+            formula: Some(Formula::new(formula)),
+            value,
+        }
+    } else {
+        summary.dropped_formulas += 1;
+        Cell {
+            formula: None,
+            value,
+        }
+    }
 }
-
-/// 唯讀格式不能當存檔目標的使用者原因（ADR-0020）。
-///
-/// `app` 與 `cli` 共用同一句，路徑由呼叫端接上：`app` 接 `<原因>：<路徑>`，
-/// `cli` 只傳原因、由 `StartupError` 的 Display 接一次路徑。
-pub(crate) const CSV_SAVE_TARGET_REASON: &str = "CSV 只能開啟，不能當存檔目標";
 
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
 ///
@@ -214,10 +433,12 @@ fn load_csv_workbook(path: &Path, limits: CsvLimits) -> Result<(Workbook, CsvTru
         crate::csv::CsvError::Utf8 { offset } => {
             IoError::CsvNotUtf8(format!("不是 UTF-8 文字（byte {offset}）"))
         }
-        // 檔首是 ZIP／OLE magic：magic 類型留在 payload 進 log。
-        crate::csv::CsvError::NotCsv { magic } => {
-            IoError::CsvNotCsv(format!("檔首是 {magic}，不是 CSV 文字"))
-        }
+        // 檔首是 ZIP／OLE magic（#98、#125）：與副檔名預期不符，走共用的
+        // mismatch 分級；magic 類型留在 payload 進 log。
+        crate::csv::CsvError::NotCsv { magic } => IoError::Mismatch {
+            format: FileFormat::CSV_LABEL,
+            detail: format!("檔首是 {magic}，不是 CSV 文字"),
+        },
     })?;
     let mut ws = crate::model::Worksheet::new(csv_sheet_name(path));
     for (row, fields) in parsed.rows.iter().enumerate() {
@@ -271,16 +492,16 @@ fn csv_sheet_name(path: &Path) -> String {
 ///   空表，開檔不失敗（沿用舊 dense 路徑的容忍政策）；超 32 表拒絕報錯
 ///   （不靜默降級）。
 fn load_xlsx_workbook(path: &Path) -> Result<Workbook, IoError> {
-    let file = std::fs::File::open(path).map_err(|e| IoError::Read(e.to_string()))?;
     let mut xl: Xlsx<BufReader<std::fs::File>> =
-        calamine::open_workbook_from_rs(BufReader::new(file))
-            .map_err(|e| IoError::Parse(format!("{e:?}")))?;
+        open_reader(path, calamine::open_workbook_from_rs, |e| {
+            matches!(e, XlsxError::Password)
+        })?;
     let names = xl.sheet_names();
     if names.is_empty() {
         return Ok(Workbook::new());
     }
     if names.len() > MAX_SHEETS {
-        return Err(IoError::Read(format!("工作表超過上限 {MAX_SHEETS}")));
+        return Err(too_many_sheets_error());
     }
     let mut out = Workbook { sheets: Vec::new() };
     for name in names {
@@ -542,6 +763,17 @@ pub fn apply_recovery(
             Ok(wb)
         }
     }
+}
+
+/// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。
+///
+/// 測試專用；`xls`／`xlsb`／`ods` 與 crate-root 行為測試共用，不各自複製
+/// 路徑拼接。
+#[cfg(test)]
+pub(crate) fn committed_fixture(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(relative)
 }
 
 #[cfg(test)]
@@ -1160,13 +1392,14 @@ mod tests {
 
     #[test]
     fn csv_zip_or_ole_magic_is_not_csv_and_keeps_magic_in_payload() {
-        // #98（Seam 2）：改名成 `.csv` 的 xlsx（ZIP）與 xls（OLE）不進 CSV
-        // 讀取器；狀態列只有友善訊息，magic 類型留在 payload 供 log。
+        // #98、#125（Seam 2）：改名成 `.csv` 的 xlsx（ZIP）與 xls（OLE）不進
+        // CSV 讀取器；Display 只有友善訊息，magic 類型留在 payload 供 log。
+        // CSV 與其他格式共用同一個 mismatch 錯誤與 `Container::from_head`。
         for (name, content, label) in [
             ("zip-disguised.csv", b"PK\x03\x04rest".as_slice(), "ZIP"),
             (
                 "ole-disguised.csv",
-                b"\xD0\xCF\x11\xE0rest".as_slice(),
+                b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest".as_slice(),
                 "OLE",
             ),
         ] {
@@ -1174,7 +1407,8 @@ mod tests {
             let err = load_workbook(&path).expect_err("binary csv must not load");
             assert_eq!(err.to_string(), "內容不是 CSV（副檔名與內容不符？）");
             match err {
-                IoError::CsvNotCsv(detail) => {
+                IoError::Mismatch { format, detail } => {
+                    assert_eq!(format, "CSV");
                     assert!(
                         detail.contains(label),
                         "payload must name the {label} magic, got: {detail}"
@@ -1204,22 +1438,90 @@ mod tests {
 
     #[test]
     fn parse_error_display_is_friendly_without_backend_detail() {
-        // #91：損壞／非 xlsx 的 Display 只給友善字串，calamine 細節留在 payload
-        // 供呼叫端寫 log，不上狀態列。
+        // #91、#125：損壞／非活頁簿內容（含未知副檔名）的 Display 只給通用
+        // 一句，calamine 細節留在 payload 供呼叫端寫 log，不上狀態列。
         let path = tmp_path("not-xlsx.txt");
         std::fs::write(&path, "this is not an xlsx").expect("write corrupt fixture");
         let err = load_workbook(&path).expect_err("garbage must not parse");
-        assert_eq!(err.to_string(), "不是有效的 xlsx");
+        assert_eq!(err.to_string(), "不是有效的活頁簿");
         match err {
             IoError::Parse(detail) => {
                 assert!(!detail.is_empty(), "calamine detail must be kept for log");
                 assert!(
-                    !detail.starts_with("不是有效的 xlsx"),
+                    !detail.starts_with("不是有效的活頁簿"),
                     "payload must be the raw detail, not the friendly text"
                 );
             }
             other => panic!("expected parse error, got {other:?}"),
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn password_protected_xlsx_reports_password_and_keeps_detail_for_log() {
+        // #125（Seam 1）：calamine 的 `XlsxError::Password` 升成一級原因；
+        // 讀取器細節（`Password`）留在 payload 供 app 寫 log，不上狀態列。
+        let path = committed_fixture("errors/password_protected.xlsx");
+        let err = load_workbook(&path).expect_err("password-protected xlsx must not load");
+        assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
+        match err {
+            IoError::Password(detail) => assert!(
+                detail.contains("Password"),
+                "payload must keep the reader detail, got: {detail}"
+            ),
+            other => panic!("expected password error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ole_content_named_xlsx_reports_a_container_mismatch() {
+        // #125（Seam 1）：OLE（xls）內容命名成 `.xlsx`，reader 失敗後以
+        // 檔首容器與副檔名預期矛盾升級成 mismatch；magic 與讀取器細節
+        // 留在 payload 供 log。
+        let path = tmp_path("ole-named.xlsx");
+        std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest").expect("write OLE fixture");
+        let err = load_workbook(&path).expect_err("OLE content must not parse as xlsx");
+        assert_eq!(err.to_string(), "內容不是 xlsx（副檔名與內容不符？）");
+        match err {
+            IoError::Mismatch { format, detail } => {
+                assert_eq!(format, "xlsx");
+                assert!(
+                    detail.contains("OLE"),
+                    "payload must name the head container, got: {detail}"
+                );
+            }
+            other => panic!("expected mismatch error, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn plain_text_named_xlsx_reports_the_generic_failure() {
+        // #125（Seam 1）：`Text` 只是「偵測不到二進位 magic」，不是容器
+        // 矛盾；純文字命名成 `.xlsx` 得到通用訊息，不是「副檔名與內容不符」。
+        let path = tmp_path("plain-named.xlsx");
+        std::fs::write(&path, "this is not an xlsx").expect("write text fixture");
+        let err = load_workbook(&path).expect_err("text must not parse as xlsx");
+        assert_eq!(err.to_string(), "不是有效的活頁簿");
+        assert!(
+            matches!(err, IoError::Parse(_)),
+            "text head must not escalate to a mismatch, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_extension_failure_is_generic_without_a_container_compare() {
+        // #125（Seam 1）：未知副檔名當 OOXML 試、沒有預期容器；即使檔首是
+        // OLE 也不比對，失敗一律通用訊息。
+        let path = tmp_path("mystery.dat");
+        std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest").expect("write OLE fixture");
+        let err = load_workbook(&path).expect_err("OLE content must not parse as xlsx");
+        assert_eq!(err.to_string(), "不是有效的活頁簿");
+        assert!(
+            matches!(err, IoError::Parse(_)),
+            "an unknown extension has no container expectation, got {err:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1269,6 +1571,127 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_summary_wraps_csv_truncation_flags() {
+        // #124：載入摘要取代裸 tuple 的截斷旗標；CSV 不填
+        // dropped_formulas，只有 #126–#128 的 reader 會填。
+        let path = write_csv_fixture("summary.csv", b"a,b\n1,2\n");
+        let (_, summary) = load_workbook_with_summary(&path).expect("csv must load");
+        assert_eq!(summary, LoadSummary::default());
+        cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn load_formula_cell_is_the_single_formula_gate() {
+        // #124 共用接縫（#126–#128 使用）：空/缺公式 → 只有值；可解析 →
+        // 補 `=` 的公式格；不可解析或正規化失敗 → 只有值並計入摘要。
+        let mut summary = LoadSummary::default();
+
+        let value_only = load_formula_cell(Value::Number(3.0), None, None, &mut summary);
+        assert_eq!(
+            value_only,
+            Cell {
+                formula: None,
+                value: Value::Number(3.0)
+            }
+        );
+        let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
+        assert_eq!(empty_raw, value_only);
+        assert_eq!(
+            summary.dropped_formulas, 0,
+            "empty raw is not a dropped formula"
+        );
+
+        let parsed = load_formula_cell(Value::Number(3.0), Some("A1+1"), None, &mut summary);
+        assert_eq!(
+            parsed.formula.as_ref().map(|f| f.as_str()),
+            Some("=A1+1"),
+            "a raw formula gets the model's = prefix"
+        );
+        assert_eq!(parsed.value, Value::Number(3.0));
+        assert_eq!(summary.dropped_formulas, 0);
+
+        let unparseable = load_formula_cell(
+            Value::Text("cached".to_string()),
+            Some("NOPE("),
+            None,
+            &mut summary,
+        );
+        assert_eq!(
+            unparseable,
+            Cell {
+                formula: None,
+                value: Value::Text("cached".to_string())
+            },
+            "an unparseable formula falls back to the cached value"
+        );
+        assert_eq!(summary.dropped_formulas, 1);
+
+        fn strip_ods(raw: &str) -> Option<String> {
+            let stripped = raw.strip_prefix("of:=").unwrap_or(raw);
+            Some(stripped.to_string())
+        }
+        let normalized = load_formula_cell(
+            Value::Number(2.0),
+            Some("of:=1+1"),
+            Some(strip_ods),
+            &mut summary,
+        );
+        assert_eq!(
+            normalized.formula.as_ref().map(|f| f.as_str()),
+            Some("=1+1"),
+            "the normalizer decides the formula text"
+        );
+        let normalizer_failed = load_formula_cell(
+            Value::Number(2.0),
+            Some("of:=1+1"),
+            Some(|_| None),
+            &mut summary,
+        );
+        assert_eq!(normalizer_failed.formula, None);
+        assert_eq!(
+            summary.dropped_formulas, 2,
+            "a failed normalization also counts as dropped"
+        );
+    }
+
+    #[test]
+    fn ooxml_family_extensions_open_like_xlsx() {
+        // #124：`.xlsm/.xltx/.xltm/.xlam` 走同一條 xlsx 串流 reader，內容與
+        // 同檔名的 `.xlsx` 一致；副檔名不分大小寫；未知副檔名照舊當 OOXML 試。
+        use crate::model::Workbook;
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("hello")).unwrap();
+        wb.sheets[0].set(1, 0, Cell::from_input("21")).unwrap();
+        wb.sheets[0].set(1, 1, Cell::from_input("=A2*2")).unwrap();
+        wb.add_sheet("Other").unwrap();
+        wb.sheets[1].set(0, 0, Cell::from_input("second")).unwrap();
+        let mut seed = crate::formula::all_formula_seed(&wb);
+        crate::formula::recalc(&mut wb, &mut seed);
+        let xlsx = tmp_path("family.xlsx");
+        save_workbook(&wb, &xlsx).expect("write xlsx fixture");
+        let expected = load_workbook(&xlsx).expect("xlsx fixture must load");
+        let bytes = std::fs::read(&xlsx).expect("read xlsx fixture bytes");
+        for name in [
+            "family.xlsm",
+            "family.XLSM",
+            "family.xltx",
+            "family.xltm",
+            "family.xlam",
+            "family.Xlsx",
+            "mystery.dat",
+            "no-extension",
+        ] {
+            let path = tmp_path(name);
+            std::fs::write(&path, &bytes).expect("write OOXML copy");
+            let back = load_workbook(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(back, expected, "{name} must open like the .xlsx source");
+            assert_eq!(back.sheets.len(), 2, "{name}: sheet count");
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_file(&xlsx);
     }
 
     #[test]
