@@ -29,7 +29,7 @@ pub(super) fn write_open_fixture(name: &str) -> std::path::PathBuf {
         .unwrap();
     let mut seed = crate::formula::all_formula_seed(&wb);
     crate::formula::recalc(&mut wb, &mut seed);
-    let path = tmp_xlsx(name);
+    let path = tmp_path(name);
     crate::io::save_workbook(&wb, &path).expect("write open fixture");
     path
 }
@@ -167,19 +167,12 @@ fn colon_e_xls_edit_recalcs_dependent_formulas() {
     assert_eq!(h.state.formula_text(1, 0), Some("=A1*2".to_string()));
 }
 
-/// 把 `formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成未定義
-/// 的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...` 佔位字串。
-fn corrupt_xls_formula_fixture(dst: &std::path::Path) {
-    std::fs::write(dst, corrupt_xls_formula()).expect("write corrupt formula fixture");
-}
-
 #[test]
 fn colon_e_xls_unparseable_formula_reports_a_partial_load() {
     // #126 驗收：解析不了的非空公式不進模型、該格退回值，狀態列在唯讀
     // 提示旁顯示「部分公式未載入 1 格」。
     use crate::model::Value;
-    let path = tmp_xlsx("unparseable.xls");
-    corrupt_xls_formula_fixture(&path);
+    let path = corrupt_xls_formula_fixture("unparseable.xls");
     let mut h = Harness::new(240, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
 
@@ -207,8 +200,8 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
     // 一致；`:w out.xls` 被既有存檔守衛拒絕且不建檔。
     let path = committed_fixture("xls/formulas.xls");
     let original = crate::io::load_workbook(&path).expect("fixture must load");
-    let out = tmp_xlsx("xls-roundtrip.xlsx");
-    let rejected = tmp_xlsx("xls-rejected.xls");
+    let out = tmp_path("xls-roundtrip.xlsx");
+    let rejected = tmp_path("xls-rejected.xls");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
 
@@ -241,12 +234,12 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
 fn open_failures_are_classified_and_keep_the_document() {
     // #125（app seam）：容器不符、密碼保護與通用損壞各自一級訊息；每一種
     // 失敗都不換目前文件、不動存檔目標與未存檔狀態，狀態列不含讀取器原文。
-    let ole_as_xlsx = tmp_xlsx("ole-named.xlsx");
+    let ole_as_xlsx = tmp_path("ole-named.xlsx");
     std::fs::write(&ole_as_xlsx, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
         .expect("write OLE fixture");
-    let text_as_xlsx = tmp_xlsx("text-named.xlsx");
+    let text_as_xlsx = tmp_path("text-named.xlsx");
     std::fs::write(&text_as_xlsx, "this is not an xlsx").expect("write text fixture");
-    let unknown = tmp_xlsx("mystery.dat");
+    let unknown = tmp_path("mystery.dat");
     std::fs::write(&unknown, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest")
         .expect("write unknown-extension fixture");
     let password = committed_fixture("errors/password_protected.xlsx");
@@ -338,7 +331,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
         h.status_rows()[0]
     );
 
-    let rejected = tmp_xlsx("from-xlsb.xlsb");
+    let rejected = tmp_path("from-xlsb.xlsb");
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
     assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
     assert_eq!(
@@ -348,7 +341,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     );
     assert!(!rejected.exists(), "a rejected target must not be written");
 
-    let out = tmp_xlsx("from-xlsb.xlsx");
+    let out = tmp_path("from-xlsb.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
         h.state.status(),
@@ -690,7 +683,7 @@ fn colon_e_reports_non_utf8_csv_and_keeps_document() {
     // #98（Seam 1）：非 UTF-8 的 `.csv` 只給一級訊息，byte offset 不上狀態列；
     // 目前文件、存檔目標與未存檔狀態都不變。
     let path = write_csv_fixture("bad-encoding.csv", b"ok,\xff\n");
-    let target = tmp_xlsx("before-non-utf8.xlsx");
+    let target = tmp_path("before-non-utf8.xlsx");
     let mut h = Harness::new(120, 20);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
@@ -733,7 +726,7 @@ fn colon_e_reports_binary_csv_and_keeps_document() {
     // 目前文件、存檔目標與未存檔狀態都不變。
     let zip = write_csv_fixture("zip-disguised.csv", b"PK\x03\x04rest");
     let ole = write_csv_fixture("ole-disguised.csv", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest");
-    let target = tmp_xlsx("before-binary.xlsx");
+    let target = tmp_path("before-binary.xlsx");
     let mut h = Harness::new(120, 20);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
@@ -876,13 +869,13 @@ fn colon_e_csv_w_saves_classified_types_as_xlsx_cells() {
         Some(format!("已存檔 {}", out.display()).as_str())
     );
 
-    let xml = xlsx_part(&out, "xl/worksheets/sheet1.xml");
-    let a1 = xlsx_cell(&xml, "A1");
+    let xml = sheet_xml(&out);
+    let a1 = cell_xml(&xml, "A1");
     assert!(
         a1.contains("<v>6</v>") && !a1.contains("t=\"s\""),
         "6.00 must be written as a numeric cell; got: {a1}"
     );
-    let b1 = xlsx_cell(&xml, "B1");
+    let b1 = cell_xml(&xml, "B1");
     assert!(
         b1.contains("t=\"s\""),
         "00123 must be written as a string cell; got: {b1}"
@@ -1073,10 +1066,10 @@ fn colon_e_guards_dirty_and_bang_forces_keeping_non_document_state() {
 #[test]
 fn colon_e_reports_primary_errors_and_keeps_document() {
     // #91：四類開檔錯誤都是一級訊息，且不動文件、存檔目標與髒狀態。
-    let missing = tmp_xlsx("missing.xlsx");
+    let missing = tmp_path("missing.xlsx");
     let _ = std::fs::remove_file(&missing);
     assert!(!missing.exists(), "setup: missing path must not exist");
-    let corrupt = tmp_xlsx("corrupt.xlsx");
+    let corrupt = tmp_path("corrupt.xlsx");
     std::fs::write(&corrupt, "this is not an xlsx").expect("write corrupt fixture");
     let dir = std::env::temp_dir();
     let dir_slash = format!("{}/", dir.display());
@@ -1232,7 +1225,7 @@ fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
 fn colon_new_with_path_sets_save_target_and_writes_only_on_w() {
     // #92：`:new <路徑>` 只設存檔目標、不在磁碟建立檔案；第一次 `:w`
     // 才落盤。不 `:w` 就 `:q` 不留檔；路徑取整段 rest，可含空格。
-    let path = tmp_xlsx("new draft.xlsx");
+    let path = tmp_path("new draft.xlsx");
     let _ = std::fs::remove_file(&path);
     assert!(!path.exists(), "setup: target must not exist");
     assert!(
@@ -1279,7 +1272,7 @@ fn colon_new_with_path_sets_save_target_and_writes_only_on_w() {
     let _ = std::fs::remove_file(&path);
 
     // 不 `:w` 就 `:q`：離開且磁碟不留檔。
-    let unwritten = tmp_xlsx("new-quit-without-write.xlsx");
+    let unwritten = tmp_path("new-quit-without-write.xlsx");
     let _ = std::fs::remove_file(&unwritten);
     let mut q = Harness::new(120, 20);
     assert!(!type_cmd(&mut q, &format!("new {}", unwritten.display())));
@@ -1331,9 +1324,9 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
     assert_eq!(h.state.workbook_snapshot(), expected);
     h.place_cursor(3, 2);
     let before = h.state.workbook_snapshot();
-    let existing = tmp_xlsx("new-existing-target.xlsx");
+    let existing = tmp_path("new-existing-target.xlsx");
     std::fs::write(&existing, b"placeholder").expect("write existing fixture");
-    let existing_dir = tmp_xlsx("new-existing-dir.xlsx");
+    let existing_dir = tmp_path("new-existing-dir.xlsx");
     std::fs::create_dir_all(&existing_dir).expect("create existing directory fixture");
     let missing_dir = std::env::temp_dir().join(format!(
         "excel-rs-new-{}-missing",
@@ -1495,7 +1488,7 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
     assert!(!type_cmd(&mut h, "set vim on"));
     edit_commit(&mut h, 0, 0, "dirty again");
     assert!(h.state.is_dirty());
-    let target = tmp_xlsx("forced-new-target.xlsx");
+    let target = tmp_path("forced-new-target.xlsx");
     let _ = std::fs::remove_file(&target);
     assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
     assert_eq!(h.state.file_path(), Some(target.as_path()));

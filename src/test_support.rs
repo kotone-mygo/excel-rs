@@ -290,7 +290,7 @@ pub(crate) fn committed_fixture(relative: &str) -> std::path::PathBuf {
 
 /// 把 `xls/formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成未定義
 /// 的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...` 佔位字串。
-pub(crate) fn corrupt_xls_formula() -> Vec<u8> {
+fn corrupt_xls_formula() -> Vec<u8> {
     // A1*2 的 rgce：PtgRef A1、PtgInt 2、PtgMul。
     const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
     let mut bytes = std::fs::read(committed_fixture("xls/formulas.xls")).expect("read fixture");
@@ -302,17 +302,24 @@ pub(crate) fn corrupt_xls_formula() -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn tmp_xlsx(name: &str) -> std::path::PathBuf {
+/// 把 corrupt 後的公式 fixture 寫到專屬 temp 路徑並回傳。
+pub(crate) fn corrupt_xls_formula_fixture(name: &str) -> std::path::PathBuf {
+    let path = tmp_path(name);
+    std::fs::write(&path, corrupt_xls_formula()).expect("write corrupt formula fixture");
+    path
+}
+
+pub(crate) fn tmp_path(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("excel-rs-18-{nanos}-{name}"))
+    std::env::temp_dir().join(format!("excel-rs-test-{nanos}-{name}"))
 }
 
 /// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
 pub(crate) fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
-    let path = tmp_xlsx("baseline.xlsx");
+    let path = tmp_path("baseline.xlsx");
     h.stage_file_path(path.clone());
     h.state.save().expect("baseline save");
     assert!(!h.state.is_dirty(), "baseline must be clean");
@@ -353,8 +360,13 @@ pub(crate) fn xlsx_part(path: &std::path::Path, name: &str) -> String {
     text
 }
 
+/// `xl/worksheets/sheet1.xml` 的文字（zip 檢查用）。
+pub(crate) fn sheet_xml(path: &std::path::Path) -> String {
+    xlsx_part(path, "xl/worksheets/sheet1.xml")
+}
+
 /// sheet1.xml 內某一格的完整 `<c ...>...</c>` 元素。
-pub(crate) fn xlsx_cell<'a>(xml: &'a str, reference: &str) -> &'a str {
+pub(crate) fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
     let open = format!(r#"<c r="{reference}""#);
     let start = xml
         .find(&open)

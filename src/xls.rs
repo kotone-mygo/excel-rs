@@ -99,7 +99,7 @@ mod tests {
     use crate::io::{load_workbook, load_workbook_with_summary};
     use crate::load::Loaded;
     use crate::model::{CellError, Formula, Value, Workbook};
-    use crate::test_support::{committed_fixture, corrupt_xls_formula, tmp_xlsx};
+    use crate::test_support::{committed_fixture, corrupt_xls_formula_fixture, tmp_path};
 
     fn sheet_names(workbook: &Workbook) -> Vec<&str> {
         workbook
@@ -187,15 +187,6 @@ mod tests {
         assert_eq!(wb.sheets[1].get(0, 0).formula, None);
     }
 
-    /// 把 `formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成
-    /// 未定義的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...`
-    /// 佔位字串。回傳 temp 檔路徑。
-    fn corrupt_first_formula_fixture() -> std::path::PathBuf {
-        let path = tmp_xlsx("unparseable.xls");
-        std::fs::write(&path, corrupt_xls_formula()).expect("write corrupted fixture");
-        path
-    }
-
     #[test]
     fn xls_rejects_more_than_32_sheets() {
         // #126 驗收：33 張表的 BIFF 檔在讀格前就以與 xlsx 相同的訊息拒絕。
@@ -215,7 +206,7 @@ mod tests {
             load_workbook(&committed_fixture("xls/types.xls")).expect("types.xls must load");
         let bytes = std::fs::read(committed_fixture("xls/types.xls")).expect("read fixture");
         for name in ["DATA.XLS", "SHEET.XLT", "ADDIN.xla"] {
-            let path = tmp_xlsx(name);
+            let path = tmp_path(name);
             std::fs::write(&path, &bytes).expect("write copy");
             let back = load_workbook(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(back, expected, "{name} must open like the .xls source");
@@ -237,7 +228,7 @@ mod tests {
             .expect("Dimensions record must exist in the fixture");
         let mut corrupt = bytes;
         corrupt[at + 2..at + 4].copy_from_slice(&[0x0C, 0x00]);
-        let path = tmp_xlsx("corrupt-sheet.xls");
+        let path = tmp_path("corrupt-sheet.xls");
         std::fs::write(&path, corrupt).expect("write corrupt copy");
         let err = load_workbook(&path).expect_err("a corrupt sheet must fail the whole open");
         let _ = std::fs::remove_file(&path);
@@ -251,7 +242,7 @@ mod tests {
     fn xls_unparseable_formula_falls_back_to_the_cached_value() {
         // #126 驗收：非空但解析失敗的公式不進模型，該格退回只有值，並計入
         // 載入摘要；同一張表的其他公式照常保留。
-        let path = corrupt_first_formula_fixture();
+        let path = corrupt_xls_formula_fixture("unparseable.xls");
         let Loaded {
             workbook: wb,
             summary,
@@ -295,10 +286,10 @@ mod tests {
     fn xls_with_zip_content_reports_a_container_mismatch() {
         // #126 驗收（#125 分級）：`.xls` 內容其實是 ZIP（xlsx）時，分派層的
         // 容器矛盾把通用解析失敗升級成「內容不是 xls」；細節只進 log。
-        let source = tmp_xlsx("source.xlsx");
+        let source = tmp_path("source.xlsx");
         crate::io::save_workbook(&Workbook::new(), &source).expect("write xlsx source");
         let bytes = std::fs::read(&source).expect("read xlsx source");
-        let disguised = tmp_xlsx("disguised.xls");
+        let disguised = tmp_path("disguised.xls");
         std::fs::write(&disguised, bytes).expect("write ZIP-disguised xls");
         let err = load_workbook(&disguised).expect_err("ZIP content named .xls must not load");
         let _ = std::fs::remove_file(&source);
@@ -336,7 +327,7 @@ mod tests {
             offset += 1;
         }
         assert!(patched > 0, "fixture must contain BoundSheet8 records");
-        let path = tmp_xlsx("no-sheets.xls");
+        let path = tmp_path("no-sheets.xls");
         std::fs::write(&path, bytes).expect("write zero-sheet fixture");
         let wb = load_workbook(&path).expect("a zero-sheet BIFF must still open");
         let _ = std::fs::remove_file(&path);

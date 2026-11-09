@@ -205,7 +205,7 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
     // 錯誤仍以 `t="e"` 往返。這裡釘住現況，未来改變必須是刻意的決策。
     use crate::model::{CellError, Value};
     let path = committed_fixture("xls/types.xls");
-    let out = tmp_xlsx("non-formula-error.xlsx");
+    let out = tmp_path("non-formula-error.xlsx");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     assert_eq!(
@@ -227,8 +227,8 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
         None,
         "the written cell must stay a plain text cell, not a formula"
     );
-    let xml = xlsx_part(&out, "xl/worksheets/sheet1.xml");
-    let cell = xlsx_cell(&xml, "B4");
+    let xml = sheet_xml(&out);
+    let cell = cell_xml(&xml, "B4");
     assert!(
         cell.contains("t=\"s\"") && !cell.contains("<f>") && !cell.contains("t=\"e\""),
         "the documented form is a shared-string cell, got: {cell}"
@@ -303,7 +303,7 @@ fn colon_esc_cancels_and_backspace_edits_buffer() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cmdline_text(), "");
     // Backspace 刪字：`wq` 刪成 `w`，執行後存檔不斷手（不離開）。
-    let path = tmp_xlsx("cancel.xlsx");
+    let path = tmp_path("cancel.xlsx");
     h.stage_file_path(path.clone());
     assert_eq!(
         h.state.file_path(),
@@ -335,7 +335,7 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     assert!(h.state.status().is_some_and(|s| s.contains("檔名")));
     assert!(h.state.is_dirty(), "failed save must stay dirty");
     // `:w <path>` 落盤，讀回值一致（Excel 可開 = calamine 可讀）。
-    let path = tmp_xlsx("save.xlsx");
+    let path = tmp_path("save.xlsx");
     let arg = format!("w {}", path.display());
     assert!(!type_cmd(&mut h, &arg));
     assert!(!h.state.is_dirty());
@@ -371,7 +371,7 @@ fn colon_w_saves_an_extreme_bounding_box_without_a_reopen_warning() {
     let mut h = Harness::new(80, 24);
     h.stage_cell(0, 0, ModelCell::from_input("near"));
     h.stage_cell(MAX_ROWS - 1, MAX_COLS - 1, ModelCell::from_input("far"));
-    let path = tmp_xlsx("extreme-bounding-box.xlsx");
+    let path = tmp_path("extreme-bounding-box.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     assert!(path.exists(), "the extreme bounding box must save");
     assert!(
@@ -401,7 +401,7 @@ fn colon_w_keeps_the_exact_existing_status() {
     let mut h = Harness::new(200, 20);
     h.stage_cell(0, 0, ModelCell::from_input("near"));
     h.stage_cell(2, 2, ModelCell::from_input("=1+1"));
-    let path = tmp_xlsx("ordinary-save.xlsx");
+    let path = tmp_path("ordinary-save.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     let expected = format!("已存檔 {}", path.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
@@ -420,7 +420,7 @@ fn colon_w_failed_save_keeps_the_error_status() {
     // 寫入失敗：錯誤照常顯示，工作簿不變。
     let mut h = Harness::new(200, 20);
     h.stage_cell(0, 0, ModelCell::from_input("near"));
-    let path = tmp_xlsx("no-such-dir").join("failed.xlsx");
+    let path = tmp_path("no-such-dir").join("failed.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     let msg = h.state.status().expect("failed save must set status");
     assert!(

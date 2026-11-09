@@ -28,7 +28,7 @@ fn dirty_marker_shows_until_saved() {
         h.buffer_text().contains("[+]"),
         "dirty buffer must mark [+]"
     );
-    let path = tmp_xlsx("marker.xlsx");
+    let path = tmp_path("marker.xlsx");
     h.stage_file_path(path.clone());
     assert!(!type_cmd(&mut h, "w"));
     h.render();

@@ -430,7 +430,8 @@ mod tests {
     use crate::load::{LoadSummary, Loaded};
     use crate::model::{Cell, Value};
     use crate::test_support::{
-        cleanup_csv_fixture, committed_fixture, tmp_xlsx, write_csv_fixture, xlsx_cell, xlsx_part,
+        cell_xml, cleanup_csv_fixture, committed_fixture, sheet_xml, tmp_path, write_csv_fixture,
+        xlsx_part,
     };
 
     #[test]
@@ -663,16 +664,16 @@ mod tests {
             b"6.00,00123,1.50,true,=SUM(A1:A3),2024-01-02,42\n",
         );
         let wb = load_workbook(&path).expect("typed csv must load");
-        let out = tmp_xlsx("field-types.xlsx");
+        let out = tmp_path("field-types.xlsx");
         save_workbook(&wb, &out).expect("save must succeed");
-        let xml = xlsx_part(&out, "xl/worksheets/sheet1.xml");
+        let xml = sheet_xml(&out);
 
-        let number = xlsx_cell(&xml, "A1");
+        let number = cell_xml(&xml, "A1");
         assert!(
             number.contains("<v>6</v>") && !number.contains("t=\"s\""),
             "6.00 must be written as a numeric cell; got: {number}"
         );
-        let text = xlsx_cell(&xml, "B1");
+        let text = cell_xml(&xml, "B1");
         assert!(
             text.contains("t=\"s\""),
             "00123 must be written as a string cell; got: {text}"
@@ -682,27 +683,27 @@ mod tests {
             shared.contains("00123"),
             "the string cell must keep the leading zero; got: {shared}"
         );
-        let spelled = xlsx_cell(&xml, "C1");
+        let spelled = cell_xml(&xml, "C1");
         assert!(
             spelled.contains("<v>1.5</v>") && !spelled.contains("t=\"s\""),
             "1.50 must be written as a numeric cell; got: {spelled}"
         );
-        let boolean = xlsx_cell(&xml, "D1");
+        let boolean = cell_xml(&xml, "D1");
         assert!(
             boolean.contains("t=\"b\"") && boolean.contains("<v>1</v>"),
             "true must be written as a boolean cell; got: {boolean}"
         );
-        let formula_text = xlsx_cell(&xml, "E1");
+        let formula_text = cell_xml(&xml, "E1");
         assert!(
             formula_text.contains("t=\"s\"") && !formula_text.contains("<f>"),
             "a `=` field must stay a string cell, never a formula; got: {formula_text}"
         );
-        let date = xlsx_cell(&xml, "F1");
+        let date = cell_xml(&xml, "F1");
         assert!(
             date.contains("<v>45293</v>") && !date.contains("t=\"s\""),
             "2024-01-02 must be written as a date serial; got: {date}"
         );
-        let plain = xlsx_cell(&xml, "G1");
+        let plain = cell_xml(&xml, "G1");
         assert!(
             plain.contains("<v>42</v>") && !plain.contains("t=\"s\""),
             "42 must be written as a numeric cell; got: {plain}"
@@ -842,7 +843,7 @@ mod tests {
     fn parse_error_display_is_friendly_without_backend_detail() {
         // #91、#125：損壞／非活頁簿內容（含未知副檔名）的 Display 只給通用
         // 一句，calamine 細節留在 payload 供呼叫端寫 log，不上狀態列。
-        let path = tmp_xlsx("not-xlsx.txt");
+        let path = tmp_path("not-xlsx.txt");
         std::fs::write(&path, "this is not an xlsx").expect("write corrupt fixture");
         let err = load_workbook(&path).expect_err("garbage must not parse");
         assert_eq!(err.to_string(), "不是有效的活頁簿");
@@ -880,7 +881,7 @@ mod tests {
         // #125（Seam 1）：OLE（xls）內容命名成 `.xlsx`，reader 失敗後以
         // 檔首容器與副檔名預期矛盾升級成 mismatch；magic 與讀取器細節
         // 留在 payload 供 log。
-        let path = tmp_xlsx("ole-named.xlsx");
+        let path = tmp_path("ole-named.xlsx");
         std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest").expect("write OLE fixture");
         let err = load_workbook(&path).expect_err("OLE content must not parse as xlsx");
         assert_eq!(err.to_string(), "內容不是 xlsx（副檔名與內容不符？）");
@@ -901,7 +902,7 @@ mod tests {
     fn plain_text_named_xlsx_reports_the_generic_failure() {
         // #125（Seam 1）：`Text` 只是「偵測不到二進位 magic」，不是容器
         // 矛盾；純文字命名成 `.xlsx` 得到通用訊息，不是「副檔名與內容不符」。
-        let path = tmp_xlsx("plain-named.xlsx");
+        let path = tmp_path("plain-named.xlsx");
         std::fs::write(&path, "this is not an xlsx").expect("write text fixture");
         let err = load_workbook(&path).expect_err("text must not parse as xlsx");
         assert_eq!(err.to_string(), "不是有效的活頁簿");
@@ -916,7 +917,7 @@ mod tests {
     fn unknown_extension_failure_is_generic_without_a_container_compare() {
         // #125（Seam 1）：未知副檔名當 OOXML 試、沒有預期容器；即使檔首是
         // OLE 也不比對，失敗一律通用訊息。
-        let path = tmp_xlsx("mystery.dat");
+        let path = tmp_path("mystery.dat");
         std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest").expect("write OLE fixture");
         let err = load_workbook(&path).expect_err("OLE content must not parse as xlsx");
         assert_eq!(err.to_string(), "不是有效的活頁簿");
@@ -951,7 +952,7 @@ mod tests {
             "setup must compute B2=10"
         );
 
-        let path = tmp_xlsx("roundtrip.xlsx");
+        let path = tmp_path("roundtrip.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
         let back = load_workbook(&path).expect("load must succeed");
         // 公式字串一致。
@@ -998,7 +999,7 @@ mod tests {
         wb.sheets[1].set(0, 0, Cell::from_input("second")).unwrap();
         let mut seed = crate::formula::all_formula_seed(&wb);
         crate::formula::recalc(&mut wb, &mut seed);
-        let xlsx = tmp_xlsx("family.xlsx");
+        let xlsx = tmp_path("family.xlsx");
         save_workbook(&wb, &xlsx).expect("write xlsx fixture");
         let expected = load_workbook(&xlsx).expect("xlsx fixture must load");
         let bytes = std::fs::read(&xlsx).expect("read xlsx fixture bytes");
@@ -1012,7 +1013,7 @@ mod tests {
             "mystery.dat",
             "no-extension",
         ] {
-            let path = tmp_xlsx(name);
+            let path = tmp_path(name);
             std::fs::write(&path, &bytes).expect("write OOXML copy");
             let back = load_workbook(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(back, expected, "{name} must open like the .xlsx source");
@@ -1032,9 +1033,9 @@ mod tests {
         wb.sheets[0]
             .set(row, col, Cell::from_input("corner"))
             .unwrap();
-        let path = tmp_xlsx("last-cell.xlsx");
+        let path = tmp_path("last-cell.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
-        let xml = xlsx_part(&path, "xl/worksheets/sheet1.xml");
+        let xml = sheet_xml(&path);
         assert!(
             xml.contains(r#"r="XFD1048576""#),
             "sheet XML must contain the XFD1048576 cell reference; got: {xml}"
@@ -1061,7 +1062,7 @@ mod tests {
             wb.sheets[0]
                 .set(row, col, Cell::from_input("kept"))
                 .unwrap();
-            let path = tmp_xlsx(name);
+            let path = tmp_path(name);
             save_workbook(&wb, &path).expect("save must succeed");
             let back = load_workbook(&path).expect("load must succeed");
             assert_eq!(
@@ -1087,9 +1088,9 @@ mod tests {
             wb.sheets[0]
                 .set(row, col, Cell::from_input("last"))
                 .unwrap();
-            let path = tmp_xlsx(name);
+            let path = tmp_path(name);
             save_workbook(&wb, &path).expect("save must succeed");
-            let xml = xlsx_part(&path, "xl/worksheets/sheet1.xml");
+            let xml = sheet_xml(&path);
             assert!(
                 xml.contains(want_ref),
                 "{name}: sheet XML must contain {want_ref}; got: {xml}"
@@ -1124,7 +1125,7 @@ mod tests {
                 )
                 .expect("in bounds");
         }
-        let path = tmp_xlsx("text-not-retyped.xlsx");
+        let path = tmp_path("text-not-retyped.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
         let back = load_workbook(&path).expect("load must succeed");
         for (col, text) in texts.iter().enumerate() {
@@ -1161,7 +1162,7 @@ mod tests {
                 ws.write_string(0, 0, format!("sheet{i}"))
                     .expect("write marker cell");
             }
-            let path = tmp_xlsx(&format!("sheets-{count}.xlsx"));
+            let path = tmp_path(&format!("sheets-{count}.xlsx"));
             xw.save(&path).expect("save fixture");
             if count == MAX_SHEETS {
                 let wb = load_workbook(&path).expect("32 sheets must load");
@@ -1196,7 +1197,7 @@ mod tests {
         xw.add_chartsheet()
             .insert_chart(0, 0, &chart)
             .expect("insert chart");
-        let path = tmp_xlsx("chartsheet.xlsx");
+        let path = tmp_path("chartsheet.xlsx");
         xw.save(&path).expect("save fixture");
         let wb = load_workbook(&path).expect("chartsheet must not fail the open");
         assert_eq!(
@@ -1248,7 +1249,7 @@ mod tests {
         // 值格）；公式格即使快取值為空也保留公式與空值。
         let mut xw = XlsxWorkbook::new();
         xw.add_worksheet();
-        let path = tmp_xlsx("blank-cells.xlsx");
+        let path = tmp_path("blank-cells.xlsx");
         xw.save(&path).expect("save fixture");
         rewrite_sheet1_xml(
             &path,
@@ -1319,7 +1320,7 @@ mod tests {
         let ok = xw.add_worksheet();
         ok.set_name("Data").expect("unique sheet name");
         ok.write_string(0, 0, "kept").expect("write marker");
-        let path = tmp_xlsx("broken-sheet.xlsx");
+        let path = tmp_path("broken-sheet.xlsx");
         xw.save(&path).expect("save fixture");
         rewrite_sheet1_xml(
             &path,
@@ -1367,7 +1368,7 @@ mod tests {
         wb.sheets[0]
             .set(MAX_ROWS - 1, MAX_COLS - 1, Cell::from_input("far"))
             .expect("XFD1048576 in bounds");
-        let path = tmp_xlsx("extreme-corners.xlsx");
+        let path = tmp_path("extreme-corners.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
         let back = load_workbook(&path).expect("the extreme rectangle must load");
         assert_eq!(
@@ -1487,7 +1488,7 @@ mod tests {
     #[test]
     fn load_crlf_string_normalized_to_lf() {
         // #49：真正含 CRLF / 孤立 CR 的 xlsx 文字值讀入後統一為 LF。
-        let path = tmp_xlsx("crlf.xlsx");
+        let path = tmp_path("crlf.xlsx");
         let mut xw = XlsxWorkbook::new();
         let ws = xw.add_worksheet();
         ws.write_string(0, 0, "a\r\nb\rc")
@@ -1508,7 +1509,7 @@ mod tests {
         use crate::model::Workbook;
         let mut wb = Workbook::new();
         wb.sheets[0].set(0, 0, Cell::from_input("a\nb\n")).unwrap();
-        let path = tmp_xlsx("newline.xlsx");
+        let path = tmp_path("newline.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
         let back = load_workbook(&path).expect("load must succeed");
         assert_eq!(
@@ -1527,7 +1528,7 @@ mod tests {
         wb.sheets[0]
             .set(0, 0, Cell::from_input("'12345678901234567890"))
             .unwrap();
-        let path = tmp_xlsx("text-escape.xlsx");
+        let path = tmp_path("text-escape.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
         let back = load_workbook(&path).expect("load must succeed");
         assert_eq!(
@@ -1546,7 +1547,7 @@ mod tests {
         let mut wb = Workbook::new();
         wb.sheets[0].set(0, 0, Cell::from_input("a\nb")).unwrap();
         wb.sheets[0].set(0, 1, Cell::from_input("plain")).unwrap();
-        let path = tmp_xlsx("wrap.xlsx");
+        let path = tmp_path("wrap.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
         let file = std::fs::File::open(&path).expect("open xlsx");
         let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
@@ -1699,7 +1700,7 @@ mod tests {
         }
         assert_eq!(wb.sheets[0].get(0, 0).value, Value::Error(CellError::Div0));
         assert_eq!(wb.sheets[0].get(1, 0).value, Value::Number(14.0));
-        let path = tmp_xlsx("multi.xlsx");
+        let path = tmp_path("multi.xlsx");
         save_workbook(&wb, &path).unwrap();
         let mut back = load_workbook(&path).unwrap();
         assert_eq!(back.sheet_count(), 2);

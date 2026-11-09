@@ -207,7 +207,7 @@ fn remote_corner_edit_saves_and_reopens_at_xfd1048576() {
         "status must show XFD1048576:\n{text}"
     );
 
-    let path = tmp_xlsx("xfd-edit.xlsx");
+    let path = tmp_path("xfd-edit.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
     let back = crate::io::load_workbook(&path).expect("saved workbook must load");
     assert_eq!(
