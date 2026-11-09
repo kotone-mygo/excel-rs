@@ -43,7 +43,7 @@ impl XlsbSource {
     ///
     /// 兩趟都直接消費串流，不呼叫 `worksheet_range`／`worksheet_formula`；
     /// 任何一趟讀到錯誤就回 `None`（整張表留空），不保留半套資料。
-    fn read_sheet_inner(&mut self, name: &str, summary: &mut LoadSummary) -> Option<Worksheet> {
+    fn read_sheet_two_pass(&mut self, name: &str, summary: &mut LoadSummary) -> Option<Worksheet> {
         let mut values: HashMap<(u32, u32), Value> = HashMap::new();
         {
             let mut reader = self.xl.worksheet_cells_reader(name).ok()?;
@@ -94,8 +94,8 @@ impl Source for XlsbSource {
     fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
         let mut summary = LoadSummary::default();
         let worksheet = self
-            .read_sheet_inner(name, &mut summary)
-            .ok_or_else(|| LoadError::Read(format!("工作表讀取失敗：{name}")))?;
+            .read_sheet_two_pass(name, &mut summary)
+            .ok_or(LoadError::Sheet)?;
         Ok(SheetLoad { worksheet, summary })
     }
 }

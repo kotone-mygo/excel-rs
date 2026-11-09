@@ -20,9 +20,12 @@ use crate::model::{Cell, CellError, Formula, MAX_SHEETS, Value, Workbook, Worksh
 #[derive(Debug, Error)]
 pub(crate) enum LoadError {
     /// 讀取失敗（開檔、容器嗅探、工作表數上限等）。
-    #[allow(dead_code)]
     #[error("讀取失敗：{0}")]
     Read(String),
+    /// 單表讀取失敗：`assemble` 留一張同名的空表，不讓單表損壞升級成整檔
+    /// 錯誤（ADR-0025）。這是來源與組裝之間的訊號，沒有使用者可見的 payload。
+    #[error("工作表讀取失敗")]
+    Sheet,
     /// 解析失敗（損壞或非活頁簿）：Display 只給使用者可見的通用字串，
     /// calamine 細節留在 payload 供呼叫端寫 log（#91、#125）。
     #[error("不是有效的活頁簿")]
@@ -54,7 +57,7 @@ impl LoadError {
             | Self::Password(detail)
             | Self::CsvNotUtf8(detail)
             | Self::Mismatch { detail, .. } => Some(detail),
-            Self::Read(_) => None,
+            Self::Read(_) | Self::Sheet => None,
         }
     }
 }
@@ -497,6 +500,40 @@ mod tests {
         let mut source = FakeSource::from_names(vec!["plain".to_string()]);
         let loaded = assemble(&mut source).expect("open");
         assert_eq!(loaded.summary, LoadSummary::default());
+    }
+
+    #[test]
+    fn value_mapping_covers_dense_and_streaming_arms() {
+        // dense Data（xls／ods）與串流 DataRef（xlsx／xlsb）共用同一組轉換；
+        // DataRef 多了 SharedString（ADR-0025）。
+        assert_eq!(data_to_value(&Data::Int(3)), Value::Number(3.0));
+        assert_eq!(
+            data_to_value(&Data::Float(f64::NAN)),
+            Value::Text("NaN".to_string())
+        );
+        assert_eq!(
+            data_to_value(&Data::String("a\r\nb".to_string())),
+            Value::Text("a\nb".to_string())
+        );
+        assert_eq!(data_to_value(&Data::Bool(true)), Value::Bool(true));
+        assert_eq!(
+            data_to_value(&Data::DateTimeIso("2021-01-01T10:00:00".to_string())),
+            Value::Date("2021-01-01".to_string())
+        );
+        assert_eq!(
+            data_to_value(&Data::DurationIso("PT1H".to_string())),
+            Value::Text("PT1H".to_string())
+        );
+        assert_eq!(
+            data_to_value(&Data::Error(CellErrorType::Div0)),
+            Value::Error(CellError::Div0)
+        );
+        assert_eq!(
+            data_ref_to_value(&DataRef::SharedString("x")),
+            Value::Text("x".to_string())
+        );
+        assert_eq!(data_ref_to_value(&DataRef::Float(1.5)), Value::Number(1.5));
+        assert_eq!(data_ref_to_value(&DataRef::Empty), Value::Empty);
     }
 
     #[test]

@@ -47,7 +47,7 @@ impl Source for XlsSource {
         // 單表讀取失敗回 `Err`；`assemble` 留一張同名的空表（容忍政策）。
         let range = match self.xl.worksheet_range(name) {
             Ok(range) => range,
-            Err(e) => return Err(LoadError::Read(format!("工作表讀取失敗：{e:?}"))),
+            Err(_) => return Err(LoadError::Sheet),
         };
         let mut summary = LoadSummary::default();
         // 公式 range 有自己的 `start`（與資料 range 無關）；先換算成絕對位址

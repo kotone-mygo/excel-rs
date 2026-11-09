@@ -52,14 +52,14 @@ impl Source for XlsxSource {
         // 分支。
         let mut reader = match self.xl.worksheet_cells_reader(name) {
             Ok(reader) => reader,
-            Err(e) => return Err(LoadError::Read(format!("工作表讀取失敗：{e:?}"))),
+            Err(_) => return Err(LoadError::Sheet),
         };
         loop {
             let cell = match reader.next_cell_with_formula() {
                 Ok(Some(cell)) => cell,
                 Ok(None) => break,
                 // 讀到一半失敗：整張表留空，不保留半套資料。
-                Err(e) => return Err(LoadError::Read(format!("工作表讀取失敗：{e:?}"))),
+                Err(_) => return Err(LoadError::Sheet),
             };
             let (row, col) = (cell.pos.0 as usize, cell.pos.1 as usize);
             let value = data_ref_to_value(&cell.value);

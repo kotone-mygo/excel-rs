@@ -220,13 +220,12 @@ mod tests {
     use super::*;
     use crate::io::committed_fixture;
     use crate::load::Loaded;
-    use crate::model::{MAX_SHEETS, Value, Workbook};
+    use crate::model::{MAX_SHEETS, Value};
     use std::path::PathBuf;
 
-    /// 直接讀一張 ODS：測試端的 source + assemble 組合，不經分派。
-    fn load_ods(path: &Path) -> Result<(Workbook, LoadSummary), LoadError> {
-        let mut source = OdsSource::open(path)?;
-        crate::load::assemble(&mut source).map(|loaded| (loaded.workbook, loaded.summary))
+    /// 讀一張 ODS：走 `io` 的分派，保留既有測試作為接線契約。
+    fn load_ods(path: &Path) -> Result<Loaded, LoadError> {
+        crate::io::load_workbook_with_summary(path)
     }
 
     /// 專屬 temp 路徑（合成 ODS 用；檔名帶時間戳避免平行測試互撞）。
@@ -295,15 +294,19 @@ mod tests {
             summary,
         } = crate::io::load_workbook_with_summary(&path).expect("Book.Ods must load");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(back, expected.0, "Book.Ods must open like the .ods source");
-        assert_eq!(summary, expected.1);
+        assert_eq!(
+            back, expected.workbook,
+            "Book.Ods must open like the .ods source"
+        );
+        assert_eq!(summary, expected.summary);
     }
 
     #[test]
     fn ods_loads_values_dates_and_sheet_order() {
         // #128 Seam 1：值型別（數字／字串／布林／ISO 日期）、多表順序；
         // `issues.ods` 是 LibreOffice 存的 calamine fixture。
-        let (wb, _) = load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
+        let Loaded { workbook: wb, .. } =
+            load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
         assert_eq!(wb.sheet_count(), 6);
         let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
@@ -340,8 +343,10 @@ mod tests {
         // #128 Seam 1：SheetJS 寫的 ODS 方言（`of:=`、`[.A1]`、`[.A1:.B2]`、
         // `[.$A$1]`、跨表 `Other![.A1]`、`|` 分隔）全部翻成模型 A1 語法；
         // 快取值保留。
-        let (wb, summary) =
-            load_ods(&committed_fixture("ods/formulas.ods")).expect("ods must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_ods(&committed_fixture("ods/formulas.ods")).expect("ods must load");
         let sheet = &wb.sheets[0];
         let cases = [
             (0, "=SUM(A1:B2)", Value::Number(10.0)),
@@ -405,7 +410,10 @@ mod tests {
                 ),
             ],
         );
-        let (wb, summary) = load_ods(&path).expect("synthesized ods must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_ods(&path).expect("synthesized ods must load");
         let sheet = &wb.sheets[0];
         let formulas: Vec<Option<String>> = (0..7)
             .map(|row| sheet.get(row, 0).formula.map(|f| f.as_str().to_string()))
@@ -438,7 +446,10 @@ mod tests {
         // #128 Seam 1：`issues.ods`（LibreOffice）的 `CONCATENATE` 可解析
         // （未知函數在求值時才是 #NAME?，與 xlsx 路徑一致）→ 進模型；
         // `$$OneRange` 具名參照解析不了 → 退回只有值並計數。
-        let (wb, summary) = load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
         let datatypes = &wb.sheets[0];
         assert_eq!(
             datatypes.get(2, 0).formula.as_ref().map(|f| f.as_str()),
@@ -485,7 +496,7 @@ mod tests {
             .collect();
         let ok_path = temp_path("32-sheets.ods");
         write_ods(&ok_path, &refs);
-        let (wb, _) = load_ods(&ok_path).expect("32 sheets must load");
+        let Loaded { workbook: wb, .. } = load_ods(&ok_path).expect("32 sheets must load");
         assert_eq!(wb.sheet_count(), MAX_SHEETS);
         let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
         let expected: Vec<String> = (1..=MAX_SHEETS).map(|i| format!("S{i}")).collect();
@@ -526,7 +537,8 @@ mod tests {
                 ),
             ],
         );
-        let (wb, _) = load_ods(&path).expect("empty sheet must not fail the open");
+        let Loaded { workbook: wb, .. } =
+            load_ods(&path).expect("empty sheet must not fail the open");
         assert_eq!(wb.sheet_count(), 3);
         assert_eq!(
             wb.sheets[1].iter_cells().count(),
@@ -602,7 +614,8 @@ mod tests {
     fn ods_dates_drop_the_time_part_and_durations_stay_text() {
         // #128：`date.ods` 的 `DateTimeIso("2021-01-01T10:10:10")` 只留日期
         // （既有 MVP 限制）；`DurationIso` 沿用既有映射成文字。
-        let (wb, _) = load_ods(&committed_fixture("ods/date.ods")).expect("ods must load");
+        let Loaded { workbook: wb, .. } =
+            load_ods(&committed_fixture("ods/date.ods")).expect("ods must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.get(0, 0).value, Value::Date("2021-01-01".to_string()));
         assert_eq!(

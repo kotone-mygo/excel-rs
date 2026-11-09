@@ -304,11 +304,14 @@ impl Source for CsvSource {
 
     fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
         debug_assert_eq!(name, self.name);
+        // `assemble` 對每個表名只呼叫一次；重複呼叫是內部合約被破壞，
+        // 不靜默回一張空表。
+        let worksheet = self
+            .sheet
+            .take()
+            .expect("assemble reads each sheet exactly once");
         Ok(SheetLoad {
-            worksheet: self
-                .sheet
-                .take()
-                .unwrap_or_else(|| Worksheet::new(self.name.clone())),
+            worksheet,
             summary: LoadSummary {
                 truncation: self.truncation,
                 dropped_formulas: 0,
@@ -347,6 +350,8 @@ mod tests {
     use crate::model::{Cell, Value};
     use std::path::Path;
 
+    /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
+    /// 位址空間上限建巨型 fixture。
     const TEST_LIMITS: CsvLimits = CsvLimits { rows: 3, cols: 2 };
 
     /// 測試端的 source + assemble：注入小上限，回傳活頁簿與摘要。

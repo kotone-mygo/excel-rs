@@ -435,6 +435,7 @@ pub(crate) fn committed_fixture(relative: &str) -> PathBuf {
         .join(relative)
 }
 
+/// 在專屬 temp 目錄寫一個 `.csv` fixture：檔名可控（供工作表名斷言）。
 #[cfg(test)]
 pub(crate) fn write_csv_fixture(name: &str, content: &[u8]) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -448,6 +449,7 @@ pub(crate) fn write_csv_fixture(name: &str, content: &[u8]) -> std::path::PathBu
     path
 }
 
+/// 清掉 fixture 的專屬目錄。
 #[cfg(test)]
 pub(crate) fn cleanup_csv_fixture(path: &Path) {
     if let Some(dir) = path.parent() {
@@ -469,8 +471,6 @@ mod tests {
         std::env::temp_dir().join(format!("excel-rs-io-{nanos}-{name}"))
     }
 
-    /// 在專屬 temp 目錄寫一個 `.csv` fixture：檔名可控（供工作表名斷言）。
-    /// 清掉 fixture 的專屬目錄。
     /// xlsx zip 內某個 part 的文字（zip 檢查用）。
     fn xlsx_part(path: &Path, name: &str) -> String {
         use std::io::Read;
@@ -500,8 +500,6 @@ mod tests {
         &xml[start..start + end]
     }
 
-    /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
-    /// 位址空間上限建巨型 fixture。
     #[test]
     fn csv_open_maps_rows_and_names_sheet_after_file() {
         // #96（Seam 2）：`.csv` 走 CSV 讀取器；工作表名＝檔名去副檔名；
