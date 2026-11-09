@@ -216,12 +216,6 @@ pub(crate) fn screen_row(h: &Harness, y: u16) -> String {
     row_text(h.terminal.backend().buffer(), y)
 }
 
-/// 情境 hook：只改視窗左錨點，保留 `top` 與 `lines`/`cols`（同直接寫 `viewport.left`）。
-pub(crate) fn stage_viewport_left(h: &mut Harness, left: usize) {
-    let top = h.state.viewport().top;
-    h.stage_viewport_anchor(top, left);
-}
-
 // ---- 畫面查詢輔助 ----
 
 /// 由畫面推點擊點（#104：不重用命中公式）：欄名在表頭列 `y=1`，列號在
