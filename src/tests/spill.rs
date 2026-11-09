@@ -661,6 +661,47 @@ mod spill_left_tests {
     }
 
     #[test]
+    fn spill_visible_active_source_borrowed_cell_keeps_default_style() {
+        // ADR-0003／ADR-0030：借欄續格一律用自身未作用樣式；可見來源的作用中
+        // 樣式（游標藍底）不外溢。離屏來源由上一條釘住，這條釘可見來源。
+        use ratatui::style::Color;
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        h.place_cursor(0, 0);
+        h.render();
+        let text = h.buffer_text();
+        let line_y = text
+            .lines()
+            .position(|line| line.contains("CDEFGHIJKLMN"))
+            .expect("continuation row");
+        let line = text.lines().nth(line_y).unwrap();
+        let continuation_x = line[..line.find("CDEFGHIJKLMN").expect("continuation offset")]
+            .chars()
+            .count() as u16;
+        let source_x = line[..line.find("0123456789AB").expect("source head")]
+            .chars()
+            .count() as u16;
+        let buf = h.terminal.backend().buffer();
+        let borrowed = &buf[(continuation_x, line_y as u16)];
+        assert_eq!(
+            borrowed.fg,
+            Color::Reset,
+            "borrowed cell fg must stay default"
+        );
+        assert_eq!(
+            borrowed.bg,
+            Color::Reset,
+            "borrowed cell bg must stay default"
+        );
+        assert!(
+            borrowed.modifier.is_empty(),
+            "borrowed cell must not inherit the active source style"
+        );
+        let source = &buf[(source_x, line_y as u16)];
+        assert_eq!(source.bg, Color::Blue, "source cell keeps the cursor style");
+    }
+
+    #[test]
     fn spill_off_left_shows_middle_slice_not_head() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");

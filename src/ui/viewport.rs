@@ -261,8 +261,8 @@ fn col_draw_cost(width: u16) -> u16 {
     width.saturating_add(COLUMN_SPACING)
 }
 
-/// 可見欄預算的右緣（夾至 [`MAX_COLS`]）。
-fn painted_end(left: usize, cols: usize) -> usize {
+/// 可見欄預算的右緣（夾至 [`MAX_COLS`]）；`ui::row` 的 `cols` 與此共用同一份。
+pub(super) fn painted_end(left: usize, cols: usize) -> usize {
     (left + cols).min(MAX_COLS)
 }
 
@@ -286,39 +286,6 @@ fn visible_cols_for_sheet(grid_width: u16, left: usize, sheet: &Worksheet) -> us
         }
     }
     count.max(1)
-}
-
-/// 離屏溢出前綴掃描的左下界（含）：`left` 左側仍可能需要檢視的最左欄。
-///
-/// 掃描只需要看可能有顯示文字的欄與作用中欄：使用範圍由稀疏格推導，左緣
-/// 之下沒有內容；游標與 Visual 選取是唯一可能落在使用範圍外的作用中欄
-/// （ADR-0008 的阻擋規則），所以左下界取三者的最小值。三者都不在 `left`
-/// 左側時回傳 `left`，呼叫端不必掃描——成本隨內容，不隨位址空間寬度
-/// （ADR-0024 的效能契約）。
-///
-/// `used_left` 是呼叫端每幀推導一次的使用範圍左緣（空表 `None`）。本函式
-/// 不接收工作表，因此不會逐列重掃已用格。殘餘成本誠實揭露：下界就是使用
-/// 範圍左緣，若使用範圍從 A 欄起（`used_left == Some(0)`），該列的離屏
-/// 掃描仍會從原點走到 `left`；上界由內容推導，不是位址空間寬度。
-pub fn spill_scan_start(
-    used_left: Option<usize>,
-    left: usize,
-    row: usize,
-    cursor_row: usize,
-    cursor_col: usize,
-    selection: Option<(usize, usize, usize, usize)>,
-) -> usize {
-    let used_left = used_left.unwrap_or(usize::MAX);
-    let cursor_floor = if row == cursor_row {
-        cursor_col
-    } else {
-        usize::MAX
-    };
-    let selection_floor = match selection {
-        Some((top, sel_left, bottom, _)) if row >= top && row <= bottom => sel_left,
-        _ => usize::MAX,
-    };
-    left.min(used_left).min(cursor_floor).min(selection_floor)
 }
 
 /// 由游標欄反向長出視窗，回傳仍塞得下的最左原點（游標整欄可見）。
@@ -747,12 +714,6 @@ mod tests {
             row_heights: row_heights.to_vec(),
             col_widths: col_widths.to_vec(),
         }
-    }
-
-    /// 每幀算一次的使用範圍左緣（空表 `None`）；測試以同一份事實餵 helper，
-    /// 不讓 helper 自己拿工作表逐列重導。
-    fn used_left(ws: &Worksheet) -> Option<usize> {
-        ws.used_range().map(|(_, left, _, _)| left)
     }
 
     #[test]
@@ -1451,73 +1412,6 @@ mod tests {
     }
 
     #[test]
-    fn spill_scan_start_is_bounded_by_used_range_not_address_space() {
-        use crate::model::Cell;
-
-        let left = MAX_COLS - 5;
-        let mut ws = Worksheet::new("S");
-        // 空表：原點左側既無內容也無作用中欄，掃描起點等於原點（不做任何事）。
-        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 0, 0, None), left);
-
-        // 內容在遠端 C 欄：掃描從 C 起，而不是走到第 0 欄。
-        let c = MAX_COLS - 30;
-        ws.set(3, c, Cell::from_input("source")).unwrap();
-        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 0, 0, None), c);
-
-        // 使用範圍整個在原點右側：原點左側無內容，仍不掃描。
-        let mut right = Worksheet::new("S");
-        right.set(0, left + 2, Cell::from_input("x")).unwrap();
-        assert_eq!(
-            spill_scan_start(used_left(&right), left, 5, 0, 0, None),
-            left
-        );
-
-        // 游標在原點左側時仍是作用中欄（自由捲動）；在原點內則不縮小下界。
-        assert_eq!(spill_scan_start(used_left(&ws), left, 0, 0, 0, None), 0);
-        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 0, left, None), c);
-    }
-
-    #[test]
-    fn spill_scan_start_reuses_one_used_left_bound_across_rows() {
-        use crate::model::Cell;
-
-        // 誠實的不利情境：使用範圍從 A 欄起，遠端原點左側的列掃描下界就是 0，
-        // 每一列都可能從原點掃起——但界線是每幀一次推導的內容值，helper 不
-        // 接收工作表，結構上不可能逐列重掃已用格。
-        let left = MAX_COLS - 5;
-        let mut ws = Worksheet::new("S");
-        ws.set(0, 0, Cell::from_input("at-origin")).unwrap();
-        let used = used_left(&ws);
-        assert_eq!(used, Some(0), "content in column A is the honest floor");
-        for row in [0, 1, 999] {
-            assert_eq!(
-                spill_scan_start(used, left, row, 0, 0, None),
-                0,
-                "row {row} must scan from the used-range left edge, not address-space width"
-            );
-        }
-    }
-
-    #[test]
-    fn spill_scan_start_keeps_active_columns_left_of_used_range() {
-        use crate::model::Cell;
-
-        let mut ws = Worksheet::new("S");
-        ws.set(0, 100, Cell::from_input("x")).unwrap();
-        let left = 90;
-        // 游標列：離屏游標欄（20）比使用範圍左緣更左，仍是作用中欄。
-        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 5, 20, None), 20);
-        // 其他列：游標不在該列，沒有作用中欄。
-        assert_eq!(spill_scan_start(used_left(&ws), left, 6, 5, 20, None), left);
-
-        // Visual 選取左緣（30）延伸到使用範圍左側，涵蓋的列都要納入。
-        let sel = Some((4, 30, 8, 120));
-        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 5, 20, sel), 20);
-        assert_eq!(spill_scan_start(used_left(&ws), left, 6, 5, 20, sel), 30);
-        assert_eq!(spill_scan_start(used_left(&ws), left, 9, 5, 20, sel), left);
-    }
-
-    #[test]
     fn remote_cursor_window_is_fitted_from_the_cursor_backwards() {
         use crate::model::col_name;
 
@@ -1567,19 +1461,6 @@ mod tests {
         assert_eq!(col_name(vp.left + vp.cols - 1), "XFD");
         assert_eq!(vp.top + slice.rows.len(), MAX_ROWS);
         assert_eq!(slice.rows.len(), visible_lines(grid.height));
-        // 使用範圍與游標都在 XFD：原點左側沒有內容，溢出掃描不做任何事。
-        assert_eq!(
-            spill_scan_start(
-                used_left(&ws),
-                vp.left,
-                MAX_ROWS - 1,
-                MAX_ROWS - 1,
-                MAX_COLS - 1,
-                None
-            ),
-            vp.left
-        );
-
         // 命中幾何與同一份切片同源：左上資料格是 XEZ1048560，最右欄是 XFD。
         let hit = HitGeometry::from_slice(grid, &slice, &ws);
         assert_eq!(hit_test(&hit, 7, 2), Some((vp.top, vp.left)));
