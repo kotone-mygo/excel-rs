@@ -80,8 +80,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   cursor/selection style never bleeds into it; do not reintroduce a style
   backtrace over the spill source.
 - Row text is display text, not value text: keep `super::cell_text` as the one
-  mapper. Non-wrapped row text must not contain a hard break; wrapped rows
-  must not carry an off-screen prefix (debug assertions in the module).
+  mapper. Non-wrapped row text must not contain a hard break, and the spill
+  input arrays must stay aligned (debug assertions in the module). Wrapped
+  rows cannot carry an off-screen prefix: the wrapped branch returns before
+  the prefix scan.
 
 ## Test surface（測試面）
 

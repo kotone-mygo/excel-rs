@@ -131,6 +131,9 @@ impl<'a> RowDisplay<'a> {
             widths.push(self.sheet.col_width(col));
             actives.push(self.is_active(row, col));
         }
+        // 三份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
+        debug_assert_eq!(texts.len(), widths.len(), "text/width arrays must align");
+        debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
         // 前綴只是溢出輸入的前置段，不屬於可見欄輸出。
         spill_row_display(&texts, &widths, &actives).split_off(prefix_len)
     }
@@ -149,14 +152,7 @@ impl<'a> RowDisplay<'a> {
         let mut found = false;
         // #118：起點以使用範圍與作用中欄為界，不隨遠端欄號走到第 0 欄；
         // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
-        let scan_start = spill_scan_start(
-            self.used_left,
-            left,
-            row,
-            self.cursor.0,
-            self.cursor.1,
-            self.selection,
-        );
+        let scan_start = self.scan_start(row);
         for col in (scan_start..left.min(MAX_COLS)).rev() {
             let text = cell_text(&self.sheet.get(row, col));
             let active = self.is_active(row, col);
@@ -182,6 +178,21 @@ impl<'a> RowDisplay<'a> {
         } else {
             Vec::new()
         }
+    }
+
+    /// 本列的離屏掃描左下界（#118）：使用範圍、游標與選取都已在建構時結算。
+    ///
+    /// 純函式 [`spill_scan_start`] 仍收顯式界線，讓它的單元測試能餵合成值；
+    /// 呼叫端只透過這個方法，不再把五個欄位攤成參數。
+    fn scan_start(&self, row: usize) -> usize {
+        spill_scan_start(
+            self.used_left,
+            self.slice.viewport.left,
+            row,
+            self.cursor.0,
+            self.cursor.1,
+            self.selection,
+        )
     }
 
     /// 本列某格是否作用中：游標或選取；編輯中必為游標格，故不需另列條件。
@@ -287,8 +298,7 @@ fn spill_scan_start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::Editor;
-    use crate::model::{Cell, MAX_COLS};
+    use crate::model::{Cell, MAX_COLS, MAX_ROWS};
     use crate::ui::viewport::{RowLayout, Viewport};
 
     /// 單列、非折行的切片（高度 1、無折行文字）。
@@ -340,8 +350,16 @@ mod tests {
     #[test]
     fn prefix_hard_break_discards_continuation() {
         // 離屏硬換行不借欄：本列不是折行列，但前綴整個丟棄。
+        //
+        // 文字必須寬過「來源 + 中間空欄」的總寬：若拿掉 `\n` 守衛，溢位會
+        // 真的推進到可見的 C 欄，這條測試才具備反證能力。
         let mut ws = Worksheet::new("S");
-        ws.set(0, 0, Cell::from_input("AB\nCD")).unwrap();
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\nTAIL"),
+        )
+        .unwrap();
         let slice = flat(0, 2, 3, 1);
         let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
         assert_eq!(out, vec![String::new(), String::new(), String::new()]);
@@ -426,8 +444,11 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 0, 3, 1);
-        let editor = Editor::begin("hi", true);
-        let paint = editor.paint(12, 1);
+        // 直接建 Paint：模組只消費截斷頭，測試不必經由 Editor（CODING_STANDARDS）。
+        let paint = Paint {
+            head: "hi".to_string(),
+            lines: Vec::new(),
+        };
         let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
         assert_eq!(out, vec!["hi".to_string(), String::new(), String::new()]);
         // 對照：沒有 paint 時模型文字照常溢出。
@@ -608,5 +629,27 @@ mod tests {
         assert_eq!(spill_scan_start(used_left(&ws), left, 5, 5, 20, sel), 20);
         assert_eq!(spill_scan_start(used_left(&ws), left, 6, 5, 20, sel), 30);
         assert_eq!(spill_scan_start(used_left(&ws), left, 9, 5, 20, sel), left);
+    }
+
+    #[test]
+    fn spill_scan_start_at_xfd_does_not_scan_left() {
+        // 遠端角落：使用範圍與游標都在 XFD，原點左側沒有內容 → 不掃描。
+        // 原斷言住在 viewport 的 XFD 測試，隨 `spill_scan_start` 搬來，維持
+        // #118 的位址空間上界覆蓋。
+        let left = MAX_COLS - 5;
+        let mut ws = Worksheet::new("S");
+        ws.set(MAX_ROWS - 1, MAX_COLS - 1, Cell::from_input("corner"))
+            .unwrap();
+        assert_eq!(
+            spill_scan_start(
+                used_left(&ws),
+                left,
+                MAX_ROWS - 1,
+                MAX_ROWS - 1,
+                MAX_COLS - 1,
+                None
+            ),
+            left
+        );
     }
 }
