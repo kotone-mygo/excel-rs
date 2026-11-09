@@ -1,36 +1,40 @@
-//! Crate-root behavior tests: scripted keys/paste → `AppState` → screen/queries.
+//! Crate-root behavior tests: one module per area (#131).
 //!
-//! #75：`Harness` 與行為測試住在 `app` 之外，讓 #76–#78 的欄位私有化由編譯器
-//! 守門。`app` 只留一個內部 seam（整快照與失敗回滾）。
-
-mod navigation;
-
-mod mouse;
-
-mod layout;
-
-mod input;
-
-mod open;
+//! `Harness`, screen/input helpers and fixtures live in `crate::test_support`;
+//! this file only declares the area modules. Each module's `// ----` markers
+//! index its blocks, and every test observes behavior through `Harness`
+//! (ADR-0015).
+//!
+//! - `navigation` — cursor motion, jumps, used range, word motions, half-page.
+//! - `mouse` — clicks, wheel, follow, drag selection.
+//! - `layout` — wrap, row height, autofit.
+//! - `input` — Insert, multiline, formula recalc, precision, quote prefix.
+//! - `open` — multi-format open, failures, `:e`/`:new`, CSV, ODS.
+//! - `cmdline` — save boundary, `:help`, command line, error reporting.
+//! - `modes` — Visual/clipboard, paste fill, vim toggle, `:set`.
+//! - `structure` — worksheet lifecycle, row/column structure.
+//! - `search` — search and case sensitivity.
+//! - `history` — dirty/undo, commit seam, dot repeat.
+//! - `overlays` — keybinding overlay and formula cheat sheet.
+//! - `spill` — column widths and left/right overflow.
+//! - `formula_rows` — formula line and hint line.
+//! - `prefix` — numeric prefix.
+//! - `paste` — terminal paste.
+//! - `range_edit` — range edit, replay, preview.
 
 mod cmdline;
-
-mod modes;
-
-mod structure;
-
-mod search;
-
-mod history;
-
-mod overlays;
-
-mod spill;
-
 mod formula_rows;
-
-mod prefix;
-
+mod history;
+mod input;
+mod layout;
+mod modes;
+mod mouse;
+mod navigation;
+mod open;
+mod overlays;
 mod paste;
-
+mod prefix;
 mod range_edit;
+mod search;
+mod spill;
+mod structure;

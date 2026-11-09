@@ -65,11 +65,16 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 
 ## Test surface（測試面）
 
-- Behavior tests and `Harness` live in the crate-root `#[cfg(test)]` module,
-  outside `app`; `app` keeps only the single internal seam test. Tests must not
+- Behavior tests live in the crate-root `#[cfg(test)]` `tests` module
+  (`src/tests.rs` index + one `src/tests/<area>.rs` per area), with the shared
+  `Harness`, helpers and fixtures in `src/test_support.rs`; both sit outside
+  `app`, and `app` keeps only the single internal seam test. Tests must not
   read `AppState` fields or call private helpers (ADR-0015).
-- Each block of `src/tests.rs` opens with `// ---- <名稱>（#<issue>） ----` so
-  `grep -n '^// ----' src/tests.rs` reads as the file's index. Name the feature,
+- `test_support` must not import `io`, `format`, `load` or a format module;
+  `test_support_has_no_format_dependency` pins it. Keep one area per file and do
+  not split a `// ----` block across modules.
+- Each block of a test module opens with `// ---- <名稱>（#<issue>） ----` so
+  `grep -rn '^// ----' src/tests src/test_support.rs` reads as the index. Name the feature,
   or the helper group when the block is shared plumbing, and cite the issue when
   the block belongs to one. Add `：<一句>` after the name only when the name
   alone would under-specify the block.
