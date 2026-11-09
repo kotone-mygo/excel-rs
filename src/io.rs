@@ -12,19 +12,15 @@
 //! - 復原：啟動發現更新 autosave 即三選（復原/丟棄/另存）。
 //! - umya 不引入（備選，ADR-0002）。
 
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use calamine::{Reader, Xlsx, XlsxError};
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
 use crate::format::{Container, Format as FileFormat};
-use crate::load::{
-    LoadError, LoadSummary, Loaded, assemble, data_ref_to_value, open_reader, too_many_sheets_error,
-};
-use crate::model::{Cell, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Value, Workbook};
+use crate::load::{LoadError, Loaded, assemble};
+use crate::model::{Formula, MAX_COLS, MAX_ROWS, Value, Workbook};
 use thiserror::Error;
 
 /// autosave 間隔（沿 spec：60 秒）。
@@ -125,8 +121,8 @@ pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadErro
 
 /// 非 CSV 的副檔名 → source，再交給 [`assemble`]。
 ///
-/// 過渡期：xls 已走 source，其餘格式仍用舊 loader；每個格式遷移時把對應的
-/// 分支換成 source（#130）。
+/// 每個格式的 source 只提供表名與 Cells；組裝政策不在這裡，也不在格式模組
+/// （#130）。
 fn load_non_csv(format: FileFormat, path: &Path) -> Result<Loaded, LoadError> {
     match format {
         FileFormat::Xls | FileFormat::Xlt | FileFormat::Xla => {
@@ -141,10 +137,10 @@ fn load_non_csv(format: FileFormat, path: &Path) -> Result<Loaded, LoadError> {
             let mut source = crate::ods::OdsSource::open(path)?;
             assemble(&mut source)
         }
-        _ => load_xlsx_workbook(path).map(|workbook| Loaded {
-            workbook,
-            summary: LoadSummary::default(),
-        }),
+        _ => {
+            let mut source = crate::xlsx::XlsxSource::open(path)?;
+            assemble(&mut source)
+        }
     }
 }
 
@@ -215,83 +211,6 @@ fn escalate_container_mismatch(
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
     load_workbook_with_summary(path).map(|loaded| loaded.workbook)
-}
-
-/// 讀取 xlsx（值 + 公式字串，樣式/圖表丟棄）。
-///
-/// 逐表、逐格串流（`XlsxCellReader::next_cell_with_formula`，ADR-0025）：開檔
-/// 記憶體與已用格數成正比，不隨最遠兩格的 bounding box 面積展開。串流回的
-/// 是絕對位址，直接寫進稀疏 [`Worksheet`]，不再加 range offset。
-///
-/// - 公式原文：calamine 存無 `=` 頭（如 `A1+1`），此處補 `=` 為模型形式；
-///   空公式字串視為沒有公式（快取值非空仍是值格）。
-/// - 公式格保留檔案內快取值（重算由提交接縫負責）；快取為空也保留公式格。
-/// - 空白 `<c>`（無值、無公式）不進模型。
-/// - 非 worksheet 的 sheet（chartsheet／dialogsheet）與任何讀不動的表都留成
-///   空表，開檔不失敗（沿用舊 dense 路徑的容忍政策）；超 32 表拒絕報錯
-///   （不靜默降級）。
-fn load_xlsx_workbook(path: &Path) -> Result<Workbook, LoadError> {
-    let mut xl: Xlsx<BufReader<std::fs::File>> =
-        open_reader(path, calamine::open_workbook_from_rs, |e| {
-            matches!(e, XlsxError::Password)
-        })?;
-    let names = xl.sheet_names();
-    if names.is_empty() {
-        return Ok(Workbook::new());
-    }
-    if names.len() > MAX_SHEETS {
-        return Err(too_many_sheets_error());
-    }
-    let mut out = Workbook { sheets: Vec::new() };
-    for name in names {
-        let mut ws = crate::model::Worksheet::new(name.clone());
-        // 舊 dense 路徑對任何單表讀取錯誤都 `unwrap_or_default()`；這裡照舊
-        // 吞掉、留空表，不讓一張表讀不動就讓整個檔案開不起來。非 worksheet
-        // （chartsheet／dialogsheet）沒有 sheetData，也走同一個分支。
-        let Ok(mut reader) = xl.worksheet_cells_reader(&name) else {
-            out.sheets.push(ws);
-            continue;
-        };
-        let mut read_failed = false;
-        loop {
-            let cell = match reader.next_cell_with_formula() {
-                Ok(Some(cell)) => cell,
-                Ok(None) => break,
-                Err(_) => {
-                    read_failed = true;
-                    break;
-                }
-            };
-            let (row, col) = (cell.pos.0 as usize, cell.pos.1 as usize);
-            let value = data_ref_to_value(&cell.value);
-            let cell = match cell.formula.as_deref() {
-                Some(formula) if !formula.is_empty() => Cell {
-                    formula: Some(Formula::new(if formula.starts_with('=') {
-                        formula.to_string()
-                    } else {
-                        format!("={formula}")
-                    })),
-                    value,
-                },
-                // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
-                _ if value == Value::Empty => continue,
-                _ => Cell {
-                    formula: None,
-                    value,
-                },
-            };
-            let _ = ws.set(row, col, cell);
-        }
-        if read_failed {
-            // 與舊路徑一致：讀到一半失敗的表整張留空，不保留半套資料。
-            ws = crate::model::Worksheet::new(name);
-        }
-        out.sheets.push(ws);
-    }
-    if out.sheets.is_empty() {
-        return Ok(Workbook::new());
-    }
-    Ok(out)
 }
 
 /// 全量寫出新 xlsx（含值 + 公式 + 基本樣式，Excel 可開，不原地存回）。
@@ -538,7 +457,7 @@ pub(crate) fn cleanup_csv_fixture(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::Loaded;
+    use crate::load::{LoadSummary, Loaded};
     use crate::model::{Cell, Value};
 
     fn tmp_path(name: &str) -> std::path::PathBuf {

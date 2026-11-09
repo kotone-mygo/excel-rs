@@ -21,6 +21,7 @@ mod ui;
 mod vim;
 mod xls;
 mod xlsb;
+mod xlsx;
 
 use std::io as std_io;
 use std::path::PathBuf;
