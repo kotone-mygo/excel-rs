@@ -158,7 +158,7 @@ fn half_page_step(visible: usize) -> isize {
 /// 提示依序為 CSV 截斷、未載入公式數、唯讀存檔提示，全部收在同一組括號
 /// 並以 `；` 分隔；沒有提示時（xlsx）與舊訊息相同。上限文字取自模型常數，
 /// 避免狀態列與實際載入上限漂移。
-fn opened_status(path: &Path, summary: &crate::io::LoadSummary) -> String {
+fn opened_status(path: &Path, summary: &crate::load::LoadSummary) -> String {
     let mut notices: Vec<String> = Vec::new();
     let truncation = summary.truncation;
     match (truncation.rows, truncation.cols) {
@@ -2883,14 +2883,14 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let (workbook, summary) = crate::io::load_workbook_with_summary(path).map_err(|e| {
+        let loaded = crate::io::load_workbook_with_summary(path).map_err(|e| {
             if let Some(detail) = e.log_detail() {
                 append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
             }
             format!("開啟失敗：{}：{e}", path.display())
         })?;
-        self.replace_document(workbook, Some(path.to_path_buf()));
-        self.set_status(opened_status(path, &summary));
+        self.replace_document(loaded.workbook, Some(path.to_path_buf()));
+        self.set_status(opened_status(path, &loaded.summary));
         Ok(())
     }
 

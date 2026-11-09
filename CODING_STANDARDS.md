@@ -42,6 +42,27 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - A new structural operation is one entry in `StructuralChange`, not a new
   per-sheet loop. Cursor moves reuse `StructuralShift::map_row`/`map_col`.
 
+## Load seam (`src/load.rs`)
+
+- Workbook assembly policy — empty-Workbook fallback, `MAX_SHEETS`, per-sheet
+  tolerance and summary merging — lives only in `load::assemble`. A format
+  module supplies sheet names and one sheet at a time through `load::Source`;
+  it must not build a `Workbook` or re-check the cap.
+- A new format is one source (`sheet_names` + `read_sheet`) and one row in the
+  `io` dispatcher. `read_sheet` returning `Err` (currently `LoadError::Sheet`)
+  means "blank this sheet", not "fail the open"; per-sheet tolerance is the
+  shell's decision.
+- Non-xlsx formulas go through `load::load_formula_cell` after normalisation.
+  xlsx keeps its direct `Formula::new` path (ADR-0025, ADR-0028).
+- `load` must not depend on `io` or on any format module; the dependency test
+  pins it. The sheet cap is checked before any sheet is read. This direction
+  applies to production code; `#[cfg(test)]` modules may still use `io`'s
+  fixture helpers, writer and dispatch entry until the test-support pass
+  (card 02).
+- `io` owns extension dispatch, container sniffing, mismatch escalation,
+  writing, autosave and recovery. Read errors are `load::LoadError`; write and
+  filesystem-cleanup errors are `io::IoError`.
+
 ## Test surface（測試面）
 
 - Behavior tests and `Harness` live in the crate-root `#[cfg(test)]` module,

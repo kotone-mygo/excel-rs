@@ -1,66 +1,72 @@
 //! ODS 讀取（#128）：calamine 的 dense `Range` ＋ 公式正規化。
 //!
+//! 這是讀取接縫的一個 source（#130）：只提供表名與一次一張表的 Cells；空簿
+//! 兜底、`MAX_SHEETS`、單表容忍與摘要合併由 [`crate::load::assemble`] 獨家
+//! 負責。
+//!
 //! - 值：`worksheet_range` 的相對座標加上 range `start()` 換成絕對位址，
 //!   再寫進稀疏 [`Worksheet`]；日期沿用既有 ISO 前 10 碼規則（時間丟棄）。
 //! - 公式：`worksheet_formula` 是另一個 range（`start()` 與值 range 各自
 //!   獨立），先經 [`normalize_ods_formula`] 把 ODF 方言翻成 A1 語法，再交給
-//!   [`crate::io::load_formula_cell`] 這道唯一守門；解析不了的公式退回只有值
-//!   並計入 [`LoadSummary::dropped_formulas`]。
-//! - 表序與 `MAX_SHEETS` 與其他格式一致。ODS 在 `Ods::new` 就整本解析
-//!   content.xml，單表損壞會讓整個開檔失敗（M4）；逐表 `unwrap_or_default`
-//!   仍保留，但實務上只涵蓋找不到表的 API 錯誤。
+//!   [`crate::load::load_formula_cell`] 這道唯一守門；解析不了的公式退回
+//!   只有值並計入 [`LoadSummary::dropped_formulas`]。
+//! - ODS 在 `Ods::new` 就整本解析 content.xml，單表損壞會讓整個開檔失敗
+//!   （M4）；逐表 `unwrap_or_default` 仍保留，但實務上只涵蓋找不到表的 API
+//!   錯誤。
 
 use std::io::BufReader;
 use std::path::Path;
 
 use calamine::{Data, Ods, Range, Reader};
 
-use crate::io::{
-    IoError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
+use crate::load::{
+    LoadError, LoadSummary, SheetLoad, Source, data_to_value, load_formula_cell, open_reader,
 };
-use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
+use crate::model::{Cell, Worksheet};
 
-/// 讀取 `.ods` 成工作簿 + 載入摘要。
-///
-/// 密碼錯誤經共用的 [`open_reader`] 升成一級原因（#125）；其餘
-/// 讀取失敗是 [`IoError::Parse`]，「副檔名與內容不符」由 `io` 的分派層依
-/// 檔首容器升級，這裡不重複判。calamine 的 `Debug` 詳細一律留在 payload
-/// 供判讀與 log。
-pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
-    let mut ods: Ods<BufReader<std::fs::File>> =
-        open_reader(path, calamine::open_workbook_from_rs, |e| {
+/// `.ods` 的來源：已開啟、整本解析完的 ODS reader。
+pub(crate) struct OdsSource {
+    ods: Ods<BufReader<std::fs::File>>,
+}
+
+impl OdsSource {
+    /// 開檔並建立來源。
+    ///
+    /// 密碼錯誤經共用的 [`open_reader`] 升成一級原因（#125）；其餘
+    /// 讀取失敗是 [`LoadError::Parse`]，「副檔名與內容不符」由 `io` 的分派層
+    /// 依檔首容器升級，這裡不重複判。calamine 的 `Debug` 詳細一律留在 payload
+    /// 供判讀與 log。
+    pub(crate) fn open(path: &Path) -> Result<Self, LoadError> {
+        let ods = open_reader(path, calamine::open_workbook_from_rs, |e| {
             matches!(e, calamine::OdsError::Password)
         })?;
-    let names = ods.sheet_names();
-    if names.is_empty() {
-        return Ok((Workbook::new(), LoadSummary::default()));
+        Ok(Self { ods })
     }
-    if names.len() > MAX_SHEETS {
-        return Err(too_many_sheets_error());
+}
+
+impl Source for OdsSource {
+    fn sheet_names(&mut self) -> Vec<String> {
+        self.ods.sheet_names()
     }
-    let mut summary = LoadSummary::default();
-    let mut out = Workbook { sheets: Vec::new() };
-    for name in names {
-        let mut ws = Worksheet::new(name.clone());
-        let values: Range<Data> = ods.worksheet_range(&name).unwrap_or_default();
+
+    fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
+        let mut summary = LoadSummary::default();
+        let mut ws = Worksheet::new(name);
+        let values: Range<Data> = self.ods.worksheet_range(name).unwrap_or_default();
         let start = values.start().unwrap_or((0, 0));
         for (row, col, data) in values.used_cells() {
-            let value = data_to_value(data);
-            if value == Value::Empty {
-                continue;
-            }
             let _ = ws.set(
                 start.0 as usize + row,
                 start.1 as usize + col,
                 Cell {
                     formula: None,
-                    value,
+                    value: data_to_value(data),
                 },
             );
         }
         // 公式 range 的 `start()` 與值 range 各自獨立（SheetJS 的 fixture
         // 就不同），不可沿用值的 offset。
-        let formulas: Range<String> = ods.worksheet_formula(&name).unwrap_or_default();
+        let formulas: Range<String> = self.ods.worksheet_formula(name).unwrap_or_default();
         let formula_start = formulas.start().unwrap_or((0, 0));
         for (row, col, raw) in formulas.used_cells() {
             let (row, col) = (
@@ -72,9 +78,11 @@ pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
                 load_formula_cell(value, Some(raw), Some(normalize_ods_formula), &mut summary);
             let _ = ws.set(row, col, cell);
         }
-        out.sheets.push(ws);
+        Ok(SheetLoad {
+            worksheet: ws,
+            summary,
+        })
     }
-    Ok((out, summary))
 }
 
 /// ODS `table:formula` 原文 → 模型 A1 公式（含 `=`）。
@@ -211,8 +219,14 @@ fn sheet_prefix(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::io::committed_fixture;
-    use crate::model::Value;
+    use crate::load::Loaded;
+    use crate::model::{MAX_SHEETS, Value};
     use std::path::PathBuf;
+
+    /// 讀一張 ODS：走 `io` 的分派，保留既有測試作為接線契約。
+    fn load_ods(path: &Path) -> Result<Loaded, LoadError> {
+        crate::io::load_workbook_with_summary(path)
+    }
 
     /// 專屬 temp 路徑（合成 ODS 用；檔名帶時間戳避免平行測試互撞）。
     fn temp_path(name: &str) -> PathBuf {
@@ -272,22 +286,27 @@ mod tests {
     fn ods_extension_is_case_insensitive() {
         // #123 US6：大小寫混用的非 OOXML 副檔名（`Book.Ods`）與原檔等價。
         let source = committed_fixture("ods/formulas.ods");
-        let expected = load_ods_workbook(&source).expect("formulas.ods must load");
+        let expected = load_ods(&source).expect("formulas.ods must load");
         let path = temp_path("Book.Ods");
         std::fs::copy(&source, &path).expect("copy mixed-case fixture");
-        let (back, summary) =
-            crate::io::load_workbook_with_summary(&path).expect("Book.Ods must load");
+        let Loaded {
+            workbook: back,
+            summary,
+        } = crate::io::load_workbook_with_summary(&path).expect("Book.Ods must load");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(back, expected.0, "Book.Ods must open like the .ods source");
-        assert_eq!(summary, expected.1);
+        assert_eq!(
+            back, expected.workbook,
+            "Book.Ods must open like the .ods source"
+        );
+        assert_eq!(summary, expected.summary);
     }
 
     #[test]
     fn ods_loads_values_dates_and_sheet_order() {
         // #128 Seam 1：值型別（數字／字串／布林／ISO 日期）、多表順序；
         // `issues.ods` 是 LibreOffice 存的 calamine fixture。
-        let (wb, _) =
-            load_ods_workbook(&committed_fixture("ods/issues.ods")).expect("ods must load");
+        let Loaded { workbook: wb, .. } =
+            load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
         assert_eq!(wb.sheet_count(), 6);
         let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
@@ -324,8 +343,10 @@ mod tests {
         // #128 Seam 1：SheetJS 寫的 ODS 方言（`of:=`、`[.A1]`、`[.A1:.B2]`、
         // `[.$A$1]`、跨表 `Other![.A1]`、`|` 分隔）全部翻成模型 A1 語法；
         // 快取值保留。
-        let (wb, summary) =
-            load_ods_workbook(&committed_fixture("ods/formulas.ods")).expect("ods must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_ods(&committed_fixture("ods/formulas.ods")).expect("ods must load");
         let sheet = &wb.sheets[0];
         let cases = [
             (0, "=SUM(A1:B2)", Value::Number(10.0)),
@@ -389,7 +410,10 @@ mod tests {
                 ),
             ],
         );
-        let (wb, summary) = load_ods_workbook(&path).expect("synthesized ods must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_ods(&path).expect("synthesized ods must load");
         let sheet = &wb.sheets[0];
         let formulas: Vec<Option<String>> = (0..7)
             .map(|row| sheet.get(row, 0).formula.map(|f| f.as_str().to_string()))
@@ -422,8 +446,10 @@ mod tests {
         // #128 Seam 1：`issues.ods`（LibreOffice）的 `CONCATENATE` 可解析
         // （未知函數在求值時才是 #NAME?，與 xlsx 路徑一致）→ 進模型；
         // `$$OneRange` 具名參照解析不了 → 退回只有值並計數。
-        let (wb, summary) =
-            load_ods_workbook(&committed_fixture("ods/issues.ods")).expect("ods must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
         let datatypes = &wb.sheets[0];
         assert_eq!(
             datatypes.get(2, 0).formula.as_ref().map(|f| f.as_str()),
@@ -470,7 +496,7 @@ mod tests {
             .collect();
         let ok_path = temp_path("32-sheets.ods");
         write_ods(&ok_path, &refs);
-        let (wb, _) = load_ods_workbook(&ok_path).expect("32 sheets must load");
+        let Loaded { workbook: wb, .. } = load_ods(&ok_path).expect("32 sheets must load");
         assert_eq!(wb.sheet_count(), MAX_SHEETS);
         let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
         let expected: Vec<String> = (1..=MAX_SHEETS).map(|i| format!("S{i}")).collect();
@@ -485,7 +511,7 @@ mod tests {
             .collect();
         let bad_path = temp_path("33-sheets.ods");
         write_ods(&bad_path, &refs);
-        let err = load_ods_workbook(&bad_path).expect_err("33 sheets must be rejected");
+        let err = load_ods(&bad_path).expect_err("33 sheets must be rejected");
         assert!(
             err.to_string().contains("工作表超過上限 32"),
             "expected the sheet-cap message, got: {err}"
@@ -511,7 +537,8 @@ mod tests {
                 ),
             ],
         );
-        let (wb, _) = load_ods_workbook(&path).expect("empty sheet must not fail the open");
+        let Loaded { workbook: wb, .. } =
+            load_ods(&path).expect("empty sheet must not fail the open");
         assert_eq!(wb.sheet_count(), 3);
         assert_eq!(
             wb.sheets[1].iter_cells().count(),
@@ -541,7 +568,7 @@ mod tests {
                 ),
             ],
         );
-        let err = load_ods_workbook(&path).expect_err("a corrupt sheet fails Ods::new");
+        let err = load_ods(&path).expect_err("a corrupt sheet fails Ods::new");
         assert!(!err.to_string().is_empty(), "the open must report an error");
         let _ = std::fs::remove_file(&path);
     }
@@ -554,7 +581,7 @@ mod tests {
             crate::io::load_workbook_with_summary(&committed_fixture("ods/password_protected.ods"))
                 .expect_err("a password-protected ODS must not load");
         assert!(
-            matches!(error, IoError::Password(_)),
+            matches!(error, LoadError::Password(_)),
             "expected the password tier, got: {error:?}"
         );
         assert_eq!(error.to_string(), "檔案有密碼保護，無法開啟");
@@ -570,7 +597,7 @@ mod tests {
         let error = crate::io::load_workbook_with_summary(&path)
             .expect_err("an OLE container named .ods must not load");
         match &error {
-            IoError::Mismatch { format, detail } => {
+            LoadError::Mismatch { format, detail } => {
                 assert_eq!(*format, "ods");
                 assert!(
                     detail.contains("OLE"),
@@ -587,7 +614,8 @@ mod tests {
     fn ods_dates_drop_the_time_part_and_durations_stay_text() {
         // #128：`date.ods` 的 `DateTimeIso("2021-01-01T10:10:10")` 只留日期
         // （既有 MVP 限制）；`DurationIso` 沿用既有映射成文字。
-        let (wb, _) = load_ods_workbook(&committed_fixture("ods/date.ods")).expect("ods must load");
+        let Loaded { workbook: wb, .. } =
+            load_ods(&committed_fixture("ods/date.ods")).expect("ods must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.get(0, 0).value, Value::Date("2021-01-01".to_string()));
         assert_eq!(

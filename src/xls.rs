@@ -1,52 +1,59 @@
 //! BIFF（`.xls`／`.xlt`／`.xla`）讀取（#126）：calamine `Xls` 的 dense
 //! `worksheet_range` 換算成稀疏 [`Worksheet`]。
 //!
-//! 與 xlsx 串流路徑（ADR-0025）不同，BIFF 沒有串流 cells API，calamine 在
-//! `Xls::new` 就整本解析；本檔只負責把 dense range 的 `start` 偏移換成絕對
-//! 位址、把值與公式寫進模型，不在 `io` 成長 loader 程式碼。
+//! 這是讀取接縫的一個 source（#130）：只提供表名與一次一張表的 Cells；組裝
+//! 政策（空簿兜底、`MAX_SHEETS`、單表容忍、摘要合併）由
+//! [`crate::load::assemble`] 獨家負責。BIFF 沒有串流 cells API，calamine 在
+//! `Xls::new` 就整本解析；逐表 `worksheet_range` 的錯誤由 source 回 `Err`，
+//! 但實務上單表損壞會讓整個開檔失敗（M4）——這是 xls 結構上做不到單表容忍
+//! 的誠實結果，不做假的逐表復原。錯誤分級（密碼／容器不符／通用）由 #125
+//! 在分派層與共用的 [`open_reader`] 統一處理，本檔不複製判斷。
 //!
-//! 政策沿用 xlsx loader：表名與順序照檔、`> MAX_SHEETS` 拒絕、空簿兜底
-//! 一張 `Sheet1`。逐表 `worksheet_range` 的錯誤仍留成空表，但 BIFF 在
-//! `Xls::new` 就整本解析，實務上單表損壞會讓整個開檔失敗（M4）——這是 xls
-//! 結構上做不到單表容忍的誠實結果，不做假的逐表復原。錯誤分級（密碼／
-//! 容器不符／通用）由 #125 在分派層與共用的 [`open_reader`] 統一處理，
-//! 本檔不複製判斷。
+//! 公式：xls 的 calamine 原文不帶 `=`，一律走 [`load_formula_cell`] 這道
+//! 非 xlsx 的唯一守門。
 
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
 use calamine::{Reader, Xls, XlsError};
 
-use crate::io::{
-    IoError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
+use crate::load::{
+    LoadError, LoadSummary, SheetLoad, Source, data_to_value, load_formula_cell, open_reader,
 };
-use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
+use crate::model::{Cell, Value, Worksheet};
 
-/// 讀取 `.xls`／`.xlt`／`.xla` 成工作簿與載入摘要。
-pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
-    let mut xl: Xls<BufReader<std::fs::File>> =
-        open_reader(path, calamine::open_workbook_from_rs, |e| {
+/// `.xls`／`.xlt`／`.xla` 的來源：已開啟、整本解析完的 BIFF reader。
+pub(crate) struct XlsSource {
+    xl: Xls<BufReader<std::fs::File>>,
+}
+
+impl XlsSource {
+    /// 開檔並建立來源；密碼與解析錯誤由共用的 [`open_reader`] 分類。
+    pub(crate) fn open(path: &Path) -> Result<Self, LoadError> {
+        let xl = open_reader(path, calamine::open_workbook_from_rs, |e| {
             matches!(e, XlsError::Password)
         })?;
-    let names = xl.sheet_names();
-    if names.is_empty() {
-        return Ok((Workbook::new(), LoadSummary::default()));
+        Ok(Self { xl })
     }
-    if names.len() > MAX_SHEETS {
-        return Err(too_many_sheets_error());
+}
+
+impl Source for XlsSource {
+    fn sheet_names(&mut self) -> Vec<String> {
+        self.xl.sheet_names()
     }
-    let mut out = Workbook { sheets: Vec::new() };
-    let mut summary = LoadSummary::default();
-    for name in names {
-        // 單表讀取失敗留成空表，開檔不失敗（沿用 xlsx loader 的容忍政策）。
-        let Ok(range) = xl.worksheet_range(&name) else {
-            out.sheets.push(Worksheet::new(name));
-            continue;
+
+    fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
+        // 單表讀取失敗回 `Err`；`assemble` 留一張同名的空表（容忍政策）。
+        let range = match self.xl.worksheet_range(name) {
+            Ok(range) => range,
+            Err(_) => return Err(LoadError::Sheet),
         };
+        let mut summary = LoadSummary::default();
         // 公式 range 有自己的 `start`（與資料 range 無關）；先換算成絕對位址
         // 再用來與值格 join。
-        let formulas = xl.worksheet_formula(&name).unwrap_or_default();
-        let mut pending: std::collections::HashMap<(u32, u32), &str> = Default::default();
+        let formulas = self.xl.worksheet_formula(name).unwrap_or_default();
+        let mut pending: HashMap<(u32, u32), &str> = Default::default();
         if let Some((start_row, start_col)) = formulas.start() {
             for (row, col, raw) in formulas.used_cells() {
                 pending.insert(
@@ -64,7 +71,7 @@ pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
             };
             let (row, col) = (start_row + row as u32, start_col + col as u32);
             let cell = match pending.remove(&(row, col)) {
-                // 公式原文一律走 `io::load_formula_cell`（空字串已由
+                // 公式原文一律走 `load::load_formula_cell`（空字串已由
                 // `used_cells` 略過）：可解析才進模型，否則退回只有值並計數。
                 Some(raw) => load_formula_cell(value, Some(raw), None, &mut summary),
                 None => Cell {
@@ -79,16 +86,19 @@ pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), 
             let cell = load_formula_cell(Value::Empty, Some(raw), None, &mut summary);
             let _ = ws.set(row as usize, col as usize, cell);
         }
-        out.sheets.push(ws);
+        Ok(SheetLoad {
+            worksheet: ws,
+            summary,
+        })
     }
-    Ok((out, summary))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::{committed_fixture, load_workbook, load_workbook_with_summary};
-    use crate::model::{CellError, Formula, Value};
+    use crate::load::Loaded;
+    use crate::model::{CellError, Formula, Value, Workbook};
 
     fn sheet_names(workbook: &Workbook) -> Vec<&str> {
         workbook
@@ -146,8 +156,10 @@ mod tests {
         // #126 驗收：calamine MIT `xls_formula.xls` 的公式 range 有獨立
         // `start`（資料 (0,0)、公式 (1,0)）；公式須依絕對位址併進 A2:A4，
         // 不是從資料 range 的偏移猜。快取值照檔案呈現。
-        let (wb, summary) =
-            load_workbook_with_summary(&committed_fixture("xls/formulas.xls")).expect("must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_workbook_with_summary(&committed_fixture("xls/formulas.xls")).expect("must load");
         assert_eq!(summary.dropped_formulas, 0);
 
         let ws = &wb.sheets[0];
@@ -263,7 +275,10 @@ mod tests {
         // #126 驗收：非空但解析失敗的公式不進模型，該格退回只有值，並計入
         // 載入摘要；同一張表的其他公式照常保留。
         let path = corrupt_first_formula_fixture();
-        let (wb, summary) = load_workbook_with_summary(&path).expect("open must succeed");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = load_workbook_with_summary(&path).expect("open must succeed");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(summary.dropped_formulas, 1);
@@ -291,7 +306,7 @@ mod tests {
             .expect_err("password-protected xls must not load");
         assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
         match err {
-            IoError::Password(detail) => assert!(
+            LoadError::Password(detail) => assert!(
                 detail.contains("Password"),
                 "the reader detail must stay in the payload, got: {detail}"
             ),
@@ -314,7 +329,7 @@ mod tests {
 
         assert_eq!(err.to_string(), "內容不是 xls（副檔名與內容不符？）");
         match err {
-            IoError::Mismatch { format, detail } => {
+            LoadError::Mismatch { format, detail } => {
                 assert_eq!(format, "xls");
                 assert!(
                     detail.contains("ZIP"),

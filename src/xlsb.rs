@@ -1,15 +1,18 @@
 //! `.xlsb` 串流讀取（#127）：calamine 的 cells reader 跑兩趟，以絕對位址 join。
 //!
+//! 這是讀取接縫的一個 source（#130）：只提供表名與一次一張表的 Cells；空簿
+//! 兜底、`MAX_SHEETS`、單表容忍與摘要合併由 [`crate::load::assemble`] 獨家
+//! 負責。
+//!
 //! - 值：`next_cell` 逐格串流（`BrtRowHdr` 給絕對列、記錄本文給絕對欄），
 //!   直接寫進稀疏 [`crate::model::Worksheet`]，不建構 `worksheet_range` 的
 //!   dense buffer（ADR-0025 的同一條規則）。
 //! - 公式：同一張表第二次開 cells reader，`next_formula` 只吐公式格；
-//!   以 `(row, col)` 對回值格後交給 [`crate::io::load_formula_cell`] 這道唯一
-//!   守門。沒有快取值的公式格仍保留（值為空）。
-//! - 表序、`MAX_SHEETS`、單表讀取失敗留空表、讀不動就整表留空的容忍政策
-//!   都與 xlsx 串流路徑相同；`.xlsb` 是唯讀格式（#124）。
-//! - 錯誤分級（密碼／容器不符／通用）由 #125 在分派層與共用的
-//!   [`crate::io::open_reader`] 統一處理，這裡不複製判斷。
+//!   以 `(row, col)` 對回值格後交給 [`crate::load::load_formula_cell`] 這道
+//!   唯一守門。沒有快取值的公式格仍保留（值為空）。
+//! - 讀不動的表回 `Err`，`assemble` 留一張同名的空表；`.xlsb` 是唯讀格式
+//!   （#124）。錯誤分級（密碼／容器不符／通用）由 #125 在分派層與共用的
+//!   [`crate::load::open_reader`] 統一處理，這裡不複製判斷。
 
 use std::collections::HashMap;
 use std::io::BufReader;
@@ -17,99 +20,102 @@ use std::path::Path;
 
 use calamine::{Reader, Xlsb, XlsbError};
 
-use crate::io::{
-    IoError, LoadSummary, data_ref_to_value, load_formula_cell, open_reader, too_many_sheets_error,
+use crate::load::{
+    LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, load_formula_cell, open_reader,
 };
-use crate::model::{MAX_SHEETS, Value, Workbook, Worksheet};
+use crate::model::{Value, Worksheet};
 
-/// 讀取 `.xlsb` 成工作簿 + 載入摘要。
-pub(crate) fn load_xlsb_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
-    let mut xl: Xlsb<BufReader<std::fs::File>> =
-        open_reader(path, calamine::open_workbook_from_rs, |e| {
-            matches!(e, XlsbError::Password)
-        })?;
-    let names = xl.sheet_names();
-    if names.is_empty() {
-        return Ok((Workbook::new(), LoadSummary::default()));
-    }
-    if names.len() > MAX_SHEETS {
-        return Err(too_many_sheets_error());
-    }
-    let mut summary = LoadSummary::default();
-    let mut out = Workbook { sheets: Vec::new() };
-    for name in names {
-        let sheet = read_sheet(&mut xl, &name, &mut summary).unwrap_or_else(|| {
-            // 與 xlsx 串流路徑相同：讀不動的表整張留空，開檔不失敗。
-            Worksheet::new(name)
-        });
-        out.sheets.push(sheet);
-    }
-    Ok((out, summary))
+/// `.xlsb` 的來源：已開啟、兩趟串流的 cells reader。
+pub(crate) struct XlsbSource {
+    xl: Xlsb<BufReader<std::fs::File>>,
 }
 
-/// 讀一張表：值與公式各開一次 cells reader，以絕對位址 join。
-///
-/// 兩趟都直接消費串流，不呼叫 `worksheet_range`／`worksheet_formula`；
-/// 任何一趟讀到錯誤就回 `None`（整張表留空），不保留半套資料。
-fn read_sheet(
-    workbook: &mut Xlsb<BufReader<std::fs::File>>,
-    name: &str,
-    summary: &mut LoadSummary,
-) -> Option<Worksheet> {
-    let mut values: HashMap<(u32, u32), Value> = HashMap::new();
-    {
-        let mut reader = workbook.worksheet_cells_reader(name).ok()?;
-        loop {
-            match reader.next_cell() {
-                Ok(Some(cell)) => {
-                    values.insert(cell.get_position(), data_ref_to_value(cell.get_value()));
+impl XlsbSource {
+    /// 開檔並建立來源；密碼與解析錯誤由共用的 [`open_reader`] 分類。
+    pub(crate) fn open(path: &Path) -> Result<Self, LoadError> {
+        let xl = open_reader(path, calamine::open_workbook_from_rs, |e| {
+            matches!(e, XlsbError::Password)
+        })?;
+        Ok(Self { xl })
+    }
+
+    /// 讀一張表：值與公式各開一次 cells reader，以絕對位址 join。
+    ///
+    /// 兩趟都直接消費串流，不呼叫 `worksheet_range`／`worksheet_formula`；
+    /// 任何一趟讀到錯誤就回 `None`（整張表留空），不保留半套資料。
+    fn read_sheet_two_pass(&mut self, name: &str, summary: &mut LoadSummary) -> Option<Worksheet> {
+        let mut values: HashMap<(u32, u32), Value> = HashMap::new();
+        {
+            let mut reader = self.xl.worksheet_cells_reader(name).ok()?;
+            loop {
+                match reader.next_cell() {
+                    Ok(Some(cell)) => {
+                        values.insert(cell.get_position(), data_ref_to_value(cell.get_value()));
+                    }
+                    Ok(None) => break,
+                    Err(_) => return None,
                 }
-                Ok(None) => break,
-                Err(_) => return None,
             }
         }
-    }
-    let mut formulas: HashMap<(u32, u32), String> = HashMap::new();
-    {
-        // 第二趟：同一張表重開 reader；`next_formula` 只吐公式格。
-        let mut reader = workbook.worksheet_cells_reader(name).ok()?;
-        loop {
-            match reader.next_formula() {
-                Ok(Some(cell)) => {
-                    formulas.insert(cell.get_position(), cell.get_value().clone());
+        let mut formulas: HashMap<(u32, u32), String> = HashMap::new();
+        {
+            // 第二趟：同一張表重開 reader；`next_formula` 只吐公式格。
+            let mut reader = self.xl.worksheet_cells_reader(name).ok()?;
+            loop {
+                match reader.next_formula() {
+                    Ok(Some(cell)) => {
+                        formulas.insert(cell.get_position(), cell.get_value().clone());
+                    }
+                    Ok(None) => break,
+                    Err(_) => return None,
                 }
-                Ok(None) => break,
-                Err(_) => return None,
             }
         }
+        let mut sheet = Worksheet::new(name);
+        for ((row, col), value) in &values {
+            let raw = formulas.remove(&(*row, *col));
+            let cell = load_formula_cell(value.clone(), raw.as_deref(), None, summary);
+            let _ = sheet.set(*row as usize, *col as usize, cell);
+        }
+        // 沒有快取值的公式格仍進模型（值為空）；`load_formula_cell` 照舊驗證。
+        for ((row, col), raw) in formulas {
+            let cell = load_formula_cell(Value::Empty, Some(&raw), None, summary);
+            let _ = sheet.set(row as usize, col as usize, cell);
+        }
+        Some(sheet)
     }
-    let mut sheet = Worksheet::new(name.to_string());
-    for ((row, col), value) in &values {
-        let raw = formulas.remove(&(*row, *col));
-        let cell = load_formula_cell(value.clone(), raw.as_deref(), None, summary);
-        let _ = sheet.set(*row as usize, *col as usize, cell);
+}
+
+impl Source for XlsbSource {
+    fn sheet_names(&mut self) -> Vec<String> {
+        self.xl.sheet_names()
     }
-    // 沒有快取值的公式格仍進模型（值為空）；`load_formula_cell` 照舊驗證。
-    for ((row, col), raw) in formulas {
-        let cell = load_formula_cell(Value::Empty, Some(&raw), None, summary);
-        let _ = sheet.set(row as usize, col as usize, cell);
+
+    fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
+        let mut summary = LoadSummary::default();
+        let worksheet = self
+            .read_sheet_two_pass(name, &mut summary)
+            .ok_or(LoadError::Sheet)?;
+        Ok(SheetLoad { worksheet, summary })
     }
-    Some(sheet)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::committed_fixture;
+    use crate::load::Loaded;
     use crate::model::Value;
 
     #[test]
     fn xlsb_loads_values_dates_formulas_and_sheet_order() {
         // #127 Seam 1：`issues.xlsb` 是 calamine 的 MIT fixture，六張表；
         // 值型別（數字／字串／布林／日期）與 A1 公式原文照 xlsx 政策映射。
-        let (wb, summary) =
-            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
-                .expect("issues.xlsb must load through the dispatcher");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
+            .expect("issues.xlsb must load through the dispatcher");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
         assert_eq!(
             names,
@@ -152,8 +158,10 @@ mod tests {
         // `User(_xlfn.CONCAT,…)` 不是引擎語法 → 退回只有值並計數；
         // 另外兩格保留公式原文（補 `=` 頭）與快取值。
         let path = committed_fixture("xlsb/formula_values.xlsb");
-        let (wb, summary) =
-            crate::io::load_workbook_with_summary(&path).expect("formula_values must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = crate::io::load_workbook_with_summary(&path).expect("formula_values must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "formula_vals");
 
@@ -188,7 +196,7 @@ mod tests {
         // #127 Seam 1：`date_1904.xlsb` 的 serial 42735 是 2021-01-01（1904
         // 系統），不是 1900 系統的 2017-01-01。轉換由 calamine 的
         // `ExcelDateTime` 帶入，loader 不再手動加 1462 天。
-        let (wb, _) =
+        let Loaded { workbook: wb, .. } =
             crate::io::load_workbook_with_summary(&committed_fixture("xlsb/date_1904.xlsb"))
                 .expect("date_1904.xlsb must load");
         let sheet = &wb.sheets[0];
@@ -204,9 +212,10 @@ mod tests {
         // 走提交接縫的 recalc，A4 必須變 TRUE。
         use crate::model::Cell;
 
-        let (mut wb, _) =
-            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
-                .expect("issues.xlsb must load");
+        let Loaded {
+            workbook: mut wb, ..
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
+            .expect("issues.xlsb must load");
         assert_eq!(wb.sheets[0].get(3, 0).value, Value::Bool(false));
 
         wb.sheets[0]
@@ -225,7 +234,7 @@ mod tests {
     fn xlsb_unreadable_sheet_opens_as_an_empty_sheet() {
         // #127 Seam 1：`any_sheets.xlsb` 的 Chart 表讀到一半 `UnexpectedEof`；
         // 該表留空、其他表照常載入，開檔不失敗（xlsb 的 lazy reader 才做得到）。
-        let (wb, _) =
+        let Loaded { workbook: wb, .. } =
             crate::io::load_workbook_with_summary(&committed_fixture("xlsb/any_sheets.xlsb"))
                 .expect("a broken sheet must not fail the open");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
@@ -267,9 +276,11 @@ mod tests {
         // 萬格），實際只有三格。串流路徑只把這三格寫進模型；`iter_cells`
         // 的格數就是行為證據，dense range 會展開整個矩形並留下七百万個
         // 空位（本測試不量記憶體，形狀由 code review 確認）。
-        let (wb, summary) =
-            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
-                .expect("sparse.xlsb must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
+            .expect("sparse.xlsb must load");
         assert_eq!(wb.sheet_count(), 1);
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "Sparse");
@@ -293,9 +304,9 @@ mod tests {
             .unwrap()
             .as_nanos();
         for source in ["issues.xlsb", "formula_values.xlsb"] {
-            let (wb, _) = crate::io::load_workbook_with_summary(&committed_fixture(&format!(
-                "xlsb/{source}"
-            )))
+            let Loaded { workbook: wb, .. } = crate::io::load_workbook_with_summary(
+                &committed_fixture(&format!("xlsb/{source}")),
+            )
             .unwrap_or_else(|e| panic!("{source} must load: {e}"));
             let out = std::env::temp_dir().join(format!("excel-rs-xlsb-{nanos}-{source}.xlsx"));
             crate::io::save_workbook(&wb, &out)
@@ -321,7 +332,7 @@ mod tests {
         .expect_err("a password-protected xlsb must not load");
         assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
         match err {
-            IoError::Password(detail) => assert!(
+            LoadError::Password(detail) => assert!(
                 detail.contains("Password"),
                 "the reader detail must stay in the payload, got: {detail}"
             ),
@@ -347,7 +358,7 @@ mod tests {
 
         assert_eq!(err.to_string(), "內容不是 xlsb（副檔名與內容不符？）");
         match err {
-            IoError::Mismatch { format, detail } => {
+            LoadError::Mismatch { format, detail } => {
                 assert_eq!(format, "xlsb");
                 assert!(
                     detail.contains("OLE"),
