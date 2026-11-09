@@ -426,24 +426,6 @@ pub(crate) fn press_autofit(h: &mut Harness) {
     h.press(KeyCode::Char('='));
 }
 
-pub(crate) fn type_search(h: &mut Harness, s: &str) {
-    // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
-    h.press(KeyCode::Char('/'));
-    assert_eq!(h.state.mode(), Mode::Search);
-    for ch in s.chars() {
-        h.press(KeyCode::Char(ch));
-    }
-    h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode(), Mode::Normal);
-}
-
-/// 大小寫 fixture：A1=`Apple`、A2=`APPLE`、A3=`apple`（#122）。
-pub(crate) fn put_case_fixture(h: &mut Harness) {
-    put_cell(h, 0, 0, "Apple");
-    put_cell(h, 1, 0, "APPLE");
-    put_cell(h, 2, 0, "apple");
-}
-
 /// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。
 pub(crate) fn status_text(h: &Harness) -> String {
     h.status_rows().join("\n")

@@ -1,0 +1,449 @@
+//! 搜尋與大小寫敏感。
+//!
+//! #131 從 `src/tests.rs` 依區域拆出；行為與介面不變。
+
+use crossterm::event::{KeyCode, KeyModifiers};
+
+use crate::test_support::*;
+
+use super::open::write_open_fixture;
+use crate::vim::Mode;
+
+// ---- 搜尋（/、n） ----
+
+#[test]
+fn slash_search_jumps_and_n_n_walk_with_wrap() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 0, 1, "banana");
+    put_cell(&mut h, 0, 2, "apple pie");
+    put_cell(&mut h, 1, 0, "cherry");
+    put_cell(&mut h, 1, 1, "apple");
+    h.place_cursor(0, 1); // 從 B1 往後找，首命中應為 C1。
+    type_search(&mut h, "apple");
+    assert_eq!(h.state.cursor(), (0, 2));
+    assert!(h.state.status().is_some_and(|s| s.contains("2/3")));
+    // `n` 前走：B2 → 繞回 A1。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (1, 1));
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (0, 0));
+    // `N` 後走：B2。
+    h.press(KeyCode::Char('N'));
+    assert_eq!(h.state.cursor(), (1, 1));
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("B2"), "status must follow to B2:\n{text}");
+}
+
+#[test]
+fn search_miss_hints_without_jumping_and_n_without_query_hints() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    // 無命中：提示不跳。
+    type_search(&mut h, "zzz");
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert!(h.state.status().is_some_and(|s| s.contains("無命中")));
+    // 無查詢 `n`：提示不跳。
+    let mut h2 = Harness::new(80, 20);
+    h2.press(KeyCode::Char('n'));
+    assert_eq!(h2.state.cursor(), (0, 0));
+    assert!(h2.state.status().is_some_and(|s| s.contains("無搜尋")));
+    // vim 關閉：`/` 與 `n` 皆無動作。
+    h2.state.set_vim(false);
+    h2.press(KeyCode::Char('/'));
+    assert_eq!(h2.state.mode(), Mode::Normal);
+    h2.press(KeyCode::Char('N'));
+    assert_eq!(h2.state.cursor(), (0, 0));
+}
+
+#[test]
+fn search_esc_cancels_and_keeps_prior_cursor() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 2, 2, "target");
+    h.press(KeyCode::Char('/'));
+    assert_eq!(h.state.mode(), Mode::Search);
+    for ch in "targ".chars() {
+        h.press(KeyCode::Char(ch));
+    }
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert!(h.state.search_query().is_none());
+}
+
+#[test]
+fn cmdline_and_search_input_render_with_prefix() {
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char(':'));
+    h.press(KeyCode::Char('w'));
+    assert_eq!(h.state.mode(), Mode::CommandLine);
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains(":w"), "status must show :w input:\n{text}");
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('/'));
+    h.press(KeyCode::Char('a'));
+    assert_eq!(h.state.mode(), Mode::Search);
+    h.render();
+    let text2 = h.buffer_text();
+    assert!(text2.contains("/a"), "status must show /a input:\n{text2}");
+    h.press(KeyCode::Esc);
+}
+
+// ---- 搜尋大小寫（#122） ----
+
+#[test]
+fn search_is_case_insensitive_by_default() {
+    let mut h = Harness::new(80, 20);
+    put_case_fixture(&mut h);
+    // 預設不敏感：小寫查詢命中三格，首命中為游標所在的 A1。
+    type_search(&mut h, "apple");
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert!(h.state.status().is_some_and(|s| s.contains("1/3")));
+    // 走訪：A2 → A3。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    // 大寫查詢也命中小寫顯示（預設兩邊同摺）。
+    let mut upper = Harness::new(80, 20);
+    put_cell(&mut upper, 0, 0, "apple");
+    type_search(&mut upper, "Apple");
+    assert_eq!(upper.state.cursor(), (0, 0));
+    assert_eq!(upper.state.status(), Some("搜尋「Apple」(aa) 1/1"));
+}
+
+#[test]
+fn alt_c_in_search_input_flips_indicator_and_enter_uses_new_mode() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Apple");
+    put_cell(&mut h, 1, 0, "apple");
+    // 進入搜尋輸入即顯示不敏感指示 `[aa]`。
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "apple");
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains("[aa]"),
+        "search input must show [aa]:\n{text}"
+    );
+    assert_eq!(h.state.mode(), Mode::Search);
+    // Alt+C 只翻旗標：指示變 `[Aa]`，輸入緩衝與游標不動。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("[Aa]"), "Alt+C must show [Aa]:\n{text}");
+    assert!(
+        !text.contains("[aa]"),
+        "old indicator must be gone:\n{text}"
+    );
+    assert_eq!(h.state.mode(), Mode::Search);
+    assert_eq!(h.state.cmdline_text(), "apple");
+    assert_eq!(h.state.cursor(), (0, 0));
+    // 再按翻回 `[aa]`。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    h.render();
+    assert!(h.buffer_text().contains("[aa]"));
+    assert_eq!(h.state.cmdline_text(), "apple");
+    // 翻回敏感後 Enter 才以新模式執行：只有小寫 apple 命中。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert!(h.state.case_sensitive());
+    assert_eq!(h.state.status(), Some("搜尋「apple」(Aa) 1/1"));
+    // 命令列內 Alt+C 忽略（不翻旗標、不插字）。
+    let mut c = Harness::new(80, 20);
+    c.press(KeyCode::Char(':'));
+    c.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(!c.state.case_sensitive());
+    assert_eq!(c.state.cmdline_text(), "");
+    assert_eq!(c.state.mode(), Mode::CommandLine);
+    // 搜尋輸入但 vim 關閉：Alt+C 忽略（切換鍵與 `/` 同一道門）。
+    let mut off = Harness::new(80, 20);
+    off.press(KeyCode::Char('/'));
+    off.state.set_vim(false);
+    off.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(!off.state.case_sensitive());
+    assert_eq!(off.state.mode(), Mode::Search);
+}
+
+#[test]
+fn alt_c_search_input_cancel_keeps_mode_and_n_uses_it() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert!(!h.state.case_sensitive());
+    // 輸入內切到敏感後 Esc：只翻旗標，模式保留。
+    h.press(KeyCode::Char('/'));
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert!(h.state.case_sensitive(), "Esc must keep the toggled mode");
+    // `n` 立刻用新（敏感）模式走訪：只剩 A2。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.status(), Some("搜尋「apple」(Aa) 1/1"));
+}
+
+#[test]
+fn search_case_indicator_hidden_in_narrow_window_without_squeezing_input() {
+    // 24 欄：1 前綴 + 20 字 + 尾游標格 = 22 欄，加 1 間隔與 4 欄指示放不下。
+    let mut h = Harness::new(24, 20);
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "abcdefghijklmnopqrst");
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        !text.contains("[aa]"),
+        "narrow search input must omit [aa]:\n{text}"
+    );
+    assert!(
+        text.contains("/abcdefghijklmnopqrst"),
+        "input text must stay visible:\n{text}"
+    );
+}
+
+#[test]
+fn normal_alt_c_refinds_with_committed_query_and_reports_new_mode() {
+    let mut h = Harness::new(80, 20);
+    put_case_fixture(&mut h);
+    type_search(&mut h, "APPLE");
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(aa) 1/3"));
+    // 游標移到 A3 後切敏感：唯一命中 A2 在游標之前，繞回第一命中。
+    h.place_cursor(2, 0);
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert!(h.state.case_sensitive());
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(Aa) 1/1"));
+}
+
+#[test]
+fn normal_alt_c_without_hits_keeps_cursor_and_without_query_shows_mode() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Apple");
+    type_search(&mut h, "apple");
+    h.place_cursor(0, 1);
+    // 敏感模式無命中：游標不動、提示不變。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert_eq!(h.state.cursor(), (0, 1));
+    assert_eq!(h.state.status(), Some("無命中：apple"));
+    // 無已提交查詢：只顯示模式，不移動游標。
+    let mut h2 = Harness::new(80, 20);
+    h2.place_cursor(2, 3);
+    h2.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(h2.state.case_sensitive());
+    assert_eq!(h2.state.cursor(), (2, 3));
+    assert_eq!(h2.state.status(), Some("大小寫敏感：開"));
+    // Visual 忽略；vim 關閉忽略。
+    h2.press(KeyCode::Char('v'));
+    h2.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(h2.state.case_sensitive(), "Visual Alt+C must be ignored");
+    assert_eq!(h2.state.mode(), Mode::Visual);
+    h2.press(KeyCode::Esc);
+    h2.state.set_vim(false);
+    h2.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(h2.state.case_sensitive(), "vim-off Alt+C must be ignored");
+}
+
+#[test]
+fn n_and_n_after_toggle_use_new_mode_with_wrap() {
+    let mut h = Harness::new(80, 20);
+    put_case_fixture(&mut h);
+    type_search(&mut h, "APPLE");
+    // Normal 切敏感：唯一命中 A2，第一命中 ≥ 游標（A1）即 A2。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(Aa) 1/1"));
+    // 單一命中：n／N 都繞回自己。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(Aa) 1/1"));
+    h.press(KeyCode::Char('N'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    // 切回不敏感：三命中，游標 A2 是第二命中。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(aa) 2/3"));
+    // n 到 A3、再 n 繞回 A1；N 從 A1 繞回 A3。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (2, 0));
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(aa) 1/3"));
+    h.press(KeyCode::Char('N'));
+    assert_eq!(h.state.cursor(), (2, 0));
+    assert_eq!(h.state.status(), Some("搜尋「APPLE」(aa) 3/3"));
+}
+
+#[test]
+fn set_case_sets_mode_without_refinding_or_moving_cursor() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Apple");
+    type_search(&mut h, "apple");
+    assert_eq!(h.state.cursor(), (0, 0));
+    h.place_cursor(3, 2);
+    // `:set case on` 只設定：游標不動、不重算重跳。
+    assert!(!type_cmd(&mut h, "set case on"));
+    assert!(h.state.case_sensitive());
+    assert_eq!(h.state.cursor(), (3, 2));
+    assert_eq!(h.state.status(), Some("大小寫敏感：開"));
+    // 之後 `n` 才用新模式：敏感查詢在本表無命中。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (3, 2));
+    assert_eq!(h.state.status(), Some("無命中：apple"));
+    // off 回預設並顯示關。
+    assert!(!type_cmd(&mut h, "set case off"));
+    assert!(!h.state.case_sensitive());
+    assert_eq!(h.state.cursor(), (3, 2));
+    assert_eq!(h.state.status(), Some("大小寫敏感：關"));
+    // 非法參數走 usage 錯誤，狀態不變。
+    for cmd in ["set case maybe", "set case"] {
+        assert!(!type_cmd(&mut h, cmd));
+        assert!(!h.state.case_sensitive(), "{cmd} must not change the mode");
+        assert!(
+            h.state.status().is_some_and(|s| s.contains("用法：:set")),
+            "{cmd} must report usage, got: {:?}",
+            h.state.status()
+        );
+    }
+}
+
+#[test]
+fn colon_help_mentions_case_setting() {
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    for want in [":set case on|off", "Alt+C"] {
+        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    }
+}
+
+#[test]
+fn search_case_mode_survives_document_switch_and_undo_without_side_effects() {
+    let path = write_open_fixture("case-session.xlsx");
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Apple");
+    // setup 直接改簿不更新未存檔快取；存一次基準讓「切換不弄髒」可觀察。
+    let baseline = save_baseline(&mut h);
+    let undo_before = h.state.undo_depth();
+    // 切到敏感：不入復原棧、不弄髒。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(h.state.case_sensitive());
+    assert_eq!(h.state.undo_depth(), undo_before);
+    assert_eq!(h.state.redo_depth(), 0);
+    assert!(!h.state.is_dirty(), "case toggle must not dirty");
+    assert_eq!(h.state.status(), Some("大小寫敏感：開"));
+    // 搜尋、走訪、undo／redo 都不改模式。
+    type_search(&mut h, "apple"); // 敏感：A1 的 Apple 不命中
+    assert!(h.state.case_sensitive());
+    h.press(KeyCode::Char('n'));
+    h.press(KeyCode::Char('u'));
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(h.state.case_sensitive(), "history must not touch the mode");
+    assert!(!h.state.is_dirty());
+    // `:new` 換空白文件：模式保留、不弄髒。
+    assert!(!type_cmd(&mut h, "new"));
+    assert!(h.state.case_sensitive(), ":new must keep the mode");
+    assert!(!h.state.is_dirty());
+    // `:e` 換檔：模式保留。
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert!(h.state.case_sensitive(), ":e must keep the mode");
+    assert!(!h.state.is_dirty());
+    assert_eq!(h.state.undo_depth(), 0);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&baseline);
+}
+
+#[test]
+fn case_insensitive_search_follows_unicode_lowercase_boundaries() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "Äpfel");
+    put_cell(&mut h, 1, 0, "straße");
+    put_cell(&mut h, 2, 0, "İstanbul");
+    put_cell(&mut h, 3, 0, "TRUE");
+    put_cell(&mut h, 4, 0, "=Missing!A1");
+    h.recalc_for_test();
+    // Ä／ä 互通：小寫查詢命中大寫顯示。
+    type_search(&mut h, "äpfel");
+    assert_eq!(h.state.cursor(), (0, 0));
+    // ß 與 SS 不互通（非完整 case folding）。
+    type_search(&mut h, "strasse");
+    assert_eq!(h.state.status(), Some("無命中：strasse"));
+    // İ 依 Unicode 預設摺成 i + 組合點，不是土耳其語的無點 ı；裸 i 不命中。
+    type_search(&mut h, "istanbul");
+    assert_eq!(h.state.status(), Some("無命中：istanbul"));
+    // 布林 TRUE 與錯誤碼 #REF! 可被小寫查詢命中。
+    type_search(&mut h, "true");
+    assert_eq!(h.state.cursor(), (3, 0));
+    type_search(&mut h, "#ref!");
+    assert_eq!(h.state.cursor(), (4, 0));
+}
+
+#[test]
+fn help_overlay_lists_alt_c_and_fits_120x90() {
+    // #122：目錄 78→79 條、86→87 行，120×90 的可視高度（扣邊框與 footer）
+    // 剛好容納全量；兩者任一膨脹都要先處理一覽預算（ADR-0027）。
+    assert_eq!(
+        crate::vim::help_entries().len(),
+        79,
+        "directory must have 79 entries"
+    );
+    assert_eq!(
+        crate::ui::help_total_lines(),
+        87,
+        "2 headers + 6 groups + 79 entries"
+    );
+    assert_eq!(
+        crate::ui::overlay_visible_lines(90),
+        crate::ui::help_total_lines(),
+        "120x90 must fit every help line"
+    );
+    let alt_c: Vec<_> = crate::vim::help_entries()
+        .iter()
+        .filter(|entry| entry.key == "Alt+C")
+        .collect();
+    assert_eq!(
+        alt_c.len(),
+        1,
+        "directory must have exactly one Alt+C entry"
+    );
+    assert_eq!(alt_c[0].group, "命令區");
+    assert_eq!(alt_c[0].action, "大小寫切換");
+    assert_eq!(alt_c[0].desc, "搜尋比對大小寫敏感開關");
+    assert!(alt_c[0].needs_vim, "Alt+C needs Vim enabled");
+    let mut h = Harness::new(120, 90);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    let text = h.buffer_text();
+    let c = compact(&text);
+    assert!(c.contains("Alt+C"), "help overlay must list Alt+C:\n{text}");
+    assert!(
+        c.contains(&compact("大小寫切換")),
+        "help overlay must name the toggle:\n{text}"
+    );
+    assert!(
+        c.contains(&compact("搜尋比對大小寫敏感開關")),
+        "help overlay must describe the switch:\n{text}"
+    );
+}
+
+fn type_search(h: &mut Harness, s: &str) {
+    // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
+    h.press(KeyCode::Char('/'));
+    assert_eq!(h.state.mode(), Mode::Search);
+    for ch in s.chars() {
+        h.press(KeyCode::Char(ch));
+    }
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), Mode::Normal);
+}
+
+/// 大小寫 fixture：A1=`Apple`、A2=`APPLE`、A3=`apple`（#122）。
+fn put_case_fixture(h: &mut Harness) {
+    put_cell(h, 0, 0, "Apple");
+    put_cell(h, 1, 0, "APPLE");
+    put_cell(h, 2, 0, "apple");
+}
