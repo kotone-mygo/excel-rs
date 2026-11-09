@@ -22,8 +22,7 @@ use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as
 use crate::csv::CsvLimits;
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{
-    CsvTruncation, LoadError, LoadSummary, Loaded, assemble, data_ref_to_value, open_reader,
-    too_many_sheets_error,
+    LoadError, LoadSummary, Loaded, assemble, data_ref_to_value, open_reader, too_many_sheets_error,
 };
 use crate::model::{Cell, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Value, Workbook};
 use thiserror::Error;
@@ -107,20 +106,14 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadError> {
     let format = FileFormat::from_path(path);
     if format == FileFormat::Csv {
-        return load_csv_workbook(
+        let mut source = crate::csv::CsvSource::open(
             path,
             CsvLimits {
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
-        )
-        .map(|(workbook, truncation)| Loaded {
-            workbook,
-            summary: LoadSummary {
-                truncation,
-                dropped_formulas: 0,
-            },
-        });
+        )?;
+        return assemble(&mut source);
     }
     // #125：交給 reader 前先看檔首容器，但只記下「與副檔名預期矛盾」這個
     // 事實；它是失敗後的備援選擇器，不是硬閘門。加密的 OOXML 本身就是 OLE
@@ -222,68 +215,6 @@ fn escalate_container_mismatch(
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
     load_workbook_with_summary(path).map(|loaded| loaded.workbook)
-}
-
-/// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
-///
-/// 欄位型別由 [`Cell::from_field`] 判定（ADR-0026）：拼法不阻擋型別，前導零、
-/// 超過 15 位有效數字與 `=` 起頭留文字。
-///
-/// `limits` 由呼叫端傳入（#116）：production 傳模型上限，邊界測試注入小上限。
-fn load_csv_workbook(
-    path: &Path,
-    limits: CsvLimits,
-) -> Result<(Workbook, CsvTruncation), LoadError> {
-    let file = std::fs::File::open(path).map_err(|e| LoadError::Read(e.to_string()))?;
-    let parsed = crate::csv::read_rows(BufReader::new(file), limits).map_err(|e| match e {
-        crate::csv::CsvError::Io(e) => LoadError::Read(e.to_string()),
-        // 友善訊息分級（#98）：狀態列只看 Display，offset 留在 payload 進 log。
-        crate::csv::CsvError::Utf8 { offset } => {
-            LoadError::CsvNotUtf8(format!("不是 UTF-8 文字（byte {offset}）"))
-        }
-        // 檔首是 ZIP／OLE magic（#98、#125）：與副檔名預期不符，走共用的
-        // mismatch 分級；magic 類型留在 payload 進 log。
-        crate::csv::CsvError::NotCsv { magic } => LoadError::Mismatch {
-            format: FileFormat::CSV_LABEL,
-            detail: format!("檔首是 {magic}，不是 CSV 文字"),
-        },
-    })?;
-    let mut ws = crate::model::Worksheet::new(csv_sheet_name(path));
-    for (row, fields) in parsed.rows.iter().enumerate() {
-        for (col, field) in fields.iter().enumerate() {
-            if field.is_empty() {
-                continue;
-            }
-            let _ = ws.set(row, col, Cell::from_field(field));
-        }
-    }
-    let truncation = CsvTruncation {
-        rows: parsed.rows_truncated,
-        cols: parsed.cols_truncated,
-    };
-    Ok((Workbook { sheets: vec![ws] }, truncation))
-}
-
-/// 工作表名＝檔名去副檔名：`[]:*?/\` 換 `_`、截到 31 個字元（Excel 上限，
-/// 以 char 為單位不切半個 CJK 字）；空則 `Sheet1`。
-fn csv_sheet_name(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("");
-    let name: String = stem
-        .chars()
-        .map(|c| match c {
-            '[' | ']' | ':' | '*' | '?' | '/' | '\\' => '_',
-            other => other,
-        })
-        .take(31)
-        .collect();
-    if name.is_empty() {
-        "Sheet1".to_string()
-    } else {
-        name
-    }
 }
 
 /// 讀取 xlsx（值 + 公式字串，樣式/圖表丟棄）。
@@ -585,6 +516,26 @@ pub(crate) fn committed_fixture(relative: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn write_csv_fixture(name: &str, content: &[u8]) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("excel-rs-csv-{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create csv fixture dir");
+    let path = dir.join(name);
+    std::fs::write(&path, content).expect("write csv fixture");
+    path
+}
+
+#[cfg(test)]
+pub(crate) fn cleanup_csv_fixture(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::load::Loaded;
@@ -599,25 +550,7 @@ mod tests {
     }
 
     /// 在專屬 temp 目錄寫一個 `.csv` fixture：檔名可控（供工作表名斷言）。
-    fn write_csv_fixture(name: &str, content: &[u8]) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("excel-rs-csv-{nanos}"));
-        std::fs::create_dir_all(&dir).expect("create csv fixture dir");
-        let path = dir.join(name);
-        std::fs::write(&path, content).expect("write csv fixture");
-        path
-    }
-
     /// 清掉 fixture 的專屬目錄。
-    fn cleanup_csv_fixture(path: &Path) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-
     /// xlsx zip 內某個 part 的文字（zip 檢查用）。
     fn xlsx_part(path: &Path, name: &str) -> String {
         use std::io::Read;
@@ -649,173 +582,6 @@ mod tests {
 
     /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
     /// 位址空間上限建巨型 fixture。
-    const TEST_LIMITS: CsvLimits = CsvLimits { rows: 3, cols: 2 };
-
-    #[test]
-    fn csv_row_limit_truncates_at_the_limit_and_reports_flag() {
-        // #97（Seam 2）、#116（注入小上限）：4 列只載入前 3 列，列截斷旗標
-        // 為真；截斷的資料不進活頁簿。
-        let content: String = (0..=TEST_LIMITS.rows).map(|i| format!("r{i}\n")).collect();
-        let path = write_csv_fixture("rows.csv", content.as_bytes());
-        let (wb, truncation) = load_csv_workbook(&path, TEST_LIMITS).expect("csv must load");
-        assert!(
-            truncation.rows,
-            "{} rows must report row truncation",
-            TEST_LIMITS.rows + 1
-        );
-        assert!(!truncation.cols, "a single column is never truncated");
-        assert_eq!(
-            wb.sheets[0].iter_cells().count(),
-            TEST_LIMITS.rows,
-            "only the first {} rows may be loaded",
-            TEST_LIMITS.rows
-        );
-        assert_eq!(
-            wb.sheets[0].get(TEST_LIMITS.rows - 1, 0).value,
-            Value::Text(format!("r{}", TEST_LIMITS.rows - 1)),
-            "the last row within the limit must be loaded"
-        );
-        assert_eq!(
-            wb.sheets[0].get(TEST_LIMITS.rows, 0),
-            Cell::default(),
-            "the row past the limit must not enter the workbook"
-        );
-        cleanup_csv_fixture(&path);
-    }
-
-    #[test]
-    fn csv_column_limit_keeps_first_columns_and_still_reads_next_row() {
-        // #97（Seam 2）、#116（注入小上限）：3 欄的 CSV 只載入前 2 欄、欄截斷
-        // 旗標為真；超出上限的欄位仍要被吃掉，下一列才能落在正確的列號。
-        let wide: Vec<String> = (0..=TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
-        let path = write_csv_fixture(
-            "wide.csv",
-            format!("{}\nafter\n", wide.join(",")).as_bytes(),
-        );
-        let (wb, truncation) = load_csv_workbook(&path, TEST_LIMITS).expect("csv must load");
-        assert!(
-            truncation.cols,
-            "{} columns must report column truncation",
-            TEST_LIMITS.cols + 1
-        );
-        assert!(!truncation.rows, "two rows are not row truncation");
-        assert_eq!(
-            wb.sheets[0].iter_cells().count(),
-            TEST_LIMITS.cols + 1,
-            "only the first {} fields of row 0 may be stored, plus row 1",
-            TEST_LIMITS.cols
-        );
-        assert_eq!(
-            wb.sheets[0].get(0, TEST_LIMITS.cols - 1).value,
-            Value::Text(format!("c{}", TEST_LIMITS.cols - 1)),
-            "the last column within the limit must be loaded"
-        );
-        assert_eq!(
-            wb.sheets[0].get(0, TEST_LIMITS.cols),
-            Cell::default(),
-            "the column past the limit must not enter the workbook"
-        );
-        assert_eq!(
-            wb.sheets[0].get(1, 0).value,
-            Value::Text("after".to_string()),
-            "the rest of an over-wide line must still be consumed"
-        );
-        cleanup_csv_fixture(&path);
-    }
-
-    #[test]
-    fn csv_both_limits_report_both_flags() {
-        // #97（Seam 2）、#116（注入小上限）：列與欄同時超過上限時兩個旗標都
-        // 為真；只載入 3 列 × 2 欄。
-        let wide: Vec<String> = (0..=TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
-        let mut content = format!("{}\n", wide.join(","));
-        for i in 0..TEST_LIMITS.rows {
-            content.push_str(&format!("r{i}\n"));
-        }
-        let path = write_csv_fixture("both.csv", content.as_bytes());
-        let (wb, truncation) = load_csv_workbook(&path, TEST_LIMITS).expect("csv must load");
-        assert!(truncation.rows && truncation.cols, "both flags must be set");
-        assert_eq!(
-            wb.sheets[0].iter_cells().count(),
-            TEST_LIMITS.cols + TEST_LIMITS.rows - 1,
-            "the wide first row plus the next one-field rows"
-        );
-        assert_eq!(
-            wb.sheets[0].get(0, TEST_LIMITS.cols - 1).value,
-            Value::Text(format!("c{}", TEST_LIMITS.cols - 1))
-        );
-        assert_eq!(wb.sheets[0].get(0, TEST_LIMITS.cols), Cell::default());
-        assert!(wb.sheets[0].get(TEST_LIMITS.rows - 1, 0).value != Value::Empty);
-        assert_eq!(
-            wb.sheets[0].get(TEST_LIMITS.rows, 0),
-            Cell::default(),
-            "the row past the limit must not enter the workbook"
-        );
-        cleanup_csv_fixture(&path);
-    }
-
-    #[test]
-    fn csv_exact_limits_are_not_truncated() {
-        // #97（Seam 2）、#116（注入小上限）：剛好 3 列／2 欄不算截斷；3 列
-        // 結尾的換行只是該列的結束，不是第 4 列。
-        let rows: String = (0..TEST_LIMITS.rows).map(|i| format!("r{i}\n")).collect();
-        let row_path = write_csv_fixture("exact-rows.csv", rows.as_bytes());
-        let (row_wb, row_flags) =
-            load_csv_workbook(&row_path, TEST_LIMITS).expect("exact-rows csv must load");
-        assert_eq!(row_flags, CsvTruncation::default());
-        assert_eq!(row_wb.sheets[0].iter_cells().count(), TEST_LIMITS.rows);
-        cleanup_csv_fixture(&row_path);
-
-        let wide: Vec<String> = (0..TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
-        let col_path = write_csv_fixture("exact-cols.csv", wide.join(",").as_bytes());
-        let (col_wb, col_flags) =
-            load_csv_workbook(&col_path, TEST_LIMITS).expect("exact-cols csv must load");
-        assert_eq!(col_flags, CsvTruncation::default());
-        assert_eq!(col_wb.sheets[0].iter_cells().count(), TEST_LIMITS.cols);
-        assert_eq!(
-            col_wb.sheets[0].get(0, TEST_LIMITS.cols - 1).value,
-            Value::Text(format!("c{}", TEST_LIMITS.cols - 1))
-        );
-        cleanup_csv_fixture(&col_path);
-    }
-
-    #[test]
-    fn csv_trailing_comma_adds_an_empty_field() {
-        // #95（Seam 2）、#116（注入小上限）：尾端逗號多一個空欄位；2 欄再加
-        // 尾端逗號即為第 3 欄（欄截斷），1 欄加尾端逗號剛好 2 欄（不算截斷）。
-        let full: Vec<String> = (0..TEST_LIMITS.cols).map(|c| format!("c{c}")).collect();
-        let overflow = write_csv_fixture(
-            "trailing-over.csv",
-            format!("{},\n", full.join(",")).as_bytes(),
-        );
-        let (_, truncation) = load_csv_workbook(&overflow, TEST_LIMITS).expect("csv must load");
-        assert_eq!(
-            truncation,
-            CsvTruncation {
-                rows: false,
-                cols: true
-            },
-            "a trailing comma after {} fields must add one more (empty) field",
-            TEST_LIMITS.cols
-        );
-        cleanup_csv_fixture(&overflow);
-
-        let exact: Vec<String> = (0..TEST_LIMITS.cols - 1).map(|c| format!("c{c}")).collect();
-        let fits = write_csv_fixture(
-            "trailing-exact.csv",
-            format!("{},\n", exact.join(",")).as_bytes(),
-        );
-        let (_, truncation) = load_csv_workbook(&fits, TEST_LIMITS).expect("csv must load");
-        assert_eq!(
-            truncation,
-            CsvTruncation::default(),
-            "a trailing comma after {} fields is exactly {} fields",
-            TEST_LIMITS.cols - 1,
-            TEST_LIMITS.cols
-        );
-        cleanup_csv_fixture(&fits);
-    }
-
     #[test]
     fn csv_open_maps_rows_and_names_sheet_after_file() {
         // #96（Seam 2）：`.csv` 走 CSV 讀取器；工作表名＝檔名去副檔名；
@@ -1170,30 +936,6 @@ mod tests {
                     "payload must stay raw detail, not the friendly display"
                 );
             }
-            other => panic!("expected csv encoding error, got {other:?}"),
-        }
-        cleanup_csv_fixture(&path);
-    }
-
-    #[test]
-    fn csv_non_utf8_past_column_limit_is_rejected() {
-        // #95 審查（Seam 2）、#116（注入小上限）：欄上限之後仍逐欄位驗證
-        // UTF-8；超限欄位的非 UTF-8 必須讓開檔失敗（友善 Display、offset
-        // 留在 payload），不是只記欄截斷就開起來。
-        let fields: Vec<&str> = vec!["x"; TEST_LIMITS.cols];
-        let mut content = fields.join(",").into_bytes();
-        content.extend_from_slice(b",\xff\n");
-        let invalid_at = content.len() - 2; // `\xff` 的位置（前面全是 ASCII）
-        let path = write_csv_fixture("wide-invalid.csv", &content);
-        let err = load_csv_workbook(&path, TEST_LIMITS)
-            .expect_err("non-UTF-8 past the column limit must fail");
-        assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
-        match err {
-            LoadError::CsvNotUtf8(detail) => assert_eq!(
-                detail,
-                format!("不是 UTF-8 文字（byte {invalid_at}）"),
-                "payload must carry the source byte offset"
-            ),
             other => panic!("expected csv encoding error, got {other:?}"),
         }
         cleanup_csv_fixture(&path);
