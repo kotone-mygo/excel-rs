@@ -424,81 +424,15 @@ pub fn apply_recovery(
     }
 }
 
-/// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。
-///
-/// 測試專用；`xls`／`xlsb`／`ods` 與 crate-root 行為測試共用，不各自複製
-/// 路徑拼接。
-#[cfg(test)]
-pub(crate) fn committed_fixture(relative: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(relative)
-}
-
-/// 在專屬 temp 目錄寫一個 `.csv` fixture：檔名可控（供工作表名斷言）。
-#[cfg(test)]
-pub(crate) fn write_csv_fixture(name: &str, content: &[u8]) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("excel-rs-csv-{nanos}"));
-    std::fs::create_dir_all(&dir).expect("create csv fixture dir");
-    let path = dir.join(name);
-    std::fs::write(&path, content).expect("write csv fixture");
-    path
-}
-
-/// 清掉 fixture 的專屬目錄。
-#[cfg(test)]
-pub(crate) fn cleanup_csv_fixture(path: &Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::load::{LoadSummary, Loaded};
     use crate::model::{Cell, Value};
-
-    fn tmp_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("excel-rs-io-{nanos}-{name}"))
-    }
-
-    /// xlsx zip 內某個 part 的文字（zip 檢查用）。
-    fn xlsx_part(path: &Path, name: &str) -> String {
-        use std::io::Read;
-        let file = std::fs::File::open(path).expect("open xlsx");
-        let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
-        let mut xml = String::new();
-        archive
-            .by_name(name)
-            .unwrap_or_else(|_| panic!("{name} exists"))
-            .read_to_string(&mut xml)
-            .expect("read xlsx part");
-        xml
-    }
-
-    /// xlsx 內 `xl/worksheets/sheet1.xml` 的文字（zip 檢查用，#117）。
-    fn sheet_xml(path: &Path) -> String {
-        xlsx_part(path, "xl/worksheets/sheet1.xml")
-    }
-
-    /// sheet XML 內某一格的完整 `<c ...>...</c>` 元素。
-    fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
-        let open = format!(r#"<c r="{reference}""#);
-        let start = xml.find(&open).unwrap_or_else(|| {
-            panic!("cell {reference} missing; got: {xml}");
-        });
-        let end = xml[start..].find("</c>").expect("cell element closes") + 4;
-        &xml[start..start + end]
-    }
+    use crate::test_support::{
+        cell_xml, cleanup_csv_fixture, committed_fixture, sheet_xml, tmp_path, write_csv_fixture,
+        xlsx_part,
+    };
 
     #[test]
     fn csv_open_maps_rows_and_names_sheet_after_file() {

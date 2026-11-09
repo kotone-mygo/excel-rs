@@ -96,9 +96,10 @@ impl Source for XlsSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{committed_fixture, load_workbook, load_workbook_with_summary};
+    use crate::io::{load_workbook, load_workbook_with_summary};
     use crate::load::Loaded;
     use crate::model::{CellError, Formula, Value, Workbook};
+    use crate::test_support::{committed_fixture, corrupt_xls_formula_fixture, tmp_path};
 
     fn sheet_names(workbook: &Workbook) -> Vec<&str> {
         workbook
@@ -186,30 +187,6 @@ mod tests {
         assert_eq!(wb.sheets[1].get(0, 0).formula, None);
     }
 
-    /// 把 `formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成
-    /// 未定義的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...`
-    /// 佔位字串。回傳 temp 檔路徑。
-    fn corrupt_first_formula_fixture() -> std::path::PathBuf {
-        // A1*2 的 rgce：PtgRef A1、PtgInt 2、PtgMul。
-        const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
-        let mut bytes = std::fs::read(committed_fixture("xls/formulas.xls")).expect("read fixture");
-        let at = bytes
-            .windows(TOKENS.len())
-            .position(|window| window == TOKENS)
-            .expect("A1*2 token stream must exist in the fixture");
-        bytes[at] = 0xFF;
-        let path = std::env::temp_dir().join(format!(
-            "excel-rs-xls-unparseable-{}-{}.xls",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write corrupted fixture");
-        path
-    }
-
     #[test]
     fn xls_rejects_more_than_32_sheets() {
         // #126 驗收：33 張表的 BIFF 檔在讀格前就以與 xlsx 相同的訊息拒絕。
@@ -261,20 +238,11 @@ mod tests {
         );
     }
 
-    /// 專屬 temp 路徑（測試平行執行，名稱帶奈秒）。
-    fn tmp_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("excel-rs-xls-{nanos}-{name}"))
-    }
-
     #[test]
     fn xls_unparseable_formula_falls_back_to_the_cached_value() {
         // #126 驗收：非空但解析失敗的公式不進模型，該格退回只有值，並計入
         // 載入摘要；同一張表的其他公式照常保留。
-        let path = corrupt_first_formula_fixture();
+        let path = corrupt_xls_formula_fixture("unparseable.xls");
         let Loaded {
             workbook: wb,
             summary,

@@ -218,9 +218,9 @@ fn sheet_prefix(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::committed_fixture;
     use crate::load::Loaded;
     use crate::model::{MAX_SHEETS, Value};
+    use crate::test_support::committed_fixture;
     use std::path::PathBuf;
 
     /// 讀一張 ODS：走 `io` 的分派，保留既有測試作為接線契約。

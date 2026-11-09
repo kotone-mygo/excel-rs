@@ -345,9 +345,9 @@ fn csv_sheet_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{cleanup_csv_fixture, write_csv_fixture};
     use crate::load::{LoadError, LoadSummary, Loaded, assemble};
     use crate::model::{Cell, Value};
+    use crate::test_support::{cleanup_csv_fixture, write_csv_fixture};
     use std::path::Path;
 
     /// 截斷邊界測試注入的小上限（#116）：3 列 × 2 欄，取代以 production
