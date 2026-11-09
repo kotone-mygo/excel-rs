@@ -11,6 +11,41 @@ use crate::vim::Mode;
 
 // ---- 欄寬推移與溢出顯示 ----
 
+/// 畫面某一列（0 基）的文字列；列號欄的 `│<n> ` 是定位錨點。
+fn row_line(text: &str, row: usize) -> &str {
+    let marker = format!("│{} ", row + 1);
+    text.lines()
+        .find(|line| line.contains(&marker))
+        .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1))
+}
+
+/// 畫面文字首次出現處的左上格座標（#118：遠端原點的命中點由畫面反推，
+/// 不重用命中公式；欄名可為多位字母，故不適用 `screen_cell`）。
+fn screen_text_position(h: &Harness, needle: &str) -> (u16, u16) {
+    let buf = h.terminal.backend().buffer();
+    for y in 0..buf.area.height {
+        let row = row_text(buf, y);
+        if let Some(byte) = row.find(needle) {
+            let x = crate::text::display_width(&row[..byte]) as u16;
+            return (x, y);
+        }
+    }
+    panic!("{needle:?} must be on screen:\n{}", h.buffer_text());
+}
+
+/// 借欄續格不得繼承來源的作用中樣式（ADR-0003／ADR-0030）。
+fn assert_borrowed_cell_keeps_default_style(h: &Harness, needle: &str) {
+    use ratatui::style::Color;
+    let (x, y) = screen_text_position(h, needle);
+    let cell = &h.terminal.backend().buffer()[(x, y)];
+    assert_eq!(cell.fg, Color::Reset, "borrowed cell fg must stay default");
+    assert_eq!(cell.bg, Color::Reset, "borrowed cell bg must stay default");
+    assert!(
+        cell.modifier.is_empty(),
+        "borrowed cell must not inherit the source style"
+    );
+}
+
 #[test]
 fn widen_col_shrinks_visible_count_by_width_budget() {
     // 加寬→同畫面容納欄數變少（寬度預算制，Q1/Q3）。
@@ -96,32 +131,29 @@ fn spill_blocked_by_value_hides_continuation() {
     );
 }
 
+#[test]
+fn spill_visible_active_source_borrowed_cell_keeps_default_style() {
+    // 可見的游標來源仍可溢出；續格不得繼承藍底／粗體。離屏來源由
+    // `spill_off_left_borrowed_cells_keep_inactive_style` 釘住。
+    use ratatui::style::Color;
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    h.place_cursor(0, 0);
+    h.render();
+    assert_borrowed_cell_keeps_default_style(&h, "CDEFGHIJKLMN");
+    let (x, y) = screen_text_position(&h, "0123456789AB");
+    assert_eq!(
+        h.terminal.backend().buffer()[(x, y)].bg,
+        Color::Blue,
+        "source cell keeps the cursor style"
+    );
+}
+
 // ---- 左側溢出（spill_left_tests） ----
 
 mod spill_left_tests {
     //! #47：溢出來源欄捲出視窗左緣後，可見空欄仍按絕對欄位顯示正確片段。
     use super::*;
-
-    fn row_line(text: &str, row: usize) -> &str {
-        let marker = format!("│{} ", row + 1);
-        text.lines()
-            .find(|line| line.contains(&marker))
-            .unwrap_or_else(|| panic!("row {} must render:\n{text}", row + 1))
-    }
-
-    /// 畫面文字首次出現處的左上格座標（#118：遠端原點的命中點由畫面反推，
-    /// 不重用命中公式；欄名可為多位字母，故不適用 `screen_cell`）。
-    fn screen_text_position(h: &Harness, needle: &str) -> (u16, u16) {
-        let buf = h.terminal.backend().buffer();
-        for y in 0..buf.area.height {
-            let row = row_text(buf, y);
-            if let Some(byte) = row.find(needle) {
-                let x = crate::text::display_width(&row[..byte]) as u16;
-                return (x, y);
-            }
-        }
-        panic!("{needle:?} must be on screen:\n{}", h.buffer_text());
-    }
 
     #[test]
     fn spill_off_left_at_left_two_continues_previous_slice() {
@@ -636,28 +668,12 @@ mod spill_left_tests {
 
     #[test]
     fn spill_off_left_borrowed_cells_keep_inactive_style() {
-        use ratatui::style::Color;
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         h.place_cursor(2, 1);
         stage_viewport_left(&mut h, 1);
         h.render();
-        let text = h.buffer_text();
-        let line_y = text
-            .lines()
-            .position(|line| line.contains("CDEFGHIJKLMN"))
-            .expect("continuation row");
-        let line = text.lines().nth(line_y).unwrap();
-        let byte_x = line.find("CDEFGHIJKLMN").expect("continuation offset");
-        let x = line[..byte_x].chars().count() as u16;
-        let buf = h.terminal.backend().buffer();
-        let cell = &buf[(x, line_y as u16)];
-        assert_eq!(cell.fg, Color::Reset, "borrowed cell fg must stay default");
-        assert_eq!(cell.bg, Color::Reset, "borrowed cell bg must stay default");
-        assert!(
-            cell.modifier.is_empty(),
-            "borrowed cell must not inherit offscreen source modifiers"
-        );
+        assert_borrowed_cell_keeps_default_style(&h, "CDEFGHIJKLMN");
     }
 
     #[test]

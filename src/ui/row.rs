@@ -1,0 +1,655 @@
+//! 一列在畫面上要顯示的文字：離屏前綴、溢出切片、折行截斷（ADR-0030）。
+//!
+//! `ui::draw` 每幀建一次 [`RowDisplay`]，逐列取回每個可見欄的最終文字；`draw`
+//! 只留樣式、表格與模式覆蓋（游標 paint 渲染、範圍編輯預覽）。視窗、欄寬預算、
+//! 可見行預算、顯示列高與折行文字仍由 [`crate::ui::viewport::derive`] 每幀推導
+//! （ADR-0011），本模組只做「取切片、截斷、串接」，不重算折行、不動 model。
+//!
+//! 依賴方向：`ui::row` 只依 `model`、`editor` 的 `Paint`、共用 `text` 與
+//! `ui::viewport` 的切片型別，不依 `app`。
+
+use std::ops::Range;
+
+use crate::editor::Paint;
+use crate::model::{DEFAULT_COL_WIDTH, MAX_COLS, Worksheet};
+use crate::text::{display_width, split_at_display_width};
+
+use super::cell_text;
+use super::viewport::{Slice, painted_end};
+
+/// 當幀的列顯示推導器：每幀建一次，逐列取文字。
+///
+/// 每幀只推導一次的輸入都在 [`RowDisplay::new`] 結算：可見欄範圍
+/// （[`RowDisplay::cols`]）、溢出掃描的左下界（#118）與呼叫端給的編輯格 paint。
+pub struct RowDisplay<'a> {
+    /// 作用中工作表。
+    sheet: &'a Worksheet,
+    /// 當幀切片（視窗原點、可見列與折行文字）。
+    slice: &'a Slice,
+    /// 格游標（列、欄）。
+    cursor: (usize, usize),
+    /// Visual 選取矩形（上、左、下、右；含作用格），`None` 表示沒有選取。
+    selection: Option<(usize, usize, usize, usize)>,
+    /// 編輯列的 paint（僅游標列在切片內且 Insert 時為 `Some`）。
+    paint: Option<&'a Paint>,
+    /// 當幀可見欄範圍（`left..min(left + cols, MAX_COLS)`）。
+    cols: Range<usize>,
+    /// 使用範圍左緣（只在原點不在最左時求值；#118）。
+    used_left: Option<usize>,
+}
+
+impl<'a> RowDisplay<'a> {
+    /// 由當幀切片與作用中事實建推導器。
+    ///
+    /// `paint` 由呼叫端每幀算一次（與游標格繪製共用同一份結果）；本模組不碰
+    /// 編輯器，只拿它的截斷頭當編輯格的溢出輸入。
+    pub fn new(
+        sheet: &'a Worksheet,
+        slice: &'a Slice,
+        cursor: (usize, usize),
+        selection: Option<(usize, usize, usize, usize)>,
+        paint: Option<&'a Paint>,
+    ) -> RowDisplay<'a> {
+        let left = slice.viewport.left;
+        let cols = left..painted_end(left, slice.viewport.cols);
+        // #118：使用範圍左緣每幀只求一次（O(已用格)），且原點在最左時不需要。
+        let used_left = if left > 0 {
+            sheet.used_range().map(|(_, used_left, _, _)| used_left)
+        } else {
+            None
+        };
+        RowDisplay {
+            sheet,
+            slice,
+            cursor,
+            selection,
+            paint,
+            cols,
+            used_left,
+        }
+    }
+
+    /// 當幀可見欄範圍（左含、右不含）；表頭、表格欄寬與列文字共用同一份。
+    pub fn cols(&self) -> Range<usize> {
+        self.cols.clone()
+    }
+
+    /// 切片中第 `offset` 列（自 `viewport.top` 起算）要顯示的文字。
+    ///
+    /// 長度與順序對齊 [`RowDisplay::cols`]。折行列取前 `height` 行、以 `\n`
+    /// 串接；非折行列走離屏前綴＋溢出顯示。編輯游標格回傳 paint 的截斷頭
+    /// （供溢出長度計算），繪製仍由呼叫端換成 paint 的可見硬行。
+    pub fn row(&self, offset: usize) -> Vec<String> {
+        let layout = &self.slice.rows[offset];
+        let row = self.slice.viewport.top + offset;
+        if let Some(per_col) = &layout.wrapped {
+            debug_assert_eq!(
+                per_col.len(),
+                self.cols.len(),
+                "wrapped row must carry one slice per visible column"
+            );
+            let height = layout.height;
+            return per_col
+                .iter()
+                .map(|lines| {
+                    let take = height.min(lines.len());
+                    if take == 0 {
+                        String::new()
+                    } else {
+                        // 超長硬截斷無省略號：只取前 height 行。
+                        lines[..take].join("\n")
+                    }
+                })
+                .collect();
+        }
+
+        let prefix = self.prefix(row);
+        let prefix_len = prefix.len();
+        let mut texts = Vec::with_capacity(prefix_len + self.cols.len());
+        let mut widths = Vec::with_capacity(prefix_len + self.cols.len());
+        let mut actives = Vec::with_capacity(prefix_len + self.cols.len());
+        for (text, width, active) in prefix {
+            texts.push(text);
+            widths.push(width);
+            actives.push(active);
+        }
+        for col in self.cols.clone() {
+            // 編輯中游標格以 paint 的截斷頭參與溢出長度計算（格內捲動：不外溢），
+            // 繪製時再換為 paint 的可見硬行。
+            let text = if (row, col) == self.cursor && self.paint.is_some() {
+                self.paint
+                    .map(|paint| paint.head.clone())
+                    .unwrap_or_default()
+            } else {
+                cell_text(&self.sheet.get(row, col))
+            };
+            debug_assert!(
+                !text.contains('\n'),
+                "non-wrapped row text must not contain a hard break"
+            );
+            texts.push(text);
+            widths.push(self.sheet.col_width(col));
+            actives.push(self.is_active(row, col));
+        }
+        // 三份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
+        debug_assert_eq!(texts.len(), widths.len(), "text/width arrays must align");
+        debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
+        // 前綴只是溢出輸入的前置段，不屬於可見欄輸出。
+        spill_row_display(&texts, &widths, &actives).split_off(prefix_len)
+    }
+
+    /// 來源欄在視窗左側外時的離屏前綴（#47、ADR-0008）。
+    ///
+    /// 從左緣往左找最近的非空顯示格（或作用中格）：非空格成為候選、空且非
+    /// 作用中的欄併入前綴，空的作用中格則阻擋溢出。離屏硬換行（`\n`）不借
+    /// 欄：本列不因離屏內容進入折行，前綴整個丟棄。回傳順序為左到右。
+    fn prefix(&self, row: usize) -> Vec<(String, u16, bool)> {
+        let left = self.slice.viewport.left;
+        if left == 0 {
+            return Vec::new();
+        }
+        let mut prefix = Vec::new();
+        let mut found = false;
+        // #118：起點以使用範圍與作用中欄為界，不隨遠端欄號走到第 0 欄；
+        // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
+        let scan_start = self.scan_start(row);
+        for col in (scan_start..left.min(MAX_COLS)).rev() {
+            let text = cell_text(&self.sheet.get(row, col));
+            let active = self.is_active(row, col);
+            if !text.is_empty() {
+                if text.contains('\n') {
+                    // 離屏硬換行不借欄；本列不進入折行（僅可見欄判定）。
+                    break;
+                }
+                prefix.push((text, self.sheet.col_width(col), active));
+                found = true;
+                break;
+            }
+            if active {
+                // 空顯示的作用中候選會阻擋溢出，不組成前綴。
+                break;
+            }
+            prefix.push((text, self.sheet.col_width(col), active));
+        }
+        if found {
+            // 掃描方向是右到左；溢出演算法需要左到右的前綴。
+            prefix.reverse();
+            prefix
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 本列的離屏掃描左下界（#118）：使用範圍、游標與選取都已在建構時結算。
+    ///
+    /// 純函式 [`spill_scan_start`] 仍收顯式界線，讓它的單元測試能餵合成值；
+    /// 呼叫端只透過這個方法，不再把五個欄位攤成參數。
+    fn scan_start(&self, row: usize) -> usize {
+        spill_scan_start(
+            self.used_left,
+            self.slice.viewport.left,
+            row,
+            self.cursor.0,
+            self.cursor.1,
+            self.selection,
+        )
+    }
+
+    /// 本列某格是否作用中：游標或選取；編輯中必為游標格，故不需另列條件。
+    fn is_active(&self, row: usize, col: usize) -> bool {
+        (row, col) == self.cursor || self.in_selection(row, col)
+    }
+
+    /// 是否落在 Visual 選取矩形內（含邊界）。
+    fn in_selection(&self, row: usize, col: usize) -> bool {
+        match self.selection {
+            Some((top, left, bottom, right)) => {
+                row >= top && row <= bottom && col >= left && col <= right
+            }
+            None => false,
+        }
+    }
+}
+
+/// 溢出顯示列計算（ADR-0003）。
+///
+/// - `texts` 為本列可視欄的顯示文字，`widths` 為對應欄寬，
+///   `active` 為該格是否覆蓋溢出（游標／選取／編輯中）；三者等長。
+/// - 右空（顯示空且非 `active`）則借欄延續，遇阻擋格或視窗右緣硬截斷；CJK 不切半.
+fn spill_row_display(texts: &[String], widths: &[u16], active: &[bool]) -> Vec<String> {
+    let n = texts.len();
+    let mut out = vec![String::new(); n];
+    let mut spill: String = String::new();
+    let mut spilling = false;
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        let w = widths.get(i).copied().unwrap_or(DEFAULT_COL_WIDTH) as usize;
+        let is_active = active.get(i).copied().unwrap_or(false);
+        let own_empty = texts.get(i).map(|s| s.is_empty()).unwrap_or(true);
+        if spilling {
+            // 承接上游溢出：空且非 active 才借欄。
+            if !own_empty || is_active {
+                spilling = false;
+                spill.clear();
+            } else {
+                let (head, tail) = split_at_display_width(&spill, w);
+                *slot = head;
+                spill = tail;
+                if spill.is_empty() {
+                    spilling = false;
+                }
+                continue;
+            }
+        }
+        let own = texts.get(i).cloned().unwrap_or_default();
+        if display_width(&own) <= w {
+            *slot = own;
+        } else {
+            // 超寬：下一欄可借才溢出，否則硬截斷。
+            let next_spillable = i + 1 < n
+                && texts.get(i + 1).map(|s| s.is_empty()).unwrap_or(false)
+                && !active.get(i + 1).copied().unwrap_or(false);
+            if next_spillable {
+                let (head, tail) = split_at_display_width(&own, w);
+                *slot = head;
+                spill = tail;
+                spilling = !spill.is_empty();
+            } else {
+                let (head, _) = split_at_display_width(&own, w);
+                *slot = head;
+            }
+        }
+    }
+    out
+}
+
+/// 離屏溢出前綴掃描的左下界（含）：`left` 左側仍可能需要檢視的最左欄。
+///
+/// 掃描只需要看可能有顯示文字的欄與作用中欄：使用範圍由稀疏格推導，左緣
+/// 之下沒有內容；游標與 Visual 選取是唯一可能落在使用範圍外的作用中欄
+/// （ADR-0008 的阻擋規則），所以左下界取三者的最小值。三者都不在 `left`
+/// 左側時回傳 `left`，呼叫端不必掃描——成本隨內容，不隨位址空間寬度
+/// （ADR-0024 的效能契約）。
+///
+/// `used_left` 是 [`RowDisplay::new`] 每幀推導一次的使用範圍左緣（空表
+/// `None`）。本函式不接收工作表，因此不會逐列重掃已用格。殘餘成本誠實揭露：
+/// 下界就是使用範圍左緣，若使用範圍從 A 欄起（`used_left == Some(0)`），該列
+/// 的離屏掃描仍會從原點走到 `left`；上界由內容推導，不是位址空間寬度。
+fn spill_scan_start(
+    used_left: Option<usize>,
+    left: usize,
+    row: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    selection: Option<(usize, usize, usize, usize)>,
+) -> usize {
+    let used_left = used_left.unwrap_or(usize::MAX);
+    let cursor_floor = if row == cursor_row {
+        cursor_col
+    } else {
+        usize::MAX
+    };
+    let selection_floor = match selection {
+        Some((top, sel_left, bottom, _)) if row >= top && row <= bottom => sel_left,
+        _ => usize::MAX,
+    };
+    left.min(used_left).min(cursor_floor).min(selection_floor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, MAX_COLS, MAX_ROWS};
+    use crate::ui::viewport::{RowLayout, Viewport};
+
+    /// 單列、非折行的切片（高度 1、無折行文字）。
+    fn flat(top: usize, left: usize, cols: usize, rows: usize) -> Slice {
+        Slice {
+            viewport: Viewport {
+                top,
+                left,
+                lines: rows,
+                cols,
+            },
+            rows: (0..rows)
+                .map(|_| RowLayout {
+                    height: 1,
+                    wrapped: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// 每幀算一次的使用範圍左緣（空表 `None`）；測試以同一份事實餵 helper。
+    fn used_left(ws: &Worksheet) -> Option<usize> {
+        ws.used_range().map(|(_, left, _, _)| left)
+    }
+
+    #[test]
+    fn prefix_middle_slice_uses_absolute_positions() {
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        // 來源 A 欄在左緣外、B 欄空；可見從 C 起，C 應是絕對位置的中間切片。
+        let slice = flat(0, 2, 4, 1);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec![
+                "OPQRSTUVWXYZ".to_string(),
+                String::new(),
+                String::new(),
+                String::new()
+            ]
+        );
+    }
+
+    #[test]
+    fn prefix_hard_break_discards_continuation() {
+        // 離屏硬換行不借欄：本列不是折行列，但前綴整個丟棄。
+        //
+        // 文字必須寬過「來源 + 中間空欄」的總寬：若拿掉 `\n` 守衛，溢位會
+        // 真的推進到可見的 C 欄，這條測試才具備反證能力。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\nTAIL"),
+        )
+        .unwrap();
+        let slice = flat(0, 2, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        assert_eq!(out, vec![String::new(), String::new(), String::new()]);
+    }
+
+    #[test]
+    fn active_offscreen_source_still_spills() {
+        // 游標就是離屏來源格：作用中不阻止「自己」溢出（只阻擋承接）。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 2, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec!["OPQRSTUVWXYZ".to_string(), String::new(), String::new()]
+        );
+    }
+
+    #[test]
+    fn active_visible_source_still_spills() {
+        // 可見作用中來源可溢出；續格維持自身（未作用）樣式的語意由 screen test 釘住。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 0, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec![
+                "0123456789AB".to_string(),
+                "CDEFGHIJKLMN".to_string(),
+                "OPQRSTUVWXYZ".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_active_offscreen_column_blocks_prefix() {
+        // 空顯示的離屏作用中格阻擋溢出，不組成前綴。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 2, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (0, 1), None, None).row(0);
+        assert_eq!(out, vec![String::new(), String::new(), String::new()]);
+    }
+
+    #[test]
+    fn exact_width_source_does_not_borrow() {
+        // 顯示寬剛好等於欄寬：不溢出，右空保持空白。
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("123456789012")).unwrap();
+        let slice = flat(0, 0, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (2, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec!["123456789012".to_string(), String::new(), String::new()]
+        );
+    }
+
+    #[test]
+    fn editing_head_replaces_model_text() {
+        // 編輯格以 paint 截斷頭參與溢出，模型原文不外溢。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 0, 3, 1);
+        // 直接建 Paint：模組只消費截斷頭，測試不必經由 Editor（CODING_STANDARDS）。
+        let paint = Paint {
+            head: "hi".to_string(),
+            lines: Vec::new(),
+        };
+        let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
+        assert_eq!(out, vec!["hi".to_string(), String::new(), String::new()]);
+        // 對照：沒有 paint 時模型文字照常溢出。
+        let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        assert_eq!(spilled[1], "CDEFGHIJKLMN");
+    }
+
+    #[test]
+    fn wrapped_row_joins_and_truncates_to_height() {
+        // 折行列：取前 height 行 join；即使有離屏內容也不建前綴。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = Slice {
+            viewport: Viewport {
+                top: 0,
+                left: 2,
+                lines: 1,
+                cols: 3,
+            },
+            rows: vec![RowLayout {
+                height: 2,
+                wrapped: Some(vec![
+                    vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                    vec!["d".to_string()],
+                    Vec::new(),
+                ]),
+            }],
+        };
+        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec!["a\nb".to_string(), "d".to_string(), String::new()]
+        );
+    }
+
+    #[test]
+    fn right_edge_truncates_at_last_visible_column() {
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 0, 2, 1);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec!["0123456789AB".to_string(), "CDEFGHIJKLMN".to_string()]
+        );
+    }
+
+    #[test]
+    fn cjk_prefix_boundary_never_splits_wide_char() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("中文測試長文本內容繼續延伸"))
+            .unwrap();
+        for col in 0..4 {
+            ws.set_col_width(col, 5).unwrap();
+        }
+        let slice = flat(0, 1, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec!["測試".to_string(), "長文".to_string(), "本內".to_string()]
+        );
+    }
+
+    #[test]
+    fn cols_is_the_clamped_visible_range() {
+        let ws = Worksheet::new("S");
+        let slice = flat(0, MAX_COLS - 2, 8, 0);
+        let display = RowDisplay::new(&ws, &slice, (0, 0), None, None);
+        assert_eq!(display.cols(), (MAX_COLS - 2)..MAX_COLS);
+    }
+
+    #[test]
+    fn spill_empty_right_continues_and_blocked_truncates() {
+        // 右空則溢出：A 超寬 12，B/C 空，D 有值 → A 借 B/C，D 前停。
+        let texts = vec![
+            "hello world long text".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "D".to_string(),
+        ];
+        let widths = vec![12u16, 12, 12, 12];
+        let active = vec![false; 4];
+        let out = spill_row_display(&texts, &widths, &active);
+        assert_eq!(out.len(), 4);
+        // A 取前 12 格。
+        assert_eq!(out[0], "hello world ");
+        // B 取後續 12 格（"long text" 剩餘 + 截斷語義由實作保證連續）。
+        assert_eq!(out[1], "long text");
+        // C 已無剩餘，維持空。
+        assert_eq!(out[2], "");
+        assert_eq!(out[3], "D");
+    }
+
+    #[test]
+    fn spill_blocked_by_value_and_active_and_cjk_no_split() {
+        // 右有值則硬截斷。
+        let texts = vec!["abcdefghijklmno".to_string(), "X".to_string()];
+        let out = spill_row_display(&texts, &[12, 12], &[false, false]);
+        assert_eq!(out[0], "abcdefghijkl");
+        assert_eq!(out[1], "X");
+        // active 空格亦阻擋（Q10）。
+        let texts2 = vec!["abcdefghijklmno".to_string(), "".to_string()];
+        let out2 = spill_row_display(&texts2, &[12, 12], &[false, true]);
+        assert_eq!(out2[0], "abcdefghijkl");
+        assert_eq!(out2[1], "");
+        // CJK 不切半：欄寬 5，"中文AB" 佔 2+2+1=5 剛好，下一字不擠入。
+        let texts3 = vec!["中文ABC".to_string(), "X".to_string()];
+        let out3 = spill_row_display(&texts3, &[5, 12], &[false, false]);
+        assert_eq!(out3[0], "中文A");
+    }
+
+    #[test]
+    fn spill_scan_start_is_bounded_by_used_range_not_address_space() {
+        let left = MAX_COLS - 5;
+        let mut ws = Worksheet::new("S");
+        // 空表：原點左側既無內容也無作用中欄，掃描起點等於原點（不做任何事）。
+        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 0, 0, None), left);
+
+        // 內容在遠端 C 欄：掃描從 C 起，而不是走到第 0 欄。
+        let c = MAX_COLS - 30;
+        ws.set(3, c, Cell::from_input("source")).unwrap();
+        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 0, 0, None), c);
+
+        // 使用範圍整個在原點右側：原點左側無內容，仍不掃描。
+        let mut right = Worksheet::new("S");
+        right.set(0, left + 2, Cell::from_input("x")).unwrap();
+        assert_eq!(
+            spill_scan_start(used_left(&right), left, 5, 0, 0, None),
+            left
+        );
+
+        // 游標在原點左側時仍是作用中欄（自由捲動）；在原點內則不縮小下界。
+        assert_eq!(spill_scan_start(used_left(&ws), left, 0, 0, 0, None), 0);
+        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 0, left, None), c);
+    }
+
+    #[test]
+    fn spill_scan_start_reuses_one_used_left_bound_across_rows() {
+        // 誠實的不利情境：使用範圍從 A 欄起，遠端原點左側的列掃描下界就是 0，
+        // 每一列都可能從原點掃起——但界線是每幀一次推導的內容值，helper 不
+        // 接收工作表，結構上不可能逐列重掃已用格。
+        let left = MAX_COLS - 5;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("at-origin")).unwrap();
+        let used = used_left(&ws);
+        assert_eq!(used, Some(0), "content in column A is the honest floor");
+        for row in [0, 1, 999] {
+            assert_eq!(
+                spill_scan_start(used, left, row, 0, 0, None),
+                0,
+                "row {row} must scan from the used-range left edge, not address-space width"
+            );
+        }
+    }
+
+    #[test]
+    fn spill_scan_start_keeps_active_columns_left_of_used_range() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 100, Cell::from_input("x")).unwrap();
+        let left = 90;
+        // 游標列：離屏游標欄（20）比使用範圍左緣更左，仍是作用中欄。
+        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 5, 20, None), 20);
+        // 其他列：游標不在該列，沒有作用中欄。
+        assert_eq!(spill_scan_start(used_left(&ws), left, 6, 5, 20, None), left);
+
+        // Visual 選取左緣（30）延伸到使用範圍左側，涵蓋的列都要納入。
+        let sel = Some((4, 30, 8, 120));
+        assert_eq!(spill_scan_start(used_left(&ws), left, 5, 5, 20, sel), 20);
+        assert_eq!(spill_scan_start(used_left(&ws), left, 6, 5, 20, sel), 30);
+        assert_eq!(spill_scan_start(used_left(&ws), left, 9, 5, 20, sel), left);
+    }
+
+    #[test]
+    fn spill_scan_start_at_xfd_does_not_scan_left() {
+        // 遠端角落：使用範圍與游標都在 XFD，原點左側沒有內容 → 不掃描。
+        // 原斷言住在 viewport 的 XFD 測試，隨 `spill_scan_start` 搬來，維持
+        // #118 的位址空間上界覆蓋。
+        let left = MAX_COLS - 5;
+        let mut ws = Worksheet::new("S");
+        ws.set(MAX_ROWS - 1, MAX_COLS - 1, Cell::from_input("corner"))
+            .unwrap();
+        assert_eq!(
+            spill_scan_start(
+                used_left(&ws),
+                left,
+                MAX_ROWS - 1,
+                MAX_ROWS - 1,
+                MAX_COLS - 1,
+                None
+            ),
+            left
+        );
+    }
+}

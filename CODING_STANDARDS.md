@@ -62,6 +62,29 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   writing, autosave and recovery. Read errors are `load::LoadError`; write and
   filesystem-cleanup errors are `io::IoError`.
 
+## Row display (`src/ui/row.rs`)
+
+- Visible-row text composition lives only in `RowDisplay`: the off-screen
+  prefix scan, spill slicing, wrapped-row truncation and the editor head used
+  as spill input. `draw` owns styles, the table and the mode overlays (cursor
+  paint, range preview); it must not scan the sheet for prefixes, call the
+  spill algorithm, or index `layout.wrapped` itself (ADR-0030).
+- One `RowDisplay` per frame. `cols()` is the single visible-column range for
+  the header, the table constraints and the row texts; `used_left` is derived
+  once and only when the viewport origin is not zero (`used_range()` is
+  O(used cells), #118).
+- `spill_row_display` and `spill_scan_start` are private to the module and
+  their unit tests live next to them. `draw` passes the editor `Paint` in once
+  per frame; `ui::row` must not depend on `app` or on `Editor`.
+- A borrowed continuation cell keeps its own (inactive) style. The source's
+  cursor/selection style never bleeds into it; do not reintroduce a style
+  backtrace over the spill source.
+- Row text is display text, not value text: keep `super::cell_text` as the one
+  mapper. Non-wrapped row text must not contain a hard break, and the spill
+  input arrays must stay aligned (debug assertions in the module). Wrapped
+  rows cannot carry an off-screen prefix: the wrapped branch returns before
+  the prefix scan.
+
 ## Test surface（測試面）
 
 - Behavior tests live in the crate-root `#[cfg(test)]` `tests` module
