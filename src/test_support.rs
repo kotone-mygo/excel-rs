@@ -18,7 +18,7 @@ use crate::editor::Editor;
 use crate::model::Cell as ModelCell;
 use crate::vim::Mode;
 
-// ---- 測試 harness（腳本化按鍵 → AppState → TestBackend） ----
+// ---- 測試 harness（#75）：腳本化按鍵 → AppState → TestBackend ----
 
 /// Headless 測試 harness：腳本化按鍵 → `AppState` → `TestBackend` 斷言。
 #[cfg(test)]
@@ -237,21 +237,12 @@ pub(crate) fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u
     (col_x, row_y)
 }
 
-/// 左鍵按下（#104 點擊的唯一事件形狀）。
-pub(crate) fn left_click(h: &mut Harness, column: u16, row: u16) {
-    h.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+/// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。
+pub(crate) fn status_text(h: &Harness) -> String {
+    h.status_rows().join("\n")
 }
 
-/// 左鍵按住拖曳（#105：按下後的第一個 Drag 才進 Visual）。
-pub(crate) fn left_drag(h: &mut Harness, column: u16, row: u16) {
-    h.mouse(MouseEventKind::Drag(MouseButton::Left), column, row);
-}
-
-/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）；座標即
-/// 指標放開的位置，必須命中資料格才會收合。
-pub(crate) fn left_up(h: &mut Harness, column: u16, row: u16) {
-    h.mouse(MouseEventKind::Up(MouseButton::Left), column, row);
-}
+// ---- 輸入與鋪排輔助 ----
 
 pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
     use crate::model::{Cell, Value};
@@ -263,6 +254,11 @@ pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
             value: Value::Text(s.to_string()),
         },
     );
+}
+
+pub(crate) fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
+    use crate::model::Cell;
+    h.stage_cell(row, col, Cell::from_input(s));
 }
 
 pub(crate) fn type_str(h: &mut Harness, s: &str) {
@@ -280,6 +276,84 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
     }
     h.press(KeyCode::Enter)
 }
+
+pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
+    for ch in digits.chars() {
+        h.press(KeyCode::Char(ch));
+    }
+}
+
+/// 依序按 `g`、`=` 觸發自動適寬（#43）。
+pub(crate) fn press_autofit(h: &mut Harness) {
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('='));
+}
+
+/// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
+///
+/// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
+/// 文字 → 貼上輸入 → 確認。回傳 `confirm_edit` 的 [`Commit`]，統計語義不變。
+pub(crate) fn edit_commit(h: &mut Harness, row: usize, col: usize, text: &str) -> Commit {
+    h.place_cursor(row, col);
+    h.press(KeyCode::Char('i'));
+    let existing = h
+        .state
+        .formula_text(row, col)
+        .unwrap_or_else(|| h.state.cell_text(row, col));
+    h.press(KeyCode::Home);
+    for _ in 0..existing.chars().count() {
+        h.press(KeyCode::Delete);
+    }
+    if !text.is_empty() {
+        h.paste(text);
+    }
+    h.state.confirm_edit(0, 0)
+}
+
+/// 情境腳本：游標放到 `top,left`，`v` 後以 `hjkl` 擴張到 `bottom,right`。
+///
+/// 作用格停在選取右下角（`bottom,right`），用來釘住「貼上以正規化選取左上
+/// 起算，而不是作用格」。
+pub(crate) fn select_rect(h: &mut Harness, top: usize, left: usize, bottom: usize, right: usize) {
+    h.place_cursor(top, left);
+    h.press(KeyCode::Char('v'));
+    for _ in left..right {
+        h.press(KeyCode::Char('l'));
+    }
+    for _ in top..bottom {
+        h.press(KeyCode::Char('j'));
+    }
+}
+
+/// 2x2 剪貼簿 fixture：A1:B2 放值與相對公式，`v l j y` 複製後回 Normal。
+pub(crate) fn clipboard_2x2(h: &mut Harness) {
+    put_cell(h, 0, 0, "1");
+    put_cell(h, 0, 1, "=A1");
+    put_cell(h, 1, 0, "2");
+    put_cell(h, 1, 1, "=A2");
+    select_rect(h, 0, 0, 1, 1);
+    h.press(KeyCode::Char('y'));
+}
+
+// ---- 滑鼠事件形狀 ----
+
+/// 左鍵按下（#104 點擊的唯一事件形狀）。
+pub(crate) fn left_click(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+}
+
+/// 左鍵按住拖曳（#105：按下後的第一個 Drag 才進 Visual）。
+pub(crate) fn left_drag(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Drag(MouseButton::Left), column, row);
+}
+
+/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）；座標即
+/// 指標放開的位置，必須命中資料格才會收合。
+pub(crate) fn left_up(h: &mut Harness, column: u16, row: u16) {
+    h.mouse(MouseEventKind::Up(MouseButton::Left), column, row);
+}
+
+// ---- fixture 與 temp 檔（#131） ----
 
 /// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。
 pub(crate) fn committed_fixture(relative: &str) -> std::path::PathBuf {
@@ -373,74 +447,6 @@ pub(crate) fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
         .unwrap_or_else(|| panic!("cell {reference} missing; got: {xml}"));
     let end = xml[start..].find("</c>").expect("cell element closes") + 4;
     &xml[start..start + end]
-}
-
-/// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
-///
-/// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
-/// 文字 → 貼上輸入 → 確認。回傳 `confirm_edit` 的 [`Commit`]，統計語義不變。
-pub(crate) fn edit_commit(h: &mut Harness, row: usize, col: usize, text: &str) -> Commit {
-    h.place_cursor(row, col);
-    h.press(KeyCode::Char('i'));
-    let existing = h
-        .state
-        .formula_text(row, col)
-        .unwrap_or_else(|| h.state.cell_text(row, col));
-    h.press(KeyCode::Home);
-    for _ in 0..existing.chars().count() {
-        h.press(KeyCode::Delete);
-    }
-    if !text.is_empty() {
-        h.paste(text);
-    }
-    h.state.confirm_edit(0, 0)
-}
-
-pub(crate) fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
-    use crate::model::Cell;
-    h.stage_cell(row, col, Cell::from_input(s));
-}
-
-/// 情境腳本：游標放到 `top,left`，`v` 後以 `hjkl` 擴張到 `bottom,right`。
-///
-/// 作用格停在選取右下角（`bottom,right`），用來釘住「貼上以正規化選取左上
-/// 起算，而不是作用格」。
-pub(crate) fn select_rect(h: &mut Harness, top: usize, left: usize, bottom: usize, right: usize) {
-    h.place_cursor(top, left);
-    h.press(KeyCode::Char('v'));
-    for _ in left..right {
-        h.press(KeyCode::Char('l'));
-    }
-    for _ in top..bottom {
-        h.press(KeyCode::Char('j'));
-    }
-}
-
-/// 2x2 剪貼簿 fixture：A1:B2 放值與相對公式，`v l j y` 複製後回 Normal。
-pub(crate) fn clipboard_2x2(h: &mut Harness) {
-    put_cell(h, 0, 0, "1");
-    put_cell(h, 0, 1, "=A1");
-    put_cell(h, 1, 0, "2");
-    put_cell(h, 1, 1, "=A2");
-    select_rect(h, 0, 0, 1, 1);
-    h.press(KeyCode::Char('y'));
-}
-
-/// 依序按 `g`、`=` 觸發自動適寬（#43）。
-pub(crate) fn press_autofit(h: &mut Harness) {
-    h.press(KeyCode::Char('g'));
-    h.press(KeyCode::Char('='));
-}
-
-/// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。
-pub(crate) fn status_text(h: &Harness) -> String {
-    h.status_rows().join("\n")
-}
-
-pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
-    for ch in digits.chars() {
-        h.press(KeyCode::Char(ch));
-    }
 }
 
 // ---- 測試支援依賴守門（#131） ----
