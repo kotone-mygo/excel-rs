@@ -56,9 +56,8 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   xlsx keeps its direct `Formula::new` path (ADR-0025, ADR-0028).
 - `load` must not depend on `io` or on any format module; the dependency test
   pins it. The sheet cap is checked before any sheet is read. This direction
-  applies to production code; `#[cfg(test)]` modules may still use `io`'s
-  fixture helpers, writer and dispatch entry until the test-support pass
-  (card 02).
+  applies to production code; format tests get their fixtures from
+  `crate::test_support` (#131), not from `io`.
 - `io` owns extension dispatch, container sniffing, mismatch escalation,
   writing, autosave and recovery. Read errors are `load::LoadError`; write and
   filesystem-cleanup errors are `io::IoError`.

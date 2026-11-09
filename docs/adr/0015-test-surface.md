@@ -72,8 +72,8 @@ Status: accepted
 2026-11-09：`src/tests.rs` 依區域拆成 16 個 `src/tests/<area>.rs`；`Harness`、共用 helper 與 fixture 移到 crate 根 `src/test_support.rs`（`#[cfg(test)]`）。這是 spec #72 明列的 out of scope，依本 ADR「介面不變」的條件另開；測試本體沒有改寫。
 
 - **佈局**：`src/tests.rs` 只留 `//!` 地圖與 `mod <area>;`。16 個區域：`navigation`、`mouse`、`layout`、`input`、`open`、`cmdline`、`modes`、`structure`、`search`、`history`、`overlays`、`spill`、`formula_rows`、`prefix`、`paste`、`range_edit`。`// ---- <名稱> ----` 區塊標記保留，且不跨檔。
-- **test_support 契約**：`Harness`、螢幕／輸入／滑鼠 helper、fixture／temp／xlsx 內省。區塊專屬 helper 留在區塊（`write_open_fixture` 是例外：`open` 與 `search` 共用，以 `pub(super)` 露出）。`test_support` 不得 import `io`、`format`、`load` 或任何格式模組，由 `test_support_has_no_format_dependency` 釘住。
-- **例外關閉**：格式模組的 `#[cfg(test)]` 不再 import `io` 的 fixture helper；`committed_fixture`、`tmp_path`、`xlsx_part`／`cell_xml`、`write_csv_fixture`／`cleanup_csv_fixture` 與 xls corrupt byte-patch 各只有一份。ADR-0029 的「直到 card 02 的 test-support 整併」例外到此結束。
-- **不變**：沒有 production 程式碼、行為、按鍵、畫面、狀態列格式或 xlsx 形狀的變更；447 個行為測試的 leaf name 前後 diff 為空（full path 多一層 module 是可接受的），全套 801 個測試（790 bin 含 3 ignored＋11 CLI）。檔內語意重複（`type_str`／`press_digits`／`type_cmd` 字元迴圈、ad-hoc temp 路徑、`put_text`／`put_cell`）留待後續。
+- **test_support 契約**：`Harness`、螢幕／輸入／滑鼠 helper、fixture／temp／xlsx 內省（`committed_fixture`、`tmp_path`、`save_baseline`、`write_csv_fixture`／`cleanup_csv_fixture`、`xlsx_part`／`sheet_xml`／`cell_xml`、`corrupt_xls_formula_fixture`）。區塊專屬 helper 留在區塊：`write_open_fixture`（`open` 與 `search` 共用，`pub(super)`）、`cell_bg`→`mouse`、`cell_style`→`range_edit`。`test_support` 不得 import `io`、`format`、`load` 或任何格式模組，由 `test_support_has_no_format_dependency` 釘住；守門同時檢查 grouped（`use crate::{…}`）與 `super`／`self` 路徑。
+- **例外關閉**：格式模組的 `#[cfg(test)]` 不再 import `io` 的 fixture helper；`committed_fixture`、`tmp_path`、`xlsx_part`／`sheet_xml`／`cell_xml`、`write_csv_fixture`／`cleanup_csv_fixture` 與 xls corrupt byte-patch 各只有一份。ADR-0029 的「直到 card 02 的 test-support 整併」例外到此結束。
+- **不變**：沒有 production 程式碼、行為、按鍵、畫面、狀態列格式或 xlsx 形狀的變更；447 個行為測試的 leaf name 前後 diff 為空（full path 多一層 module 是可接受的），全套 801 個測試（790 bin 含 3 ignored＋11 CLI）。檔內 helper 重複只收斂了字元迴圈（`type_str` 為底，review 後補做）；ad-hoc temp 路徑、`put_text`／`put_cell` 等語意整併仍留待後續。
 - **驗證**：每個 commit `./scripts/check.sh` 綠；以 `#[test]` 後的 `fn` 名建 sorted leaf-name 清單逐區比對；最終 `cargo test -- --list` 交叉驗證。
 

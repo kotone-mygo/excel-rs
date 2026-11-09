@@ -42,3 +42,10 @@ Status: accepted（實作見 #130）
 - 測試面：`load` 的政策套件用 `FakeSource`，不需要 fixture；格式的 fixture 測試仍是接線契約。card 02 的測試拆分與 test-support 整併不在本 ADR。
 - `load` 的依賴方向由 `load_has_no_format_dependency` 釘住（鏡像 `model_has_no_sibling_dependency`）；只約束生產碼，格式模組的測試 import 例外記在 Decisions。
 - `CODING_STANDARDS.md` 新增「Load seam」一節：審查者用「政策只在 `assemble`、新格式是一個 source、非 xlsx 走守門、`load` 不依賴 `io`／格式」這幾條，補上 ADR 與當下 review 之間的落差。
+
+## 後續（#131）
+
+2026-11-09：card 02 的測試拆分與 test-support 整併已完成。格式模組的 `#[cfg(test)]`
+改 import `crate::test_support` 的 fixture helper、temp 路徑與 xlsx 內省；Decisions
+與 Consequences 的「直到 card 02」例外結束，`load` 的生產碼依賴方向不變。原決策
+保留為歷史記錄。
