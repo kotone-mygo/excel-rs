@@ -1,11 +1,12 @@
-//! 磁碟邊界（#17：calamine 讀 + rust_xlsxwriter 寫 + autosave 復原）。
+//! 磁碟邊界（#17、#130）：副檔名分派、檔首嗅探、寫入與 autosave 復原。
 //!
-//! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。
+//! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。讀取的組裝政策與錯誤分類在
+//! [`crate::load`]：每個格式只提供一個 source（表名＋單表 Cells），
+//! `assemble` 負責空簿兜底、`MAX_SHEETS`、單表容忍與摘要合併（ADR-0029）。
 //!
-//! - 讀：依副檔名分派（#124）；CSV 走自寫 reader，`.xls` 家族走 calamine
-//!   的 BIFF reader（#126），`.xlsb` 走兩趟串流 cells reader（#127），其餘
-//!   （含未知副檔名）走 calamine 的 xlsx 串流 reader；值 + 公式字串進模型，
-//!   樣式/圖表丟棄。
+//! - 讀：依副檔名分派（#124、ADR-0028）；CSV、xls 家族、xlsb、ods 與 xlsx
+//!   各有一個 source，未知副檔名照舊當 OOXML 試。分派前讀檔首判容器只是
+//!   reader 失敗後的備援選擇器，不是硬閘門（#125）。
 //! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
 //!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
@@ -97,8 +98,8 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 ///
 /// `app::open_path` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
 /// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：
-/// CSV、xls 家族、xlsb 與 ODS 各有 reader，其餘（含未知副檔名）照舊當
-/// OOXML 試。
+/// CSV、xls 家族、xlsb、ods 與 xlsx 各有 source（ADR-0028、ADR-0029），
+/// 其餘（含未知副檔名）照舊當 OOXML 試。
 pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadError> {
     let format = FileFormat::from_path(path);
     if format == FileFormat::Csv {
@@ -207,7 +208,7 @@ fn escalate_container_mismatch(
     }
 }
 
-/// 讀取檔案成工作簿：依副檔名分派（CSV／xls／xlsx；其餘當 OOXML 試）。
+/// 讀取檔案成工作簿：依副檔名分派（ADR-0028）；只回內容，摘要丟棄。
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
     load_workbook_with_summary(path).map(|loaded| loaded.workbook)
