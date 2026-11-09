@@ -17,13 +17,13 @@ use std::path::Path;
 
 use calamine::{Reader, Xls, XlsError};
 
-use crate::io::{
-    IoError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
+use crate::load::{
+    LoadError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
 };
 use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.xls`／`.xlt`／`.xla` 成工作簿與載入摘要。
-pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
+pub(crate) fn load_xls_workbook(path: &Path) -> Result<(Workbook, LoadSummary), LoadError> {
     let mut xl: Xls<BufReader<std::fs::File>> =
         open_reader(path, calamine::open_workbook_from_rs, |e| {
             matches!(e, XlsError::Password)
@@ -291,7 +291,7 @@ mod tests {
             .expect_err("password-protected xls must not load");
         assert_eq!(err.to_string(), "檔案有密碼保護，無法開啟");
         match err {
-            IoError::Password(detail) => assert!(
+            LoadError::Password(detail) => assert!(
                 detail.contains("Password"),
                 "the reader detail must stay in the payload, got: {detail}"
             ),
@@ -314,7 +314,7 @@ mod tests {
 
         assert_eq!(err.to_string(), "內容不是 xls（副檔名與內容不符？）");
         match err {
-            IoError::Mismatch { format, detail } => {
+            LoadError::Mismatch { format, detail } => {
                 assert_eq!(format, "xls");
                 assert!(
                     detail.contains("ZIP"),

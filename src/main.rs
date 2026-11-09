@@ -9,6 +9,7 @@ mod editor;
 mod format;
 mod formula;
 mod io;
+mod load;
 mod model;
 mod ods;
 mod path;

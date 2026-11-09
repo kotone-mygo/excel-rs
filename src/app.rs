@@ -158,7 +158,7 @@ fn half_page_step(visible: usize) -> isize {
 /// 提示依序為 CSV 截斷、未載入公式數、唯讀存檔提示，全部收在同一組括號
 /// 並以 `；` 分隔；沒有提示時（xlsx）與舊訊息相同。上限文字取自模型常數，
 /// 避免狀態列與實際載入上限漂移。
-fn opened_status(path: &Path, summary: &crate::io::LoadSummary) -> String {
+fn opened_status(path: &Path, summary: &crate::load::LoadSummary) -> String {
     let mut notices: Vec<String> = Vec::new();
     let truncation = summary.truncation;
     match (truncation.rows, truncation.cols) {

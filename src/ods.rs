@@ -15,18 +15,18 @@ use std::path::Path;
 
 use calamine::{Data, Ods, Range, Reader};
 
-use crate::io::{
-    IoError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
+use crate::load::{
+    LoadError, LoadSummary, data_to_value, load_formula_cell, open_reader, too_many_sheets_error,
 };
 use crate::model::{Cell, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取 `.ods` 成工作簿 + 載入摘要。
 ///
 /// 密碼錯誤經共用的 [`open_reader`] 升成一級原因（#125）；其餘
-/// 讀取失敗是 [`IoError::Parse`]，「副檔名與內容不符」由 `io` 的分派層依
+/// 讀取失敗是 [`LoadError::Parse`]，「副檔名與內容不符」由 `io` 的分派層依
 /// 檔首容器升級，這裡不重複判。calamine 的 `Debug` 詳細一律留在 payload
 /// 供判讀與 log。
-pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), IoError> {
+pub(crate) fn load_ods_workbook(path: &Path) -> Result<(Workbook, LoadSummary), LoadError> {
     let mut ods: Ods<BufReader<std::fs::File>> =
         open_reader(path, calamine::open_workbook_from_rs, |e| {
             matches!(e, calamine::OdsError::Password)
@@ -554,7 +554,7 @@ mod tests {
             crate::io::load_workbook_with_summary(&committed_fixture("ods/password_protected.ods"))
                 .expect_err("a password-protected ODS must not load");
         assert!(
-            matches!(error, IoError::Password(_)),
+            matches!(error, LoadError::Password(_)),
             "expected the password tier, got: {error:?}"
         );
         assert_eq!(error.to_string(), "檔案有密碼保護，無法開啟");
@@ -570,7 +570,7 @@ mod tests {
         let error = crate::io::load_workbook_with_summary(&path)
             .expect_err("an OLE container named .ods must not load");
         match &error {
-            IoError::Mismatch { format, detail } => {
+            LoadError::Mismatch { format, detail } => {
                 assert_eq!(*format, "ods");
                 assert!(
                     detail.contains("OLE"),
