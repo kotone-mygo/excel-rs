@@ -1,15 +1,18 @@
 //! `.xlsb` 串流讀取（#127）：calamine 的 cells reader 跑兩趟，以絕對位址 join。
 //!
+//! 這是讀取接縫的一個 source（#130）：只提供表名與一次一張表的 Cells；空簿
+//! 兜底、`MAX_SHEETS`、單表容忍與摘要合併由 [`crate::load::assemble`] 獨家
+//! 負責。
+//!
 //! - 值：`next_cell` 逐格串流（`BrtRowHdr` 給絕對列、記錄本文給絕對欄），
 //!   直接寫進稀疏 [`crate::model::Worksheet`]，不建構 `worksheet_range` 的
 //!   dense buffer（ADR-0025 的同一條規則）。
 //! - 公式：同一張表第二次開 cells reader，`next_formula` 只吐公式格；
-//!   以 `(row, col)` 對回值格後交給 [`crate::io::load_formula_cell`] 這道唯一
-//!   守門。沒有快取值的公式格仍保留（值為空）。
-//! - 表序、`MAX_SHEETS`、單表讀取失敗留空表、讀不動就整表留空的容忍政策
-//!   都與 xlsx 串流路徑相同；`.xlsb` 是唯讀格式（#124）。
-//! - 錯誤分級（密碼／容器不符／通用）由 #125 在分派層與共用的
-//!   [`crate::io::open_reader`] 統一處理，這裡不複製判斷。
+//!   以 `(row, col)` 對回值格後交給 [`crate::load::load_formula_cell`] 這道
+//!   唯一守門。沒有快取值的公式格仍保留（值為空）。
+//! - 讀不動的表回 `Err`，`assemble` 留一張同名的空表；`.xlsb` 是唯讀格式
+//!   （#124）。錯誤分級（密碼／容器不符／通用）由 #125 在分派層與共用的
+//!   [`crate::load::open_reader`] 統一處理，這裡不複製判斷。
 
 use std::collections::HashMap;
 use std::io::BufReader;
@@ -18,84 +21,83 @@ use std::path::Path;
 use calamine::{Reader, Xlsb, XlsbError};
 
 use crate::load::{
-    LoadError, LoadSummary, data_ref_to_value, load_formula_cell, open_reader,
-    too_many_sheets_error,
+    LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, load_formula_cell, open_reader,
 };
-use crate::model::{MAX_SHEETS, Value, Workbook, Worksheet};
+use crate::model::{Value, Worksheet};
 
-/// 讀取 `.xlsb` 成工作簿 + 載入摘要。
-pub(crate) fn load_xlsb_workbook(path: &Path) -> Result<(Workbook, LoadSummary), LoadError> {
-    let mut xl: Xlsb<BufReader<std::fs::File>> =
-        open_reader(path, calamine::open_workbook_from_rs, |e| {
-            matches!(e, XlsbError::Password)
-        })?;
-    let names = xl.sheet_names();
-    if names.is_empty() {
-        return Ok((Workbook::new(), LoadSummary::default()));
-    }
-    if names.len() > MAX_SHEETS {
-        return Err(too_many_sheets_error());
-    }
-    let mut summary = LoadSummary::default();
-    let mut out = Workbook { sheets: Vec::new() };
-    for name in names {
-        let sheet = read_sheet(&mut xl, &name, &mut summary).unwrap_or_else(|| {
-            // 與 xlsx 串流路徑相同：讀不動的表整張留空，開檔不失敗。
-            Worksheet::new(name)
-        });
-        out.sheets.push(sheet);
-    }
-    Ok((out, summary))
+/// `.xlsb` 的來源：已開啟、兩趟串流的 cells reader。
+pub(crate) struct XlsbSource {
+    xl: Xlsb<BufReader<std::fs::File>>,
 }
 
-/// 讀一張表：值與公式各開一次 cells reader，以絕對位址 join。
-///
-/// 兩趟都直接消費串流，不呼叫 `worksheet_range`／`worksheet_formula`；
-/// 任何一趟讀到錯誤就回 `None`（整張表留空），不保留半套資料。
-fn read_sheet(
-    workbook: &mut Xlsb<BufReader<std::fs::File>>,
-    name: &str,
-    summary: &mut LoadSummary,
-) -> Option<Worksheet> {
-    let mut values: HashMap<(u32, u32), Value> = HashMap::new();
-    {
-        let mut reader = workbook.worksheet_cells_reader(name).ok()?;
-        loop {
-            match reader.next_cell() {
-                Ok(Some(cell)) => {
-                    values.insert(cell.get_position(), data_ref_to_value(cell.get_value()));
+impl XlsbSource {
+    /// 開檔並建立來源；密碼與解析錯誤由共用的 [`open_reader`] 分類。
+    pub(crate) fn open(path: &Path) -> Result<Self, LoadError> {
+        let xl = open_reader(path, calamine::open_workbook_from_rs, |e| {
+            matches!(e, XlsbError::Password)
+        })?;
+        Ok(Self { xl })
+    }
+
+    /// 讀一張表：值與公式各開一次 cells reader，以絕對位址 join。
+    ///
+    /// 兩趟都直接消費串流，不呼叫 `worksheet_range`／`worksheet_formula`；
+    /// 任何一趟讀到錯誤就回 `None`（整張表留空），不保留半套資料。
+    fn read_sheet_inner(&mut self, name: &str, summary: &mut LoadSummary) -> Option<Worksheet> {
+        let mut values: HashMap<(u32, u32), Value> = HashMap::new();
+        {
+            let mut reader = self.xl.worksheet_cells_reader(name).ok()?;
+            loop {
+                match reader.next_cell() {
+                    Ok(Some(cell)) => {
+                        values.insert(cell.get_position(), data_ref_to_value(cell.get_value()));
+                    }
+                    Ok(None) => break,
+                    Err(_) => return None,
                 }
-                Ok(None) => break,
-                Err(_) => return None,
             }
         }
-    }
-    let mut formulas: HashMap<(u32, u32), String> = HashMap::new();
-    {
-        // 第二趟：同一張表重開 reader；`next_formula` 只吐公式格。
-        let mut reader = workbook.worksheet_cells_reader(name).ok()?;
-        loop {
-            match reader.next_formula() {
-                Ok(Some(cell)) => {
-                    formulas.insert(cell.get_position(), cell.get_value().clone());
+        let mut formulas: HashMap<(u32, u32), String> = HashMap::new();
+        {
+            // 第二趟：同一張表重開 reader；`next_formula` 只吐公式格。
+            let mut reader = self.xl.worksheet_cells_reader(name).ok()?;
+            loop {
+                match reader.next_formula() {
+                    Ok(Some(cell)) => {
+                        formulas.insert(cell.get_position(), cell.get_value().clone());
+                    }
+                    Ok(None) => break,
+                    Err(_) => return None,
                 }
-                Ok(None) => break,
-                Err(_) => return None,
             }
         }
+        let mut sheet = Worksheet::new(name);
+        for ((row, col), value) in &values {
+            let raw = formulas.remove(&(*row, *col));
+            let cell = load_formula_cell(value.clone(), raw.as_deref(), None, summary);
+            let _ = sheet.set(*row as usize, *col as usize, cell);
+        }
+        // 沒有快取值的公式格仍進模型（值為空）；`load_formula_cell` 照舊驗證。
+        for ((row, col), raw) in formulas {
+            let cell = load_formula_cell(Value::Empty, Some(&raw), None, summary);
+            let _ = sheet.set(row as usize, col as usize, cell);
+        }
+        Some(sheet)
     }
-    let mut sheet = Worksheet::new(name.to_string());
-    for ((row, col), value) in &values {
-        let raw = formulas.remove(&(*row, *col));
-        let cell = load_formula_cell(value.clone(), raw.as_deref(), None, summary);
-        let _ = sheet.set(*row as usize, *col as usize, cell);
+}
+
+impl Source for XlsbSource {
+    fn sheet_names(&mut self) -> Vec<String> {
+        self.xl.sheet_names()
     }
-    // 沒有快取值的公式格仍進模型（值為空）；`load_formula_cell` 照舊驗證。
-    for ((row, col), raw) in formulas {
-        let cell = load_formula_cell(Value::Empty, Some(&raw), None, summary);
-        let _ = sheet.set(row as usize, col as usize, cell);
+
+    fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
+        let mut summary = LoadSummary::default();
+        let worksheet = self
+            .read_sheet_inner(name, &mut summary)
+            .ok_or_else(|| LoadError::Read(format!("工作表讀取失敗：{name}")))?;
+        Ok(SheetLoad { worksheet, summary })
     }
-    Some(sheet)
 }
 
 #[cfg(test)]

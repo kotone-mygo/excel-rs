@@ -141,8 +141,8 @@ fn load_non_csv(format: FileFormat, path: &Path) -> Result<Loaded, LoadError> {
             assemble(&mut source)
         }
         FileFormat::Xlsb => {
-            let (workbook, summary) = crate::xlsb::load_xlsb_workbook(path)?;
-            Ok(Loaded { workbook, summary })
+            let mut source = crate::xlsb::XlsbSource::open(path)?;
+            assemble(&mut source)
         }
         FileFormat::Ods => {
             let (workbook, summary) = crate::ods::load_ods_workbook(path)?;
