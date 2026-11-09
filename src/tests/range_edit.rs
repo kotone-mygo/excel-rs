@@ -9,6 +9,20 @@ use crate::model::{MAX_COLS, MAX_ROWS};
 use crate::test_support::*;
 use crate::vim::Mode;
 
+/// 畫面某格的前景、背景與修飾（#110：預覽暗色、選取底色保留的斷言）。
+fn cell_style(
+    h: &Harness,
+    column: u16,
+    row: u16,
+) -> (
+    ratatui::style::Color,
+    ratatui::style::Color,
+    ratatui::style::Modifier,
+) {
+    let cell = &h.terminal.backend().buffer()[(column, row)];
+    (cell.fg, cell.bg, cell.modifier)
+}
+
 // ---- 範圍編輯（#109）：Visual `i`／`a` 逐格插入、整區一筆提交。 ----
 
 /// 3x2 混合內容 fixture：文字／公式／空格／數字各一，另兩格空白。

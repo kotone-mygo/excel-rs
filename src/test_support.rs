@@ -443,25 +443,6 @@ pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
     }
 }
 
-/// 畫面某格的背景色（#105：選取矩形與狀態列範圍一致的緩衝區斷言）。
-pub(crate) fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
-    h.terminal.backend().buffer()[(column, row)].bg
-}
-
-/// 畫面某格的前景、背景與修飾（#110：預覽暗色、選取底色保留的斷言）。
-pub(crate) fn cell_style(
-    h: &Harness,
-    column: u16,
-    row: u16,
-) -> (
-    ratatui::style::Color,
-    ratatui::style::Color,
-    ratatui::style::Modifier,
-) {
-    let cell = &h.terminal.backend().buffer()[(column, row)];
-    (cell.fg, cell.bg, cell.modifier)
-}
-
 // ---- 測試支援依賴守門（#131） ----
 
 #[cfg(test)]
