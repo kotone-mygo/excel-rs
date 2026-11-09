@@ -15,6 +15,8 @@ mod ods;
 mod path;
 mod structural;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 mod text;
 mod ui;

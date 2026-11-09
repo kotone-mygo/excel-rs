@@ -103,9 +103,9 @@ impl Source for XlsbSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::committed_fixture;
     use crate::load::Loaded;
     use crate::model::Value;
+    use crate::test_support::committed_fixture;
 
     #[test]
     fn xlsb_loads_values_dates_formulas_and_sheet_order() {

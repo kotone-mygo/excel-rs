@@ -5,222 +5,16 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
-use ratatui::{Terminal, backend::TestBackend};
-
-use crate::app::{AppState, PendingKey};
+use crate::app::PendingKey;
 use crate::commit::Commit;
 use crate::config::Config;
 use crate::editor::Editor;
-use crate::io::committed_fixture;
 use crate::load::Loaded;
 use crate::model::{Cell as ModelCell, MAX_COLS, MAX_ROWS, Workbook};
+use crate::test_support::*;
 use crate::vim::Mode;
-
-// ---- 測試 harness（腳本化按鍵 → AppState → TestBackend） ----
-
-/// Headless 測試 harness：腳本化按鍵 → `AppState` → `TestBackend` 斷言。
-#[cfg(test)]
-pub struct Harness {
-    /// 被測狀態。
-    pub state: AppState,
-    /// 記憶體終端。
-    pub terminal: Terminal<TestBackend>,
-    /// 上一幀是否顯示全螢幕覆蓋（一覽或公式速查；跨 `render` 保存，
-    /// 清除策略與主迴圈共用）。
-    was_overlay: bool,
-}
-
-#[cfg(test)]
-impl Harness {
-    /// 建立 harness（預設 80×20）。
-    pub fn new(width: u16, height: u16) -> Self {
-        Self::build(width, height, AppState::with_defaults())
-    }
-
-    /// 建立 harness，啟動時狀態列帶一則警告（例如 `Config` 解析失敗）。
-    pub fn with_status(width: u16, height: u16, message: impl Into<String>) -> Self {
-        Self::build(
-            width,
-            height,
-            AppState::new(&Config::default(), Some(message.into())),
-        )
-    }
-
-    /// 建立 harness，以非預設 [`Config`] 建構 `AppState`（#104 滑鼠設定）。
-    pub fn with_config(width: u16, height: u16, config: &Config) -> Self {
-        Self::build(width, height, AppState::new(config, None))
-    }
-
-    /// 共用建構：只建立測試終端與清除旗標，狀態由呼叫端提供。
-    fn build(width: u16, height: u16, state: AppState) -> Self {
-        let backend = TestBackend::new(width, height);
-        let terminal = Terminal::new(backend).expect("test terminal");
-        Self {
-            state,
-            terminal,
-            was_overlay: false,
-        }
-    }
-
-    /// 按一鍵（含修飾鍵）。
-    pub fn press_with_mods(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        self.state.handle_key(code, mods)
-    }
-
-    /// 按一鍵（無修飾）。
-    pub fn press(&mut self, code: KeyCode) -> bool {
-        self.press_with_mods(code, KeyModifiers::empty())
-    }
-
-    /// 情境 hook：把格游標放到指定格（只夾取；不動模式、錨點、前綴或歷史）。
-    pub fn place_cursor(&mut self, row: usize, col: usize) {
-        self.state.place_cursor(row, col);
-    }
-
-    /// 情境 hook：模擬啟動時滑鼠擷取失敗的通報（`main` 的 production 路徑）。
-    pub fn warn_mouse_capture_failed(&mut self, detail: &str) {
-        self.state.warn_mouse_capture_failed(detail);
-    }
-
-    /// 情境 hook：把原始格寫到作用中工作表（保留白空格、空字串與型別）。
-    pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
-        self.state.stage_cell(row, col, cell);
-    }
-
-    /// 情境 hook：把原始格寫到指定工作表（多表 fixture；越界忽略）。
-    pub fn stage_cell_in(&mut self, sheet: usize, row: usize, col: usize, cell: ModelCell) {
-        self.state.stage_cell_in(sheet, row, col, cell);
-    }
-
-    /// 情境 hook：設定作用中工作表欄寬（與命令同一套夾取規則）。
-    pub fn stage_col_width(&mut self, col: usize, width: u16) {
-        self.state.stage_col_width(col, width);
-    }
-
-    /// 情境 hook：設定指定工作表欄寬（多表 fixture；越界忽略）。
-    pub fn stage_col_width_in(&mut self, sheet: usize, col: usize, width: u16) {
-        self.state.stage_col_width_in(sheet, col, width);
-    }
-
-    /// 情境 hook：設定跨幀視窗錨點（只寫 top/left，保留 lines/cols）。
-    pub fn stage_viewport_anchor(&mut self, top: usize, left: usize) {
-        self.state.stage_viewport_anchor(top, left);
-    }
-
-    /// 情境 hook：設定存檔目標（不落盤、不改未存檔基準）。
-    pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
-        self.state.stage_file_path(path);
-    }
-
-    /// 情境 hook：全量餵公式種子後驅動引擎（略過提交接縫）。
-    pub fn recalc_for_test(&mut self) -> usize {
-        self.state.recalc_for_test()
-    }
-
-    /// 貼上文字（單一事件；與 `press` 同接縫，直接走 `handle_paste`）。
-    pub fn paste(&mut self, text: &str) {
-        self.state.handle_paste(text);
-    }
-
-    /// 送一個滑鼠事件（與 `press`／`paste` 同接縫；主迴圈也是先畫再讀）。
-    pub fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
-        self.state.handle_mouse(MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::empty(),
-        });
-    }
-
-    /// 重繪到 `TestBackend`（經 `AppState::render_frame` 與主迴圈共用清除策略）。
-    pub fn render(&mut self) {
-        self.state
-            .render_frame(&mut self.terminal, &mut self.was_overlay)
-            .expect("draw to TestBackend");
-    }
-
-    /// 重設終端尺寸（測 viewport 自適應；下次 `render` 生效）。
-    pub fn resize(&mut self, width: u16, height: u16) {
-        self.terminal.backend_mut().resize(width, height);
-    }
-
-    /// 整個 buffer 的文字拼接（供 `contains` 斷言）。
-    pub fn buffer_text(&self) -> String {
-        let buf = self.terminal.backend().buffer().clone();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    /// 狀態區三列各自去尾端空白（#83 公式列斷言用）：列 1 狀態、列 2 公式列、
-    /// 列 3 公式提示列。
-    ///
-    /// 逐格讀 buffer 並跳過寬字元的尾格：TestBackend 的增量 diff 不重寫被寬字
-    /// 蓋住的尾格（正式終端由寬字本身覆蓋），naive 串接會把殘留讀成文字。
-    pub fn status_rows(&self) -> Vec<String> {
-        let buf = self.terminal.backend().buffer();
-        let area = buf.area;
-        (area.height.saturating_sub(3)..area.height)
-            .map(|y| row_text(buf, y))
-            .collect()
-    }
-
-    /// 每列 `|` 的顯示欄位置（#26 直欄對齊斷言共用；隱藏 `backend().buffer()` 鏈）。
-    pub fn pipe_columns(&self) -> Vec<Vec<u16>> {
-        let buf = self.terminal.backend().buffer();
-        let area = buf.area;
-        let mut out = Vec::new();
-        for y in 0..area.height {
-            let xs: Vec<u16> = (0..area.width)
-                .filter(|&x| buf[(x, y)].symbol() == "|")
-                .collect();
-            if !xs.is_empty() {
-                out.push(xs);
-            }
-        }
-        out
-    }
-}
-
-/// 測試輔助：Insert 模式必擁有編輯器。
-fn editing(state: &AppState) -> &Editor {
-    state.editor().expect("Insert must own an editor")
-}
-
-/// 去空白後比對（寬字元斷言共用，沿既有手法，#26）。
-fn compact(s: &str) -> String {
-    s.chars().filter(|c| *c != ' ').collect()
-}
-
-/// 畫面第 `y` 列的顯示文字（跳過寬字元尾格；`status_rows` 與 `screen_row` 共用）。
-fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
-    let mut row = String::new();
-    let mut x = 0;
-    while x < buf.area.width {
-        let symbol = buf[(x, y)].symbol();
-        row.push_str(symbol);
-        x += crate::text::display_width(symbol).max(1) as u16;
-    }
-    row.trim_end().to_string()
-}
-
-/// 畫面第 `y` 列的顯示文字（`row_text` 的 harness 便利入口）。
-fn screen_row(h: &Harness, y: u16) -> String {
-    row_text(h.terminal.backend().buffer(), y)
-}
-
-/// 情境 hook：只改視窗左錨點，保留 `top` 與 `lines`/`cols`（同直接寫 `viewport.left`）。
-fn stage_viewport_left(h: &mut Harness, left: usize) {
-    let top = h.state.viewport().top;
-    h.stage_viewport_anchor(top, left);
-}
 
 // ---- 游標移動與邊界 ----
 
@@ -263,27 +57,6 @@ fn movement_clamps_at_grid_edges() {
     assert_eq!(h.state.cursor(), (0, 0));
 }
 
-// ---- 畫面查詢輔助 ----
-
-/// 由畫面推點擊點（#104：不重用命中公式）：欄名在表頭列 `y=1`，列號在
-/// 左側 `x=1..=5`；回傳兩者交叉的格內左上角座標。列號可取多位數（`14`）。
-fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
-    let buf = h.terminal.backend().buffer();
-    let area = buf.area;
-    // 固定 80×20：grid 佔上 17 列，表格欄名列是第一列內緣（y=1）。
-    let header_y = 1;
-    let col_x = (0..area.width)
-        .find(|&x| buf[(x, header_y)].symbol() == column_name)
-        .unwrap_or_else(|| panic!("column {column_name} must be on screen"));
-    let row_y = (2..area.height)
-        .find(|&y| {
-            let label: String = (1..=5u16).map(|x| buf[(x, y)].symbol()).collect();
-            label.trim() == row_label
-        })
-        .unwrap_or_else(|| panic!("row {row_label} must be on screen"));
-    (col_x, row_y)
-}
-
 /// 畫面某格的背景色（#105：選取矩形與狀態列範圍一致的緩衝區斷言）。
 fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
     h.terminal.backend().buffer()[(column, row)].bg
@@ -304,22 +77,6 @@ fn cell_style(
 }
 
 // ---- 滑鼠：點擊、滾輪與跟隨（#103） ----
-
-/// 左鍵按下（#104 點擊的唯一事件形狀）。
-fn left_click(h: &mut Harness, column: u16, row: u16) {
-    h.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
-}
-
-/// 左鍵按住拖曳（#105：按下後的第一個 Drag 才進 Visual）。
-fn left_drag(h: &mut Harness, column: u16, row: u16) {
-    h.mouse(MouseEventKind::Drag(MouseButton::Left), column, row);
-}
-
-/// 左鍵放開（#105：Visual 中單格選取回 Normal，其餘留在 Visual）；座標即
-/// 指標放開的位置，必須命中資料格才會收合。
-fn left_up(h: &mut Harness, column: u16, row: u16) {
-    h.mouse(MouseEventKind::Up(MouseButton::Left), column, row);
-}
 
 #[test]
 fn mouse_click_moves_cell_cursor_and_status_to_hit_cell() {
@@ -2322,18 +2079,6 @@ fn status_line_does_not_gain_used_range_field() {
     );
 }
 
-fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
-    use crate::model::{Cell, Value};
-    h.stage_cell(
-        row,
-        col,
-        Cell {
-            formula: None,
-            value: Value::Text(s.to_string()),
-        },
-    );
-}
-
 // ---- 換行顯示與列高 ----
 
 #[test]
@@ -3125,12 +2870,6 @@ fn bad_config_warning_surfaces_in_status_bar() {
     );
 }
 
-fn type_str(h: &mut Harness, s: &str) {
-    for ch in s.chars() {
-        h.press(KeyCode::Char(ch));
-    }
-}
-
 // ---- 插入模式：進入、確認與編輯器生命週期 ----
 
 #[test]
@@ -3717,33 +3456,6 @@ fn insert_q_types_not_quit_and_normal_ctrl_c_quits() {
 
 // ---- 檔案與命令輔助 ----
 
-fn type_cmd(h: &mut Harness, s: &str) -> bool {
-    // 前導 `:` 進命令列，逐字輸入，`Enter` 執行；回傳是否離開。
-    h.press(KeyCode::Char(':'));
-    assert_eq!(h.state.mode(), Mode::CommandLine);
-    for ch in s.chars() {
-        h.press(KeyCode::Char(ch));
-    }
-    h.press(KeyCode::Enter)
-}
-
-fn tmp_xlsx(name: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("excel-rs-18-{nanos}-{name}"))
-}
-
-/// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
-fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
-    let path = tmp_xlsx("baseline.xlsx");
-    h.stage_file_path(path.clone());
-    h.state.save().expect("baseline save");
-    assert!(!h.state.is_dirty(), "baseline must be clean");
-    path
-}
-
 /// 以 `io::save_workbook` 產開檔 fixture：兩張表、文字值與公式原文。
 fn write_open_fixture(name: &str) -> std::path::PathBuf {
     let mut wb = Workbook::new();
@@ -3765,26 +3477,6 @@ fn write_open_fixture(name: &str) -> std::path::PathBuf {
     path
 }
 
-/// 寫一個 `.csv` fixture 到專屬 temp 目錄：檔名可控（供工作表名斷言）。
-fn write_csv_fixture(name: &str, content: impl AsRef<[u8]>) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("excel-rs-behavior-csv-{nanos}"));
-    std::fs::create_dir_all(&dir).expect("create csv fixture dir");
-    let path = dir.join(name);
-    std::fs::write(&path, content).expect("write csv fixture");
-    path
-}
-
-/// 清掉 CSV fixture 的專屬目錄。
-fn cleanup_csv_fixture(path: &std::path::Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 /// 非 xlsx 的開啟訊息（#124）：`已開啟 <路徑>` 加唯讀存檔提示。
 fn read_only_status(path: &std::path::Path) -> String {
     format!(
@@ -3792,30 +3484,6 @@ fn read_only_status(path: &std::path::Path) -> String {
         path.display(),
         crate::format::READ_ONLY_SAVE_HINT
     )
-}
-
-/// xlsx zip 內某個 part 的文字（`:w` 型別驗收用）。
-fn xlsx_part(path: &std::path::Path, name: &str) -> String {
-    use std::io::Read;
-    let file = std::fs::File::open(path).expect("open xlsx");
-    let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
-    let mut text = String::new();
-    archive
-        .by_name(name)
-        .unwrap_or_else(|_| panic!("{name} exists"))
-        .read_to_string(&mut text)
-        .expect("read xlsx part");
-    text
-}
-
-/// sheet1.xml 內某一格的完整 `<c ...>...</c>` 元素。
-fn xlsx_cell<'a>(xml: &'a str, reference: &str) -> &'a str {
-    let open = format!(r#"<c r="{reference}""#);
-    let start = xml
-        .find(&open)
-        .unwrap_or_else(|| panic!("cell {reference} missing; got: {xml}"));
-    let end = xml[start..].find("</c>").expect("cell element closes") + 4;
-    &xml[start..start + end]
 }
 
 // ---- 多格式開啟（#124） ----
@@ -3945,14 +3613,7 @@ fn colon_e_xls_edit_recalcs_dependent_formulas() {
 /// 把 `formulas.xls` 第一條公式（A2 `A1*2`）的 token 首 byte 換成未定義
 /// 的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...` 佔位字串。
 fn corrupt_xls_formula_fixture(dst: &std::path::Path) {
-    const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
-    let mut bytes = std::fs::read(committed_fixture("xls/formulas.xls")).expect("read fixture");
-    let at = bytes
-        .windows(TOKENS.len())
-        .position(|window| window == TOKENS)
-        .expect("A1*2 token stream must exist in the fixture");
-    bytes[at] = 0xFF;
-    std::fs::write(dst, bytes).expect("write corrupt formula fixture");
+    std::fs::write(dst, corrupt_xls_formula()).expect("write corrupt formula fixture");
 }
 
 #[test]
@@ -5592,27 +5253,6 @@ fn colon_new_appears_in_help_and_overlay() {
     }
 }
 
-/// 在指定格以 Insert 緩衝輸入並確認，回傳該次提交統計。
-///
-/// 走使用者路徑：游標鋪排 → `i` 載入目標格 → Home + Delete 清空既有可編輯
-/// 文字 → 貼上輸入 → 確認。回傳 `confirm_edit` 的 [`Commit`]，統計語義不變。
-fn edit_commit(h: &mut Harness, row: usize, col: usize, text: &str) -> Commit {
-    h.place_cursor(row, col);
-    h.press(KeyCode::Char('i'));
-    let existing = h
-        .state
-        .formula_text(row, col)
-        .unwrap_or_else(|| h.state.cell_text(row, col));
-    h.press(KeyCode::Home);
-    for _ in 0..existing.chars().count() {
-        h.press(KeyCode::Delete);
-    }
-    if !text.is_empty() {
-        h.paste(text);
-    }
-    h.state.confirm_edit(0, 0)
-}
-
 // ---- :set vim／mouse ----
 
 #[test]
@@ -6240,36 +5880,6 @@ fn colon_sheet_commands_appear_in_help_overlay_and_status() {
             "overlay must show argument syntax {want}:\n{text}"
         );
     }
-}
-
-fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
-    use crate::model::Cell;
-    h.stage_cell(row, col, Cell::from_input(s));
-}
-
-/// 情境腳本：游標放到 `top,left`，`v` 後以 `hjkl` 擴張到 `bottom,right`。
-///
-/// 作用格停在選取右下角（`bottom,right`），用來釘住「貼上以正規化選取左上
-/// 起算，而不是作用格」。
-fn select_rect(h: &mut Harness, top: usize, left: usize, bottom: usize, right: usize) {
-    h.place_cursor(top, left);
-    h.press(KeyCode::Char('v'));
-    for _ in left..right {
-        h.press(KeyCode::Char('l'));
-    }
-    for _ in top..bottom {
-        h.press(KeyCode::Char('j'));
-    }
-}
-
-/// 2x2 剪貼簿 fixture：A1:B2 放值與相對公式，`v l j y` 複製後回 Normal。
-fn clipboard_2x2(h: &mut Harness) {
-    put_cell(h, 0, 0, "1");
-    put_cell(h, 0, 1, "=A1");
-    put_cell(h, 1, 0, "2");
-    put_cell(h, 1, 1, "=A2");
-    select_rect(h, 0, 0, 1, 1);
-    h.press(KeyCode::Char('y'));
 }
 
 // ---- 視覺模式與剪貼簿（y／d／p） ----
@@ -7000,12 +6610,6 @@ fn col_insert_delete_and_resize_via_keys() {
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
     assert_eq!(h.state.pending_key(), None);
-}
-
-/// 依序按 `g`、`=` 觸發自動適寬（#43）。
-fn press_autofit(h: &mut Harness) {
-    h.press(KeyCode::Char('g'));
-    h.press(KeyCode::Char('='));
 }
 
 // ---- 自動適寬（g=） ----
@@ -7827,24 +7431,6 @@ fn ctrl_alt_o_toggles_vim_and_flips_key_semantics_with_fallback() {
     assert!(!h.state.vim_enabled());
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
-}
-
-fn type_search(h: &mut Harness, s: &str) {
-    // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
-    h.press(KeyCode::Char('/'));
-    assert_eq!(h.state.mode(), Mode::Search);
-    for ch in s.chars() {
-        h.press(KeyCode::Char(ch));
-    }
-    h.press(KeyCode::Enter);
-    assert_eq!(h.state.mode(), Mode::Normal);
-}
-
-/// 大小寫 fixture：A1=`Apple`、A2=`APPLE`、A3=`apple`（#122）。
-fn put_case_fixture(h: &mut Harness) {
-    put_cell(h, 0, 0, "Apple");
-    put_cell(h, 1, 0, "APPLE");
-    put_cell(h, 2, 0, "apple");
 }
 
 // ---- 搜尋（/、n） ----
@@ -10208,11 +9794,6 @@ fn spill_blocked_by_value_hides_continuation() {
     );
 }
 
-/// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。
-fn status_text(h: &Harness) -> String {
-    h.status_rows().join("\n")
-}
-
 // ---- 公式列顯示 ----
 
 #[test]
@@ -11161,12 +10742,6 @@ fn rename_skipped_formula_warns_and_neighbour_prefix_rewrites() {
         compact(&text).contains(&compact(&msg)),
         "狀態列渲染須看見尾註:\n{text}"
     );
-}
-
-fn press_digits(h: &mut Harness, digits: &str) {
-    for ch in digits.chars() {
-        h.press(KeyCode::Char(ch));
-    }
 }
 
 // ---- 數字前綴 ----

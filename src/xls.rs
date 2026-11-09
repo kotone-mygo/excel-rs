@@ -96,9 +96,10 @@ impl Source for XlsSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{committed_fixture, load_workbook, load_workbook_with_summary};
+    use crate::io::{load_workbook, load_workbook_with_summary};
     use crate::load::Loaded;
     use crate::model::{CellError, Formula, Value, Workbook};
+    use crate::test_support::{committed_fixture, corrupt_xls_formula, tmp_xlsx};
 
     fn sheet_names(workbook: &Workbook) -> Vec<&str> {
         workbook
@@ -190,23 +191,8 @@ mod tests {
     /// 未定義的 Ptg（0xFF），calamine 會回 `Unrecognised formula ...`
     /// 佔位字串。回傳 temp 檔路徑。
     fn corrupt_first_formula_fixture() -> std::path::PathBuf {
-        // A1*2 的 rgce：PtgRef A1、PtgInt 2、PtgMul。
-        const TOKENS: &[u8] = &[0x44, 0x00, 0x00, 0x00, 0xC0, 0x1E, 0x02, 0x00, 0x05];
-        let mut bytes = std::fs::read(committed_fixture("xls/formulas.xls")).expect("read fixture");
-        let at = bytes
-            .windows(TOKENS.len())
-            .position(|window| window == TOKENS)
-            .expect("A1*2 token stream must exist in the fixture");
-        bytes[at] = 0xFF;
-        let path = std::env::temp_dir().join(format!(
-            "excel-rs-xls-unparseable-{}-{}.xls",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write corrupted fixture");
+        let path = tmp_xlsx("unparseable.xls");
+        std::fs::write(&path, corrupt_xls_formula()).expect("write corrupted fixture");
         path
     }
 
@@ -229,7 +215,7 @@ mod tests {
             load_workbook(&committed_fixture("xls/types.xls")).expect("types.xls must load");
         let bytes = std::fs::read(committed_fixture("xls/types.xls")).expect("read fixture");
         for name in ["DATA.XLS", "SHEET.XLT", "ADDIN.xla"] {
-            let path = tmp_path(name);
+            let path = tmp_xlsx(name);
             std::fs::write(&path, &bytes).expect("write copy");
             let back = load_workbook(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(back, expected, "{name} must open like the .xls source");
@@ -251,7 +237,7 @@ mod tests {
             .expect("Dimensions record must exist in the fixture");
         let mut corrupt = bytes;
         corrupt[at + 2..at + 4].copy_from_slice(&[0x0C, 0x00]);
-        let path = tmp_path("corrupt-sheet.xls");
+        let path = tmp_xlsx("corrupt-sheet.xls");
         std::fs::write(&path, corrupt).expect("write corrupt copy");
         let err = load_workbook(&path).expect_err("a corrupt sheet must fail the whole open");
         let _ = std::fs::remove_file(&path);
@@ -259,15 +245,6 @@ mod tests {
             !err.to_string().is_empty(),
             "the open failure must keep a user-visible message"
         );
-    }
-
-    /// 專屬 temp 路徑（測試平行執行，名稱帶奈秒）。
-    fn tmp_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("excel-rs-xls-{nanos}-{name}"))
     }
 
     #[test]
@@ -318,10 +295,10 @@ mod tests {
     fn xls_with_zip_content_reports_a_container_mismatch() {
         // #126 驗收（#125 分級）：`.xls` 內容其實是 ZIP（xlsx）時，分派層的
         // 容器矛盾把通用解析失敗升級成「內容不是 xls」；細節只進 log。
-        let source = tmp_path("source.xlsx");
+        let source = tmp_xlsx("source.xlsx");
         crate::io::save_workbook(&Workbook::new(), &source).expect("write xlsx source");
         let bytes = std::fs::read(&source).expect("read xlsx source");
-        let disguised = tmp_path("disguised.xls");
+        let disguised = tmp_xlsx("disguised.xls");
         std::fs::write(&disguised, bytes).expect("write ZIP-disguised xls");
         let err = load_workbook(&disguised).expect_err("ZIP content named .xls must not load");
         let _ = std::fs::remove_file(&source);
@@ -359,7 +336,7 @@ mod tests {
             offset += 1;
         }
         assert!(patched > 0, "fixture must contain BoundSheet8 records");
-        let path = tmp_path("no-sheets.xls");
+        let path = tmp_xlsx("no-sheets.xls");
         std::fs::write(&path, bytes).expect("write zero-sheet fixture");
         let wb = load_workbook(&path).expect("a zero-sheet BIFF must still open");
         let _ = std::fs::remove_file(&path);
