@@ -2883,14 +2883,14 @@ impl AppState {
         if !path.is_file() {
             return Err(format!("開啟失敗：{}：不是檔案", path.display()));
         }
-        let (workbook, summary) = crate::io::load_workbook_with_summary(path).map_err(|e| {
+        let loaded = crate::io::load_workbook_with_summary(path).map_err(|e| {
             if let Some(detail) = e.log_detail() {
                 append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
             }
             format!("開啟失敗：{}：{e}", path.display())
         })?;
-        self.replace_document(workbook, Some(path.to_path_buf()));
-        self.set_status(opened_status(path, &summary));
+        self.replace_document(loaded.workbook, Some(path.to_path_buf()));
+        self.set_status(opened_status(path, &loaded.summary));
         Ok(())
     }
 

@@ -14,6 +14,7 @@ use crate::commit::Commit;
 use crate::config::Config;
 use crate::editor::Editor;
 use crate::io::committed_fixture;
+use crate::load::Loaded;
 use crate::model::{Cell as ModelCell, MAX_COLS, MAX_ROWS, Workbook};
 use crate::vim::Mode;
 
@@ -4135,7 +4136,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
         h.state.status(),
         Some(format!("已存檔 {}", out.display()).as_str())
     );
-    let (back, _) = crate::io::load_workbook_with_summary(&out)
+    let Loaded { workbook: back, .. } = crate::io::load_workbook_with_summary(&out)
         .expect("the saved xlsx must reopen through the dispatcher");
     assert_eq!(
         back,
@@ -4788,7 +4789,7 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
     );
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
 
-    let (back, _) = crate::io::load_workbook_with_summary(&out)
+    let Loaded { workbook: back, .. } = crate::io::load_workbook_with_summary(&out)
         .expect("the saved xlsx must reopen through the dispatcher");
     assert_eq!(
         back.sheets[0].get(3, 1).value,

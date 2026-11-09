@@ -22,7 +22,8 @@ use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as
 use crate::csv::CsvLimits;
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{
-    CsvTruncation, LoadError, LoadSummary, data_ref_to_value, open_reader, too_many_sheets_error,
+    CsvTruncation, LoadError, LoadSummary, Loaded, assemble, data_ref_to_value, open_reader,
+    too_many_sheets_error,
 };
 use crate::model::{Cell, Formula, MAX_COLS, MAX_ROWS, MAX_SHEETS, Value, Workbook};
 use thiserror::Error;
@@ -103,9 +104,7 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 /// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：
 /// CSV、xls 家族、xlsb 與 ODS 各有 reader，其餘（含未知副檔名）照舊當
 /// OOXML 試。
-pub(crate) fn load_workbook_with_summary(
-    path: &Path,
-) -> Result<(Workbook, LoadSummary), LoadError> {
+pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadError> {
     let format = FileFormat::from_path(path);
     if format == FileFormat::Csv {
         return load_csv_workbook(
@@ -115,29 +114,45 @@ pub(crate) fn load_workbook_with_summary(
                 cols: MAX_COLS,
             },
         )
-        .map(|(workbook, truncation)| {
-            (
-                workbook,
-                LoadSummary {
-                    truncation,
-                    dropped_formulas: 0,
-                },
-            )
+        .map(|(workbook, truncation)| Loaded {
+            workbook,
+            summary: LoadSummary {
+                truncation,
+                dropped_formulas: 0,
+            },
         });
     }
     // #125：交給 reader 前先看檔首容器，但只記下「與副檔名預期矛盾」這個
     // 事實；它是失敗後的備援選擇器，不是硬閘門。加密的 OOXML 本身就是 OLE
     // 容器，必須先讓 reader 有機會回報密碼。
     let contradicted = contradictory_container(path, format)?;
-    // #126–#128：xls 家族走 BIFF dense＋formula range，xlsb 走兩趟串流
-    // cells reader，ods 走 ODS reader；其餘（含未知副檔名）照舊當 OOXML 試。
-    let loaded = match format {
-        FileFormat::Xlsb => crate::xlsb::load_xlsb_workbook(path),
-        FileFormat::Ods => crate::ods::load_ods_workbook(path),
-        FileFormat::Xls | FileFormat::Xlt | FileFormat::Xla => crate::xls::load_xls_workbook(path),
-        _ => load_xlsx_workbook(path).map(|workbook| (workbook, LoadSummary::default())),
-    };
-    loaded.map_err(|error| escalate_container_mismatch(error, format, contradicted))
+    load_non_csv(format, path)
+        .map_err(|error| escalate_container_mismatch(error, format, contradicted))
+}
+
+/// 非 CSV 的副檔名 → source，再交給 [`assemble`]。
+///
+/// 過渡期：xls 已走 source，其餘格式仍用舊 loader；每個格式遷移時把對應的
+/// 分支換成 source（#130）。
+fn load_non_csv(format: FileFormat, path: &Path) -> Result<Loaded, LoadError> {
+    match format {
+        FileFormat::Xls | FileFormat::Xlt | FileFormat::Xla => {
+            let mut source = crate::xls::XlsSource::open(path)?;
+            assemble(&mut source)
+        }
+        FileFormat::Xlsb => {
+            let (workbook, summary) = crate::xlsb::load_xlsb_workbook(path)?;
+            Ok(Loaded { workbook, summary })
+        }
+        FileFormat::Ods => {
+            let (workbook, summary) = crate::ods::load_ods_workbook(path)?;
+            Ok(Loaded { workbook, summary })
+        }
+        _ => load_xlsx_workbook(path).map(|workbook| Loaded {
+            workbook,
+            summary: LoadSummary::default(),
+        }),
+    }
 }
 
 /// 檔首 `Container::HEAD_LEN` bytes 判容器（#125）：與 `csv` 的二進位防呆共用同一個
@@ -206,7 +221,7 @@ fn escalate_container_mismatch(
 /// 讀取檔案成工作簿：依副檔名分派（CSV／xls／xlsx；其餘當 OOXML 試）。
 #[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
-    load_workbook_with_summary(path).map(|(workbook, _)| workbook)
+    load_workbook_with_summary(path).map(|loaded| loaded.workbook)
 }
 
 /// 讀取 CSV 成一張工作簿（ADR-0020）：一張以檔名去副檔名命名的工作表。
@@ -572,7 +587,7 @@ pub(crate) fn committed_fixture(relative: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::load_formula_cell;
+    use crate::load::Loaded;
     use crate::model::{Cell, Value};
 
     fn tmp_path(name: &str) -> std::path::PathBuf {
@@ -1372,83 +1387,9 @@ mod tests {
         // #124：載入摘要取代裸 tuple 的截斷旗標；CSV 不填
         // dropped_formulas，只有 #126–#128 的 reader 會填。
         let path = write_csv_fixture("summary.csv", b"a,b\n1,2\n");
-        let (_, summary) = load_workbook_with_summary(&path).expect("csv must load");
+        let Loaded { summary, .. } = load_workbook_with_summary(&path).expect("csv must load");
         assert_eq!(summary, LoadSummary::default());
         cleanup_csv_fixture(&path);
-    }
-
-    #[test]
-    fn load_formula_cell_is_the_single_formula_gate() {
-        // #124 共用接縫（#126–#128 使用）：空/缺公式 → 只有值；可解析 →
-        // 補 `=` 的公式格；不可解析或正規化失敗 → 只有值並計入摘要。
-        let mut summary = LoadSummary::default();
-
-        let value_only = load_formula_cell(Value::Number(3.0), None, None, &mut summary);
-        assert_eq!(
-            value_only,
-            Cell {
-                formula: None,
-                value: Value::Number(3.0)
-            }
-        );
-        let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
-        assert_eq!(empty_raw, value_only);
-        assert_eq!(
-            summary.dropped_formulas, 0,
-            "empty raw is not a dropped formula"
-        );
-
-        let parsed = load_formula_cell(Value::Number(3.0), Some("A1+1"), None, &mut summary);
-        assert_eq!(
-            parsed.formula.as_ref().map(|f| f.as_str()),
-            Some("=A1+1"),
-            "a raw formula gets the model's = prefix"
-        );
-        assert_eq!(parsed.value, Value::Number(3.0));
-        assert_eq!(summary.dropped_formulas, 0);
-
-        let unparseable = load_formula_cell(
-            Value::Text("cached".to_string()),
-            Some("NOPE("),
-            None,
-            &mut summary,
-        );
-        assert_eq!(
-            unparseable,
-            Cell {
-                formula: None,
-                value: Value::Text("cached".to_string())
-            },
-            "an unparseable formula falls back to the cached value"
-        );
-        assert_eq!(summary.dropped_formulas, 1);
-
-        fn strip_ods(raw: &str) -> Option<String> {
-            let stripped = raw.strip_prefix("of:=").unwrap_or(raw);
-            Some(stripped.to_string())
-        }
-        let normalized = load_formula_cell(
-            Value::Number(2.0),
-            Some("of:=1+1"),
-            Some(strip_ods),
-            &mut summary,
-        );
-        assert_eq!(
-            normalized.formula.as_ref().map(|f| f.as_str()),
-            Some("=1+1"),
-            "the normalizer decides the formula text"
-        );
-        let normalizer_failed = load_formula_cell(
-            Value::Number(2.0),
-            Some("of:=1+1"),
-            Some(|_| None),
-            &mut summary,
-        );
-        assert_eq!(normalizer_failed.formula, None);
-        assert_eq!(
-            summary.dropped_formulas, 2,
-            "a failed normalization also counts as dropped"
-        );
     }
 
     #[test]

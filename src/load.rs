@@ -12,7 +12,7 @@ use std::path::Path;
 use calamine::{CellErrorType, Data, DataRef};
 use thiserror::Error;
 
-use crate::model::{Cell, CellError, Formula, MAX_SHEETS, Value};
+use crate::model::{Cell, CellError, Formula, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取領域錯誤（#91、#124–#128）。
 ///
@@ -257,5 +257,336 @@ pub(crate) fn load_formula_cell(
             formula: None,
             value,
         }
+    }
+}
+
+impl LoadSummary {
+    /// 把一張表的摘要併進整份活頁簿的摘要。
+    ///
+    /// 只由 [`assemble`] 在該表讀取成功後呼叫，所以失敗的表不會把部分計數
+    /// 洩漏進來。truncation 的兩個旗標是「有沒有截斷」，不是次數，因此用 OR。
+    fn merge(&mut self, other: LoadSummary) {
+        self.truncation.rows |= other.truncation.rows;
+        self.truncation.cols |= other.truncation.cols;
+        self.dropped_formulas += other.dropped_formulas;
+    }
+}
+
+/// 一張表的讀取結果：模型的工作表，加上這張表貢獻的摘要。
+#[derive(Debug)]
+pub(crate) struct SheetLoad {
+    /// 這張表讀到的 Cells（稀疏）。
+    pub(crate) worksheet: Worksheet,
+    /// 這張表貢獻的摘要；`assemble` 只在讀取成功時合併。
+    pub(crate) summary: LoadSummary,
+}
+
+/// 一次開檔的結果（#130）：呼叫端只看這個型別，不再拆 tuple。
+#[derive(Debug)]
+pub(crate) struct Loaded {
+    /// 組裝好的活頁簿。
+    pub(crate) workbook: Workbook,
+    /// 整份檔案的載入摘要。
+    pub(crate) summary: LoadSummary,
+}
+
+/// 格式來源：只提供表名與一次一張表的 Cells。
+///
+/// 這是讀取接縫的介面（#130）：來源不能自己組 `Workbook`、不能套
+/// `MAX_SHEETS`、不能決定空簿兜底；那些政策只存在 [`assemble`]。來源對單表
+/// 失敗回 `Err`，`assemble` 會留一張同名的空表（與舊 loader 的容忍政策
+/// 相同）。xlsx 是唯一不經過 [`load_formula_cell`] 的來源（ADR-0025）。
+pub(crate) trait Source {
+    /// 全部表名，順序照檔；`assemble` 在讀任何表之前用它檢查上限。
+    fn sheet_names(&mut self) -> Vec<String>;
+
+    /// 讀一張表。`Err` 代表這張表讀不動，呼叫端不保留半套資料。
+    fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError>;
+}
+
+/// 把來源組裝成 [`Loaded`]：空簿兜底、`MAX_SHEETS`、單表容忍與摘要合併的
+/// 唯一實作（#130）。
+///
+/// 順序是刻意的：先取表名、先拒絕超量，才開始讀任何表（ADR-0025 的 cap
+/// 仍在讀取前）。表名為空時回 `Workbook::new()`（一張 `Sheet1`），與舊
+/// loader 相同。
+pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
+    let names = source.sheet_names();
+    if names.is_empty() {
+        return Ok(Loaded {
+            workbook: Workbook::new(),
+            summary: LoadSummary::default(),
+        });
+    }
+    if names.len() > MAX_SHEETS {
+        return Err(too_many_sheets_error());
+    }
+    let mut summary = LoadSummary::default();
+    let mut sheets = Vec::with_capacity(names.len());
+    for name in names {
+        match source.read_sheet(&name) {
+            Ok(loaded) => {
+                summary.merge(loaded.summary);
+                sheets.push(loaded.worksheet);
+            }
+            // 與舊 loader 的容忍政策相同：單表讀不動留同名空表，開檔不失敗
+            // （ADR-0025）。
+            Err(_) => sheets.push(Worksheet::new(name)),
+        }
+    }
+    Ok(Loaded {
+        workbook: Workbook { sheets },
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 可設定的假來源：表名、每張表是否失敗、每張表貢獻的摘要，以及讀表次數。
+    struct FakeSource {
+        names: Vec<String>,
+        fail: Vec<bool>,
+        summaries: Vec<LoadSummary>,
+        reads: usize,
+    }
+
+    impl FakeSource {
+        fn from_names(names: Vec<String>) -> Self {
+            let count = names.len();
+            Self {
+                names,
+                fail: vec![false; count],
+                summaries: vec![LoadSummary::default(); count],
+                reads: 0,
+            }
+        }
+    }
+
+    impl Source for FakeSource {
+        fn sheet_names(&mut self) -> Vec<String> {
+            self.names.clone()
+        }
+
+        fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
+            self.reads += 1;
+            let index = self
+                .names
+                .iter()
+                .position(|candidate| candidate == name)
+                .expect("assemble only asks for names the source reported");
+            if self.fail[index] {
+                return Err(LoadError::Read(format!("fake sheet failure: {name}")));
+            }
+            let mut worksheet = Worksheet::new(name);
+            worksheet
+                .set(0, 0, Cell::from_input(name))
+                .expect("the fake sheet's A1 is in bounds");
+            Ok(SheetLoad {
+                worksheet,
+                summary: self.summaries[index],
+            })
+        }
+    }
+
+    #[test]
+    fn assemble_falls_back_to_one_sheet1_when_the_source_has_no_sheets() {
+        // 空表名單 → Workbook::new()（一張 Sheet1），不是零張表。
+        let mut source = FakeSource::from_names(Vec::new());
+        let loaded = assemble(&mut source).expect("an empty source must open");
+        assert_eq!(loaded.workbook.sheets.len(), 1);
+        assert_eq!(loaded.workbook.sheets[0].name, "Sheet1");
+        assert_eq!(loaded.summary, LoadSummary::default());
+    }
+
+    #[test]
+    fn assemble_rejects_more_than_max_sheets_before_reading_any_sheet() {
+        // cap 在讀任何表之前就拒絕（ADR-0025）：source.reads 必須是 0。
+        let names: Vec<String> = (0..=MAX_SHEETS).map(|i| format!("S{i}")).collect();
+        let mut source = FakeSource::from_names(names);
+        let error = assemble(&mut source).expect_err("33 sheets must be rejected");
+        assert_eq!(
+            error.to_string(),
+            format!("讀取失敗：工作表超過上限 {MAX_SHEETS}")
+        );
+        assert_eq!(source.reads, 0, "the cap must be checked before reading");
+    }
+
+    #[test]
+    fn assemble_keeps_a_named_empty_sheet_when_one_sheet_fails() {
+        // 單表失敗 → 同名的空表，其他表照常載入，開檔不失敗（ADR-0025）。
+        let mut source = FakeSource::from_names(vec!["ok".to_string(), "broken".to_string()]);
+        source.fail[1] = true;
+        let loaded = assemble(&mut source).expect("a broken sheet must not fail the open");
+        let names: Vec<&str> = loaded
+            .workbook
+            .sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect();
+        assert_eq!(names, ["ok", "broken"]);
+        assert_eq!(
+            loaded.workbook.sheets[0].get(0, 0).value,
+            Value::Text("ok".to_string())
+        );
+        assert_eq!(loaded.workbook.sheets[1].get(0, 0), Cell::default());
+        assert_eq!(loaded.workbook.sheets[1].used_range(), None);
+    }
+
+    #[test]
+    fn assemble_merges_only_successful_sheet_summaries() {
+        // 失敗的表不能洩漏 dropped 計數或 truncation 旗標。
+        let mut source = FakeSource::from_names(vec!["ok".to_string(), "broken".to_string()]);
+        source.summaries[0] = LoadSummary {
+            truncation: CsvTruncation {
+                rows: true,
+                cols: false,
+            },
+            dropped_formulas: 2,
+        };
+        source.summaries[1] = LoadSummary {
+            truncation: CsvTruncation {
+                rows: false,
+                cols: true,
+            },
+            dropped_formulas: 5,
+        };
+        source.fail[1] = true;
+        let loaded = assemble(&mut source).expect("open");
+        assert_eq!(loaded.summary.dropped_formulas, 2);
+        assert_eq!(
+            loaded.summary.truncation,
+            CsvTruncation {
+                rows: true,
+                cols: false
+            }
+        );
+    }
+
+    #[test]
+    fn assemble_ors_truncation_flags_across_sheets() {
+        let mut source = FakeSource::from_names(vec!["a".to_string(), "b".to_string()]);
+        source.summaries[0] = LoadSummary {
+            truncation: CsvTruncation {
+                rows: true,
+                cols: false,
+            },
+            dropped_formulas: 1,
+        };
+        source.summaries[1] = LoadSummary {
+            truncation: CsvTruncation {
+                rows: false,
+                cols: true,
+            },
+            dropped_formulas: 2,
+        };
+        let loaded = assemble(&mut source).expect("open");
+        assert_eq!(loaded.summary.dropped_formulas, 3);
+        assert_eq!(
+            loaded.summary.truncation,
+            CsvTruncation {
+                rows: true,
+                cols: true
+            }
+        );
+    }
+
+    #[test]
+    fn assemble_returns_the_default_summary_for_a_plain_source() {
+        // xlsx 型來源：沒有截斷、沒有丟棄公式 → 預設摘要。
+        let mut source = FakeSource::from_names(vec!["plain".to_string()]);
+        let loaded = assemble(&mut source).expect("open");
+        assert_eq!(loaded.summary, LoadSummary::default());
+    }
+
+    #[test]
+    fn load_has_no_format_dependency() {
+        // 方向：格式模組依賴 load，load 不依賴 io 或任何格式模組（#130）。
+        let src = include_str!("load.rs");
+        for sibling in ["io", "xls", "xlsb", "ods", "csv", "xlsx"] {
+            assert!(
+                !src.contains(&format!("crate::{sibling}")),
+                "load.rs must not depend on `{sibling}`"
+            );
+            assert!(
+                !src.contains(&format!("super::{sibling}")),
+                "load.rs must not depend on `{sibling}`"
+            );
+        }
+    }
+
+    #[test]
+    fn load_formula_cell_is_the_single_formula_gate() {
+        // #124 共用接縫（#126–#128 使用）：空/缺公式 → 只有值；可解析 →
+        // 補 `=` 的公式格；不可解析或正規化失敗 → 只有值並計入摘要。
+        let mut summary = LoadSummary::default();
+
+        let value_only = load_formula_cell(Value::Number(3.0), None, None, &mut summary);
+        assert_eq!(
+            value_only,
+            Cell {
+                formula: None,
+                value: Value::Number(3.0)
+            }
+        );
+        let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
+        assert_eq!(empty_raw, value_only);
+        assert_eq!(
+            summary.dropped_formulas, 0,
+            "empty raw is not a dropped formula"
+        );
+
+        let parsed = load_formula_cell(Value::Number(3.0), Some("A1+1"), None, &mut summary);
+        assert_eq!(
+            parsed.formula.as_ref().map(|f| f.as_str()),
+            Some("=A1+1"),
+            "a raw formula gets the model's = prefix"
+        );
+        assert_eq!(parsed.value, Value::Number(3.0));
+        assert_eq!(summary.dropped_formulas, 0);
+
+        let unparseable = load_formula_cell(
+            Value::Text("cached".to_string()),
+            Some("NOPE("),
+            None,
+            &mut summary,
+        );
+        assert_eq!(
+            unparseable,
+            Cell {
+                formula: None,
+                value: Value::Text("cached".to_string())
+            },
+            "an unparseable formula falls back to the cached value"
+        );
+        assert_eq!(summary.dropped_formulas, 1);
+
+        fn strip_ods(raw: &str) -> Option<String> {
+            let stripped = raw.strip_prefix("of:=").unwrap_or(raw);
+            Some(stripped.to_string())
+        }
+        let normalized = load_formula_cell(
+            Value::Number(2.0),
+            Some("of:=1+1"),
+            Some(strip_ods),
+            &mut summary,
+        );
+        assert_eq!(
+            normalized.formula.as_ref().map(|f| f.as_str()),
+            Some("=1+1"),
+            "the normalizer decides the formula text"
+        );
+        let normalizer_failed = load_formula_cell(
+            Value::Number(2.0),
+            Some("of:=1+1"),
+            Some(|_| None),
+            &mut summary,
+        );
+        assert_eq!(normalizer_failed.formula, None);
+        assert_eq!(
+            summary.dropped_formulas, 2,
+            "a failed normalization also counts as dropped"
+        );
     }
 }

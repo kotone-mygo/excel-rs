@@ -102,15 +102,18 @@ fn read_sheet(
 mod tests {
     use super::*;
     use crate::io::committed_fixture;
+    use crate::load::Loaded;
     use crate::model::Value;
 
     #[test]
     fn xlsb_loads_values_dates_formulas_and_sheet_order() {
         // #127 Seam 1：`issues.xlsb` 是 calamine 的 MIT fixture，六張表；
         // 值型別（數字／字串／布林／日期）與 A1 公式原文照 xlsx 政策映射。
-        let (wb, summary) =
-            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
-                .expect("issues.xlsb must load through the dispatcher");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
+            .expect("issues.xlsb must load through the dispatcher");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
         assert_eq!(
             names,
@@ -153,8 +156,10 @@ mod tests {
         // `User(_xlfn.CONCAT,…)` 不是引擎語法 → 退回只有值並計數；
         // 另外兩格保留公式原文（補 `=` 頭）與快取值。
         let path = committed_fixture("xlsb/formula_values.xlsb");
-        let (wb, summary) =
-            crate::io::load_workbook_with_summary(&path).expect("formula_values must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = crate::io::load_workbook_with_summary(&path).expect("formula_values must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "formula_vals");
 
@@ -189,7 +194,7 @@ mod tests {
         // #127 Seam 1：`date_1904.xlsb` 的 serial 42735 是 2021-01-01（1904
         // 系統），不是 1900 系統的 2017-01-01。轉換由 calamine 的
         // `ExcelDateTime` 帶入，loader 不再手動加 1462 天。
-        let (wb, _) =
+        let Loaded { workbook: wb, .. } =
             crate::io::load_workbook_with_summary(&committed_fixture("xlsb/date_1904.xlsb"))
                 .expect("date_1904.xlsb must load");
         let sheet = &wb.sheets[0];
@@ -205,9 +210,10 @@ mod tests {
         // 走提交接縫的 recalc，A4 必須變 TRUE。
         use crate::model::Cell;
 
-        let (mut wb, _) =
-            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
-                .expect("issues.xlsb must load");
+        let Loaded {
+            workbook: mut wb, ..
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
+            .expect("issues.xlsb must load");
         assert_eq!(wb.sheets[0].get(3, 0).value, Value::Bool(false));
 
         wb.sheets[0]
@@ -226,7 +232,7 @@ mod tests {
     fn xlsb_unreadable_sheet_opens_as_an_empty_sheet() {
         // #127 Seam 1：`any_sheets.xlsb` 的 Chart 表讀到一半 `UnexpectedEof`；
         // 該表留空、其他表照常載入，開檔不失敗（xlsb 的 lazy reader 才做得到）。
-        let (wb, _) =
+        let Loaded { workbook: wb, .. } =
             crate::io::load_workbook_with_summary(&committed_fixture("xlsb/any_sheets.xlsb"))
                 .expect("a broken sheet must not fail the open");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
@@ -268,9 +274,11 @@ mod tests {
         // 萬格），實際只有三格。串流路徑只把這三格寫進模型；`iter_cells`
         // 的格數就是行為證據，dense range 會展開整個矩形並留下七百万個
         // 空位（本測試不量記憶體，形狀由 code review 確認）。
-        let (wb, summary) =
-            crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
-                .expect("sparse.xlsb must load");
+        let Loaded {
+            workbook: wb,
+            summary,
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
+            .expect("sparse.xlsb must load");
         assert_eq!(wb.sheet_count(), 1);
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "Sparse");
@@ -294,9 +302,9 @@ mod tests {
             .unwrap()
             .as_nanos();
         for source in ["issues.xlsb", "formula_values.xlsb"] {
-            let (wb, _) = crate::io::load_workbook_with_summary(&committed_fixture(&format!(
-                "xlsb/{source}"
-            )))
+            let Loaded { workbook: wb, .. } = crate::io::load_workbook_with_summary(
+                &committed_fixture(&format!("xlsb/{source}")),
+            )
             .unwrap_or_else(|e| panic!("{source} must load: {e}"));
             let out = std::env::temp_dir().join(format!("excel-rs-xlsb-{nanos}-{source}.xlsx"));
             crate::io::save_workbook(&wb, &out)

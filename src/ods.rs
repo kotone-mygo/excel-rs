@@ -211,6 +211,7 @@ fn sheet_prefix(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::io::committed_fixture;
+    use crate::load::Loaded;
     use crate::model::Value;
     use std::path::PathBuf;
 
@@ -275,8 +276,10 @@ mod tests {
         let expected = load_ods_workbook(&source).expect("formulas.ods must load");
         let path = temp_path("Book.Ods");
         std::fs::copy(&source, &path).expect("copy mixed-case fixture");
-        let (back, summary) =
-            crate::io::load_workbook_with_summary(&path).expect("Book.Ods must load");
+        let Loaded {
+            workbook: back,
+            summary,
+        } = crate::io::load_workbook_with_summary(&path).expect("Book.Ods must load");
         let _ = std::fs::remove_file(&path);
         assert_eq!(back, expected.0, "Book.Ods must open like the .ods source");
         assert_eq!(summary, expected.1);
