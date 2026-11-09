@@ -145,8 +145,8 @@ fn load_non_csv(format: FileFormat, path: &Path) -> Result<Loaded, LoadError> {
             assemble(&mut source)
         }
         FileFormat::Ods => {
-            let (workbook, summary) = crate::ods::load_ods_workbook(path)?;
-            Ok(Loaded { workbook, summary })
+            let mut source = crate::ods::OdsSource::open(path)?;
+            assemble(&mut source)
         }
         _ => load_xlsx_workbook(path).map(|workbook| Loaded {
             workbook,
