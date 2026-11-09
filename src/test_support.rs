@@ -450,8 +450,25 @@ pub(crate) fn cell_style(
     (cell.fg, cell.bg, cell.modifier)
 }
 
+// ---- 測試支援依賴守門（#131） ----
+
 #[cfg(test)]
 mod tests {
+    /// `use` 路徑是否提到某個兄弟模組：涵蓋 grouped 與 super 形式，但不把
+    /// 標準函式庫的同名模組當成 crate 內的兄弟。
+    fn imports_module(src: &str, module: &str) -> bool {
+        src.lines().any(|line| {
+            let line = line.trim_start();
+            let crate_path = line.starts_with("use crate::")
+                || line.starts_with("use super::")
+                || line.starts_with("use self::");
+            crate_path
+                && line
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == module)
+        })
+    }
+
     #[test]
     fn test_support_has_no_format_dependency() {
         // 方向：支援模組只依賴 app/model/editor/commit/config，不依賴 io 或格式模組。
@@ -461,6 +478,21 @@ mod tests {
                 !src.contains(&format!("crate::{sibling}")),
                 "test_support.rs must not depend on `{sibling}`"
             );
+            assert!(
+                !src.contains(&format!("super::{sibling}")),
+                "test_support.rs must not depend on `{sibling}`"
+            );
+            assert!(
+                !imports_module(src, sibling),
+                "test_support.rs must not import `{sibling}` (grouped and super paths count)"
+            );
         }
+        // 守門本身要抓得到 grouped 與 super 形式，且不誤判標準函式庫的 io。
+        let grouped = format!("use crate::{{{}, model}};", "io");
+        let direct = format!("use super::{};", "io");
+        assert!(imports_module(&grouped, "io"));
+        assert!(imports_module(&direct, "io"));
+        assert!(!imports_module("use crate::model::Cell;", "io"));
+        assert!(!imports_module("use std::io::Read;", "io"));
     }
 }
