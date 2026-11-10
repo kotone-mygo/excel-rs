@@ -286,3 +286,19 @@ fn directory_startup_exits_one_with_the_path_once() {
     );
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
+
+#[cfg(unix)]
+#[test]
+fn non_regular_startup_file_exits_one_with_the_path_once() {
+    // #135：存在的特殊檔（裝置、FIFO）不是可開啟的文件；啟動走 NotAFile。
+    let out = run(["/dev/null"]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("開啟失敗"), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("不是檔案"), "stderr: {}", out.stderr);
+    assert_eq!(
+        occurrences(&out.stderr, "/dev/null"),
+        1,
+        "path must appear once: {}",
+        out.stderr
+    );
+}
