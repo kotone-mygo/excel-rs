@@ -40,6 +40,29 @@ fn help_overlay_opens_in_normal_with_header_and_nav_entries() {
 }
 
 #[test]
+fn help_overlay_documents_explicit_encoding_on_the_e_entry() {
+    // #138／#140：`?` 一覽的 `:e [路徑]` 條目 key 保持穩定（CODING_STANDARDS
+    // Help directory），desc 要說得出 CSV 可用 `++enc=編碼`。
+    let mut h = Harness::new(200, 80);
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let text = h.buffer_text();
+    let entry = text
+        .lines()
+        .find(|line| compact(line).contains(":e[路徑]"))
+        .unwrap_or_else(|| panic!("help overlay must list the :e entry:\n{text}"));
+    assert!(
+        compact(entry).contains("++enc=編碼"),
+        "the :e entry must mention ++enc= for CSV:\n{entry}"
+    );
+    assert!(
+        compact(entry).contains(":e!強制"),
+        "the :e entry must keep the :e! forcing hint:\n{entry}"
+    );
+}
+
+#[test]
 fn help_overlay_close_clears_first_frame_without_remnants() {
     // #74：關閉說明覆蓋後的第一幀須與主迴圈同策全量重繪；舊 harness 只在
     // 覆蓋可見時清除，關閉後首幀會留下說明文字（diff 只覆寫有畫到的格）。
