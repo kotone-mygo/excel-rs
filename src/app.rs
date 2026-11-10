@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
+use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
@@ -178,6 +179,24 @@ fn opened_status(path: &Path, summary: &crate::load::LoadSummary) -> String {
         format!("已開啟 {}", path.display())
     } else {
         format!("已開啟 {}（{}）", path.display(), notices.join("；"))
+    }
+}
+
+/// 狀態列的拒絕措辭（#135）：沿用 #91／#92 的句子，路徑位置各自不同。
+///
+/// 准入理由本身不帶路徑；哪一句要重複路徑、路徑放在前面或中間，是狀態列
+/// 這個邊緣的決定（啟動訊息自己有一份 `excel-rs: 開啟失敗：…`）。
+fn refusal_status(path: &Path, refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::InvalidName => format!("無效的檔名：{}", path.display()),
+        Refusal::MissingFile => format!("檔案不存在：{}", path.display()),
+        Refusal::Directory => format!("開啟失敗：{}：是目錄", path.display()),
+        Refusal::NotAFile => format!("開啟失敗：{}：不是檔案", path.display()),
+        Refusal::NotSaveTarget => {
+            format!("{}：{}", crate::format::SAVE_TARGET_REASON, path.display())
+        }
+        Refusal::AlreadyExists => format!("檔案已存在：{}（用 :e 開啟）", path.display()),
+        Refusal::MissingParent(parent) => format!("目錄不存在：{}", parent.display()),
     }
 }
 
@@ -2753,64 +2772,63 @@ impl AppState {
         self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
     }
 
-    /// 讀取既有 xlsx／csv 換成目前文件（#91、#96）：只讀不寫，失敗不動目前文件。
+    /// 套用已准入的計畫（#135）：讀取既有檔或換成新檔；失敗不動目前文件。
     ///
-    /// 狀態列只放一級訊息；讀取器（calamine／CSV）的解析細節寫 log，不上畫面。
-    /// 路徑級錯誤（無效檔名、缺檔、非普通檔）先擋，不把 OS 原文交給讀取器。
-    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
-        if !crate::path::has_file_name(path) {
-            return Err(format!("無效的檔名：{}", path.display()));
-        }
-        if !path.exists() {
-            return Err(format!("檔案不存在：{}", path.display()));
-        }
-        if path.is_dir() {
-            return Err(format!("開啟失敗：{}：是目錄", path.display()));
-        }
-        if !path.is_file() {
-            return Err(format!("開啟失敗：{}：不是檔案", path.display()));
-        }
-        let loaded = crate::io::load_workbook_with_summary(path).map_err(|e| {
-            if let Some(detail) = e.log_detail() {
-                append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+    /// 路徑級檢查（檔名、存在、目錄、存檔目標、父目錄）已由
+    /// [`crate::admission`] 完成；這裡只讀取、換文件與寫狀態列。讀取器的
+    /// 解析細節寫 log，狀態列只放一級原因。
+    pub(crate) fn apply_admitted(
+        &mut self,
+        admitted: Admitted,
+    ) -> Result<(), crate::load::LoadError> {
+        match admitted {
+            Admitted::Open(path) => {
+                let loaded = crate::io::load_workbook_with_summary(&path).inspect_err(|e| {
+                    if let Some(detail) = e.log_detail() {
+                        append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
+                    }
+                })?;
+                let status = opened_status(&path, &loaded.summary);
+                self.replace_document(loaded.workbook, Some(path));
+                self.set_status(status);
             }
-            format!("開啟失敗：{}：{e}", path.display())
-        })?;
-        self.replace_document(loaded.workbook, Some(path.to_path_buf()));
-        self.set_status(opened_status(path, &loaded.summary));
+            Admitted::New(path) => {
+                let status = format!("新檔：{}", path.display());
+                self.replace_document(Workbook::new(), Some(path));
+                self.set_status(status);
+            }
+        }
         Ok(())
     }
 
-    /// 建立新檔（#92）：換成空白活頁簿，可選存檔目標；不寫磁碟。
-    ///
-    /// 無效檔名、目標已存在或父目錄不存在都拒絕，目前文件不變；裸檔名的
-    /// 空父目錄視為 cwd。成功訊息依有無目標給 `新檔：<路徑>`／`新檔：未命名`。
+    /// 無路徑的 `:new`（#92）：換成未命名空白簿。
+    pub(crate) fn new_untitled(&mut self) {
+        self.replace_document(Workbook::new(), None);
+        self.set_status("新檔：未命名".to_string());
+    }
+
+    /// 過渡入口（#135 階段 2）：`main` 尚未改走准入，階段 3 刪除。
+    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        let admitted = admission::admit(path, Intent::Open)
+            .map_err(|refusal| refusal_status(path, &refusal))?;
+        self.apply_admitted(admitted)
+            .map_err(|err| format!("開啟失敗：{}：{err}", path.display()))
+    }
+
+    /// 過渡入口（#135 階段 2）：`main` 尚未改走准入，階段 3 刪除。
     pub fn new_document(&mut self, path: Option<PathBuf>) -> Result<(), String> {
-        if let Some(target) = path.as_deref() {
-            if !crate::path::has_file_name(target) {
-                return Err(format!("無效的檔名：{}", target.display()));
+        match path {
+            None => {
+                self.new_untitled();
+                Ok(())
             }
-            if !crate::format::Format::is_save_target(target) {
-                return Err(format!(
-                    "{}：{}",
-                    crate::format::SAVE_TARGET_REASON,
-                    target.display()
-                ));
-            }
-            if target.exists() {
-                return Err(format!("檔案已存在：{}（用 :e 開啟）", target.display()));
-            }
-            if let Some(parent) = crate::path::missing_parent(target) {
-                return Err(format!("目錄不存在：{}", parent.display()));
+            Some(target) => {
+                let admitted = admission::admit(&target, Intent::New)
+                    .map_err(|refusal| refusal_status(&target, &refusal))?;
+                self.apply_admitted(admitted)
+                    .map_err(|err| format!("開啟失敗：{}：{err}", target.display()))
             }
         }
-        let status = match path.as_deref() {
-            Some(target) => format!("新檔：{}", target.display()),
-            None => "新檔：未命名".to_string(),
-        };
-        self.replace_document(Workbook::new(), path);
-        self.set_status(status);
-        Ok(())
     }
 
     /// `:set` 子命令（`vim on|off`、`mouse on|off`，空白寬容）。
@@ -2929,8 +2947,13 @@ impl AppState {
                     self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
                 } else {
                     let path = PathBuf::from(&rest);
-                    if let Err(e) = self.open_path(&path) {
-                        self.report_error(e);
+                    match admission::admit(&path, Intent::Open) {
+                        Ok(admitted) => {
+                            if let Err(err) = self.apply_admitted(admitted) {
+                                self.report_error(format!("開啟失敗：{}：{err}", path.display()));
+                            }
+                        }
+                        Err(refusal) => self.report_error(refusal_status(&path, &refusal)),
                     }
                 }
                 false
@@ -2938,10 +2961,17 @@ impl AppState {
             "new" | "new!" => {
                 if head == "new" && self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
+                } else if rest.is_empty() {
+                    self.new_untitled();
                 } else {
-                    let path = (!rest.is_empty()).then(|| PathBuf::from(&rest));
-                    if let Err(e) = self.new_document(path) {
-                        self.report_error(e);
+                    let path = PathBuf::from(&rest);
+                    match admission::admit(&path, Intent::New) {
+                        Ok(admitted) => {
+                            if let Err(err) = self.apply_admitted(admitted) {
+                                self.report_error(format!("開啟失敗：{}：{err}", path.display()));
+                            }
+                        }
+                        Err(refusal) => self.report_error(refusal_status(&path, &refusal)),
                     }
                 }
                 false
