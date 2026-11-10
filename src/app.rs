@@ -13,7 +13,7 @@ use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
-use crate::encoding::{EncodingChoice, EncodingOutcome, FileEncoding};
+use crate::encoding::{EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding};
 use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
@@ -172,10 +172,9 @@ fn opened_status(
         && outcome.encoding != FileEncoding::Utf8
     {
         let label = outcome.encoding.label();
-        notices.push(if outcome.auto {
-            format!("自動偵測 {label}")
-        } else {
-            label.to_string()
+        notices.push(match outcome.origin {
+            EncodingOrigin::Detected => format!("自動偵測 {label}"),
+            EncodingOrigin::Explicit => label.to_string(),
         });
     }
     let truncation = summary.truncation;

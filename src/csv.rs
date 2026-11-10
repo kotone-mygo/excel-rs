@@ -21,6 +21,8 @@
 //! 未指定編碼時（#141）：同一份樣本嚴格解 UTF-8，0 個錯誤序列就是 UTF-8、
 //! 1–2 個維持 UTF-8 錯誤、3 個以上才交給 [`crate::encoding::detect`] 評分；
 //! 六個候選全部淘汰才是「無法辨識編碼」。明確指定（含 `utf-8`）跳過偵測。
+//! 樣本可能只是檔案的 prefix（>1 MiB）：只有這種切口可以容許尾端不完整的
+//! 多位元組序列；樣本就是整檔時，EOF 的殘缺照嚴格解碼與錯誤序列計數。
 //!
 //! [檔案編碼]: crate::encoding::FileEncoding
 //!
@@ -74,22 +76,29 @@ pub(crate) enum CsvError {
 }
 
 /// 檔首防呆與偵測樣本上限：最多 1 MiB 或 EOF（#142、#141、ADR-0032）。
-pub(crate) const SAMPLE_LIMIT: usize = 1024 * 1024;
+const SAMPLE_LIMIT: usize = 1024 * 1024;
 
 /// UTF-8 BOM（#142）：檔案宣告自己是 UTF-8，優先於明確指定。
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// 讀取檔首樣本供防呆判斷（#142）：最多 [`SAMPLE_LIMIT`] 或 EOF。
 ///
-/// 讀完由呼叫端把樣本接回剖析器（`Cursor::new(sample).chain(input)`）續讀；
-/// 這裡不重開檔，也不把整檔放進記憶體。
-fn read_sample<R: BufRead>(input: &mut R) -> Result<Vec<u8>, CsvError> {
+/// 回傳 `(sample, truncated)`：`truncated` 代表樣本只是檔案的 prefix（讀滿
+/// 上限後輸入還有資料），不是整檔。呼叫端用它決定可不可以容許尾端不完整
+/// 的多位元組序列；讀完由呼叫端把樣本接回剖析器
+/// （`Cursor::new(sample).chain(input)`）續讀，這裡不重開檔，也不把整檔放進
+/// 記憶體。
+fn read_sample<R: BufRead>(input: &mut R) -> Result<(Vec<u8>, bool), CsvError> {
     let mut sample = Vec::new();
     (&mut *input)
         .take(SAMPLE_LIMIT as u64)
         .read_to_end(&mut sample)
         .map_err(CsvError::Io)?;
-    Ok(sample)
+    // 讀滿上限才可能還有後續；`fill_buf` 只看下一個 byte 是否已在緩衝，不會
+    // 消耗它，之後的剖析仍從同一個 `input` 續讀。
+    let truncated =
+        sample.len() == SAMPLE_LIMIT && !input.fill_buf().map_err(CsvError::Io)?.is_empty();
+    Ok((sample, truncated))
 }
 
 /// 檔首樣本的分類（#142）：防呆判定與 BOM 的處理方式。
@@ -171,7 +180,8 @@ pub(crate) struct CsvRows {
 /// 先讀檔首樣本（[`read_sample`]，最多 1 MiB 或 EOF）做防呆判定
 /// （[`classify_sample`]）：ZIP／OLE magic、UTF-16 BOM、UTF-8 BOM、NUL
 /// 都在這裡處理（#142）；樣本接著接回剖析器，不會把整檔放進記憶體、也不
-/// 重開檔。
+/// 重開檔。樣本只是檔案 prefix 時，只有樣本尾端的不完整序列可以是取樣切口；
+/// 檔案小於上限、在 EOF 真的殘缺的多位元組序列照嚴格解碼失敗。
 ///
 /// `choice` 是這次開啟的編碼選擇（#138）：`Auto` 先嚴格解 UTF-8，0 個錯誤
 /// 序列就是 UTF-8、1–2 個維持 UTF-8 錯誤、≥3 個才偵測（#141）；`Explicit`
@@ -185,7 +195,7 @@ pub(crate) fn read_rows<R: BufRead>(
     // 檔首樣本（#142）：容器 magic、BOM 與 NUL 都看同一份，最多 1 MiB 或
     // EOF；看完把樣本接回剖析器續讀，不整檔進記憶體、不重開檔。#141 的
     // 偵測也用這一份樣本，不另外讀檔。
-    let mut sample = read_sample(&mut input)?;
+    let (mut sample, truncated) = read_sample(&mut input)?;
     let bom_len = match classify_sample(&sample) {
         SampleKind::NotCsv { magic } => return Err(CsvError::NotCsv { magic }),
         SampleKind::Utf16 { detail } => return Err(CsvError::Utf16 { detail }),
@@ -203,7 +213,7 @@ pub(crate) fn read_rows<R: BufRead>(
     } else {
         match choice {
             EncodingChoice::Explicit(encoding) => encoding,
-            EncodingChoice::Auto => resolve_auto_encoding(&sample)?,
+            EncodingChoice::Auto => resolve_auto_encoding(&sample, truncated)?,
         }
     };
     let mut input = BufReader::new(Cursor::new(sample).chain(input));
@@ -339,9 +349,10 @@ pub(crate) fn read_rows<R: BufRead>(
 /// - 1–2 個 → 維持既有 UTF-8 錯誤、不猜（只壞一兩個 byte 的是壞掉的 UTF-8）。
 /// - ≥3 個 → 偵測；六個候選全部淘汰 → `無法辨識編碼`。
 ///
-/// 樣本尾端的不完整序列由 [`encoding::utf8_errors`] 視為取樣切口、不計入。
-fn resolve_auto_encoding(sample: &[u8]) -> Result<FileEncoding, CsvError> {
-    let (errors, first_offset) = encoding::utf8_errors(sample);
+/// 樣本尾端的不完整序列只有樣本真是檔案 prefix 時才由
+/// [`encoding::utf8_errors`] 視為取樣切口、不計入；EOF 的真殘缺照常計數。
+fn resolve_auto_encoding(sample: &[u8], truncated: bool) -> Result<FileEncoding, CsvError> {
+    let (errors, first_offset) = encoding::utf8_errors(sample, truncated);
     if errors == 0 {
         return Ok(FileEncoding::Utf8);
     }
@@ -351,7 +362,7 @@ fn resolve_auto_encoding(sample: &[u8]) -> Result<FileEncoding, CsvError> {
             offset: first_offset,
         });
     }
-    encoding::detect(sample).ok_or_else(|| CsvError::Unidentified {
+    encoding::detect(sample, truncated).ok_or_else(|| CsvError::Unidentified {
         detail: format!("樣本有 {errors} 個 UTF-8 錯誤序列；六個候選全部淘汰"),
     })
 }
@@ -481,7 +492,7 @@ impl CsvSource {
             truncation,
             encoding: Some(EncodingOutcome {
                 encoding: parsed.encoding,
-                auto: choice.is_auto(),
+                origin: choice.origin(),
             }),
         })
     }
