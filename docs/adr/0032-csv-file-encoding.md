@@ -173,3 +173,16 @@ UTF-8，**解不開才**做編碼偵測，結果在狀態列揭露為「自動�
   單元測試。
 - 後續（另開票，不在本輪）：UTF-16／UTF-32 的實際解碼；`.tsv` 等文字副檔名；
   更強的偵測（樣本策略、字表）；`config.toml` 預設編碼若真的有需求。
+
+## 驗收
+
+實機畫面用既有的 PTY 驗收工具（`docs/agents/spec-workflow.md`
+「Rendered-screen acceptance」）；兩者都先 `./scripts/cargo.sh build`：
+
+- `scripts/pty_cases/csv_encoding_cli.py`：以 `--encoding big5` 啟動，斷言 grid
+  中文與狀態列 canonical `big5`。
+  `./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding_cli.py`
+- `scripts/pty_cases/csv_encoding.py`：同一個 Big5 fixture 不指定編碼啟動（斷言
+  grid 中文與 `自動偵測 big5`），再以 `:e ++enc=cp950 <csv>` 在 app 內覆寫（斷言
+  grid 中文、狀態列 `big5`、沒有「自動偵測」）。
+  `./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding.py`
