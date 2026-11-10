@@ -151,6 +151,20 @@ mod tests {
     }
 
     #[test]
+    fn take_key_consumes_only_the_key() {
+        let mut p = NumericPrefix::default();
+        assert_eq!(p.take_key(), None);
+        p.arm(PendingKey::R);
+        assert_eq!(p.take_key(), Some(PendingKey::R));
+        assert_eq!(p.key(), None);
+        // `g29g`：先取 key，count 留給 resolve。
+        p.push_digit('2');
+        p.arm(PendingKey::G);
+        assert_eq!(p.take_key(), Some(PendingKey::G));
+        assert_eq!(p.count(), Some(2));
+    }
+
+    #[test]
     fn count_and_key_coexist_for_prefixed_gg() {
         let mut p = NumericPrefix::default();
         p.arm(PendingKey::G);
