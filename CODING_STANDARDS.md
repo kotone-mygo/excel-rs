@@ -100,6 +100,39 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `tests/cli.rs` seams. No new test seam is added (ADR-0015's four are
   unchanged).
 
+## CSV encoding (`src/encoding.rs`)
+
+- Detection lives only in `encoding::detect`. The CSV reader decides *whether*
+  to call it — `Auto` samples the head, 0 invalid UTF-8 sequences means UTF-8,
+  1–2 mean the UTF-8 error, and only 3+ reach detection — but `csv` never
+  scores, ranks or selects a codec itself. A second detector or a fallback
+  decoder in `csv` is a breach.
+- The encoding choice is a read parameter. `cli` and `:e` parse
+  `--encoding`/`++enc=` into `EncodingChoice`, pass it through
+  `io::load_workbook_with_encoding` to the CSV reader, and into
+  `Loaded`/`Source::encoding` only so the status line can report it. It never
+  enters `admission`: `Intent`, `Admitted` and `Refusal` stay path-only. It is
+  not document state either — no config default, no `:set encoding`, no title
+  bar, no remembering across opens, no effect on `:w <file>.xlsx`.
+- The head sniff has one order and one owner: ZIP/OLE magic → UTF-16 BOM error
+  → UTF-8 BOM → NUL → explicit choice → `Auto` UTF-8 check/detection. A UTF-8
+  BOM is the file's declaration and wins over `++enc=` (strip it, decode
+  UTF-8); a UTF-16 BOM is always refused. Never decode UTF-16 here: its line
+  breaks sit inside code units and need a different reader shape.
+- Display and payload are split (ADR-0029). `CsvDecode`/`CsvUtf16`/`CsvNul`/
+  `CsvEncodingUnidentified` Display is one user-facing sentence carrying the
+  canonical label; byte offsets, BOM kinds and detection score summaries ride
+  in the `detail` payload to the log only. Never put "byte" or a raw score on
+  the status line.
+- Labels are canonical. Aliases (`cp950`, `gb2312`, `sjis`, `latin1`, …) are
+  parse input only; status lines and error messages always print
+  `FileEncoding::label`/`error_label`.
+- Fixtures are test inputs, not repo artifacts: generate the bytes from UTF-8
+  text with `encoding_rs` (or a byte literal) in the test, or with the case's
+  encoder in `startup_arguments()`. Do not commit encoded CSV files, and do not
+  test score weights or `encoding_rs`'s mapping — the contract is the chosen
+  label plus what the grid and status line show.
+
 ## Row display (`src/ui/row.rs`)
 
 - Visible-row text composition lives only in `RowDisplay`: the off-screen
