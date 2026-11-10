@@ -45,6 +45,10 @@ pub(crate) enum LoadError {
         /// byte offset 等細節，只進 log。
         detail: String,
     },
+    /// CSV 樣本 UTF-8 解不開、六個候選編碼全部淘汰（#141）：無法判定編碼；
+    /// 評分摘要留在 payload 供呼叫端寫 log（ADR-0029 的分工）。
+    #[error("無法辨識編碼（請用 --encoding 指定）")]
+    CsvEncodingUnidentified(String),
     /// 檔首是 UTF-16 BOM（#142）：不支援 UTF-16，不嘗試解碼；BOM 與讀取器
     /// 細節留在 payload 供呼叫端寫 log（ADR-0029 的分工）。
     #[error("不支援 UTF-16（請另存 UTF-8 CSV）")]
@@ -71,6 +75,7 @@ impl LoadError {
             Self::Parse(detail)
             | Self::Password(detail)
             | Self::CsvDecode { detail, .. }
+            | Self::CsvEncodingUnidentified(detail)
             | Self::CsvUtf16(detail)
             | Self::CsvNul(detail)
             | Self::Mismatch { detail, .. } => Some(detail),

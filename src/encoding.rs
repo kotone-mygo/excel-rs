@@ -5,12 +5,15 @@
 //! 不隨文件保存。[`EncodingChoice`] 表示這次開啟是未指定（`Auto`）或由
 //! `:e ++enc=` 明確指定；[`FileEncoding`] 是實際用來把位元組讀成文字的編碼。
 //!
-//! 本模組是純函式：不碰磁碟、不依賴 `csv`／`io`／`load`。偵測（#141）也將
-//! 只存在這裡，CSV 剖析器不評分（ADR-0032）。
+//! 本模組是純函式：不碰磁碟、不依賴 `csv`／`io`／`load`。編碼偵測（#141、[`detect`]）
+//! 也只存在這裡，CSV 剖析器不評分（ADR-0032）。
 //!
 //! #138 開放 UTF-8 與 Big5（別名 `cp950`／`ms950`）；#139 擴到 GBK、GB18030、
-//! Shift_JIS、EUC-KR 與 Windows-1252。未指定時的編碼偵測由 #141 接上（在那
-//! 之前 `Auto` 就是嚴格 UTF-8）。
+//! Shift_JIS、EUC-KR 與 Windows-1252。#141 接上未指定時、UTF-8 解不開後的
+//! 偵測：六個候選嚴格解碼、淘汰不像話的解碼結果，再用常用字命中率取最高分；
+//! 選錯由狀態列揭露與 `++enc=` 覆寫兜底，不做信心門檻拒絕（ADR-0032）。
+
+use std::sync::OnceLock;
 
 /// 使用者可指定、實際用來解碼 CSV 的檔案編碼。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,15 +104,7 @@ pub(crate) enum EncodingChoice {
 }
 
 impl EncodingChoice {
-    /// 這次解碼實際要用的編碼；`Auto` 在 #141 之前就是嚴格 UTF-8。
-    pub(crate) fn resolved(self) -> FileEncoding {
-        match self {
-            Self::Auto => FileEncoding::Utf8,
-            Self::Explicit(encoding) => encoding,
-        }
-    }
-
-    /// 這次的編碼是自動判定還是使用者明確指定（#141 的狀態列要分辨）。
+    /// 這次的編碼是自動判定還是使用者明確指定（狀態列要分辨）。
     pub(crate) fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
     }
@@ -124,4 +119,262 @@ pub(crate) struct EncodingOutcome {
     pub(crate) encoding: FileEncoding,
     /// true 代表未指定、由程式判定；false 代表 `++enc=` 明確指定。
     pub(crate) auto: bool,
+}
+
+// ---- 編碼偵測（#141、ADR-0032） ----
+
+/// PUA 比例上限：超過即淘汰（正常文字不該 >10%；DETECTION §2.7）。
+const PUA_MAX_RATIO: f64 = 0.10;
+/// PUA 比例的扣分權重：5% PUA 扣 0.10，足以壓下邊緣錯誤候選。
+const PUA_WEIGHT: f64 = 2.0;
+/// windows-1252 的符號比例扣分權重（法文重音字母不扣、解碼垃圾要扣）。
+const SYMBOL_WEIGHT: f64 = 0.50;
+/// windows-1252 的「ASCII 為主」上限：非 ASCII 位元組佔比超過即淘汰。
+const CP1252_MAX_HIGH_RATIO: f64 = 0.20;
+/// 合理性下限：低於此分數的候選淘汰；全部淘汰才回「無法辨識」。
+const SCORE_FLOOR: f64 = 0.20;
+/// 樣本尾端最多可能少幾個 bytes 才是一個完整的字元（GB18030 4-byte 最長）。
+const MAX_TRAILING_TRIM: usize = 3;
+
+/// 內嵌常用字表：繁中（Big5 編得出來的字）。
+///
+/// 手選資料集（表格／欄名、地址、姓名、高頻功能字；DETECTION §3.2）；
+/// membership 不看順序。總量約 1–2 KiB，不是從語料產生的頻率模型。
+const TRAD_COMMON: &str = "姓名電話地址金額日期備註數量代號產客戶訂單發票付款完成待確認取消總計樓層室街巷弄市區縣鄉鎮村里路段陳怡淑芬玲婷俊宏佩珊宗翰惠傑佳蓉詩涵柏勳雯偉豪君志華建安的一是不了在人有我他這們中來上大為和國到以說時要就出會可也你對生能而子那得於著下自之年過後作裡用道行所然家種事方多經麼去法學如都同現當沒動面起看定";
+
+/// 內嵌常用字表：簡中（GBK 編得出來的字；與繁中表刻意大量重疊）。
+const SIMP_COMMON: &str = "姓名电话地址金额日期备注数量代号产客户订单发票付款完成待确认取消总计楼层室街巷弄市区县乡镇村里路段陈怡淑芬玲婷俊宏佩珊宗翰惠杰佳蓉诗涵柏勋雯伟豪君志华建安的一是不了在人有我这个们中来上大为和国到以说时要就出会可也你对生能而子那得于着下自之年过后作用道行所然家种事方多经么去法学如都同现当没动面起看定天";
+
+/// 內嵌常用字表：日文平假名／基本片假名／濁音（不含半角片假名）。
+const KANA_COMMON: &str = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲンガギグゲゴザジズゼゾダデドー";
+
+/// 內嵌常用字表：日文漢字（姓名、地址、商務）。
+const KANJI_JA_COMMON: &str = "区市中県田京一都北金済大発太阪府博多屋町福岡央宮広島神条西藤美山川支払確認請求書行返手続完了送待保留部入名番郎東千代丸内駅前木愛知古紙海道札";
+
+/// 內嵌常用字表：韓文音節（不含漢字）。
+const HANGUL_COMMON: &str = "이다는의을를에가서로하고수있한지주시정기대사리구나도게니어야여오우자장전조중진차천최타파포해현호회후희금액원번날짜비완료확인결제환불배송보류입부분상품객문발견적세합계단량명칭소화름담당직위은행카드영증매출익손실용예산목표월간연일늘내초년토았었겠네요습까죠며면만와과랑처럼터으된될할같울광충북남강경동길백유창춘순항혜형김박윤임신권황안홍허심노곽성민탁국추석선설마";
+
+/// 內嵌常用字表：西歐重音字母（不含符號／標點；那些是 cp1252 的扣分項）。
+const LATIN_ACCENTED: &str = "àâäçéèêëîïôöùûüÿœæñáíóúãõßøåÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸŒÆÑÁÍÓÚÃÕšžŠŽ";
+
+/// 常用字表：第一次使用時排序、去重，之後二分搜尋。
+///
+/// 每張表只有 57–180 個字；`OnceLock` 是 process 內唯讀快取，模組仍是純函式。
+/// 不用 `str::contains(char)`：1 MiB × 6 候選會退化成 O(sample × table)。
+struct CharTable {
+    raw: &'static str,
+    sorted: OnceLock<Vec<char>>,
+}
+
+impl CharTable {
+    const fn new(raw: &'static str) -> Self {
+        Self {
+            raw,
+            sorted: OnceLock::new(),
+        }
+    }
+
+    fn contains(&self, c: char) -> bool {
+        let sorted = self.sorted.get_or_init(|| {
+            let mut chars: Vec<char> = self.raw.chars().collect();
+            chars.sort_unstable();
+            chars.dedup();
+            chars
+        });
+        sorted.binary_search(&c).is_ok()
+    }
+}
+
+static TRAD: CharTable = CharTable::new(TRAD_COMMON);
+static SIMP: CharTable = CharTable::new(SIMP_COMMON);
+static KANA: CharTable = CharTable::new(KANA_COMMON);
+static KANJI_JA: CharTable = CharTable::new(KANJI_JA_COMMON);
+static HANGUL: CharTable = CharTable::new(HANGUL_COMMON);
+static LATIN: CharTable = CharTable::new(LATIN_ACCENTED);
+
+/// 偵測候選：一個編碼、它評分用的常用字表，與 windows-1252 的額外條件。
+struct Candidate {
+    encoding: FileEncoding,
+    tables: &'static [&'static CharTable],
+    is_cp1252: bool,
+}
+
+/// 候選順序（ADR-0032）：同時是同分順序——以 strict `>` 更新，先出現者贏。
+/// `gbk` 在 `gb18030` 之前：兩者 decoder 相同、永遠精確同分，inline 4-byte
+/// 序列在 Auto 下顯示 `gbk`（文字仍正確；`++enc=gb18030` 才是 gb18030 標籤）。
+const CANDIDATES: [Candidate; 6] = [
+    Candidate {
+        encoding: FileEncoding::Big5,
+        tables: &[&TRAD],
+        is_cp1252: false,
+    },
+    Candidate {
+        encoding: FileEncoding::Gbk,
+        tables: &[&SIMP],
+        is_cp1252: false,
+    },
+    Candidate {
+        encoding: FileEncoding::Gb18030,
+        tables: &[&SIMP],
+        is_cp1252: false,
+    },
+    Candidate {
+        encoding: FileEncoding::ShiftJis,
+        tables: &[&KANA, &KANJI_JA],
+        is_cp1252: false,
+    },
+    Candidate {
+        encoding: FileEncoding::EucKr,
+        tables: &[&HANGUL],
+        is_cp1252: false,
+    },
+    Candidate {
+        encoding: FileEncoding::Windows1252,
+        tables: &[&LATIN],
+        is_cp1252: true,
+    },
+];
+
+/// 從 CSV 檔首樣本偵測編碼（#141、ADR-0032）：取最高分的候選，全部淘汰回
+/// `None`。
+///
+/// 純函式，只看 bytes：呼叫端負責「UTF-8 有 ≥3 個錯誤序列才呼叫」與樣本
+/// 上限；不重開檔。樣本尾端允許切在多 byte 字元中間（1 MiB 取樣邊界），由
+/// [`decode_for_detection`] 容許尾端 0–3 bytes 的不完整序列。
+///
+/// 不做信心門檻拒絕：分數最高者當選並由狀態列揭露；選錯可由使用者以
+/// `++enc=` 覆寫。只有全部候選都低於合理性下限才回 `None`。
+pub(crate) fn detect(sample: &[u8]) -> Option<FileEncoding> {
+    if sample.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, FileEncoding)> = None;
+    for candidate in &CANDIDATES {
+        let Some(score) = candidate.score(sample) else {
+            continue;
+        };
+        // strict `>`：同分時先出現的候選贏（`gbk` 先於 `gb18030`）。
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, candidate.encoding));
+        }
+    }
+    best.map(|(_, encoding)| encoding)
+}
+
+/// 樣本嚴格解 UTF-8 的錯誤序列數量與第一個錯誤的 byte offset（#141）。
+///
+/// 呼叫端用 0／1–2／≥3 決定 UTF-8、維持 UTF-8 錯誤、或進入偵測（ADR-0032）。
+/// 尾端不完整的序列（`error_len() == None`，依定義只會落在樣本結尾）是
+/// 1 MiB 取樣切口，不是檔案的錯誤：忽略它，其餘位元組照常計數——否則一個
+/// 真有 2 個錯誤的 UTF-8 檔可能因為尾端被切而變成 3 個、誤觸發偵測。
+pub(crate) fn utf8_errors(sample: &[u8]) -> (usize, usize) {
+    let mut errors = 0;
+    let mut first_offset = 0;
+    let mut consumed = 0;
+    let mut rest = sample;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(_) => return (errors, first_offset),
+            Err(error) => {
+                let at = consumed + error.valid_up_to();
+                if errors == 0 {
+                    first_offset = at;
+                }
+                let Some(len) = error.error_len() else {
+                    // 樣本尾端的不完整序列：取樣切口，不計入。
+                    return (errors, first_offset);
+                };
+                errors += 1;
+                consumed += error.valid_up_to() + len;
+                rest = &rest[error.valid_up_to() + len..];
+            }
+        }
+    }
+}
+
+impl Candidate {
+    /// 嚴格解碼、淘汰與評分；`None` 代表這個候選被淘汰。
+    ///
+    /// 分數 = 非 ASCII 字元的字表命中率 − PUA 比例加權（windows-1252 另扣
+    /// 符號比例）。ASCII 不進分母：CSV 的逗號、數字對所有候選都一樣，不該
+    /// 稀釋腳本訊號（DETECTION §2.4）。
+    fn score(&self, sample: &[u8]) -> Option<f64> {
+        let text = decode_for_detection(self.encoding.encoding(), sample)?;
+        let high_bytes = sample.iter().filter(|&&byte| byte >= 0x80).count();
+        let high_ratio = high_bytes as f64 / sample.len() as f64;
+
+        let mut non_ascii = 0u64;
+        let mut hits = 0u64;
+        let mut pua = 0u64;
+        let mut symbols = 0u64;
+        for ch in text.chars() {
+            // C0／C1 控制字元（TAB／LF／CR 除外）是解碼垃圾：整組淘汰。
+            if is_control(ch) {
+                return None;
+            }
+            if ch.is_ascii() {
+                continue;
+            }
+            non_ascii += 1;
+            if is_pua(ch) {
+                pua += 1;
+            }
+            if self.tables.iter().any(|table| table.contains(ch)) {
+                hits += 1;
+            }
+            if self.is_cp1252 && !ch.is_alphanumeric() && !ch.is_whitespace() {
+                symbols += 1;
+            }
+        }
+        if non_ascii == 0 {
+            return None;
+        }
+        let pua_ratio = pua as f64 / non_ascii as f64;
+        if pua_ratio > PUA_MAX_RATIO {
+            return None;
+        }
+        if self.is_cp1252 && high_ratio > CP1252_MAX_HIGH_RATIO {
+            return None;
+        }
+        let mut score = hits as f64 / non_ascii as f64 - PUA_WEIGHT * pua_ratio;
+        if self.is_cp1252 {
+            score -= SYMBOL_WEIGHT * (symbols as f64 / non_ascii as f64);
+        }
+        (score >= SCORE_FLOOR).then_some(score)
+    }
+}
+
+/// 候選的嚴格解碼，容許樣本尾端切在多 byte 字元中間（#141、DETECTION §2.2）。
+///
+/// 逐一試尾端少 0..=3 bytes，回第一個成功者；這只影響樣本結尾的不完整序列，
+/// 不會把中間的 malformed 藏起來。不要一次硬切 3 bytes：對 2-byte 編碼可能
+/// 反而切到前一個完整字元的中間。
+fn decode_for_detection(encoding: &'static encoding_rs::Encoding, sample: &[u8]) -> Option<String> {
+    for cut in 0..=MAX_TRAILING_TRIM {
+        if cut > sample.len() {
+            break;
+        }
+        if let Some(text) = encoding
+            .decode_without_bom_handling_and_without_replacement(&sample[..sample.len() - cut])
+        {
+            return Some(text.into_owned());
+        }
+    }
+    None
+}
+
+/// C0／C1 控制字元（TAB、LF、CR 允許）；NUL 在呼叫端已先擋，這裡是第二層。
+fn is_control(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F..=0x9F
+    )
+}
+
+/// Unicode 私人使用區（PUA）：大量出現代表解碼其實錯了。
+fn is_pua(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
 }

@@ -18,6 +18,10 @@
 //! 定為 UTF-8，優先於明確指定）、NUL 位元組（不是 CSV）；樣本讀完接回剖析器
 //! 續讀，不整檔進記憶體、不重開檔。
 //!
+//! 未指定編碼時（#141）：同一份樣本嚴格解 UTF-8，0 個錯誤序列就是 UTF-8、
+//! 1–2 個維持 UTF-8 錯誤、3 個以上才交給 [`crate::encoding::detect`] 評分；
+//! 六個候選全部淘汰才是「無法辨識編碼」。明確指定（含 `utf-8`）跳過偵測。
+//!
 //! [檔案編碼]: crate::encoding::FileEncoding
 //!
 //! 上限（#97、#116）：列／欄上限由呼叫端傳入，剖析器不讀模型常數；逐列
@@ -28,7 +32,7 @@
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
-use crate::encoding::{EncodingChoice, EncodingOutcome, FileEncoding};
+use crate::encoding::{self, EncodingChoice, EncodingOutcome, FileEncoding};
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{CsvTruncation, LoadError, LoadSummary, SheetLoad, Source};
 use crate::model::{Cell, Worksheet};
@@ -64,10 +68,13 @@ pub(crate) enum CsvError {
     /// 樣本含 NUL 位元組（#142）：不是 CSV；`offset` 是第一個 NUL 的位置，
     /// 只進 log。
     Nul { offset: usize },
+    /// 樣本 UTF-8 錯誤 ≥3 個、六個候選編碼全部淘汰（#141）：無法辨識編碼；
+    /// `detail` 是 log 用的評分摘要。
+    Unidentified { detail: String },
 }
 
-/// 檔首防呆樣本上限：最多 1 MiB 或 EOF（#142、ADR-0032）。
-const SAMPLE_LIMIT: usize = 1024 * 1024;
+/// 檔首防呆與偵測樣本上限：最多 1 MiB 或 EOF（#142、#141、ADR-0032）。
+pub(crate) const SAMPLE_LIMIT: usize = 1024 * 1024;
 
 /// UTF-8 BOM（#142）：檔案宣告自己是 UTF-8，優先於明確指定。
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -166,16 +173,18 @@ pub(crate) struct CsvRows {
 /// 都在這裡處理（#142）；樣本接著接回剖析器，不會把整檔放進記憶體、也不
 /// 重開檔。
 ///
-/// `choice` 是這次開啟的編碼選擇（#138）：`Auto` 在 #141 之前就是嚴格
-/// UTF-8，`Explicit` 以指定編碼逐欄嚴格解碼；解不開是硬錯誤，不做 `�`
-/// 有損替換。UTF-8 BOM 是檔案的宣告，優先於明確指定（#142）。
+/// `choice` 是這次開啟的編碼選擇（#138）：`Auto` 先嚴格解 UTF-8，0 個錯誤
+/// 序列就是 UTF-8、1–2 個維持 UTF-8 錯誤、≥3 個才偵測（#141）；`Explicit`
+/// 一律跳過偵測、以指定編碼逐欄嚴格解碼。解不開是硬錯誤，不做 `�` 有損
+/// 替換。UTF-8 BOM 是檔案的宣告，優先於明確指定（#142）。
 pub(crate) fn read_rows<R: BufRead>(
     mut input: R,
     limits: CsvLimits,
     choice: EncodingChoice,
 ) -> Result<CsvRows, CsvError> {
     // 檔首樣本（#142）：容器 magic、BOM 與 NUL 都看同一份，最多 1 MiB 或
-    // EOF；看完把樣本接回剖析器續讀，不整檔進記憶體、不重開檔。
+    // EOF；看完把樣本接回剖析器續讀，不整檔進記憶體、不重開檔。#141 的
+    // 偵測也用這一份樣本，不另外讀檔。
     let mut sample = read_sample(&mut input)?;
     let bom_len = match classify_sample(&sample) {
         SampleKind::NotCsv { magic } => return Err(CsvError::NotCsv { magic }),
@@ -184,15 +193,19 @@ pub(crate) fn read_rows<R: BufRead>(
         SampleKind::Utf8Bom => UTF8_BOM.len(),
         SampleKind::Plain => 0,
     };
-    // BOM 是檔案宣告：UTF-8 BOM 一律 UTF-8，優先於 `:e ++enc=`。
-    let encoding = if bom_len > 0 {
-        FileEncoding::Utf8
-    } else {
-        choice.resolved()
-    };
     if bom_len > 0 {
         sample.drain(..bom_len);
     }
+    // BOM 是檔案宣告：UTF-8 BOM 一律 UTF-8，優先於 `:e ++enc=`；明確指定
+    // 一律跳過偵測（含明確 `utf-8`：嚴格解碼、不回退）。
+    let encoding = if bom_len > 0 {
+        FileEncoding::Utf8
+    } else {
+        match choice {
+            EncodingChoice::Explicit(encoding) => encoding,
+            EncodingChoice::Auto => resolve_auto_encoding(&sample)?,
+        }
+    };
     let mut input = BufReader::new(Cursor::new(sample).chain(input));
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut fields: Vec<String> = Vec::new();
@@ -319,6 +332,30 @@ pub(crate) fn read_rows<R: BufRead>(
     })
 }
 
+/// 未指定編碼時的 UTF-8 前置判斷（#141、ADR-0032）：對樣本嚴格解 UTF-8 並
+/// 數錯誤序列。
+///
+/// - 0 個 → UTF-8，不呼叫偵測、不加通知。
+/// - 1–2 個 → 維持既有 UTF-8 錯誤、不猜（只壞一兩個 byte 的是壞掉的 UTF-8）。
+/// - ≥3 個 → 偵測；六個候選全部淘汰 → `無法辨識編碼`。
+///
+/// 樣本尾端的不完整序列由 [`encoding::utf8_errors`] 視為取樣切口、不計入。
+fn resolve_auto_encoding(sample: &[u8]) -> Result<FileEncoding, CsvError> {
+    let (errors, first_offset) = encoding::utf8_errors(sample);
+    if errors == 0 {
+        return Ok(FileEncoding::Utf8);
+    }
+    if errors <= 2 {
+        return Err(CsvError::Decode {
+            encoding: FileEncoding::Utf8,
+            offset: first_offset,
+        });
+    }
+    encoding::detect(sample).ok_or_else(|| CsvError::Unidentified {
+        detail: format!("樣本有 {errors} 個 UTF-8 錯誤序列；六個候選全部淘汰"),
+    })
+}
+
 /// 收下一個欄位；已滿 `col_limit` 時仍驗證解碼後丟棄並記下欄截斷
 /// （後續欄位仍被消耗）。
 fn push_field(
@@ -420,6 +457,9 @@ impl CsvSource {
             CsvError::Nul { offset } => {
                 LoadError::CsvNul(format!("樣本含 NUL 位元組（byte {offset}）"))
             }
+            // UTF-8 失敗後六個候選全部淘汰（#141）：無法辨識編碼；評分摘要
+            // 留在 payload 進 log。
+            CsvError::Unidentified { detail } => LoadError::CsvEncodingUnidentified(detail),
         })?;
         let name = csv_sheet_name(path);
         let mut ws = Worksheet::new(name.clone());
