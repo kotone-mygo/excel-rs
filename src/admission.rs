@@ -2,9 +2,12 @@
 //!
 //! 開啟與新檔共用這一份判定；`cli` 與 `app` 只負責把 [`Refusal`] 換成自己
 //! 邊緣的措辭（啟動是 `excel-rs: 開啟失敗：<路徑>：<理由>`，狀態列是
-//! `:e`／`:new` 沿用的那幾句）。規則依意圖分開：`Intent::Open` 只問「這個
-//! 路徑能不能讀」，不看副檔名；`Intent::New` 只問「它能不能當存檔目標」，
-//! xlsx 白名單、不存在與父目錄都在那裡。
+//! `:e`／`:new` 沿用的那幾句）。拒絕理由不重複被准入的路徑；`MissingParent`
+//! 只帶它指名的父目錄，因為理由本身就要說出那個目錄。
+//!
+//! 規則依意圖分開：`Intent::Open` 只問「這個路徑能不能讀」，不看副檔名；
+//! `Intent::New` 只問「它能不能當存檔目標」，xlsx 白名單、不存在與父目錄都在
+//! 那裡。啟動只決定意圖（存在→Open、缺檔→New），再交給同一份判定。
 //!
 //! 行為由 ADR-0019（開啟／新檔與缺檔的不對稱）與 ADR-0028（只有 xlsx 能存、
 //! 啟動缺檔的非 xlsx 直接拒絕）釘住；本模組不改變任何使用者可見字串。
@@ -39,7 +42,8 @@ impl Admitted {
     }
 }
 
-/// 拒絕理由；不含路徑，`Display` 就是啟動訊息裡「：」後面的那一段。
+/// 拒絕理由；不重複被准入的路徑（`MissingParent` 只帶它指名的父目錄），
+/// `Display` 就是啟動訊息裡「：」後面的那一段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// 沒有可用的檔名（`/`、`..`、`dir/`、空字串）。
@@ -74,6 +78,9 @@ impl fmt::Display for Refusal {
 
 /// 依 `intent` 判定 `path` 能不能成為文件。
 pub(crate) fn admit(path: &Path, intent: Intent) -> Result<Admitted, Refusal> {
+    if !crate::path::has_file_name(path) {
+        return Err(Refusal::InvalidName);
+    }
     match intent {
         Intent::Open => admit_open(path),
         Intent::New => admit_new(path),
@@ -82,52 +89,37 @@ pub(crate) fn admit(path: &Path, intent: Intent) -> Result<Admitted, Refusal> {
 
 /// 啟動的位置參數：存在就開，缺檔就當新檔目標（ADR-0019）。
 pub(crate) fn admit_startup(path: &Path) -> Result<Admitted, Refusal> {
-    if !crate::path::has_file_name(path) {
-        return Err(Refusal::InvalidName);
-    }
-    if path.exists() {
-        admit_existing(path)?;
-        return Ok(Admitted::Open(path.to_path_buf()));
-    }
-    admit_missing_target(path)?;
-    Ok(Admitted::New(path.to_path_buf()))
+    let intent = if path.exists() {
+        Intent::Open
+    } else {
+        Intent::New
+    };
+    admit(path, intent)
 }
 
 fn admit_open(path: &Path) -> Result<Admitted, Refusal> {
-    if !crate::path::has_file_name(path) {
-        return Err(Refusal::InvalidName);
-    }
     if !path.exists() {
         return Err(Refusal::MissingFile);
     }
-    admit_existing(path)?;
-    Ok(Admitted::Open(path.to_path_buf()))
-}
-
-/// 存在的路徑必須是普通檔：目錄與特殊檔各有理由（#91）。
-fn admit_existing(path: &Path) -> Result<(), Refusal> {
     if path.is_dir() {
         return Err(Refusal::Directory);
     }
     if !path.is_file() {
         return Err(Refusal::NotAFile);
     }
-    Ok(())
+    Ok(Admitted::Open(path.to_path_buf()))
 }
 
 fn admit_new(path: &Path) -> Result<Admitted, Refusal> {
-    if !crate::path::has_file_name(path) {
-        return Err(Refusal::InvalidName);
-    }
-    admit_missing_target(path)?;
+    admit_new_target(path)?;
     Ok(Admitted::New(path.to_path_buf()))
 }
 
-/// 缺檔的存檔目標（#124／ADR-0028）：只認 `.xlsx`，不能已存在，父目錄要在。
+/// 新檔的存檔目標（#124／ADR-0028）：只認 `.xlsx`，不能已存在，父目錄要在。
 ///
 /// 存檔目標排在最前面：已存在的非 xlsx 拿到的仍是存檔目標訊息，不是
 /// 「檔案已存在」（`src/tests/cmdline.rs` 釘住的順序）。
-fn admit_missing_target(path: &Path) -> Result<(), Refusal> {
+fn admit_new_target(path: &Path) -> Result<(), Refusal> {
     if !crate::format::Format::is_save_target(path) {
         return Err(Refusal::NotSaveTarget);
     }
@@ -260,6 +252,28 @@ mod tests {
     }
 
     #[test]
+    fn the_same_path_plans_differently_per_intent() {
+        // 入口映射：`:e` 走 Open、`:new` 走 New；同一條路徑在兩個意圖下答案不同。
+        let dir = fixture("intent");
+        let existing = dir.join("book.xlsx");
+        std::fs::write(&existing, b"x").unwrap();
+        assert_eq!(
+            admit(&existing, Intent::Open),
+            Ok(Admitted::Open(existing.clone()))
+        );
+        assert_eq!(admit(&existing, Intent::New), Err(Refusal::AlreadyExists));
+
+        let missing = dir.join("new.xlsx");
+        assert_eq!(admit(&missing, Intent::Open), Err(Refusal::MissingFile));
+        assert_eq!(
+            admit(&missing, Intent::New),
+            Ok(Admitted::New(missing.clone()))
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn invalid_names_are_refused_for_every_intent() {
         for name in ["", "/", "..", "dir/"] {
             let path = Path::new(name);
@@ -278,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_display_is_the_startup_reason_without_a_path() {
+    fn refusal_display_is_the_startup_reason_without_the_target_path() {
         let cases = [
             (Refusal::InvalidName, "無效的檔名"),
             (Refusal::MissingFile, "檔案不存在"),
