@@ -255,3 +255,7 @@ _Avoid_: 自動調整寬度，fit width
 **Keybinding（按鍵綁定）**:
 按鍵到命令的對應關係。
 _Avoid_: 快捷鍵，快速鍵
+
+**數字前綴（Numeric prefix）**:
+按鍵前先輸入的十進位次數，讓下一個動作重複 N 次，或把 `G`／`gg` 當成第 N 列的絕對跳轉；裸 `0` 仍是行首。屬輸入狀態，不進檔案內容。
+_Avoid_: 次數前綴，count prefix

@@ -14,9 +14,9 @@ Single-context layout (root `GLOSSARY.md` + `docs/adr/`). See `docs/agents/domai
 
 ### Numeric prefix
 
-Touching pending-count lifecycle: `AppState::pending_count` in `src/app.rs`
-(`discard_count`, `take_repeat`, `go_absolute`). Design rationale:
-`.scratch/28-numeric-prefix/exploration.md`.
+Touching the prefix lifecycle: `NumericPrefix` in `src/prefix.rs`
+(`count_use`, `resolve`; `clear` only from `handle_key`/`handle_mouse`).
+Design rationale: `.scratch/28-numeric-prefix/exploration.md` and #134.
 
 ## Spec work and delegation
 

@@ -22,14 +22,29 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   value. Column width, row height, wrap and viewport are view state and never
   reach the file (ADR-0013).
 
-## Numeric prefix lifecycle (`src/app.rs`)
+## Numeric prefix (`src/prefix.rs`)
 
-- Default-discard: keys that don't consume the pending count route through
-  `discard_count()`. Only repeatable motions call `take_repeat()`, and only
-  absolute jumps go through `go_absolute()`.
+- `NumericPrefix` owns the pending digits and the `g`/`r`/`c` second key
+  (`Option<PendingKey>`, so "at most one" is structural). `handle_key`
+  accumulates, the second-key block consumes, the status line reads
+  `display()`. No command, mode helper or executor reads or clears it: only
+  `handle_key` and `handle_mouse` call `prefix.clear()`.
+- Count use is data on the action. `NormalAction::count_use` and
+  `SecondKeyAction::count_use` return `Repeat`, `Absolute`, `Pending` or
+  `Discard`, and one `NumericPrefix::resolve` applies it per input event:
+  the dispatcher does it once before its match, the second-key block once
+  before `apply_second_key`. The match has no `_` arm, so a new action that
+  does not answer the count question fails to compile.
+- `resolve` is the only consume point. `Absolute` stays `Option<usize>`, so
+  `None` still means "to the edge" for `G`/`gg`; `go_absolute(to_bottom,
+  count)` never re-reads the prefix.
+- A prefix ends where the input ends: Esc, Ctrl-C, F1, `?`, Ctrl-Alt-O, the
+  second-key miss, and an accepted mouse down/drag/release. Wheel scrolling,
+  ignored mouse events, the Insert same-cell click and `handle_paste` keep a
+  pending count on purpose.
 - One helper per repeated shape: `move_cursor_repeat`,
-  `repeat_word_motion`, `go_absolute`. A third copy of a consume/discard
-  pattern is the signal to extract, not duplicate.
+  `repeat_word_motion`, `go_absolute`. A third copy of a consume pattern is
+  the signal to extract, not duplicate.
 
 ## Structural changes (`src/structural.rs`)
 
