@@ -1738,7 +1738,7 @@ impl AppState {
 
     /// 內容驅動的單列顯示列高（狀態列查詢）；非內容驅動回 `None`。
     ///
-    /// 以已存視窗的 `left/cols/lines` 與剛寫入的存量列高查詢，沿用上一幀預算
+    /// 以已存的視窗預算與剛寫入的存量列高查詢，沿用上一幀預算
     /// （按鍵後、畫幀前不重新推導）。
     fn display_height_for_row(&self, row: usize) -> Option<usize> {
         let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
@@ -1749,15 +1749,14 @@ impl AppState {
         } else {
             None
         };
-        crate::ui::viewport::row_display_height(
+        crate::ui::viewport::row_height(
             sheet,
+            self.viewport,
             row,
-            self.viewport.left,
-            self.viewport.cols.max(1),
             self.wrap_enabled,
-            self.viewport.lines.max(1),
             edit_row.as_ref(),
         )
+        .display_height()
     }
 
     /// 提交接縫：所有會進復原棧的命令唯一入口。

@@ -125,6 +125,23 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   the module). Wrapped rows cannot carry an off-screen prefix: the wrapped
   branch returns before the prefix scan.
 
+## Viewport measurement (`src/ui/viewport.rs`)
+
+- External row-height queries go through `viewport::row_height` only. Callers
+  pass the stored `Viewport` and must not clamp `left`/`cols`/`lines`
+  themselves.
+- `derive` remains the only per-frame entry point and the only source of the
+  wrapped text that drawing consumes; other queries must not re-run it
+  (ADR-0011, ADR-0031).
+- `RowHeight::{Stored, Display}` carry the glossary's `列高` and `顯示列高`;
+  do not substitute one for the other. `height()` is the scroll step's
+  effective height across both variants; `display_height()` is `Some` only for
+  a content-driven row.
+- Do not add another public measurement function. Budget clamping lives only in
+  `clamped`, shared by `row_height` and `scrolled_top`.
+- `scrolled_top` consumes the same measurement rules for scrolling and must not
+  depend on `app` in reverse.
+
 ## Test surface（測試面）
 
 - Behavior tests live in the crate-root `#[cfg(test)]` `tests` module

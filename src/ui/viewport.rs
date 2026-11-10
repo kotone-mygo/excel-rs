@@ -43,6 +43,32 @@ impl Default for Viewport {
     }
 }
 
+/// 一列的列高：非內容驅動的存量列高，或內容驅動的顯示列高。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowHeight {
+    /// W 關且無格內換行：存量列高。
+    Stored(usize),
+    /// W 開或含格內換行：封頂於可見行數的顯示列高。
+    Display(usize),
+}
+
+impl RowHeight {
+    /// 這一列的列高（兩種變體共用）。
+    pub fn height(self) -> usize {
+        match self {
+            Self::Stored(height) | Self::Display(height) => height,
+        }
+    }
+
+    /// 內容驅動時回 `Some(顯示列高)`；否則 `None`（狀態列單值）。
+    pub fn display_height(self) -> Option<usize> {
+        match self {
+            Self::Stored(_) => None,
+            Self::Display(height) => Some(height),
+        }
+    }
+}
+
 /// 當幀一列：顯示列高，W 開啟或含格內換行時另帶各可見欄折行。
 #[derive(Debug)]
 pub struct RowLayout {
@@ -408,43 +434,47 @@ fn measure_row(
     }
 }
 
-/// 單列顯示列高（滾輪步長用）：與 [`derive`] 共用同一支 [`measure_row`]。
+/// 視窗量測預算：欄原點夾回最大欄號（[`MAX_COLS`] - 1），可見欄與可見行各
+/// 至少 1。
 ///
-/// 內容驅動時為折行後高度（含 `lines` 上限），否則為存量列高。
-pub fn display_height(
-    sheet: &Worksheet,
-    row: usize,
-    left: usize,
-    cols: usize,
-    wrap_enabled: bool,
-    lines: usize,
-    edit: Option<&EditRow>,
-) -> usize {
-    measure_row(sheet, row, left, cols, wrap_enabled, lines, edit).height
+/// `top` 不在此列：它是捲動原點，與量測預算無關。[`derive`] 也不經過這裡，
+/// 它的預算由 grid 寬高推導，不是夾已存值。
+fn clamped(viewport: Viewport) -> (usize, usize, usize) {
+    (
+        viewport.left.min(MAX_COLS - 1),
+        viewport.cols.max(1),
+        viewport.lines.max(1),
+    )
 }
 
-/// 單列顯示列高查詢（狀態列用）：內容驅動時回 `Some(顯示列高)`，否則 `None`。
+/// 單列列高查詢：`Stored` 為 W 關且無格內換行的存量列高，`Display` 為 W 開
+/// 或含格內換行的顯示列高（封頂於可見行數）。
 ///
-/// 與 [`derive`] 共用同一支 [`measure_row`]，不重複量測折行規則。
-pub fn row_display_height(
+/// 收已推導的 [`Viewport`]，可見欄／可見行預算由 [`clamped`] 統一夾取；呼叫
+/// 端不得自行準備 `left`／`cols`／`lines`。與 [`derive`] 共用同一支
+/// [`measure_row`]，不重複量測折行規則。
+pub fn row_height(
     sheet: &Worksheet,
+    viewport: Viewport,
     row: usize,
-    left: usize,
-    cols: usize,
     wrap_enabled: bool,
-    lines: usize,
     edit: Option<&EditRow>,
-) -> Option<usize> {
+) -> RowHeight {
+    let (left, cols, lines) = clamped(viewport);
     let measured = measure_row(sheet, row, left, cols, wrap_enabled, lines, edit);
-    measured.content_driven.then_some(measured.height)
+    if measured.content_driven {
+        RowHeight::Display(measured.height)
+    } else {
+        RowHeight::Stored(measured.height)
+    }
 }
 
 /// 滾輪垂直自由捲動後的列原點（ADR-0022）：由 `prev` 沿列累加顯示列高，
 /// 跨越至少 `step_lines` 個顯示行（取整列、至少 1 列），夾在合法列範圍。
 ///
 /// `down` 為真往後捲、否則往前捲；只量測 `prev` 已存的視窗預算，不追逐
-/// 游標。與 [`derive`] 共用 [`display_height`]／[`measure_row`]，不重寫列高
-/// 與折行規則。純函數，超界原點與退化預算只夾取、不 panic。
+/// 游標。與 [`derive`] 共用 [`row_height`]／[`measure_row`]，不重寫列高與
+/// 折行規則。純函數，超界原點與退化預算只夾取、不 panic。
 pub fn scrolled_top(
     sheet: &Worksheet,
     prev: Viewport,
@@ -452,10 +482,7 @@ pub fn scrolled_top(
     step_lines: usize,
     down: bool,
 ) -> usize {
-    let left = prev.left;
-    let cols = prev.cols.max(1);
-    let lines = prev.lines.max(1);
-    let height_at = |row: usize| display_height(sheet, row, left, cols, wrap_enabled, lines, None);
+    let height_at = |row: usize| row_height(sheet, prev, row, wrap_enabled, None).height();
     let mut top = prev.top.min(MAX_ROWS - 1);
     let mut covered = 0usize;
     if down {
@@ -480,6 +507,9 @@ pub fn scrolled_top(
 /// 不追逐游標，游標可以離開畫面（ADR-0022 的自由捲動）。
 ///
 /// 純函數，不修改輸入。每列只量測一次（原點與切片共用同一份折行結果）。
+///
+/// 外部單列量測查詢走 [`row_height`]；本函式直接呼叫 [`measure_row`]，保留折行
+/// 文字與每列只量一次的記憶化。
 // 八個輸入即 ADR-0011 的推導介面；打包成結構只會讓呼叫端多一層轉接。
 #[allow(clippy::too_many_arguments)]
 pub fn derive(
@@ -698,6 +728,16 @@ pub fn wrap_display_height(needed: usize, vis_lines: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 測試輔助：量測預算視窗（`top` 預設 0）。
+    fn vp(left: usize, cols: usize, lines: usize) -> Viewport {
+        Viewport {
+            top: 0,
+            left,
+            cols,
+            lines,
+        }
+    }
 
     /// 合成命中幾何：grid 區塊、視窗原點、各列高與各欄寬直接給定（不經推導）。
     fn synthetic(
@@ -1019,54 +1059,56 @@ mod tests {
         );
     }
 
-    /// 測試輔助：直接取得量測列高（含非內容驅動的存量列高）。
-    fn measured_height(
-        sheet: &Worksheet,
-        row: usize,
-        left: usize,
-        cols: usize,
-        wrap: bool,
-        lines: usize,
-        edit: Option<&EditRow>,
-    ) -> usize {
-        measure_row(sheet, row, left, cols, wrap, lines, edit).height
-    }
-
     #[test]
     fn row_height_grows_for_hard_break_and_edit_row() {
         use crate::model::Cell;
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("a\nb")).unwrap();
         // W 關：內容行數成長，存量列高是地板。
-        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, None), Some(2));
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 10), 0, false, None).display_height(),
+            Some(2)
+        );
         ws.set_row_height(0, 4).unwrap();
-        assert_eq!(row_display_height(&ws, 0, 0, 8, false, 10, None), Some(4));
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 10), 0, false, None).display_height(),
+            Some(4)
+        );
         // W 開：忽略存量，取內容高度。
-        assert_eq!(row_display_height(&ws, 0, 0, 8, true, 10, None), Some(2));
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 10), 0, true, None).display_height(),
+            Some(2)
+        );
         // 超過 vis_lines 封頂。
         ws.set(1, 0, Cell::from_input("1\n2\n3\n4\n5")).unwrap();
-        assert_eq!(row_display_height(&ws, 1, 0, 8, false, 3, None), Some(3));
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 3), 1, false, None).display_height(),
+            Some(3)
+        );
         // 無硬換行：存量列高原樣返回（即使超過 vis；狀態列不揭露）。
         ws.set(2, 0, Cell::from_input("plain")).unwrap();
         ws.set_row_height(2, 8).unwrap();
-        assert_eq!(row_display_height(&ws, 2, 0, 8, false, 3, None), None);
-        assert_eq!(measured_height(&ws, 2, 0, 8, false, 3, None), 8);
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 3), 2, false, None).display_height(),
+            None
+        );
+        assert_eq!(row_height(&ws, vp(0, 8, 3), 2, false, None).height(), 8);
         // 編輯緩衝：W 關取 max(存量, 硬行數)，W 開取全列內容高度。
         let edit = EditRow {
             col: 0,
             lines: vec!["x".to_string(), "y".to_string(), "z".to_string()],
         };
         assert_eq!(
-            row_display_height(&ws, 3, 0, 8, false, 10, Some(&edit)),
+            row_height(&ws, vp(0, 8, 10), 3, false, Some(&edit)).display_height(),
             Some(3)
         );
         ws.set_row_height(3, 5).unwrap();
         assert_eq!(
-            row_display_height(&ws, 3, 0, 8, false, 10, Some(&edit)),
+            row_height(&ws, vp(0, 8, 10), 3, false, Some(&edit)).display_height(),
             Some(5)
         );
         assert_eq!(
-            row_display_height(&ws, 3, 0, 8, true, 10, Some(&edit)),
+            row_height(&ws, vp(0, 8, 10), 3, true, Some(&edit)).display_height(),
             Some(3)
         );
         // 緩衝取代模型內容：模型無硬換行，緩衝有 → 仍成長。
@@ -1085,29 +1127,74 @@ mod tests {
         };
         // 編輯列高只取緩衝硬行數；鄰格折行不把它推到 6。
         assert_eq!(
-            row_display_height(&ws, 0, 0, 8, false, 10, Some(&edit)),
+            row_height(&ws, vp(0, 8, 10), 0, false, Some(&edit)).display_height(),
             Some(3)
         );
         // W 開啟時仍取全列內容高度。
         assert_eq!(
-            row_display_height(&ws, 0, 0, 8, true, 10, Some(&edit)),
+            row_height(&ws, vp(0, 8, 10), 0, true, Some(&edit)).display_height(),
             Some(6)
+        );
+    }
+
+    #[test]
+    fn row_height_clamps_zero_and_out_of_range_viewport() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("a\nb")).unwrap();
+        // cols = 0 夾到 1：欄 0 的硬換行仍被量到。
+        assert_eq!(
+            row_height(&ws, vp(0, 0, 10), 0, false, None),
+            RowHeight::Display(2)
+        );
+        // lines = 0 夾到 1：顯示列高封頂為 1。
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 0), 0, false, None),
+            RowHeight::Display(1)
+        );
+        // left 超界夾回最後一欄：與合法原點同答案，不 panic。
+        let out = row_height(&ws, vp(MAX_COLS + 5, 8, 10), 0, false, None);
+        assert_eq!(
+            out,
+            row_height(&ws, vp(MAX_COLS - 1, 8, 10), 0, false, None)
+        );
+        assert_eq!(out, RowHeight::Stored(1));
+    }
+
+    #[test]
+    fn row_height_distinguishes_stored_from_display() {
+        use crate::model::Cell;
+        let ws = Worksheet::new("S");
+        // W 關且無格內換行：存量列高，狀態列不揭露顯示值。
+        let stored = row_height(&ws, vp(0, 8, 10), 0, false, None);
+        assert_eq!(stored, RowHeight::Stored(1));
+        assert_eq!(stored.height(), 1);
+        assert_eq!(stored.display_height(), None);
+        // 含格內換行：內容驅動，顯示列高。
+        let mut ws = ws;
+        ws.set(0, 0, Cell::from_input("a\nb")).unwrap();
+        let display = row_height(&ws, vp(0, 8, 10), 0, false, None);
+        assert_eq!(display, RowHeight::Display(2));
+        assert_eq!(display.height(), 2);
+        assert_eq!(display.display_height(), Some(2));
+        // W 開即使無格內換行也是顯示列高，存量列高不參與。
+        ws.set_row_height(0, 5).unwrap();
+        assert_eq!(
+            row_height(&ws, vp(0, 8, 10), 0, true, None),
+            RowHeight::Display(2)
         );
     }
 
     #[test]
     fn scrolled_top_steps_three_flat_rows() {
         let ws = Worksheet::new("S");
-        let prev = Viewport {
-            top: 0,
-            left: 0,
-            lines: 20,
-            cols: 8,
-        };
-        assert_eq!(scrolled_top(&ws, prev, false, 3, true), 3);
-        assert_eq!(scrolled_top(&ws, prev, false, 3, false), 0);
+        assert_eq!(scrolled_top(&ws, vp(0, 8, 20), false, 3, true), 3);
+        assert_eq!(scrolled_top(&ws, vp(0, 8, 20), false, 3, false), 0);
 
-        let lower = Viewport { top: 6, ..prev };
+        let lower = Viewport {
+            top: 6,
+            ..vp(0, 8, 20)
+        };
         assert_eq!(scrolled_top(&ws, lower, false, 3, false), 3);
     }
 
@@ -1119,12 +1206,7 @@ mod tests {
             for row in 0..12 {
                 ws.set_row_height(row, height).unwrap();
             }
-            let prev = Viewport {
-                top: 0,
-                left: 0,
-                lines: 20,
-                cols: 8,
-            };
+            let prev = vp(0, 8, 20);
             let want = (3usize.div_ceil(height as usize)).max(1);
             assert_eq!(
                 scrolled_top(&ws, prev, false, 3, true),
@@ -1145,9 +1227,7 @@ mod tests {
         let ws = Worksheet::new("S");
         let prev = Viewport {
             top: MAX_ROWS - 1,
-            left: 0,
-            lines: 20,
-            cols: 8,
+            ..vp(0, 8, 20)
         };
         assert_eq!(scrolled_top(&ws, prev, false, 3, true), MAX_ROWS - 1);
         let near = Viewport {
@@ -1172,9 +1252,7 @@ mod tests {
         for top in [0, 1, 2] {
             let prev = Viewport {
                 top,
-                left: 0,
-                lines: 20,
-                cols: 8,
+                ..vp(0, 8, 20)
             };
             assert_eq!(
                 scrolled_top(&ws, prev, false, 3, false),
@@ -1192,15 +1270,11 @@ mod tests {
             Viewport::default(),
             Viewport {
                 top: MAX_ROWS,
-                left: MAX_COLS,
-                lines: 0,
-                cols: 0,
+                ..vp(MAX_COLS, 0, 0)
             },
             Viewport {
                 top: MAX_ROWS - 1,
-                left: 0,
-                lines: 1,
-                cols: 1,
+                ..vp(0, 1, 1)
             },
         ];
         for prev in cases {
@@ -1211,6 +1285,21 @@ mod tests {
                 assert!(first < MAX_ROWS, "origin must stay in range");
             }
         }
+    }
+
+    #[test]
+    fn scrolled_top_uses_clamped_budget_once() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        for row in 0..6 {
+            ws.set(row, 0, Cell::from_input("a\nb")).unwrap();
+        }
+        // cols = 0 夾到 1：欄 0 的硬換行仍被量到，每列 2 顯示行，3 行前進 2 列。
+        assert_eq!(scrolled_top(&ws, vp(0, 0, 10), false, 3, true), 2);
+        // lines = 0 夾到 1：每列封頂 1 行，3 行前進 3 列。
+        assert_eq!(scrolled_top(&ws, vp(0, 8, 0), false, 3, true), 3);
+        // 非預設 lines = 2：每列封頂 2 行，3 行前進 2 列。
+        assert_eq!(scrolled_top(&ws, vp(0, 8, 2), false, 3, true), 2);
     }
 
     #[test]
