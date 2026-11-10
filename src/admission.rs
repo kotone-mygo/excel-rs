@@ -9,8 +9,6 @@
 //! 行為由 ADR-0019（開啟／新檔與缺檔的不對稱）與 ADR-0028（只有 xlsx 能存、
 //! 啟動缺檔的非 xlsx 直接拒絕）釘住；本模組不改變任何使用者可見字串。
 
-#![allow(dead_code)] // 接線前暫掛（#135 階段 1）；階段 3 移除。
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 

@@ -2807,30 +2807,6 @@ impl AppState {
         self.set_status("新檔：未命名".to_string());
     }
 
-    /// 過渡入口（#135 階段 2）：`main` 尚未改走准入，階段 3 刪除。
-    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
-        let admitted = admission::admit(path, Intent::Open)
-            .map_err(|refusal| refusal_status(path, &refusal))?;
-        self.apply_admitted(admitted)
-            .map_err(|err| format!("開啟失敗：{}：{err}", path.display()))
-    }
-
-    /// 過渡入口（#135 階段 2）：`main` 尚未改走准入，階段 3 刪除。
-    pub fn new_document(&mut self, path: Option<PathBuf>) -> Result<(), String> {
-        match path {
-            None => {
-                self.new_untitled();
-                Ok(())
-            }
-            Some(target) => {
-                let admitted = admission::admit(&target, Intent::New)
-                    .map_err(|refusal| refusal_status(&target, &refusal))?;
-                self.apply_admitted(admitted)
-                    .map_err(|err| format!("開啟失敗：{}：{err}", target.display()))
-            }
-        }
-    }
-
     /// `:set` 子命令（`vim on|off`、`mouse on|off`，空白寬容）。
     fn exec_set(&mut self, rest: &str) {
         match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
