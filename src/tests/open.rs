@@ -1194,6 +1194,144 @@ fn csv_default_utf8_still_validates_bytes_past_the_column_limit() {
     cleanup_csv_fixture(&path);
 }
 
+// ---- CSV 編碼：六種編碼（#139） ----
+
+/// 以指定的 `encoding_rs` 編碼器由 UTF-8 原文產生 fixture 位元組（#139）：
+/// 測試輸入在測試時生成，不提交二進位檔。
+fn encoded_bytes(encoding: &'static encoding_rs::Encoding, text: &str) -> Vec<u8> {
+    let (bytes, _, unmappable) = encoding.encode(text);
+    assert!(
+        !unmappable,
+        "fixture text must be encodable in {}: {text}",
+        encoding.name()
+    );
+    bytes.into_owned()
+}
+
+/// 寫一個指定編碼的 `.csv` fixture（原文轉碼後落檔）。
+fn write_encoded_csv(name: &str, encoding: &'static encoding_rs::Encoding, text: &str) -> PathBuf {
+    write_csv_fixture(name, encoded_bytes(encoding, text))
+}
+
+#[test]
+fn colon_e_explicit_gbk_decodes_grid_and_reports_canonical_label() {
+    // #139：`:e ++enc=gbk` 以 GBK 解碼簡中欄位；grid 顯示原文，狀態列在唯讀
+    // 提示之前說 canonical `gbk`。
+    use crate::model::Value;
+    let path = write_encoded_csv("gbk.csv", encoding_rs::GBK, "名称,城市\n张三,北京\n");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=gbk {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("名称".to_string()));
+    assert_eq!(h.state.value(1, 0), Value::Text("张三".to_string()));
+    assert_eq!(h.state.value(1, 1), Value::Text("北京".to_string()));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（gbk；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("张三"),
+        "grid must show decoded GBK text:\n{}",
+        h.buffer_text()
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_explicit_gb18030_decodes_four_byte_sequence() {
+    // #139：GB18030 fixture 含一個 4-byte 序列（U+20000；GBK 涵蓋不到），
+    // 先斷言 encoder 真的產生 4 bytes，再斷言 `++enc=gb18030` 解碼正確、
+    // 4-byte 序列不會被當成欄位分隔。
+    use crate::model::Value;
+    let content = encoded_bytes(encoding_rs::GB18030, "扩展\n𠀀\n");
+    let four_byte = encoded_bytes(encoding_rs::GB18030, "𠀀");
+    assert_eq!(
+        four_byte.len(),
+        4,
+        "U+20000 must encode as a 4-byte GB18030 sequence"
+    );
+    assert!(
+        content
+            .windows(four_byte.len())
+            .any(|w| w == four_byte.as_slice()),
+        "the fixture must contain the 4-byte sequence"
+    );
+    let (_, _, gbk_unmappable) = encoding_rs::GBK.encode("𠀀");
+    assert!(gbk_unmappable, "U+20000 is outside GBK");
+
+    let path = write_csv_fixture("gb18030.csv", &content);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=gb18030 {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("扩展".to_string()));
+    assert_eq!(
+        h.state.cell_text(1, 0),
+        "𠀀",
+        "the grid must show the decoded 4-byte character"
+    );
+    assert_eq!(
+        h.state.value(1, 1),
+        Value::Empty,
+        "the 4-byte sequence must not split into extra fields"
+    );
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（gb18030；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_new_encoding_aliases_open_and_display_canonical_label() {
+    // #139：別名都能開檔；狀態列一律顯示 canonical label，大小寫無關、
+    // `-` 與 `_` 互通。
+    use crate::model::Value;
+    let cases: [(&str, &'static encoding_rs::Encoding, &str, &str, &str); 3] = [
+        ("gb2312", encoding_rs::GBK, "名称\n张三\n", "张三", "gbk"),
+        ("cp936", encoding_rs::GBK, "名称\n张三\n", "张三", "gbk"),
+        ("CP936", encoding_rs::GBK, "名称\n张三\n", "张三", "gbk"),
+    ];
+    for (alias, encoder, text, first_field, label) in cases {
+        let path = write_encoded_csv(&format!("{alias}.csv"), encoder, text);
+        let mut h = Harness::new(160, 20);
+        assert!(
+            !type_cmd(&mut h, &format!("e ++enc={alias} {}", path.display())),
+            "alias `{alias}` must open"
+        );
+        assert_eq!(
+            h.state.value(1, 0),
+            Value::Text(first_field.to_string()),
+            "alias `{alias}` must decode with the target encoding"
+        );
+        let expected = format!(
+            "已開啟 {}（{label}；{}）",
+            path.display(),
+            crate::format::READ_ONLY_SAVE_HINT
+        );
+        assert_eq!(h.state.status(), Some(expected.as_str()), "alias: {alias}");
+        cleanup_csv_fixture(&path);
+    }
+}
+
 // ---- :e 開啟既有活頁簿與標題列（#90） ----
 
 #[test]
