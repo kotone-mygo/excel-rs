@@ -1098,6 +1098,34 @@ fn mouse_click_discards_pending_numeric_prefix() {
 }
 
 #[test]
+fn mouse_click_miss_keeps_pending_numeric_prefix() {
+    // #134：只有命中的點擊結束前綴；表頭、邊框等 miss 沿用「忽略」語意。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('3'));
+    h.render();
+    left_click(&mut h, 8, 1); // 欄名列
+    left_click(&mut h, 0, 4); // 左邊框
+    assert_eq!(
+        h.state.pending_count(),
+        Some(3),
+        "missed clicks must keep the prefix"
+    );
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor(), (3, 0), "the kept 3 must still compound");
+}
+
+#[test]
+fn mouse_wheel_keeps_pending_numeric_prefix() {
+    // #134：滾輪只捲視窗、不動格游標，前綴存活到下一次按鍵。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('3'));
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(h.state.pending_count(), Some(3));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor(), (3, 0));
+}
+
+#[test]
 fn mouse_events_are_ignored_when_mouse_disabled() {
     // #104／#105：`:set mouse off` 與 `[mouse] enabled = false` 都讓事件被忽略。
     let mut h = Harness::new(80, 20);

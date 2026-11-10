@@ -19,10 +19,11 @@ use crate::model::{
     Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROWS,
     MIN_COL_WIDTH, Workbook, col_name,
 };
+use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
-    CmdlineAction, GPrefixAction, Mode, NormalAction, translate_commandline, translate_g_prefix,
-    translate_insert, translate_normal,
+    CmdlineAction, Mode, NormalAction, SecondKeyAction, translate_commandline, translate_insert,
+    translate_normal, translate_second_key,
 };
 
 /// Undo 深度（沿 spec：100 步環形丟棄）。
@@ -178,18 +179,6 @@ fn opened_status(path: &Path, summary: &crate::load::LoadSummary) -> String {
     } else {
         format!("已開啟 {}（{}）", path.display(), notices.join("；"))
     }
-}
-
-/// 待定前綴鍵（`g`／`r`／`c`；一次至多一個，狀態列不顯示，#76）。
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingKey {
-    /// `g` 前綴等待（`gg` 到頂）。
-    G,
-    /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作）。
-    R,
-    /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作）。
-    C,
 }
 
 /// 列／欄插入的相對側（`ri`/`ro`、`ci`/`co`；ADR-0017）。
@@ -360,19 +349,8 @@ pub struct AppState {
     undo_stack: Vec<UndoEntry>,
     /// Redo 棧（undo 後可重做；新操作清空）。
     redo_stack: Vec<UndoEntry>,
-    /// `g` 前綴等待（`gg` 到頂；原型已驗證做法）。
-    pending_g: bool,
-    /// `r` 前綴等待（`ri`/`ro`/`rd` 列操作，#14）。
-    pending_r: bool,
-    /// `c` 前綴等待（`ci`/`co`/`cd` 欄操作，#14）。
-    pending_c: bool,
-    /// 數字前綴待定（`1-9` 起累、後續 `0-9` 附加；裸 `0` 仍為行首，#29）。
-    ///
-    /// 只在 Normal/Visual 且 Vim 開啟時累積；相對移動（`hjkl` 含方向鍵）
-    /// 消費一次走 N 個儲存格（Visual 下錨點不動只動格游標），絕對跳轉
-    /// （`G`/`gg`）消費為 1-based 列號（無數字時維持到底與到頂）；
-    /// 其餘鍵由既有 `clear_pending` 連帶丟棄（#31 詞跳再接線）。
-    pending_count: Option<usize>,
+    /// 數字前綴（`1-9` 累積）與 `g`／`r`／`c` 第二鍵等待（#29、#43）。
+    prefix: NumericPrefix,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     anchor: Option<(usize, usize)>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
@@ -447,10 +425,7 @@ impl AppState {
             mouse_geometry: crate::ui::viewport::HitGeometry::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            pending_g: false,
-            pending_r: false,
-            pending_c: false,
-            pending_count: None,
+            prefix: NumericPrefix::default(),
             anchor: None,
             clipboard: None,
             repeat: None,
@@ -540,21 +515,13 @@ impl AppState {
     /// 待定數字前綴（測試查詢；`1-9` 累積的數字）。
     #[cfg(test)]
     pub fn pending_count(&self) -> Option<usize> {
-        self.pending_count
+        self.prefix.count()
     }
 
     /// 待定 `g`／`r`／`c` 前綴（測試查詢；一次至多一個）。
     #[cfg(test)]
     pub fn pending_key(&self) -> Option<PendingKey> {
-        if self.pending_g {
-            Some(PendingKey::G)
-        } else if self.pending_r {
-            Some(PendingKey::R)
-        } else if self.pending_c {
-            Some(PendingKey::C)
-        } else {
-            None
-        }
+        self.prefix.key()
     }
 
     /// 情境 hook：把格游標放到指定格（測試專用；只夾取，無其他副作用）。
@@ -836,7 +803,7 @@ impl AppState {
     }
 
     /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
-    /// [`AppState::move_cursor_to`]，夾取與清除待定前綴只有一份實作。
+    /// [`AppState::move_cursor_to`]，夾取只有一份實作（前綴由輸入接縫清，#134）。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
         let rows = self.row_count() as isize;
         let cols = self.col_count() as isize;
@@ -845,37 +812,32 @@ impl AppState {
         self.move_cursor_to(r, c);
     }
 
-    /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限並清除待定前綴。
+    /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限；前綴由輸入接縫清（#134）。
     ///
     /// 與相對移動同語意（丟棄數字前綴、不進歷史）；視窗由下一幀推導跟隨。
     pub fn move_cursor_to(&mut self, row: usize, col: usize) {
         self.cursor_row = row.min(self.row_count().saturating_sub(1));
         self.cursor_col = col.min(self.col_count().saturating_sub(1));
-        self.clear_pending();
     }
 
     /// `gg` 到頂（保持欄不變）。
     pub fn go_top(&mut self) {
         self.cursor_row = 0;
-        self.clear_pending();
     }
 
     /// `G` 到底（保持欄不變；目標是最後使用列，空表回第 1 列，#114）。
     pub fn go_bottom(&mut self) {
         self.cursor_row = self.last_used_row();
-        self.clear_pending();
     }
 
     /// `0` 行首。
     pub fn row_start(&mut self) {
         self.cursor_col = 0;
-        self.clear_pending();
     }
 
     /// `$` 行末（目標是最後使用欄，空表回 A 欄，#114）。
     pub fn row_end(&mut self) {
         self.cursor_col = self.last_used_col();
-        self.clear_pending();
     }
 
     /// `w` 下個詞首：同列向右找下個非空連段起點；無則夾到最後使用欄。
@@ -903,7 +865,6 @@ impl AppState {
             }
         }
         self.cursor_col = target;
-        self.clear_pending();
     }
 
     /// `b` 上個詞首：同列向左找上個非空連段起點；無則行首夾取。
@@ -937,7 +898,6 @@ impl AppState {
             target = 0;
         }
         self.cursor_col = target;
-        self.clear_pending();
     }
 
     /// 詞跳重複共用迴圈（`N+w`/`N+b` 同形：夾取步數、撞邊即停）。
@@ -986,7 +946,6 @@ impl AppState {
         let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = ((self.cursor_row as isize + step).min(self.row_count() as isize - 1)) as usize;
         self.cursor_row = r;
-        self.clear_pending();
     }
 
     /// `Ctrl-U` 上半頁（步長同 `Ctrl-D`）。
@@ -994,23 +953,6 @@ impl AppState {
         let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = (self.cursor_row as isize - step).max(0) as usize;
         self.cursor_row = r;
-        self.clear_pending();
-    }
-
-    /// 清所有前綴等待（`g`/`r`/`c` + 數字前綴待定，#29）。
-    fn clear_pending(&mut self) {
-        self.pending_g = false;
-        self.pending_r = false;
-        self.pending_c = false;
-        self.pending_count = None;
-    }
-
-    /// 捨棄待定數字（#32：不可重複鍵只執行本鍵，不污染後續）。
-    ///
-    /// 只清數字待定，保留 `g`/`r`/`c` 前綴等待；與清全部的
-    /// [`clear_pending`] 區分（後者亦清 `pending_g/r/c`）。
-    fn discard_count(&mut self) {
-        self.pending_count.take();
     }
 
     /// 記下可重播的變更（`.`；ADR-0017）。
@@ -1023,27 +965,13 @@ impl AppState {
         }
     }
 
-    /// 取出重複次數（預設 1；相對移動與詞跳消費，#29/#31）。
-    ///
-    /// 無待定時回傳 1（裸 `hjkl`/`w`/`b`/方向鍵走一步）；有待定時
-    /// 取出數字（消費一次）。絕對跳轉（`G`/`gg`）不用此函數：
-    /// 無數字時須維持到底與到頂，故走 [`go_absolute`] 區分
-    /// `Some`/`None`。
-    fn take_repeat(&mut self) -> usize {
-        self.pending_count.take().unwrap_or(1)
-    }
-
-    /// 待定數字顯示文字（狀態列唯一轉換點，#29；`draw_to` 的渲染內部步驟）。
-    fn pending_prefix(&self) -> Option<String> {
-        self.pending_count.map(|n| n.to_string())
-    }
-
     /// 絕對列跳轉（`G`/`gg` 共用：有數字到第 N 列 1-based，無則到邊）。
     ///
     /// 無數字時 `G` 到最後使用列、`gg` 到第 1 列（#114）；有數字是位置型
     /// 跳轉，仍夾於位址空間。保持欄不變，Visual 下錨點不動即擴展選取。
-    fn go_absolute(&mut self, to_bottom: bool) {
-        match self.pending_count.take() {
+    /// `count` 由 [`NumericPrefix::resolve`] 消費後傳入（#134）。
+    fn go_absolute(&mut self, to_bottom: bool, count: Option<usize>) {
+        match count {
             Some(n) => self.go_to_row_1based(n),
             None => {
                 if to_bottom {
@@ -1058,7 +986,7 @@ impl AppState {
     /// 相對移動重複走 N 個儲存格（數字前綴消費；越界夾取，錨點不動）。
     ///
     /// 步數先夾於列欄上限再乘方向，永不溢位不 panic；底層 `move_cursor`
-    /// 夾取邊界並清待定，Visual 下錨點保留即擴展選取。
+    /// 夾取邊界，Visual 下錨點保留即擴展選取。
     fn move_cursor_repeat(&mut self, drow: isize, dcol: isize, n: usize) {
         let steps = n.min(self.row_count().max(self.col_count())) as isize;
         self.move_cursor(drow.saturating_mul(steps), dcol.saturating_mul(steps));
@@ -1066,12 +994,11 @@ impl AppState {
 
     /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 絕對跳轉）。
     ///
-    /// 與 `go_top`/`go_bottom` 同形：只動格游標列、清待定（視窗由下一幀推導）；
+    /// 與 `go_top`/`go_bottom` 同形：只動格游標列（視窗由下一幀推導）；
     /// Visual 下錨點不動即擴展選取。
     fn go_to_row_1based(&mut self, n: usize) {
         let row = n.saturating_sub(1).min(self.row_count().saturating_sub(1));
         self.cursor_row = row;
-        self.clear_pending();
     }
 
     /// 當前選取（Visual 有錨點，否則單格；測試斷言用）。
@@ -1106,7 +1033,6 @@ impl AppState {
     pub fn enter_visual(&mut self) {
         self.anchor = Some((self.cursor_row, self.cursor_col));
         self.mode = Mode::Visual;
-        self.clear_pending();
     }
 
     /// 退出 Visual 回 Normal（錨點復位，無殘留）。
@@ -1115,7 +1041,6 @@ impl AppState {
         if self.mode == Mode::Visual {
             self.mode = Mode::Normal;
         }
-        self.clear_pending();
     }
 
     /// 是否為 Visual。
@@ -1143,7 +1068,6 @@ impl AppState {
         self.help_return_mode = self.mode;
         self.help_return_cursor = (self.cursor_row, self.cursor_col);
         self.help_return_anchor = self.anchor;
-        self.clear_pending();
         self.help_scroll = 0;
         self.clamp_help_scroll();
         self.help_visible = true;
@@ -1152,7 +1076,7 @@ impl AppState {
     /// 關閉按鍵綁定一覽並回到原游標與原模式（`Esc`/`?`/`q` 共用）。
     ///
     /// 唯讀還原：游標與錨點寫回開啟前快照（期間本就不改，兜底），
-    /// 清前綴殘留；不改活頁簿、工作表與未存檔旗標，永不離開主迴圈。
+    /// 不改活頁簿、工作表與未存檔旗標，永不離開主迴圈。
     pub fn close_help(&mut self) {
         if !self.help_visible {
             return;
@@ -1162,7 +1086,6 @@ impl AppState {
         self.cursor_col = self.help_return_cursor.1;
         self.anchor = self.help_return_anchor;
         self.mode = self.help_return_mode;
-        self.clear_pending();
     }
 
     /// 一覽最大捲動偏移（總行 - 可見，飽和 0，#23）。
@@ -1199,12 +1122,11 @@ impl AppState {
     ///
     /// 只動自己的可見旗標與捲動偏移：模式、游標、錨點與編輯器原樣，
     /// 關閉後結構性返回；捲動由頂開始。與 [`open_help`] 一致，開覆蓋
-    /// 即清待定狀態（`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋）。
+    /// 的呼叫端先清待定（`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋，#134）。
     pub fn open_cheat_sheet(&mut self) {
         if self.cheat_sheet_visible || !self.can_open_cheat_sheet() {
             return;
         }
-        self.clear_pending();
         self.cheat_sheet_scroll = 0;
         self.clamp_cheat_sheet_scroll();
         self.cheat_sheet_visible = true;
@@ -1310,8 +1232,6 @@ impl AppState {
         self.vim_enabled = enabled;
         if !enabled && self.mode == Mode::Visual {
             self.exit_visual();
-        } else {
-            self.clear_pending();
         }
         self.set_status(
             if enabled {
@@ -1350,7 +1270,6 @@ impl AppState {
     /// 清空 `g/r/c` 與數字待定（渲染仍走溢出顯示，本張只以狀態列驗證）。
     pub fn toggle_wrap(&mut self) {
         self.wrap_enabled = !self.wrap_enabled;
-        self.clear_pending();
         self.set_status(
             if self.wrap_enabled {
                 "自動換行已開啟"
@@ -1570,16 +1489,6 @@ impl AppState {
         }
     }
 
-    /// Visual／前綴收尾共用路徑：Visual 退出，否則清待定；一律回 Normal。
-    fn leave_visual_and_clear_pending(&mut self) {
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        } else {
-            self.clear_pending();
-        }
-        self.mode = Mode::Normal;
-    }
-
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
     fn apply_structural(&mut self, change: StructuralChange, label: &str, status: &str) -> Commit {
         self.commit(label, move |state| {
@@ -1592,7 +1501,7 @@ impl AppState {
                 Err(e) => Err(e.to_string()),
             };
             // 結構操作後復位 Visual（無殘留），留 Normal（成敗皆同）。
-            state.leave_visual_and_clear_pending();
+            state.exit_visual();
             outcome
         })
     }
@@ -1682,7 +1591,7 @@ impl AppState {
                 }
                 Err(e) => Err(e.to_string()),
             };
-            state.leave_visual_and_clear_pending();
+            state.exit_visual();
             outcome
         })
     }
@@ -1782,7 +1691,7 @@ impl AppState {
                 }
                 Err(e) => Err(e.to_string()),
             };
-            state.leave_visual_and_clear_pending();
+            state.exit_visual();
             outcome
         })
     }
@@ -1891,8 +1800,6 @@ impl AppState {
         self.restore_workbook_and_cursor(snap);
         if self.mode == Mode::Visual {
             self.exit_visual();
-        } else {
-            self.clear_pending();
         }
         self.mode = Mode::Normal;
     }
@@ -1968,8 +1875,6 @@ impl AppState {
                 self.report_error("無可復原".to_string());
                 if self.mode == Mode::Visual {
                     self.exit_visual();
-                } else {
-                    self.clear_pending();
                 }
                 self.mode = Mode::Normal;
                 return;
@@ -1989,8 +1894,6 @@ impl AppState {
                 self.report_error("無可重做".to_string());
                 if self.mode == Mode::Visual {
                     self.exit_visual();
-                } else {
-                    self.clear_pending();
                 }
                 self.mode = Mode::Normal;
                 return;
@@ -2171,14 +2074,11 @@ impl AppState {
         let n = self.workbook.sheet_count();
         if index >= n {
             self.report_error(format!("工作表 {index} 不存在"));
-            self.clear_pending();
             return;
         }
         self.sheet = index;
         if self.mode == Mode::Visual {
             self.exit_visual();
-        } else {
-            self.clear_pending();
         }
         self.mode = Mode::Normal;
         let name = self.workbook.sheets[self.sheet].name.clone();
@@ -2189,7 +2089,6 @@ impl AppState {
     pub fn next_sheet(&mut self) {
         let n = self.workbook.sheet_count();
         if n == 0 {
-            self.clear_pending();
             return;
         }
         let next = (self.sheet + 1) % n;
@@ -2200,7 +2099,6 @@ impl AppState {
     pub fn prev_sheet(&mut self) {
         let n = self.workbook.sheet_count();
         if n == 0 {
-            self.clear_pending();
             return;
         }
         let prev = (self.sheet + n - 1) % n;
@@ -2215,12 +2113,11 @@ impl AppState {
             let idx = match state.workbook.add_sheet(name_str) {
                 Ok(idx) => idx,
                 Err(e) => {
-                    state.clear_pending();
                     return Err(e.to_string());
                 }
             };
             state.sheet = idx;
-            state.leave_visual_and_clear_pending();
+            state.exit_visual();
             state.set_status(status);
             Ok(())
         })
@@ -2234,12 +2131,10 @@ impl AppState {
             let outcome = match structural::rename_sheet(&mut state.workbook, index, new_str) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    state.clear_pending();
                     return Err(e.to_string());
                 }
             };
             state.set_skipped_status(&status, outcome.skipped);
-            state.clear_pending();
             Ok(())
         })
     }
@@ -2248,7 +2143,6 @@ impl AppState {
     pub fn delete_sheet(&mut self, index: usize) -> Commit {
         self.commit(format!("刪除工作表 {}", index + 1), move |state| {
             if let Err(e) = state.workbook.remove_sheet(index) {
-                state.clear_pending();
                 return Err(e.to_string());
             }
             if state.sheet == index {
@@ -2260,7 +2154,7 @@ impl AppState {
                 state.sheet -= 1;
             }
             state.ensure_sheet_valid();
-            state.leave_visual_and_clear_pending();
+            state.exit_visual();
             let name = state
                 .workbook
                 .sheets
@@ -2278,7 +2172,6 @@ impl AppState {
             format!("移動工作表 {}->{}", from + 1, to + 1),
             move |state| {
                 if let Err(e) = state.workbook.move_sheet(from, to) {
-                    state.clear_pending();
                     return Err(e.to_string());
                 }
                 if from != to {
@@ -2292,19 +2185,17 @@ impl AppState {
                 }
                 state.ensure_sheet_valid();
                 state.set_status(format!("工作表 {}->{}", from + 1, to + 1));
-                state.clear_pending();
                 Ok(())
             },
         )
     }
 
-    /// 進入 Insert 的共同收尾：設模式、清待定前綴（目標欄由編輯器建立時清除），
+    /// 進入 Insert 的共同收尾：設模式（目標欄由編輯器建立時清除；前綴由輸入接縫清），
     /// 並恢復跟隨：任何入口都保證編輯格在視窗內，不依賴 `handle_key` 的副作用
     /// （#133、ADR-0030）。
     fn start_insert(&mut self) {
         self.mode = Mode::Insert;
         self.follow = true;
-        self.clear_pending();
     }
 
     /// 進入 Insert：取當前格可編輯文字為緩衝；`at_end` 決定文首/文尾。
@@ -2407,8 +2298,6 @@ impl AppState {
             self.editor = None;
             if drow != 0 || dcol != 0 {
                 self.move_cursor(drow, dcol);
-            } else {
-                self.clear_pending();
             }
             return Commit::default();
         }
@@ -2426,8 +2315,6 @@ impl AppState {
             state.editor = None;
             if drow != 0 || dcol != 0 {
                 state.move_cursor(drow, dcol);
-            } else {
-                state.clear_pending();
             }
             Ok(())
         });
@@ -2564,8 +2451,6 @@ impl AppState {
                 state.anchor = None;
                 if drow != 0 || dcol != 0 {
                     state.move_cursor(drow, dcol);
-                } else {
-                    state.clear_pending();
                 }
             });
         // 空確認也是確認：狀態列說 0 格，不留在進入時的範圍訊息。
@@ -2603,8 +2488,7 @@ impl AppState {
         } else {
             Mode::Normal
         };
-        // 矩形一律清掉；`clear_pending` 不碰 anchor，選取因此保留。
-        self.clear_pending();
+        // 矩形一律清掉；前綴已由輸入接縫清，anchor 不動，選取因此保留。
         if was_range {
             // 進入訊息只屬於工作階段；取消後不留過期的「範圍編輯」。
             self.status_message = None;
@@ -2647,8 +2531,6 @@ impl AppState {
         debug_assert!(mode.is_cmd_input());
         if self.mode == Mode::Visual {
             self.exit_visual();
-        } else {
-            self.clear_pending();
         }
         self.mode = mode;
         self.cmd_buffer.clear();
@@ -2699,7 +2581,6 @@ impl AppState {
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
-        self.clear_pending();
         if q.is_empty() {
             return false;
         }
@@ -2772,8 +2653,6 @@ impl AppState {
     pub fn search_step(&mut self, dir: isize) {
         if self.mode == Mode::Visual {
             self.exit_visual();
-        } else {
-            self.clear_pending();
         }
         let q = match &self.search_query {
             Some(q) => q.clone(),
@@ -2822,7 +2701,6 @@ impl AppState {
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
-        self.clear_pending();
     }
 
     /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
@@ -2871,7 +2749,6 @@ impl AppState {
         self.anchor = None;
         self.repeat = None;
         self.paste_unconfirmed = false;
-        self.clear_pending();
         self.viewport = crate::ui::viewport::Viewport::default();
         self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
     }
@@ -3037,7 +2914,6 @@ impl AppState {
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
-        self.clear_pending();
         if cmd.is_empty() {
             return false;
         }
@@ -3179,144 +3055,113 @@ impl AppState {
 
     /// 分派翻譯後的 Normal/Visual 動作（#56：兩模式共用一張表）。
     ///
-    /// 不讀 `self.mode`；數字前綴類別在此明示：`Move`/`WordNext`/`WordPrev`
-    /// 用 [`take_repeat`]，`GoBottom` 由 [`go_absolute`] 自行消費，
-    /// `FirstG`/`FirstR`/`FirstC` 保留待定，其餘動作與未映射鍵 [`discard_count`]。
+    /// 不讀 `self.mode`；待定數字先由 [`NormalAction::count_use`] 分類、經
+    /// [`NumericPrefix::resolve`] 消費一次，arm 只讀 resolved `count`：
+    /// `Move`／`WordNext`／`WordPrev` 重複 N 次、`GoBottom` 走
+    /// [`AppState::go_absolute`]、`FirstG`／`FirstR`／`FirstC` 保留，其餘與
+    /// 未映射鍵丟棄。
     ///
-    /// 可重播的變更在執行後經 [`remember`] 記錄（只有推入復原紀錄才更新）；
-    /// `.` 由 [`repeat_last`] 在當前位置重播（ADR-0017）。
+    /// 可重播的變更在執行後經 [`AppState::remember`] 記錄（只有推入復原紀錄才
+    /// 更新）；`.` 由 [`AppState::repeat_last`] 在當前位置重播（ADR-0017）。
     fn dispatch_normal_action(&mut self, action: Option<NormalAction>) {
+        let usage = action.map_or(CountUse::Discard, NormalAction::count_use);
+        let count = self.prefix.resolve(usage);
         match action {
             Some(NormalAction::Move(dr, dc)) => {
-                let n = self.take_repeat();
-                self.move_cursor_repeat(dr, dc, n);
+                self.move_cursor_repeat(dr, dc, count.unwrap_or(1));
             }
-            Some(NormalAction::FirstG) => self.pending_g = true,
-            Some(NormalAction::GoBottom) => self.go_absolute(true),
-            Some(NormalAction::RowStart) => {
-                self.discard_count();
-                self.row_start();
-            }
-            Some(NormalAction::RowEnd) => {
-                self.discard_count();
-                self.row_end();
-            }
-            Some(NormalAction::WordNext) => {
-                let n = self.take_repeat();
-                self.word_forward_repeat(n);
-            }
-            Some(NormalAction::WordPrev) => {
-                let n = self.take_repeat();
-                self.word_backward_repeat(n);
-            }
-            Some(NormalAction::HalfUp) => {
-                self.discard_count();
-                self.half_page_up();
-            }
-            Some(NormalAction::HalfDown) => {
-                self.discard_count();
-                self.half_page_down();
-            }
-            Some(NormalAction::EnterInsertHead) => {
-                self.discard_count();
-                self.enter_insert(false);
-            }
-            Some(NormalAction::EnterInsertTail) => {
-                self.discard_count();
-                self.enter_insert(true);
-            }
-            Some(NormalAction::RangeInsertHead) => {
-                self.discard_count();
-                self.enter_range_insert(false);
-            }
-            Some(NormalAction::RangeInsertTail) => {
-                self.discard_count();
-                self.enter_range_insert(true);
-            }
-            Some(NormalAction::EnterVisual) => {
-                self.discard_count();
-                self.enter_visual();
-            }
-            Some(NormalAction::ExitVisual) => {
-                self.discard_count();
-                self.exit_visual();
-            }
-            Some(NormalAction::Yank) => {
-                self.discard_count();
-                self.yank();
-            }
+            Some(NormalAction::FirstG) => self.prefix.arm(PendingKey::G),
+            Some(NormalAction::GoBottom) => self.go_absolute(true, count),
+            Some(NormalAction::RowStart) => self.row_start(),
+            Some(NormalAction::RowEnd) => self.row_end(),
+            Some(NormalAction::WordNext) => self.word_forward_repeat(count.unwrap_or(1)),
+            Some(NormalAction::WordPrev) => self.word_backward_repeat(count.unwrap_or(1)),
+            Some(NormalAction::HalfUp) => self.half_page_up(),
+            Some(NormalAction::HalfDown) => self.half_page_down(),
+            Some(NormalAction::EnterInsertHead) => self.enter_insert(false),
+            Some(NormalAction::EnterInsertTail) => self.enter_insert(true),
+            Some(NormalAction::RangeInsertHead) => self.enter_range_insert(false),
+            Some(NormalAction::RangeInsertTail) => self.enter_range_insert(true),
+            Some(NormalAction::EnterVisual) => self.enter_visual(),
+            Some(NormalAction::ExitVisual) => self.exit_visual(),
+            Some(NormalAction::Yank) => self.yank(),
             Some(NormalAction::Cut) => {
-                self.discard_count();
                 // `cut` 自己記錄選取尺寸（命令本身知道，重播走 `cut_range` 不再記錄）。
                 self.cut();
             }
             Some(NormalAction::Paste) => {
-                self.discard_count();
                 // `paste` 自己記錄貼上區域尺寸（命令本身知道；重播不再記錄）。
                 self.paste();
             }
-            Some(NormalAction::FirstR) => self.pending_r = true,
-            Some(NormalAction::FirstC) => self.pending_c = true,
+            Some(NormalAction::FirstR) => self.prefix.arm(PendingKey::R),
+            Some(NormalAction::FirstC) => self.prefix.arm(PendingKey::C),
             Some(NormalAction::WidenCol) => {
-                self.discard_count();
                 let commit = self.widen_col();
                 self.remember(Repeat::WidenCol, commit);
             }
             Some(NormalAction::NarrowCol) => {
-                self.discard_count();
                 let commit = self.narrow_col();
                 self.remember(Repeat::NarrowCol, commit);
             }
             Some(NormalAction::TallerRow) => {
-                self.discard_count();
                 let commit = self.taller_row();
                 self.remember(Repeat::TallerRow, commit);
             }
             Some(NormalAction::ShorterRow) => {
-                self.discard_count();
                 let commit = self.shorter_row();
                 self.remember(Repeat::ShorterRow, commit);
             }
-            Some(NormalAction::ToggleWrap) => {
-                self.discard_count();
-                self.toggle_wrap();
-            }
-            Some(NormalAction::EnterCommand) => {
-                self.discard_count();
-                self.enter_command();
-            }
-            Some(NormalAction::EnterSearch) => {
-                self.discard_count();
-                self.enter_search();
-            }
-            Some(NormalAction::SearchNext) => {
-                self.discard_count();
-                self.search_step(1);
-            }
-            Some(NormalAction::SearchPrev) => {
-                self.discard_count();
-                self.search_step(-1);
-            }
-            Some(NormalAction::ToggleSearchCase) => {
-                self.discard_count();
-                self.toggle_search_case();
-            }
+            Some(NormalAction::ToggleWrap) => self.toggle_wrap(),
+            Some(NormalAction::EnterCommand) => self.enter_command(),
+            Some(NormalAction::EnterSearch) => self.enter_search(),
+            Some(NormalAction::SearchNext) => self.search_step(1),
+            Some(NormalAction::SearchPrev) => self.search_step(-1),
+            Some(NormalAction::ToggleSearchCase) => self.toggle_search_case(),
             // 開關已於 `handle_key` 的 Ctrl-Alt-O 預攔，此 arm 僅為窮舉。
-            Some(NormalAction::ToggleVim) => self.discard_count(),
-            Some(NormalAction::Undo) => {
-                self.discard_count();
-                self.undo();
+            Some(NormalAction::ToggleVim) => {}
+            Some(NormalAction::Undo) => self.undo(),
+            Some(NormalAction::Redo) => self.redo(),
+            Some(NormalAction::Repeat) => self.repeat_last(),
+            None => {}
+        }
+    }
+
+    /// 套用第二鍵命令（`g`／`r`／`c`）：count 已由 [`NumericPrefix::resolve`] 消費。
+    fn apply_second_key(&mut self, action: SecondKeyAction, count: Option<usize>) {
+        match action {
+            SecondKeyAction::GoTop => self.go_absolute(false, count),
+            SecondKeyAction::NextSheet => self.next_sheet(),
+            SecondKeyAction::PrevSheet => self.prev_sheet(),
+            SecondKeyAction::AutoFit => {
+                let targets = self.autofit_targets();
+                let cols = targets.len();
+                let commit = self.autofit_columns(targets);
+                self.remember(Repeat::Autofit { cols }, commit);
             }
-            Some(NormalAction::Redo) => {
-                self.discard_count();
-                self.redo();
+            SecondKeyAction::InsertRowBefore => {
+                let commit = self.insert_row_side(Side::Before);
+                self.remember(Repeat::InsertRow { side: Side::Before }, commit);
             }
-            Some(NormalAction::Repeat) => {
-                self.discard_count();
-                self.repeat_last();
+            SecondKeyAction::InsertRowAfter => {
+                let commit = self.insert_row_side(Side::After);
+                self.remember(Repeat::InsertRow { side: Side::After }, commit);
             }
-            // #32：未映射鍵捨棄待定數字，不污染後續。
-            None => self.discard_count(),
+            SecondKeyAction::DeleteRow => {
+                let commit = self.delete_row_at(self.cursor_row);
+                self.remember(Repeat::DeleteRow, commit);
+            }
+            SecondKeyAction::InsertColBefore => {
+                let commit = self.insert_col_side(Side::Before);
+                self.remember(Repeat::InsertCol { side: Side::Before }, commit);
+            }
+            SecondKeyAction::InsertColAfter => {
+                let commit = self.insert_col_side(Side::After);
+                self.remember(Repeat::InsertCol { side: Side::After }, commit);
+            }
+            SecondKeyAction::DeleteCol => {
+                let commit = self.delete_col_at(self.cursor_col);
+                self.remember(Repeat::DeleteCol, commit);
+            }
         }
     }
 
@@ -3340,6 +3185,7 @@ impl AppState {
         // 關閉與捲動鍵，其餘鍵一律忽略」（見下方分支），不是漏接 `F1`，也
         // 不讓 `F1` 在 `?` 上開速查。
         if no_ctrl_alt && self.can_open_cheat_sheet() && matches!(code, KeyCode::F(1)) {
+            self.prefix.clear();
             self.open_cheat_sheet();
             return false;
         }
@@ -3409,12 +3255,14 @@ impl AppState {
         // `?` 開啟一覽：僅 Normal/Visual，無 Ctrl/Alt 修飾（Shift 可，
         // `?` 本就需 Shift），Vim 開關無關（逃生口語義）。
         if self.can_show_help() && no_ctrl_alt && matches!(code, KeyCode::Char('?')) {
+            self.prefix.clear();
             self.open_help();
             return false;
         }
         // Ctrl-C：Normal 離開，Visual 退出選取（避免誤關）。
         if ctrl && !alt && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
             if self.mode == Mode::Visual {
+                self.prefix.clear();
                 self.exit_visual();
                 return false;
             }
@@ -3425,123 +3273,48 @@ impl AppState {
             && let Some(NormalAction::ToggleVim) =
                 translate_normal(self.mode, self.vim_enabled, code, mods)
         {
+            self.prefix.clear();
             self.toggle_vim();
             return false;
         }
         // Esc：Visual 退出，Normal 清前綴。
         if code == KeyCode::Esc && !ctrl && !alt {
+            self.prefix.clear();
             if self.mode == Mode::Visual {
                 self.exit_visual();
                 return false;
             }
-            self.clear_pending();
             return false;
         }
         // 數字前綴累積（#29）：Normal/Visual 且 Vim 開啟、無 Ctrl/Alt 才吃。
         // Insert、命令列/搜尋輸入、一覽覆蓋已於上方早退，故此處不觸及；
         // Vim 關閉不累積。vim 相容：無待定時裸 `0` 為行首（落到底層
         // RowStart），只有 `1-9` 起累，之後 `0-9` 附加（十進位，飽和不溢位）。
-        // 本攔截在前綴第二鍵之前且不碰 `pending_g/r/c`，故 `g29g` 兩種順序共存。
+        // 本攔截在前綴第二鍵之前且不碰第二鍵，故 `g29g` 兩種順序共存。
         if self.vim_enabled
             && matches!(self.mode, Mode::Normal | Mode::Visual)
             && no_ctrl_alt
             && let KeyCode::Char(ch) = code
-            && ch.is_ascii_digit()
+            && self.prefix.push_digit(ch)
         {
-            if ch == '0' && self.pending_count.is_none() {
-                // 裸 0：不累積，繼續往下走 RowStart。
-            } else {
-                let d = (ch as u8 - b'0') as usize;
-                let cur = self.pending_count.unwrap_or(0);
-                self.pending_count = Some(cur.saturating_mul(10).saturating_add(d));
-                return false;
-            }
+            return false;
         }
-        // 前綴第二鍵（Normal/Visual 共用，錨點保留由各 op 處理）。
-        if (self.pending_g || self.pending_r || self.pending_c) && self.vim_enabled {
-            // `g` 前綴第二鍵由 `vim::translate_g_prefix` 擁有（#43）。
-            // `gg` 到頂（有數字則到第 N 列 1-based、保持欄不變；保留錨點即展開）。
-            if self.pending_g {
-                match translate_g_prefix(code, mods) {
-                    Some(GPrefixAction::Top) => {
-                        self.go_absolute(false);
-                        return false;
-                    }
-                    // `gt` 下一表 / `gT` 上一表（含環繞，切表退 Visual）。
-                    Some(GPrefixAction::NextSheet) => {
-                        self.discard_count();
-                        self.next_sheet();
-                        return false;
-                    }
-                    Some(GPrefixAction::PrevSheet) => {
-                        self.discard_count();
-                        self.prev_sheet();
-                        return false;
-                    }
-                    // `g=` 依顯示文字自動適寬游標欄或選取欄；數字前綴只執行一次。
-                    Some(GPrefixAction::AutoFit) => {
-                        self.discard_count();
-                        let targets = self.autofit_targets();
-                        let cols = targets.len();
-                        let commit = self.autofit_columns(targets);
-                        self.remember(Repeat::Autofit { cols }, commit);
-                        return false;
-                    }
-                    None => {}
+        // 前綴第二鍵（Normal/Visual 共用，錨點保留由各 op 處理）：先由
+        // `vim::translate_second_key` 譯出命令，count 分類後 resolve 一次，
+        // 再把 resolved count 交給 `apply_second_key`（#134）。
+        if let Some(pending) = self.prefix.key() {
+            if self.vim_enabled {
+                if let Some(action) = translate_second_key(pending, code, mods) {
+                    self.prefix.take_key();
+                    let count = self.prefix.resolve(action.count_use());
+                    self.apply_second_key(action, count);
+                    return false;
                 }
+                // 前綴未命中第二鍵：清掉後繼續解本鍵（本鍵若為 g/r/c 會重進前綴）。
+                self.prefix.clear();
+            } else {
+                self.prefix.clear();
             }
-            // 列操作：`ri` 上插、`ro` 下插、`rd` 刪。
-            if self.pending_r && no_ctrl_alt {
-                match code {
-                    KeyCode::Char('i') | KeyCode::Char('I') => {
-                        self.discard_count();
-                        let commit = self.insert_row_side(Side::Before);
-                        self.remember(Repeat::InsertRow { side: Side::Before }, commit);
-                        return false;
-                    }
-                    KeyCode::Char('o') | KeyCode::Char('O') => {
-                        self.discard_count();
-                        let commit = self.insert_row_side(Side::After);
-                        self.remember(Repeat::InsertRow { side: Side::After }, commit);
-                        return false;
-                    }
-                    KeyCode::Char('d') | KeyCode::Char('D') => {
-                        self.discard_count();
-                        let commit = self.delete_row_at(self.cursor_row);
-                        self.remember(Repeat::DeleteRow, commit);
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            // 欄操作：`ci` 左插、`co` 右插、`cd` 刪。
-            if self.pending_c && no_ctrl_alt {
-                match code {
-                    KeyCode::Char('i') | KeyCode::Char('I') => {
-                        self.discard_count();
-                        let commit = self.insert_col_side(Side::Before);
-                        self.remember(Repeat::InsertCol { side: Side::Before }, commit);
-                        return false;
-                    }
-                    KeyCode::Char('o') | KeyCode::Char('O') => {
-                        self.discard_count();
-                        let commit = self.insert_col_side(Side::After);
-                        self.remember(Repeat::InsertCol { side: Side::After }, commit);
-                        return false;
-                    }
-                    KeyCode::Char('d') | KeyCode::Char('D') => {
-                        self.discard_count();
-                        let commit = self.delete_col_at(self.cursor_col);
-                        self.remember(Repeat::DeleteCol, commit);
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            // 前綴未命中第二鍵：清掉後繼續解本鍵（本鍵若為 g/r/c 會重進前綴）。
-            self.clear_pending();
-        } else if self.pending_g || self.pending_r || self.pending_c {
-            self.clear_pending();
         }
         // Normal/Visual 一次翻譯、一張分派表（模式差異由 `translate_normal`
         // 擁有；分派不讀模式，#56）。
@@ -3668,11 +3441,13 @@ impl AppState {
         else {
             return;
         };
+        // Insert 點同一格只是維持編輯（不提交、不移動），不結束前綴（#134）。
+        if self.mode == Mode::Insert && (row, col) == (self.cursor_row, self.cursor_col) {
+            return;
+        }
+        // 點擊是絕對移動：前綴在此結束（#134；miss 與被忽略的事件不清）。
+        self.prefix.clear();
         if self.mode == Mode::Insert {
-            // 點同一格維持編輯（不提交、不移動）。
-            if (row, col) == (self.cursor_row, self.cursor_col) {
-                return;
-            }
             // 先走一般提交路徑保留已輸入內容；提交失敗留在 Insert 不移格。
             self.confirm_edit(0, 0);
             if self.mode == Mode::Insert {
@@ -3701,6 +3476,7 @@ impl AppState {
         else {
             return;
         };
+        self.prefix.clear();
         if !self.is_visual() {
             // 按下格已是游標位置，錨點即按下格；已在 Visual 則保留原錨點。
             self.enter_visual();
@@ -3727,6 +3503,7 @@ impl AppState {
         }
         let (top, left, bottom, right) = self.selected_bounds();
         if top == bottom && left == right {
+            self.prefix.clear();
             self.exit_visual();
         }
     }
@@ -3936,7 +3713,7 @@ impl AppState {
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
             file_name,
-            pending_prefix: self.pending_prefix(),
+            pending_prefix: self.prefix.display(),
             formula_line: self.formula_line_text(),
             hint_line: self.hint_line_text(),
             slice: &slice,

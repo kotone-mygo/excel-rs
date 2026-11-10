@@ -4,8 +4,8 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::app::PendingKey;
 use crate::model::{Cell as ModelCell, MAX_COLS, MAX_ROWS};
+use crate::prefix::PendingKey;
 
 use crate::test_support::*;
 use crate::vim::Mode;

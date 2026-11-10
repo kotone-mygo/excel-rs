@@ -741,3 +741,40 @@ fn pending_display_vanishes_after_discard_without_status_conflict() {
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
 }
+
+#[test]
+fn g29g_consumes_the_pending_key() {
+    // #134：`gg` 之後 pending key 必須消失，否則下一個 `t` 會被當成 `gt`。
+    let mut h = Harness::new(80, 20);
+    let _ = h.state.add_sheet("S2");
+    assert_eq!(h.state.active_sheet(), 1);
+    h.press(KeyCode::Char('g'));
+    press_digits(&mut h, "29");
+    h.press(KeyCode::Char('g'));
+    assert_eq!(h.state.cursor_a1(), "A29");
+    assert_eq!(h.state.pending_key(), None);
+    h.press(KeyCode::Char('t'));
+    assert_eq!(h.state.active_sheet(), 1, "consumed g must not pair with t");
+}
+
+#[test]
+fn visual_prefix_then_escape_and_ctrl_c_discard_the_count() {
+    // #134：Visual 的 Esc／Ctrl-C 是輸入接縫，前綴必須結束。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "3");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.pending_count(), None);
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor_a1(), "A2");
+
+    let mut c = Harness::new(80, 20);
+    c.press(KeyCode::Char('v'));
+    press_digits(&mut c, "3");
+    c.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(c.state.mode(), Mode::Normal);
+    assert_eq!(c.state.pending_count(), None);
+    c.press(KeyCode::Char('j'));
+    assert_eq!(c.state.cursor_a1(), "A2");
+}
