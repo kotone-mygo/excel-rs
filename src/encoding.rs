@@ -8,8 +8,9 @@
 //! 本模組是純函式：不碰磁碟、不依賴 `csv`／`io`／`load`。偵測（#141）也將
 //! 只存在這裡，CSV 剖析器不評分（ADR-0032）。
 //!
-//! #138 先開放 UTF-8 與 Big5（別名 `cp950`／`ms950`）；其餘五種由 #139 擴充，
-//! 未指定時的編碼偵測由 #141 接上（在那之前 `Auto` 就是嚴格 UTF-8）。
+//! #138 開放 UTF-8 與 Big5（別名 `cp950`／`ms950`）；#139 擴到 GBK、GB18030、
+//! Shift_JIS、EUC-KR 與 Windows-1252。未指定時的編碼偵測由 #141 接上（在那
+//! 之前 `Auto` 就是嚴格 UTF-8）。
 
 /// 使用者可指定、實際用來解碼 CSV 的檔案編碼。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,18 @@ pub(crate) enum FileEncoding {
     Utf8,
     /// Big5／CP950（canonical `big5`；別名 `cp950`、`ms950`）。
     Big5,
+    /// GBK／CP936（canonical `gbk`；別名 `gb2312`、`cp936`）。
+    Gbk,
+    /// GB18030（canonical `gb18030`；含 GBK 涵蓋不到的 4-byte 序列）。
+    Gb18030,
+    /// Shift_JIS／CP932（canonical `shift_jis`；別名 `sjis`、`cp932`、
+    /// `windows-31j`、`ms932`）。
+    ShiftJis,
+    /// EUC-KR／CP949（canonical `euc-kr`；別名 `cp949`、`ksc5601`）。
+    EucKr,
+    /// Windows-1252（canonical `windows-1252`；別名 `cp1252`、`latin1`、
+    /// `iso-8859-1`；`latin1` 依 WHATWG 對應 windows-1252）。
+    Windows1252,
 }
 
 impl FileEncoding {
@@ -26,14 +39,24 @@ impl FileEncoding {
         match self {
             Self::Utf8 => "utf-8",
             Self::Big5 => "big5",
+            Self::Gbk => "gbk",
+            Self::Gb18030 => "gb18030",
+            Self::ShiftJis => "shift_jis",
+            Self::EucKr => "euc-kr",
+            Self::Windows1252 => "windows-1252",
         }
     }
 
-    /// `不是 {label} 文字` 的標籤：UTF-8 沿用既有的大寫寫法。
+    /// `不是 {label} 文字` 的標籤：UTF-8 沿用既有的大寫寫法，其餘 canonical。
     pub(crate) fn error_label(self) -> &'static str {
         match self {
             Self::Utf8 => "UTF-8",
             Self::Big5 => "big5",
+            Self::Gbk => "gbk",
+            Self::Gb18030 => "gb18030",
+            Self::ShiftJis => "shift_jis",
+            Self::EucKr => "euc-kr",
+            Self::Windows1252 => "windows-1252",
         }
     }
 
@@ -44,6 +67,11 @@ impl FileEncoding {
         match normalized.as_str() {
             "utf_8" => Some(Self::Utf8),
             "big5" | "cp950" | "ms950" => Some(Self::Big5),
+            "gbk" | "gb2312" | "cp936" => Some(Self::Gbk),
+            "gb18030" => Some(Self::Gb18030),
+            "shift_jis" | "sjis" | "cp932" | "windows_31j" | "ms932" => Some(Self::ShiftJis),
+            "euc_kr" | "cp949" | "ksc5601" => Some(Self::EucKr),
+            "windows_1252" | "cp1252" | "latin1" | "iso_8859_1" => Some(Self::Windows1252),
             _ => None,
         }
     }
@@ -53,6 +81,11 @@ impl FileEncoding {
         match self {
             Self::Utf8 => encoding_rs::UTF_8,
             Self::Big5 => encoding_rs::BIG5,
+            Self::Gbk => encoding_rs::GBK,
+            Self::Gb18030 => encoding_rs::GB18030,
+            Self::ShiftJis => encoding_rs::SHIFT_JIS,
+            Self::EucKr => encoding_rs::EUC_KR,
+            Self::Windows1252 => encoding_rs::WINDOWS_1252,
         }
     }
 }
