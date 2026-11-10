@@ -116,13 +116,7 @@ impl<'a> RowDisplay<'a> {
         for col in self.cols.clone() {
             // 編輯中游標格以 paint 的截斷頭參與溢出長度計算（格內捲動：不外溢），
             // 繪製時再換為 paint 的可見硬行。
-            let text = if (row, col) == self.cursor && self.paint.is_some() {
-                self.paint
-                    .map(|paint| paint.head.clone())
-                    .unwrap_or_default()
-            } else {
-                cell_text(&self.sheet.get(row, col))
-            };
+            let text = self.display_text(row, col);
             debug_assert!(
                 !text.contains('\n'),
                 "non-wrapped row text must not contain a hard break"
@@ -138,11 +132,27 @@ impl<'a> RowDisplay<'a> {
         spill_row_display(&texts, &widths, &actives).split_off(prefix_len)
     }
 
+    /// 本列某格的顯示來源：編輯中游標格取 paint 截斷頭，其餘取模型顯示文字。
+    ///
+    /// 可見欄與離屏前綴共用同一份規則（#133）：編輯格在視窗左側外時，若
+    /// 前綴改讀模型文字，可見空欄會顯示模型續段，與可見編輯格的行為不一致。
+    fn display_text(&self, row: usize, col: usize) -> String {
+        if (row, col) == self.cursor
+            && let Some(paint) = self.paint
+        {
+            return paint.head.clone();
+        }
+        cell_text(&self.sheet.get(row, col))
+    }
+
     /// 來源欄在視窗左側外時的離屏前綴（#47、ADR-0008）。
     ///
     /// 從左緣往左找最近的非空顯示格（或作用中格）：非空格成為候選、空且非
     /// 作用中的欄併入前綴，空的作用中格則阻擋溢出。離屏硬換行（`\n`）不借
     /// 欄：本列不因離屏內容進入折行，前綴整個丟棄。回傳順序為左到右。
+    ///
+    /// 編輯中游標格（含已捲出左緣者）與可見欄分支共用 [`RowDisplay::display_text`]：
+    /// 取 paint 截斷頭而非模型文字，模型原文不得從編輯格溢出（#133）。
     fn prefix(&self, row: usize) -> Vec<(String, u16, bool)> {
         let left = self.slice.viewport.left;
         if left == 0 {
@@ -154,7 +164,7 @@ impl<'a> RowDisplay<'a> {
         // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
         let scan_start = self.scan_start(row);
         for col in (scan_start..left.min(MAX_COLS)).rev() {
-            let text = cell_text(&self.sheet.get(row, col));
+            let text = self.display_text(row, col);
             let active = self.is_active(row, col);
             if !text.is_empty() {
                 if text.contains('\n') {
@@ -454,6 +464,29 @@ mod tests {
         // 對照：沒有 paint 時模型文字照常溢出。
         let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
         assert_eq!(spilled[1], "CDEFGHIJKLMN");
+    }
+
+    #[test]
+    fn offscreen_editing_cursor_prefix_uses_paint_head() {
+        // 游標格捲出左緣且正在編輯（#133）：離屏前綴也取 paint 截斷頭，
+        // 模型原文不得從編輯格溢進可見空欄。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 2, 4, 1);
+        let paint = Paint {
+            head: "hi".to_string(),
+            lines: Vec::new(),
+        };
+        let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
+        assert_eq!(out, vec![String::new(); 4]);
+        // 對照：沒有 paint 時模型文字仍會越過左緣溢進 C 欄。
+        let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        assert_eq!(spilled[0], "OPQRSTUVWXYZ");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! #131 從 `src/tests.rs` 依區域拆出；行為與介面不變。
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseEventKind};
 
 use crate::model::{MAX_COLS, MAX_ROWS};
 
@@ -632,6 +632,72 @@ mod spill_left_tests {
         assert!(
             !line.contains("0123456789AB"),
             "far-right viewport must not show the source head:\n{text}"
+        );
+    }
+
+    #[test]
+    fn spill_off_left_insert_key_restores_follow_before_paint() {
+        // #133：可達路徑——滾輪把 A1 捲出左緣後按 `i`／`a`，下一幀跟隨把
+        // 游標欄拉回畫面；編輯格顯示 paint，第一個可見空欄不得有模型續段。
+        for key in ['i', 'a'] {
+            let mut h = Harness::new(100, 20);
+            put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            h.place_cursor(0, 0);
+            h.render();
+            h.mouse(MouseEventKind::ScrollRight, 10, 5);
+            h.mouse(MouseEventKind::ScrollRight, 10, 5);
+            assert_eq!(h.state.viewport().left, 2);
+            h.press(KeyCode::Char(key));
+            type_str(&mut h, "hi");
+            h.render();
+            assert_eq!(
+                h.state.viewport().left,
+                0,
+                "`{key}` must restore follow before the next frame"
+            );
+            let text = h.buffer_text();
+            let line = row_line(&text, 0);
+            assert!(
+                line.contains("hi"),
+                "`{key}` must render the edit buffer:\n{text}"
+            );
+            assert!(
+                !line.contains("CDEFGHIJKL"),
+                "`{key}` must not leak the model tail into the next column:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_entry_restores_follow_after_horizontal_free_scroll() {
+        // #133：直接呼叫 Insert 入口（不經 `handle_key` 的副作用），入口本身
+        // 必須恢復跟隨，讓編輯格可見；前綴因此看不到編輯格，也不得讀模型文字。
+        let mut h = Harness::new(100, 20);
+        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        h.place_cursor(0, 0);
+        h.render();
+        h.mouse(MouseEventKind::ScrollRight, 10, 5);
+        assert_eq!(
+            h.state.viewport().left,
+            1,
+            "free scroll must move the origin"
+        );
+        h.state.enter_insert(false);
+        h.render();
+        assert_eq!(
+            h.state.viewport().left,
+            0,
+            "Insert entry must restore follow so the editing cell is visible"
+        );
+        let text = h.buffer_text();
+        let line = row_line(&text, 0);
+        assert!(
+            line.contains("0123456789AB"),
+            "A1 must show the editing head:\n{text}"
+        );
+        assert!(
+            !line.contains("CDEFGHIJKL"),
+            "first visible empty column must not show the model tail:\n{text}"
         );
     }
 

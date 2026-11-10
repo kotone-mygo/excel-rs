@@ -2291,9 +2291,12 @@ impl AppState {
         )
     }
 
-    /// 進入 Insert 的共同收尾：設模式、清待定前綴（目標欄由編輯器建立時清除）。
+    /// 進入 Insert 的共同收尾：設模式、清待定前綴（目標欄由編輯器建立時清除），
+    /// 並恢復跟隨（ADR-0022）：任何入口都保證編輯格在視窗內，不依賴
+    /// `handle_key` 的副作用（#133）。
     fn start_insert(&mut self) {
         self.mode = Mode::Insert;
+        self.follow = true;
         self.clear_pending();
     }
 
