@@ -2236,6 +2236,205 @@ fn nul_guard_precedes_an_explicit_encoding_decode_error() {
     cleanup_csv_fixture(&path);
 }
 
+// ---- CSV 編碼：收尾核對（#143） ----
+
+#[test]
+fn big5_decoded_fields_keep_number_and_date_classification() {
+    // #137 story 31（#121 分類）：編碼只換掉「位元組→文字」這一步；Big5
+    // 解碼後的欄位照常分類——`42` 是數字、`2024-01-02` 是日期。
+    use crate::model::Value;
+    let path = write_big5_csv(
+        "classified-big5.csv",
+        "品名,數量,日期\n蘋果,42,2024-01-02\n",
+    );
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(h.state.value(1, 0), Value::Text("蘋果".to_string()));
+    assert_eq!(
+        h.state.value(1, 1),
+        Value::Number(42.0),
+        "a Big5 field must still classify as a number"
+    );
+    assert_eq!(h.state.cell_text(1, 1), "42");
+    assert_eq!(
+        h.state.value(1, 2),
+        Value::Date("2024-01-02".to_string()),
+        "a Big5 field must still classify as a date"
+    );
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains("蘋果"),
+        "grid must show the decoded Big5 text:\n{text}"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn big5_fields_keep_rfc4180_commas_and_escaped_quotes() {
+    // #137 story 32：#121 的方言規則與編碼無關；Big5 欄位內的逗號、`""`
+    // 照 RFC 4180 處理，不因多位元組字元而變欄位邊界。
+    use crate::model::Value;
+    let path = write_big5_csv("rfc4180-big5.csv", "\"甲,乙\",\"丙\"\"丁\"\n\"戊,己\",辛\n");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("甲,乙".to_string()));
+    assert_eq!(
+        h.state.value(0, 1),
+        Value::Text("丙\"丁".to_string()),
+        "`\"\"` inside a Big5 field must decode to one quote"
+    );
+    assert_eq!(
+        h.state.value(0, 2),
+        Value::Empty,
+        "a quoted comma must not split the field"
+    );
+    assert_eq!(h.state.value(1, 0), Value::Text("戊,己".to_string()));
+    assert_eq!(h.state.value(1, 1), Value::Text("辛".to_string()));
+    assert_eq!(
+        h.state.value(1, 2),
+        Value::Empty,
+        "two fields stay two columns"
+    );
+    h.render();
+    let text = compact(&h.buffer_text());
+    assert!(
+        text.contains("甲,乙"),
+        "grid must show the quoted comma, not split it:\n{text}"
+    );
+    assert!(
+        text.contains("丙\"丁"),
+        "grid must show the escaped quote:\n{text}"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn big5_workbook_saves_as_xlsx_independently_of_the_source_encoding() {
+    // #137 story 26：編碼只影響讀取；`:w out.xlsx` 之後重新載入的值與
+    // 解碼結果一致，且同一份內容從 Big5 或 UTF-8 讀進來存出的活頁簿相同
+    // （不比較 xlsx 內部位元組）。
+    use crate::model::Value;
+    let text = "姓名,金額,日期\n小明,12500,2024-01-02\n";
+    let big5 = write_big5_csv("save.csv", text);
+    let utf8 = write_csv_fixture("save.csv", text);
+    let big5_out = big5.parent().expect("fixture dir").join("out.xlsx");
+    let utf8_out = utf8.parent().expect("fixture dir").join("out.xlsx");
+    let mut h = Harness::new(200, 20);
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", big5.display())
+    ));
+    assert!(!type_cmd(&mut h, &format!("w {}", big5_out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", big5_out.display()).as_str())
+    );
+    let saved = crate::io::load_workbook(&big5_out).expect("saved xlsx must reload");
+    let ws = &saved.sheets[0];
+    assert_eq!(ws.get(0, 0).value, Value::Text("姓名".to_string()));
+    assert_eq!(ws.get(1, 0).value, Value::Text("小明".to_string()));
+    assert_eq!(ws.get(1, 1).value, Value::Number(12500.0));
+    assert_eq!(ws.get(1, 2).value, Value::Date("2024-01-02".to_string()));
+
+    assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
+    assert!(!type_cmd(&mut h, &format!("w {}", utf8_out.display())));
+    let saved_utf8 = crate::io::load_workbook(&utf8_out).expect("saved xlsx must reload");
+    assert_eq!(
+        saved, saved_utf8,
+        "the saved workbook must not depend on the source encoding"
+    );
+    cleanup_csv_fixture(&big5);
+    cleanup_csv_fixture(&utf8);
+}
+
+#[test]
+fn csv_sheet_name_comes_from_the_filename_not_the_encoding() {
+    // #137 story 35：工作表名＝檔名去副檔名；同一個 basename 的 Big5 與
+    // UTF-8 檔都得到同一個表名，解碼用的編碼不參與命名。
+    use crate::model::Value;
+    let text = "姓名,城市\n小明,台北\n";
+    let big5 = write_big5_csv("報表.csv", text);
+    let utf8 = write_csv_fixture("報表.csv", text);
+    let mut h = Harness::new(160, 20);
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", big5.display())
+    ));
+    assert_eq!(h.state.sheet_name(0), Some("報表"));
+    assert_eq!(h.state.value(1, 1), Value::Text("台北".to_string()));
+
+    assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
+    assert_eq!(
+        h.state.sheet_name(0),
+        Some("報表"),
+        "the sheet name must come from the file name, not the codec"
+    );
+    assert_eq!(h.state.value(1, 1), Value::Text("台北".to_string()));
+    cleanup_csv_fixture(&big5);
+    cleanup_csv_fixture(&utf8);
+}
+
+#[test]
+fn encoding_is_not_remembered_across_opens() {
+    // #137 story 27：編碼只屬於一次開啟；換文件不沿用。明確 big5 之後開
+    // UTF-8 沒有殘留通知；反向亦然；同一個 Big5 檔再用 Auto 開會重新
+    // 偵測（而不是沿用上一個明確選擇）。
+    use crate::model::Value;
+    let utf8 = write_csv_fixture("not-remembered-utf8.csv", "姓名,城市\n小明,台北\n");
+    let big5 = write_encoded_csv("not-remembered-big5.csv", encoding_rs::BIG5, BIG5_AUTO_TEXT);
+    let mut h = Harness::new(200, 20);
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", big5.display())
+    ));
+    assert!(
+        h.state.status().unwrap_or_default().contains("（big5；"),
+        "setup must open explicitly as big5"
+    );
+    assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(read_only_status(&utf8).as_str()),
+        "the explicit choice must not leak into the next document"
+    );
+    assert!(!h.state.status().unwrap_or_default().contains("big5"));
+    assert!(!h.state.status().unwrap_or_default().contains("自動偵測"));
+
+    // 反向：UTF-8 乾淨開啟 → 明確 big5 → 再開 UTF-8，同樣沒有殘留。
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", big5.display())
+    ));
+    assert_eq!(h.state.value(1, 0), Value::Text("陳怡君".to_string()));
+    assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(read_only_status(&utf8).as_str()),
+        "the second document must not inherit big5 either way"
+    );
+
+    // Auto 重新判定：同一個 Big5 檔不再帶著上一個明確選擇。
+    assert!(!type_cmd(&mut h, &format!("e {}", big5.display())));
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        status.contains("自動偵測 big5"),
+        "a later Auto open must re-detect, got: {status}"
+    );
+    assert_eq!(h.state.value(1, 0), Value::Text("陳怡君".to_string()));
+    cleanup_csv_fixture(&utf8);
+    cleanup_csv_fixture(&big5);
+}
+
 // ---- :e 開啟既有活頁簿與標題列（#90） ----
 
 #[test]
