@@ -176,7 +176,7 @@ fn run(startup: cli::Startup) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         cli::Startup::New => None,
-        cli::Startup::Admitted(admitted) => Some(admitted),
+        cli::Startup::Admitted(admitted, encoding) => Some((admitted, encoding)),
     };
 
     let (cfg, warning) = config::load();
@@ -197,16 +197,19 @@ fn run(startup: cli::Startup) -> ExitCode {
 }
 
 /// 套用已准入的初始文件；讀取失敗轉成啟動訊息（不進 TUI）。
+///
+/// `encoding` 是 `--encoding` 的 CSV 編碼選擇（#140）；沒有位置參數時為
+/// `None`，行為與 `:e ++enc=` 相同。
 fn apply_initial_document(
     state: &mut AppState,
-    initial: Option<admission::Admitted>,
+    initial: Option<(admission::Admitted, crate::encoding::EncodingChoice)>,
 ) -> Result<(), cli::StartupError> {
-    let Some(admitted) = initial else {
+    let Some((admitted, encoding)) = initial else {
         return Ok(());
     };
     let path = admitted.path().to_path_buf();
     state
-        .apply_admitted(admitted, crate::encoding::EncodingChoice::Auto)
+        .apply_admitted(admitted, encoding)
         .map_err(|err| cli::StartupError::load_failed(&path, err))
 }
 

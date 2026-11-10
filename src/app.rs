@@ -3047,7 +3047,7 @@ impl AppState {
             "help" => {
                 self.set_status(format!(
                     "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
-                     :w [路徑] 存檔 | :e [路徑] 開啟 | \
+                     :w [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
                      :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
