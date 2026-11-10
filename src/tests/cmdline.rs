@@ -609,6 +609,29 @@ fn user_errors_surface_in_status_and_log() {
         Some(format!("開啟失敗：{}：不是 big5 文字", bad_big5.display()).as_str()),
         "a Big5 decode failure must name the selected encoding"
     );
+    // #141：UTF-8 解不開且六個候選全部淘汰——狀態列只說「無法辨識編碼」，
+    // 評分摘要（UTF-8 錯誤序列數）只進 log。
+    let unidentified = dir.join("unidentified.csv");
+    let (greek, _, unmappable) =
+        encoding_rs::ISO_8859_7.encode("Πελάτης,Πόλη,Ποσό\nΓιώργος,Αθήνα,12500\n");
+    assert!(!unmappable, "Greek fixture must be ISO-8859-7 encodable");
+    std::fs::write(&unidentified, &greek).unwrap();
+    let mut h_unidentified = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_unidentified,
+        &format!("e! {}", unidentified.display())
+    ));
+    assert_eq!(
+        h_unidentified.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：無法辨識編碼（請用 --encoding 指定）",
+                unidentified.display()
+            )
+            .as_str()
+        ),
+        "an unidentified encoding must surface only the friendly message"
+    );
     // #142：UTF-16 BOM 與 NUL 的細節（BOM 種類、NUL 位置）只進 log；狀態列
     // 只有一級訊息，且不出現「byte」。
     let utf16_bom = dir.join("utf16-bom.csv");
@@ -650,6 +673,7 @@ fn user_errors_surface_in_status_and_log() {
     let bad_big5_text = bad_big5.display().to_string();
     let utf16_bom_text = utf16_bom.display().to_string();
     let nul_text = nul_csv.display().to_string();
+    let unidentified_text = unidentified.display().to_string();
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
             && line.contains(&utf16_bom_text)
@@ -682,6 +706,13 @@ fn user_errors_surface_in_status_and_log() {
             && line.contains(&disguised_text)
             && line.contains("ZIP")),
         "log must keep the csv magic detail, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&unidentified_text)
+            && line.contains("UTF-8 錯誤序列")
+            && !line.contains("無法辨識編碼")),
+        "log must keep the detection summary, got:\n{log_text}"
     );
     // #125：密碼保護是一級訊息；讀取器細節（`Password`）只進 log。
     let password = committed_fixture("errors/password_protected.xlsx");

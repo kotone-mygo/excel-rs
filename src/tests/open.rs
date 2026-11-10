@@ -1177,16 +1177,20 @@ fn colon_e_big5_notice_precedes_truncation_and_decodes_past_column_limit() {
 }
 
 #[test]
-fn csv_default_utf8_still_validates_bytes_past_the_column_limit() {
-    // #138 回歸：未指定編碼時，欄上限之後的非 UTF-8 位元組仍讓開檔失敗，
-    // 不因超限而靜默跳過（Big5 位元組在此是非法 UTF-8）。
+fn csv_utf8_still_validates_bytes_past_the_column_limit() {
+    // #138 回歸、#141：明確 `utf-8` 關閉樣本偵測，逐欄嚴格解碼的路徑仍要
+    // 驗證欄上限之後的位元組，不因超限而靜默跳過（Big5 位元組在此是非法
+    // UTF-8）。Auto 的樣本位元組由 #141 的 UTF-8 安全閥與偵測先處理。
     let mut content = vec!["a".to_string(); MAX_COLS].join(",").into_bytes();
     content.push(b',');
     content.extend_from_slice(&big5_bytes("末尾"));
     content.push(b'\n');
     let path = write_csv_fixture("wide-invalid-utf8.csv", &content);
     let mut h = Harness::new(200, 20);
-    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=utf-8 {}", path.display())
+    ));
     assert_eq!(
         h.state.status(),
         Some(format!("開啟失敗：{}：不是 UTF-8 文字", path.display()).as_str())
@@ -1576,6 +1580,490 @@ fn colon_e_new_encoding_aliases_open_and_display_canonical_label() {
         assert_eq!(h.state.status(), Some(expected.as_str()), "alias: {alias}");
         cleanup_csv_fixture(&path);
     }
+}
+
+// ---- CSV 編碼：UTF-8 失敗後的自動偵測（#141） ----
+
+/// Big5 自動偵測 fixture 的原文（DETECTION §6.1）。
+const BIG5_AUTO_TEXT: &str = "姓名,電話,地址,金額,日期,備註\n\
+陳怡君,02-2345-6789,台北市中山區南京東路三段100號,12500,2024-01-02,已付款\n\
+林志明,04-2233-4455,台中市西屯區台灣大道二段99號,8800,2024-01-03,待確認\n";
+
+#[test]
+fn auto_detects_big5_and_reports_the_auto_label() {
+    // #141：不指定編碼開 Big5 CSV；UTF-8 解不開後偵測到 big5，grid 是正確
+    // 中文，狀態列在唯讀提示之前揭露 `自動偵測 big5`。
+    use crate::model::Value;
+    let path = write_encoded_csv("big5-auto.csv", encoding_rs::BIG5, BIG5_AUTO_TEXT);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.value(0, 0), Value::Text("姓名".to_string()));
+    assert_eq!(
+        h.state.value(1, 0),
+        Value::Text("陳怡君".to_string()),
+        "the grid must show decoded Big5 text, not mojibake"
+    );
+    assert_eq!(
+        h.state.value(1, 2),
+        Value::Text("台北市中山區南京東路三段100號".to_string())
+    );
+    let expected = format!(
+        "已開啟 {}（自動偵測 big5；{}）",
+        path.display(),
+        crate::format::READ_ONLY_SAVE_HINT
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("陳怡君"),
+        "grid must show detected Big5 CJK:\n{}",
+        h.buffer_text()
+    );
+    cleanup_csv_fixture(&path);
+}
+
+/// GBK 自動偵測 fixture 的原文（DETECTION §6.1）。
+const GBK_AUTO_TEXT: &str = "姓名,电话,地址,金额,日期,备注\n\
+张伟,010-1234-5678,北京市朝阳区建国路88号,12500,2024-01-02,已付款\n\
+王芳,021-8765-4321,上海市浦东新区世纪大道100号,8800,2024-01-03,待确认\n";
+
+/// Shift_JIS 自動偵測 fixture 的原文（DETECTION §6.1）。
+const SJIS_AUTO_TEXT: &str = "氏名,電話番号,住所,金額,日付,備考\n\
+山田太郎,03-1234-5678,東京都千代田区丸の内1-1,12500,2024-01-02,支払済み\n\
+佐藤花子,06-2345-6789,大阪府大阪市北区梅田2-2,8800,2024-01-03,確認中\n";
+
+/// EUC-KR（CP949）自動偵測 fixture 的原文（DETECTION §6.1）。
+const EUCKR_AUTO_TEXT: &str = "이름,전화번호,주소,금액,날짜,비고\n\
+김민준,02-1234-5678,서울특별시 강남구 테헤란로 123,12500,2024-01-02,결제 완료\n\
+이서연,031-234-5678,경기도 성남시 분당구 판교역로 45,8800,2024-01-03,확인 중\n";
+
+/// Windows-1252 法文 fixture 的原文（DETECTION §6.1）。
+const CP1252_AUTO_TEXT: &str = "Nom,Prénom,Téléphone,Adresse,Montant,Date,Remarque\n\
+Dupont,Élodie,01 23 45 67 89,12 rue de l'Église,12500,2024-01-02,Réglé\n\
+Lefèvre,François,02 34 56 78 90,45 avenue de la République,8800,2024-01-03,À confirmer\n";
+
+#[test]
+fn auto_detects_gbk_shift_jis_euc_kr_and_windows_1252() {
+    // #141：四種非 UTF-8 的 CSV 不指定編碼也能開；grid 文字正確，狀態列揭露
+    // canonical 的 `自動偵測 <label>`，排在唯讀提示之前。
+    use crate::model::Value;
+    struct Case {
+        name: &'static str,
+        encoder: &'static encoding_rs::Encoding,
+        text: &'static str,
+        label: &'static str,
+        first: &'static str,
+        first_col: usize,
+        address: &'static str,
+        address_col: usize,
+    }
+    let cases = [
+        Case {
+            name: "gbk-auto.csv",
+            encoder: encoding_rs::GBK,
+            text: GBK_AUTO_TEXT,
+            label: "gbk",
+            first: "张伟",
+            first_col: 0,
+            address: "北京市朝阳区建国路88号",
+            address_col: 2,
+        },
+        Case {
+            name: "sjis-auto.csv",
+            encoder: encoding_rs::SHIFT_JIS,
+            text: SJIS_AUTO_TEXT,
+            label: "shift_jis",
+            first: "山田太郎",
+            first_col: 0,
+            address: "東京都千代田区丸の内1-1",
+            address_col: 2,
+        },
+        Case {
+            name: "euckr-auto.csv",
+            encoder: encoding_rs::EUC_KR,
+            text: EUCKR_AUTO_TEXT,
+            label: "euc-kr",
+            first: "김민준",
+            first_col: 0,
+            address: "서울특별시 강남구 테헤란로 123",
+            address_col: 2,
+        },
+        Case {
+            name: "cp1252-auto.csv",
+            encoder: encoding_rs::WINDOWS_1252,
+            text: CP1252_AUTO_TEXT,
+            label: "windows-1252",
+            first: "Élodie",
+            first_col: 1,
+            address: "12 rue de l'Église",
+            address_col: 3,
+        },
+    ];
+    for case in cases {
+        let path = write_encoded_csv(case.name, case.encoder, case.text);
+        let mut h = Harness::new(240, 20);
+        assert!(
+            !type_cmd(&mut h, &format!("e {}", path.display())),
+            "{} must open without --encoding",
+            case.name
+        );
+        assert_eq!(
+            h.state.value(1, case.first_col),
+            Value::Text(case.first.to_string()),
+            "{} grid must show decoded text",
+            case.name
+        );
+        assert_eq!(
+            h.state.value(1, case.address_col),
+            Value::Text(case.address.to_string()),
+            "{} grid must keep the whole field",
+            case.name
+        );
+        let expected = format!(
+            "已開啟 {}（自動偵測 {}；{}）",
+            path.display(),
+            case.label,
+            crate::format::READ_ONLY_SAVE_HINT
+        );
+        assert_eq!(h.state.status(), Some(expected.as_str()), "{}", case.name);
+        cleanup_csv_fixture(&path);
+    }
+}
+
+#[test]
+fn auto_detects_french_cp1252_and_never_a_cjk_encoding() {
+    // #141：法文 cp1252 檔在偵測中必須是 windows-1252，不能被讀成任一 CJK
+    // 編碼（那些候選在嚴格解碼就 malformed，或低於合理性下限）。
+    use crate::model::Value;
+    let path = write_encoded_csv(
+        "french-auto.csv",
+        encoding_rs::WINDOWS_1252,
+        CP1252_AUTO_TEXT,
+    );
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(
+        h.state.value(1, 1),
+        Value::Text("Élodie".to_string()),
+        "French accents must decode"
+    );
+    assert_eq!(
+        h.state.value(2, 3),
+        Value::Text("45 avenue de la République".to_string())
+    );
+    let status = h.state.status().unwrap_or_default().to_string();
+    let expected = format!(
+        "已開啟 {}（自動偵測 windows-1252；{}）",
+        path.display(),
+        crate::format::READ_ONLY_SAVE_HINT
+    );
+    assert_eq!(status, expected);
+    for cjk in ["big5", "gbk", "gb18030", "shift_jis", "euc-kr"] {
+        assert!(
+            !status.contains(cjk),
+            "French cp1252 must not be detected as {cjk}: {status}"
+        );
+    }
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("Élodie"),
+        "grid must show decoded French text:\n{}",
+        h.buffer_text()
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn auto_utf8_and_ascii_open_without_detection_notice() {
+    // #141：合法 UTF-8（含純 ASCII）根本不進偵測；既有 UTF-8 CSV 的開啟
+    // 訊息逐字不變，沒有 `自動偵測` 通知。
+    use crate::model::Value;
+    let ascii = write_csv_fixture(
+        "ascii-auto.csv",
+        "Name,Amount,Date,Note\nAlice,12500,2024-01-02,Paid\nBob,8800,2024-01-03,Pending\n",
+    );
+    let utf8 = write_csv_fixture("utf8-auto.csv", "姓名,金額\n王小明,12500\n");
+    let mut h = Harness::new(200, 20);
+    for path in [&ascii, &utf8] {
+        assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+        assert_eq!(
+            h.state.status(),
+            Some(read_only_status(path).as_str()),
+            "UTF-8/ASCII must keep the existing opened message"
+        );
+        assert!(!h.state.status().unwrap_or_default().contains("自動偵測"));
+    }
+    assert_eq!(h.state.value(1, 0), Value::Text("王小明".to_string()));
+    cleanup_csv_fixture(&ascii);
+    cleanup_csv_fixture(&utf8);
+}
+
+#[test]
+fn auto_reports_utf8_error_for_one_or_two_bad_bytes_without_detecting() {
+    // #141：樣本只有 1–2 個 UTF-8 錯誤序列時是壞掉的 UTF-8，不猜成其他
+    // 編碼；維持 `不是 UTF-8 文字`、目前文件不變。
+    let text = "姓名,金額,備註\n王小明,12500,已付款\n";
+    for (count, name) in [(1usize, "utf8-one-bad.csv"), (2, "utf8-two-bad.csv")] {
+        let mut bytes = text.as_bytes().to_vec();
+        let mut replaced = 0;
+        for byte in &mut bytes {
+            if *byte == b',' && replaced < count {
+                *byte = 0xFF;
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, count, "setup must corrupt {count} bytes");
+        let path = write_csv_fixture(name, &bytes);
+        let mut h = Harness::new(160, 20);
+        assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+        let status = h.state.status().unwrap_or_default().to_string();
+        assert_eq!(
+            status,
+            format!("開啟失敗：{}：不是 UTF-8 文字", path.display()),
+            "{count} bad UTF-8 byte(s) must not be guessed"
+        );
+        assert!(!status.contains("自動偵測"));
+        assert_eq!(h.state.file_path(), None, "a failed open must not open");
+        cleanup_csv_fixture(&path);
+    }
+}
+
+#[test]
+fn auto_reports_unidentified_encoding_and_keeps_document() {
+    // #141：希臘／泰文 legacy bytes 讓六個候選全部淘汰（不是純 random
+    // binary，可讀、可重現）；狀態列只說 `無法辨識編碼（請用 --encoding
+    // 指定）`，目前文件、存檔目標與未存檔狀態都不變。
+    let greek = write_encoded_csv(
+        "greek.csv",
+        encoding_rs::ISO_8859_7,
+        "Πελάτης,Πόλη,Ποσό,Ημερομηνία,Σχόλιο\n\
+Γιώργος Παπαδόπουλος,Αθήνα,12500,2024-01-02,Πληρωμένο\n",
+    );
+    let thai = write_encoded_csv(
+        "thai.csv",
+        encoding_rs::WINDOWS_874,
+        "ชื่อ,เมือง,จำนวน,วันที่,หมายเหตุ\n\
+สมชาย,กรุงเทพ,12500,2024-01-02,ชำระแล้ว\n",
+    );
+    let target = tmp_path("before-unidentified.xlsx");
+    let mut h = Harness::new(200, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep");
+    h.press(KeyCode::Esc);
+    h.stage_file_path(target.clone());
+    let before = h.state.workbook_snapshot();
+    assert!(h.state.is_dirty(), "setup must leave unsaved changes");
+
+    for path in [&greek, &thai] {
+        assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+        let status = h.state.status().unwrap_or_default().to_string();
+        assert_eq!(
+            status,
+            format!(
+                "開啟失敗：{}：無法辨識編碼（請用 --encoding 指定）",
+                path.display()
+            )
+        );
+        assert!(
+            !status.contains("byte"),
+            "details stay in the log: {status}"
+        );
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "an unidentified open must keep the current document"
+        );
+        assert_eq!(
+            h.state.file_path(),
+            Some(target.as_path()),
+            "an unidentified open must keep the save target"
+        );
+        assert!(h.state.is_dirty(), "unsaved state must survive");
+    }
+    cleanup_csv_fixture(&greek);
+    cleanup_csv_fixture(&thai);
+}
+
+#[test]
+fn explicit_encoding_overrides_detection_and_explicit_utf8_stays_strict() {
+    // #141：偵測只是預設；`:e ++enc=` 是覆寫，狀態列顯示 canonical 標籤、
+    // 沒有「自動偵測」。明確 `utf-8` 關閉偵測、嚴格解碼，不回退。
+    use crate::model::Value;
+    let path = write_encoded_csv("override.csv", encoding_rs::BIG5, BIG5_AUTO_TEXT);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert!(
+        h.state
+            .status()
+            .unwrap_or_default()
+            .contains("自動偵測 big5"),
+        "setup must detect big5"
+    );
+
+    // GBK decoder 解得開 Big5 bytes（含 PUA）：真正的「覆寫偵測結果」。
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=gbk {}", path.display())
+    ));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（gbk；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        !h.state.status().unwrap_or_default().contains("自動偵測"),
+        "explicit encoding must not be reported as detected"
+    );
+
+    // `cp950` 是別名：狀態列顯示 canonical `big5`，grid 正確。
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=cp950 {}", path.display())
+    ));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（big5；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(h.state.value(1, 0), Value::Text("陳怡君".to_string()));
+
+    // 明確 utf-8：嚴格解碼、不偵測、不回退；失敗不動目前文件。
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e! ++enc=utf-8 {}", path.display())
+    ));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", path.display()).as_str())
+    );
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.value(1, 0), Value::Text("陳怡君".to_string()));
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn auto_detects_gb18030_four_byte_text_as_gbk_and_keeps_text() {
+    // #141：GB18030 的 4-byte 檔在 Auto 下顯示 `自動偵測 gbk`——GBK decoder
+    // 與 GB18030 相同、永遠同分，tie-break 讓 gbk 贏（DETECTION §5.7）。
+    // 文字仍正確；`++enc=gb18030` 才是 gb18030 標籤（#139 已釘住）。
+    use crate::model::Value;
+    let text = "姓名,备注\n张伟,资料𠮷\n";
+    let four_byte = encoded_bytes(encoding_rs::GB18030, "𠮷");
+    assert_eq!(four_byte.len(), 4, "fixture must contain a 4-byte sequence");
+    let (_, _, gbk_unmappable) = encoding_rs::GBK.encode("𠮷");
+    assert!(gbk_unmappable, "𠮷 is outside GBK");
+    let path = write_encoded_csv("gb18030-auto.csv", encoding_rs::GB18030, text);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(
+        h.state.value(1, 1),
+        Value::Text("资料𠮷".to_string()),
+        "the 4-byte character must decode correctly"
+    );
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        format!(
+            "已開啟 {}（自動偵測 gbk；{}）",
+            path.display(),
+            crate::format::READ_ONLY_SAVE_HINT
+        )
+    );
+    assert!(
+        !status.contains("自動偵測 gb18030"),
+        "tie-break keeps the gbk label: {status}"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn auto_detection_tolerates_a_sample_cut_inside_a_big5_character() {
+    // #141：1 MiB 樣本上限可能切在多 byte 字元中間；切口不是檔案的錯誤，
+    // 偵測要容許尾端 1–3 bytes 的不完整序列，正常大檔不能變「無法辨識」。
+    use crate::model::Value;
+    let body = encoded_bytes(
+        encoding_rs::BIG5,
+        &"姓名,備註\n".repeat(crate::csv::SAMPLE_LIMIT / 10 + 64),
+    );
+    let mut fixture = None;
+    for pad in 0..=64 {
+        let mut bytes = vec![b'a'; pad];
+        bytes.push(b',');
+        bytes.extend_from_slice(&body);
+        if bytes.len() <= crate::csv::SAMPLE_LIMIT {
+            continue;
+        }
+        // 前置條件的獨立證據：未修剪的樣本尾端真的切在字元中間。
+        if encoding_rs::BIG5
+            .decode_without_bom_handling_and_without_replacement(&bytes[..crate::csv::SAMPLE_LIMIT])
+            .is_none()
+        {
+            fixture = Some(bytes);
+            break;
+        }
+    }
+    let bytes = fixture.expect("some padding must cut the 1 MiB sample inside a Big5 character");
+    assert!(bytes.len() > crate::csv::SAMPLE_LIMIT);
+    let path = write_csv_fixture("big5-cut.csv", &bytes);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（自動偵測 big5；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        h.state.value(0, 1),
+        Value::Text("姓名".to_string()),
+        "the character after the cut must still decode"
+    );
+    assert_eq!(h.state.value(1, 0), Value::Text("姓名".to_string()));
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn detected_encoding_errors_after_the_sample_name_the_selected_encoding() {
+    // #141：偵測只看開頭 1 MiB；樣本之後才出現的非法位元組以「選定的編碼」
+    // 收場（不是 UTF-8、也不是無法辨識），byte 細節不上狀態列。
+    let body = encoded_bytes(
+        encoding_rs::BIG5,
+        &"姓名,備註\n".repeat(crate::csv::SAMPLE_LIMIT / 10 + 64),
+    );
+    let mut bytes = body;
+    bytes.extend_from_slice(b"bad,\xFF\n");
+    assert!(bytes.len() > crate::csv::SAMPLE_LIMIT);
+    let path = write_csv_fixture("big5-late-bad.csv", &bytes);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        format!("開啟失敗：{}：不是 big5 文字", path.display())
+    );
+    assert!(
+        !status.contains("byte"),
+        "details stay in the log: {status}"
+    );
+    assert_eq!(h.state.file_path(), None, "a failed open must not open");
+    cleanup_csv_fixture(&path);
 }
 
 // ---- CSV 檔首防呆（#142） ----
