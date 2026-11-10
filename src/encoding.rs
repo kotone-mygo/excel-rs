@@ -23,6 +23,14 @@ pub(crate) enum FileEncoding {
     Gbk,
     /// GB18030（canonical `gb18030`；含 GBK 涵蓋不到的 4-byte 序列）。
     Gb18030,
+    /// Shift_JIS／CP932（canonical `shift_jis`；別名 `sjis`、`cp932`、
+    /// `windows-31j`、`ms932`）。
+    ShiftJis,
+    /// EUC-KR／CP949（canonical `euc-kr`；別名 `cp949`、`ksc5601`）。
+    EucKr,
+    /// Windows-1252（canonical `windows-1252`；別名 `cp1252`、`latin1`、
+    /// `iso-8859-1`；`latin1` 依 WHATWG 對應 windows-1252）。
+    Windows1252,
 }
 
 impl FileEncoding {
@@ -33,6 +41,9 @@ impl FileEncoding {
             Self::Big5 => "big5",
             Self::Gbk => "gbk",
             Self::Gb18030 => "gb18030",
+            Self::ShiftJis => "shift_jis",
+            Self::EucKr => "euc-kr",
+            Self::Windows1252 => "windows-1252",
         }
     }
 
@@ -43,6 +54,9 @@ impl FileEncoding {
             Self::Big5 => "big5",
             Self::Gbk => "gbk",
             Self::Gb18030 => "gb18030",
+            Self::ShiftJis => "shift_jis",
+            Self::EucKr => "euc-kr",
+            Self::Windows1252 => "windows-1252",
         }
     }
 
@@ -55,6 +69,9 @@ impl FileEncoding {
             "big5" | "cp950" | "ms950" => Some(Self::Big5),
             "gbk" | "gb2312" | "cp936" => Some(Self::Gbk),
             "gb18030" => Some(Self::Gb18030),
+            "shift_jis" | "sjis" | "cp932" | "windows_31j" | "ms932" => Some(Self::ShiftJis),
+            "euc_kr" | "cp949" | "ksc5601" => Some(Self::EucKr),
+            "windows_1252" | "cp1252" | "latin1" | "iso_8859_1" => Some(Self::Windows1252),
             _ => None,
         }
     }
@@ -66,6 +83,9 @@ impl FileEncoding {
             Self::Big5 => encoding_rs::BIG5,
             Self::Gbk => encoding_rs::GBK,
             Self::Gb18030 => encoding_rs::GB18030,
+            Self::ShiftJis => encoding_rs::SHIFT_JIS,
+            Self::EucKr => encoding_rs::EUC_KR,
+            Self::Windows1252 => encoding_rs::WINDOWS_1252,
         }
     }
 }

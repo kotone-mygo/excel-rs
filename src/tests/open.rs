@@ -1301,14 +1301,260 @@ fn colon_e_explicit_gb18030_decodes_four_byte_sequence() {
 }
 
 #[test]
+fn colon_e_explicit_shift_jis_decodes_grid_and_reports_canonical_label() {
+    // #139：`:e ++enc=shift_jis` 以 Shift_JIS 解碼日文欄位；狀態列在唯讀提示
+    // 之前說 canonical `shift_jis`。
+    use crate::model::Value;
+    let path = write_encoded_csv(
+        "shift_jis.csv",
+        encoding_rs::SHIFT_JIS,
+        "名前,都市\n太郎,東京\n",
+    );
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=shift_jis {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("名前".to_string()));
+    assert_eq!(h.state.value(1, 0), Value::Text("太郎".to_string()));
+    assert_eq!(h.state.value(1, 1), Value::Text("東京".to_string()));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（shift_jis；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("太郎"),
+        "grid must show decoded Shift_JIS text:\n{}",
+        h.buffer_text()
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_explicit_euc_kr_decodes_grid_and_reports_canonical_label() {
+    // #139：`:e ++enc=euc-kr` 以 EUC-KR 解碼韓文欄位；狀態列說 canonical
+    // `euc-kr`。
+    use crate::model::Value;
+    let path = write_encoded_csv("euc-kr.csv", encoding_rs::EUC_KR, "이름,도시\n민수,서울\n");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=euc-kr {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("이름".to_string()));
+    assert_eq!(h.state.value(1, 0), Value::Text("민수".to_string()));
+    assert_eq!(h.state.value(1, 1), Value::Text("서울".to_string()));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（euc-kr；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("민수"),
+        "grid must show decoded EUC-KR text:\n{}",
+        h.buffer_text()
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_explicit_windows_1252_decodes_grid_and_reports_canonical_label() {
+    // #139：`:e ++enc=windows-1252` 解碼西歐腔調字；狀態列說 canonical
+    // `windows-1252`。
+    use crate::model::Value;
+    let path = write_encoded_csv(
+        "windows-1252.csv",
+        encoding_rs::WINDOWS_1252,
+        "prénom,ville\nrémy,zürich\n",
+    );
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=windows-1252 {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("prénom".to_string()));
+    assert_eq!(h.state.value(1, 0), Value::Text("rémy".to_string()));
+    assert_eq!(h.state.value(1, 1), Value::Text("zürich".to_string()));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（windows-1252；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("rémy"),
+        "grid must show decoded Windows-1252 text:\n{}",
+        h.buffer_text()
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_latin1_alias_uses_the_windows_1252_mapping() {
+    // #139：`latin1` 依 WHATWG 對應 windows-1252，不是真正的 ISO-8859-1：
+    // 0x80 解成 `€`（U+20AC），不是 C1 控制字元。
+    use crate::model::Value;
+    let euro = encoded_bytes(encoding_rs::WINDOWS_1252, "€");
+    assert_eq!(euro, vec![0x80], "windows-1252 must encode `€` as 0x80");
+    let mut content = encoded_bytes(encoding_rs::WINDOWS_1252, "symbole\n");
+    content.extend_from_slice(&euro);
+    content.push(b'\n');
+    let path = write_csv_fixture("latin1.csv", &content);
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=latin1 {}", path.display())
+    ));
+    assert_eq!(h.state.value(1, 0), Value::Text("€".to_string()));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（windows-1252；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
 fn colon_e_new_encoding_aliases_open_and_display_canonical_label() {
     // #139：別名都能開檔；狀態列一律顯示 canonical label，大小寫無關、
     // `-` 與 `_` 互通。
     use crate::model::Value;
-    let cases: [(&str, &'static encoding_rs::Encoding, &str, &str, &str); 3] = [
+    let cases: [(&str, &'static encoding_rs::Encoding, &str, &str, &str); 18] = [
         ("gb2312", encoding_rs::GBK, "名称\n张三\n", "张三", "gbk"),
         ("cp936", encoding_rs::GBK, "名称\n张三\n", "张三", "gbk"),
         ("CP936", encoding_rs::GBK, "名称\n张三\n", "张三", "gbk"),
+        (
+            "sjis",
+            encoding_rs::SHIFT_JIS,
+            "名前\n太郎\n",
+            "太郎",
+            "shift_jis",
+        ),
+        (
+            "cp932",
+            encoding_rs::SHIFT_JIS,
+            "名前\n太郎\n",
+            "太郎",
+            "shift_jis",
+        ),
+        (
+            "windows-31j",
+            encoding_rs::SHIFT_JIS,
+            "名前\n太郎\n",
+            "太郎",
+            "shift_jis",
+        ),
+        (
+            "ms932",
+            encoding_rs::SHIFT_JIS,
+            "名前\n太郎\n",
+            "太郎",
+            "shift_jis",
+        ),
+        (
+            "Windows-31J",
+            encoding_rs::SHIFT_JIS,
+            "名前\n太郎\n",
+            "太郎",
+            "shift_jis",
+        ),
+        (
+            "shift-jis",
+            encoding_rs::SHIFT_JIS,
+            "名前\n太郎\n",
+            "太郎",
+            "shift_jis",
+        ),
+        (
+            "cp949",
+            encoding_rs::EUC_KR,
+            "이름\n민수\n",
+            "민수",
+            "euc-kr",
+        ),
+        (
+            "ksc5601",
+            encoding_rs::EUC_KR,
+            "이름\n민수\n",
+            "민수",
+            "euc-kr",
+        ),
+        (
+            "KSC5601",
+            encoding_rs::EUC_KR,
+            "이름\n민수\n",
+            "민수",
+            "euc-kr",
+        ),
+        (
+            "euc_kr",
+            encoding_rs::EUC_KR,
+            "이름\n민수\n",
+            "민수",
+            "euc-kr",
+        ),
+        (
+            "cp1252",
+            encoding_rs::WINDOWS_1252,
+            "prénom\nrémy\n",
+            "rémy",
+            "windows-1252",
+        ),
+        (
+            "latin1",
+            encoding_rs::WINDOWS_1252,
+            "prénom\nrémy\n",
+            "rémy",
+            "windows-1252",
+        ),
+        (
+            "iso-8859-1",
+            encoding_rs::WINDOWS_1252,
+            "prénom\nrémy\n",
+            "rémy",
+            "windows-1252",
+        ),
+        (
+            "ISO-8859-1",
+            encoding_rs::WINDOWS_1252,
+            "prénom\nrémy\n",
+            "rémy",
+            "windows-1252",
+        ),
+        (
+            "windows_1252",
+            encoding_rs::WINDOWS_1252,
+            "prénom\nrémy\n",
+            "rémy",
+            "windows-1252",
+        ),
     ];
     for (alias, encoder, text, first_field, label) in cases {
         let path = write_encoded_csv(&format!("{alias}.csv"), encoder, text);
