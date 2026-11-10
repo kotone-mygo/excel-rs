@@ -116,13 +116,7 @@ impl<'a> RowDisplay<'a> {
         for col in self.cols.clone() {
             // 編輯中游標格以 paint 的截斷頭參與溢出長度計算（格內捲動：不外溢），
             // 繪製時再換為 paint 的可見硬行。
-            let text = if (row, col) == self.cursor && self.paint.is_some() {
-                self.paint
-                    .map(|paint| paint.head.clone())
-                    .unwrap_or_default()
-            } else {
-                cell_text(&self.sheet.get(row, col))
-            };
+            let text = self.display_text(row, col);
             debug_assert!(
                 !text.contains('\n'),
                 "non-wrapped row text must not contain a hard break"
@@ -136,6 +130,19 @@ impl<'a> RowDisplay<'a> {
         debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
         // 前綴只是溢出輸入的前置段，不屬於可見欄輸出。
         spill_row_display(&texts, &widths, &actives).split_off(prefix_len)
+    }
+
+    /// 本列某格的顯示來源：編輯中游標格取 paint 截斷頭，其餘取模型顯示文字。
+    ///
+    /// 可見欄與離屏前綴共用同一份規則（#133）：編輯格在視窗左側外時，若
+    /// 前綴改讀模型文字，可見空欄會顯示模型續段，與可見編輯格的行為不一致。
+    fn display_text(&self, row: usize, col: usize) -> String {
+        if (row, col) == self.cursor
+            && let Some(paint) = self.paint
+        {
+            return paint.head.clone();
+        }
+        cell_text(&self.sheet.get(row, col))
     }
 
     /// 來源欄在視窗左側外時的離屏前綴（#47、ADR-0008）。
@@ -154,7 +161,7 @@ impl<'a> RowDisplay<'a> {
         // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
         let scan_start = self.scan_start(row);
         for col in (scan_start..left.min(MAX_COLS)).rev() {
-            let text = cell_text(&self.sheet.get(row, col));
+            let text = self.display_text(row, col);
             let active = self.is_active(row, col);
             if !text.is_empty() {
                 if text.contains('\n') {
@@ -324,6 +331,22 @@ mod tests {
         ws.used_range().map(|(_, left, _, _)| left)
     }
 
+    /// 超寬來源 A1 與編輯截斷頭 `hi`：兩條編輯格溢出測試共用（#133）。
+    fn wide_source_with_edit_head() -> (Worksheet, Paint) {
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let paint = Paint {
+            head: "hi".to_string(),
+            lines: Vec::new(),
+        };
+        (ws, paint)
+    }
+
     #[test]
     fn prefix_middle_slice_uses_absolute_positions() {
         let mut ws = Worksheet::new("S");
@@ -436,24 +459,26 @@ mod tests {
     #[test]
     fn editing_head_replaces_model_text() {
         // 編輯格以 paint 截斷頭參與溢出，模型原文不外溢。
-        let mut ws = Worksheet::new("S");
-        ws.set(
-            0,
-            0,
-            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        )
-        .unwrap();
+        let (ws, paint) = wide_source_with_edit_head();
         let slice = flat(0, 0, 3, 1);
-        // 直接建 Paint：模組只消費截斷頭，測試不必經由 Editor（CODING_STANDARDS）。
-        let paint = Paint {
-            head: "hi".to_string(),
-            lines: Vec::new(),
-        };
         let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
         assert_eq!(out, vec!["hi".to_string(), String::new(), String::new()]);
         // 對照：沒有 paint 時模型文字照常溢出。
         let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
         assert_eq!(spilled[1], "CDEFGHIJKLMN");
+    }
+
+    #[test]
+    fn offscreen_editing_cursor_prefix_uses_paint_head() {
+        // 游標格捲出左緣且正在編輯（#133）：離屏前綴也取 paint 截斷頭，
+        // 模型原文不得從編輯格溢進可見空欄。
+        let (ws, paint) = wide_source_with_edit_head();
+        let slice = flat(0, 2, 4, 1);
+        let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
+        assert_eq!(out, vec![String::new(); 4]);
+        // 對照：沒有 paint 時模型文字仍會越過左緣溢進 C 欄。
+        let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        assert_eq!(spilled[0], "OPQRSTUVWXYZ");
     }
 
     #[test]
