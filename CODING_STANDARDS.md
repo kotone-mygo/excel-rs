@@ -78,6 +78,25 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   writing, autosave and recovery. Read errors are `load::LoadError`; write and
   filesystem-cleanup errors are `io::IoError`.
 
+## Document admission (`src/admission.rs`)
+
+- Every "can this path become a document?" answer lives in `admission::admit`
+  (per `Intent`) or `admission::admit_startup`; `cli` and `app` must not
+  re-order or re-run the checks. Startup and `:e`/`:new` apply the resulting
+  `Admitted` plan exactly once.
+- `Intent::Open` never consults the extension: an existing file goes to the
+  reader. The xlsx-only save-target rule belongs to `Intent::New` and
+  `save_to`; `Format::is_save_target` stays its only owner (ADR-0028).
+- Refusals are structured (`Refusal`) and path-free; the startup prefix and the
+  status line add their own framing at the edge. Never recover wording by
+  stripping a prefix from an error string.
+- `AppState::apply_admitted` (and `new_untitled` for `:new` without a path) is
+  the only document swap entry; do not add path-taking open/new methods that
+  validate on their own.
+- The decision table lives in `src/admission.rs` unit tests; edge wording stays
+  pinned by `src/tests/` and `tests/cli.rs`. The three test seams in ADR-0028
+  are unchanged.
+
 ## Row display (`src/ui/row.rs`)
 
 - Visible-row text composition lives only in `RowDisplay`: the off-screen
