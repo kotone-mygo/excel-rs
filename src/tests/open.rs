@@ -694,10 +694,7 @@ fn colon_e_reports_non_utf8_csv_and_keeps_document() {
 
     assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
     assert_eq!(h.state.mode(), Mode::Normal);
-    let want = format!(
-        "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
-        path.display()
-    );
+    let want = format!("開啟失敗：{}：不是 UTF-8 文字", path.display());
     assert_eq!(h.state.status(), Some(want.as_str()));
     assert!(
         !h.state.status().unwrap_or_default().contains("byte"),
@@ -1109,9 +1106,9 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
         assert_eq!(h.state.file_path(), None, "{cmd} must keep save target");
         assert!(!h.state.is_dirty(), "{cmd} must keep unsaved state");
     }
-    // `:e` 不帶路徑＝用法錯誤，同樣不動文件。
+    // `:e` 不帶路徑＝用法錯誤，同樣不動文件（#138 的語法多了 `++enc=`）。
     assert!(!type_cmd(&mut h, "e"));
-    assert_eq!(h.state.status(), Some("用法：:e <路徑>"));
+    assert_eq!(h.state.status(), Some("用法：:e [++enc=<編碼>] <路徑>"));
     assert_eq!(h.state.workbook_snapshot(), before);
     assert_eq!(h.state.file_path(), None);
     let _ = std::fs::remove_file(&corrupt);

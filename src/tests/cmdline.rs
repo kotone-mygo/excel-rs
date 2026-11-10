@@ -555,13 +555,7 @@ fn user_errors_surface_in_status_and_log() {
     ));
     assert_eq!(
         h_encoding.state.status(),
-        Some(
-            format!(
-                "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
-                bad_encoding.display()
-            )
-            .as_str()
-        ),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", bad_encoding.display()).as_str()),
         "csv encoding failure must surface only the friendly message"
     );
     let disguised = dir.join("disguised.csv");
