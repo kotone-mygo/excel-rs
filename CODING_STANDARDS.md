@@ -87,15 +87,18 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - `Intent::Open` never consults the extension: an existing file goes to the
   reader. The xlsx-only save-target rule belongs to `Intent::New` and
   `save_to`; `Format::is_save_target` stays its only owner (ADR-0028).
-- Refusals are structured (`Refusal`) and path-free; the startup prefix and the
-  status line add their own framing at the edge. Never recover wording by
-  stripping a prefix from an error string.
+- Refusals are structured (`Refusal`) and never repeat the admitted path;
+  `MissingParent` carries only the parent it names, because the reason does.
+  The startup prefix and the status line add their own framing at the edge.
+  Never recover wording by stripping a prefix from an error string.
 - `AppState::apply_admitted` (and `new_untitled` for `:new` without a path) is
   the only document swap entry; do not add path-taking open/new methods that
-  validate on their own.
+  validate on their own. `Admitted::New` never reads, so applying it cannot
+  fail; a load failure can only come from `Admitted::Open`.
 - The decision table lives in `src/admission.rs` unit tests; edge wording stays
-  pinned by `src/tests/` and `tests/cli.rs`. The three test seams in ADR-0028
-  are unchanged.
+  pinned by the existing `src/cli.rs` unit tests and the `src/tests/` and
+  `tests/cli.rs` seams. No new test seam is added (ADR-0015's four are
+  unchanged).
 
 ## Row display (`src/ui/row.rs`)
 

@@ -50,7 +50,7 @@ pub(crate) enum LoadError {
 }
 
 impl LoadError {
-    /// 底層細節（供 `app::open_path` 寫 log）；`Display` 只給使用者看。
+    /// 底層細節（供 `app::apply_admitted` 寫 log）；`Display` 只給使用者看。
     pub(crate) fn log_detail(&self) -> Option<&str> {
         match self {
             Self::Parse(detail)
