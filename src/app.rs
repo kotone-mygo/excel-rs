@@ -184,8 +184,9 @@ fn opened_status(path: &Path, summary: &crate::load::LoadSummary) -> String {
 
 /// 狀態列的拒絕措辭（#135）：沿用 #91／#92 的句子，路徑位置各自不同。
 ///
-/// 准入理由本身不帶路徑；哪一句要重複路徑、路徑放在前面或中間，是狀態列
-/// 這個邊緣的決定（啟動訊息自己有一份 `excel-rs: 開啟失敗：…`）。
+/// 准入理由不重複被准入的路徑（`MissingParent` 只帶它指名的父目錄）；哪一句
+/// 要放路徑、路徑放在前面或中間，是狀態列這個邊緣的決定（啟動訊息自己有
+/// 一份 `excel-rs: 開啟失敗：…`）。
 fn refusal_status(path: &Path, refusal: &Refusal) -> String {
     match refusal {
         Refusal::InvalidName => format!("無效的檔名：{}", path.display()),
@@ -196,7 +197,8 @@ fn refusal_status(path: &Path, refusal: &Refusal) -> String {
             format!("{}：{}", crate::format::SAVE_TARGET_REASON, path.display())
         }
         Refusal::AlreadyExists => format!("檔案已存在：{}（用 :e 開啟）", path.display()),
-        Refusal::MissingParent(parent) => format!("目錄不存在：{}", parent.display()),
+        // 理由本身就帶父目錄；沿用准入的 Display，避免同一句寫兩次。
+        Refusal::MissingParent(_) => refusal.to_string(),
     }
 }
 
@@ -2807,6 +2809,20 @@ impl AppState {
         self.set_status("新檔：未命名".to_string());
     }
 
+    /// 准入後套用（#135）：`:e` 與 `:new` 共用；拒絕與讀取失敗都只寫狀態列。
+    ///
+    /// `Admitted::New` 不讀檔，套用不會失敗；錯誤只可能來自 `Open` 的讀取。
+    fn admit_and_apply(&mut self, path: &Path, intent: Intent) {
+        match admission::admit(path, intent) {
+            Ok(admitted) => {
+                if let Err(err) = self.apply_admitted(admitted) {
+                    self.report_error(format!("開啟失敗：{}：{err}", path.display()));
+                }
+            }
+            Err(refusal) => self.report_error(refusal_status(path, &refusal)),
+        }
+    }
+
     /// `:set` 子命令（`vim on|off`、`mouse on|off`，空白寬容）。
     fn exec_set(&mut self, rest: &str) {
         match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -2922,15 +2938,7 @@ impl AppState {
                 } else if head == "e" && self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
                 } else {
-                    let path = PathBuf::from(&rest);
-                    match admission::admit(&path, Intent::Open) {
-                        Ok(admitted) => {
-                            if let Err(err) = self.apply_admitted(admitted) {
-                                self.report_error(format!("開啟失敗：{}：{err}", path.display()));
-                            }
-                        }
-                        Err(refusal) => self.report_error(refusal_status(&path, &refusal)),
-                    }
+                    self.admit_and_apply(Path::new(&rest), Intent::Open);
                 }
                 false
             }
@@ -2940,15 +2948,7 @@ impl AppState {
                 } else if rest.is_empty() {
                     self.new_untitled();
                 } else {
-                    let path = PathBuf::from(&rest);
-                    match admission::admit(&path, Intent::New) {
-                        Ok(admitted) => {
-                            if let Err(err) = self.apply_admitted(admitted) {
-                                self.report_error(format!("開啟失敗：{}：{err}", path.display()));
-                            }
-                        }
-                        Err(refusal) => self.report_error(refusal_status(&path, &refusal)),
-                    }
+                    self.admit_and_apply(Path::new(&rest), Intent::New);
                 }
                 false
             }
