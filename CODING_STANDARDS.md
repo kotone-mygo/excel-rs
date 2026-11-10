@@ -28,7 +28,8 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   (`Option<PendingKey>`, so "at most one" is structural). `handle_key`
   accumulates, the second-key block consumes, the status line reads
   `display()`. No command, mode helper or executor reads or clears it: only
-  `handle_key` and `handle_mouse` call `prefix.clear()`.
+  the two input seams do — `handle_key`, and `handle_mouse` through its
+  `mouse_*` helpers.
 - Count use is data on the action. `NormalAction::count_use` and
   `SecondKeyAction::count_use` return `Repeat`, `Absolute`, `Pending` or
   `Discard`, and one `NumericPrefix::resolve` applies it per input event:

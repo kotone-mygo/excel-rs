@@ -15,8 +15,9 @@ Single-context layout (root `GLOSSARY.md` + `docs/adr/`). See `docs/agents/domai
 ### Numeric prefix
 
 Touching the prefix lifecycle: `NumericPrefix` in `src/prefix.rs`
-(`count_use`, `resolve`; `clear` only from `handle_key`/`handle_mouse`).
-Design rationale: `.scratch/28-numeric-prefix/exploration.md` and #134.
+(`resolve`; `clear` only from the input seams), and `count_use` on the
+action enums in `src/vim.rs`. Design rationale:
+`.scratch/28-numeric-prefix/exploration.md` and #134.
 
 ## Spec work and delegation
 
