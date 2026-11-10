@@ -4,6 +4,8 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
+use crate::prefix::{CountUse, PendingKey};
+
 /// 編輯模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -113,17 +115,87 @@ pub enum NormalAction {
     Repeat,
 }
 
-/// `g` 前綴第二鍵命令（#43；`gg`/`gt`/`gT`/`g=`）。
+impl NormalAction {
+    /// 這個動作怎麼處理待定數字（#134）：分派在執行前 resolve 一次。
+    ///
+    /// match 不得有 `_` arm：新增動作時必須回答 count 用途。
+    pub fn count_use(self) -> CountUse {
+        match self {
+            Self::Move(..) | Self::WordNext | Self::WordPrev => CountUse::Repeat,
+            Self::GoBottom => CountUse::Absolute,
+            Self::FirstG | Self::FirstR | Self::FirstC => CountUse::Pending,
+            Self::RowStart
+            | Self::RowEnd
+            | Self::HalfUp
+            | Self::HalfDown
+            | Self::EnterInsertHead
+            | Self::EnterInsertTail
+            | Self::RangeInsertHead
+            | Self::RangeInsertTail
+            | Self::EnterVisual
+            | Self::ExitVisual
+            | Self::Yank
+            | Self::Cut
+            | Self::Paste
+            | Self::WidenCol
+            | Self::NarrowCol
+            | Self::TallerRow
+            | Self::ShorterRow
+            | Self::ToggleWrap
+            | Self::EnterCommand
+            | Self::EnterSearch
+            | Self::SearchNext
+            | Self::SearchPrev
+            | Self::ToggleSearchCase
+            | Self::ToggleVim
+            | Self::Undo
+            | Self::Redo
+            | Self::Repeat => CountUse::Discard,
+        }
+    }
+}
+
+/// 前綴第二鍵命令（`g`/`r`/`c`；#43、#134）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GPrefixAction {
-    /// `gg` 到頂（保留數字前綴）。
-    Top,
-    /// `gt` 下一張工作表（切表前捨棄數字前綴）。
+pub enum SecondKeyAction {
+    /// `gg` 到頂（有數字則到第 N 列；保留數字前綴）。
+    GoTop,
+    /// `gt` 下一張工作表（切表前丟棄數字前綴）。
     NextSheet,
-    /// `gT` 上一張工作表（切表前捨棄數字前綴）。
+    /// `gT` 上一張工作表（切表前丟棄數字前綴）。
     PrevSheet,
     /// `g=` 自動適寬（數字前綴只執行一次）。
     AutoFit,
+    /// `ri` 在游標列前插一列。
+    InsertRowBefore,
+    /// `ro` 在游標列後插一列。
+    InsertRowAfter,
+    /// `rd` 刪游標列。
+    DeleteRow,
+    /// `ci` 在游標欄左插一欄。
+    InsertColBefore,
+    /// `co` 在游標欄右插一欄。
+    InsertColAfter,
+    /// `cd` 刪游標欄。
+    DeleteCol,
+}
+
+impl SecondKeyAction {
+    /// 第二鍵怎麼處理待定數字（#134）：只有 `gg` 是絕對位置。
+    pub fn count_use(self) -> CountUse {
+        match self {
+            Self::GoTop => CountUse::Absolute,
+            Self::NextSheet
+            | Self::PrevSheet
+            | Self::AutoFit
+            | Self::InsertRowBefore
+            | Self::InsertRowAfter
+            | Self::DeleteRow
+            | Self::InsertColBefore
+            | Self::InsertColAfter
+            | Self::DeleteCol => CountUse::Discard,
+        }
+    }
 }
 
 /// Insert 模式編輯命令（#13）。
@@ -271,19 +343,38 @@ pub fn translate_commandline(code: KeyCode, mods: KeyModifiers) -> Option<Cmdlin
     None
 }
 
-/// 將 `g` 前綴的第二鍵譯為命令（`None` = 不認，呼叫端清除前綴）。
+/// 將前綴第二鍵譯為命令（`None` = 不是這個前綴的第二鍵）。
 ///
-/// 只認無 `CONTROL`/`ALT` 的 `gg`/`gt`/`gT`/`g=`（`SHIFT` 可，`gT`）。
-pub fn translate_g_prefix(code: KeyCode, mods: KeyModifiers) -> Option<GPrefixAction> {
+/// `g`/`r`/`c` 都拒絕 Ctrl/Alt（`gT` 的大寫可帶 SHIFT）；miss 由呼叫端
+/// 清前綴後落回一般分派（#134）。
+pub fn translate_second_key(
+    key: PendingKey,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> Option<SecondKeyAction> {
     if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
         return None;
     }
-    match code {
-        KeyCode::Char('g') => Some(GPrefixAction::Top),
-        KeyCode::Char('t') => Some(GPrefixAction::NextSheet),
-        KeyCode::Char('T') => Some(GPrefixAction::PrevSheet),
-        KeyCode::Char('=') => Some(GPrefixAction::AutoFit),
-        _ => None,
+    match key {
+        PendingKey::G => match code {
+            KeyCode::Char('g') => Some(SecondKeyAction::GoTop),
+            KeyCode::Char('t') => Some(SecondKeyAction::NextSheet),
+            KeyCode::Char('T') => Some(SecondKeyAction::PrevSheet),
+            KeyCode::Char('=') => Some(SecondKeyAction::AutoFit),
+            _ => None,
+        },
+        PendingKey::R => match code {
+            KeyCode::Char('i') | KeyCode::Char('I') => Some(SecondKeyAction::InsertRowBefore),
+            KeyCode::Char('o') | KeyCode::Char('O') => Some(SecondKeyAction::InsertRowAfter),
+            KeyCode::Char('d') | KeyCode::Char('D') => Some(SecondKeyAction::DeleteRow),
+            _ => None,
+        },
+        PendingKey::C => match code {
+            KeyCode::Char('i') | KeyCode::Char('I') => Some(SecondKeyAction::InsertColBefore),
+            KeyCode::Char('o') | KeyCode::Char('O') => Some(SecondKeyAction::InsertColAfter),
+            KeyCode::Char('d') | KeyCode::Char('D') => Some(SecondKeyAction::DeleteCol),
+            _ => None,
+        },
     }
 }
 
@@ -1141,50 +1232,79 @@ mod tests {
     }
 
     #[test]
-    fn g_prefix_second_keys_map_and_reject_ctrl_alt() {
-        use GPrefixAction as G;
+    fn second_keys_map_per_prefix_and_reject_ctrl_alt() {
+        use PendingKey as K;
+        use SecondKeyAction as S;
         let m = KeyModifiers::empty();
-        assert_eq!(translate_g_prefix(KeyCode::Char('g'), m), Some(G::Top));
         assert_eq!(
-            translate_g_prefix(KeyCode::Char('t'), m),
-            Some(G::NextSheet)
+            translate_second_key(K::G, KeyCode::Char('g'), m),
+            Some(S::GoTop)
         );
         assert_eq!(
-            translate_g_prefix(KeyCode::Char('T'), m),
-            Some(G::PrevSheet)
+            translate_second_key(K::G, KeyCode::Char('t'), m),
+            Some(S::NextSheet)
         );
-        assert_eq!(translate_g_prefix(KeyCode::Char('='), m), Some(G::AutoFit));
+        assert_eq!(
+            translate_second_key(K::G, KeyCode::Char('T'), m),
+            Some(S::PrevSheet)
+        );
+        assert_eq!(
+            translate_second_key(K::G, KeyCode::Char('='), m),
+            Some(S::AutoFit)
+        );
         // `gT` 的大寫可帶 SHIFT；只擋 Ctrl/Alt。
         assert_eq!(
-            translate_g_prefix(KeyCode::Char('T'), KeyModifiers::SHIFT),
-            Some(G::PrevSheet)
+            translate_second_key(K::G, KeyCode::Char('T'), KeyModifiers::SHIFT),
+            Some(S::PrevSheet)
         );
-        for code in [
-            KeyCode::Char('g'),
-            KeyCode::Char('t'),
-            KeyCode::Char('T'),
-            KeyCode::Char('='),
+        // r/c 前綴六鍵。
+        for (code, want) in [
+            (KeyCode::Char('i'), S::InsertRowBefore),
+            (KeyCode::Char('o'), S::InsertRowAfter),
+            (KeyCode::Char('d'), S::DeleteRow),
         ] {
-            for mods in [
-                KeyModifiers::CONTROL,
-                KeyModifiers::ALT,
-                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            assert_eq!(translate_second_key(K::R, code, m), Some(want));
+        }
+        for (code, want) in [
+            (KeyCode::Char('i'), S::InsertColBefore),
+            (KeyCode::Char('o'), S::InsertColAfter),
+            (KeyCode::Char('d'), S::DeleteCol),
+        ] {
+            assert_eq!(translate_second_key(K::C, code, m), Some(want));
+        }
+        // 修飾鍵一律不認。
+        for key in [K::G, K::R, K::C] {
+            for code in [
+                KeyCode::Char('g'),
+                KeyCode::Char('t'),
+                KeyCode::Char('T'),
+                KeyCode::Char('='),
+                KeyCode::Char('i'),
+                KeyCode::Char('o'),
+                KeyCode::Char('d'),
             ] {
-                assert_eq!(
-                    translate_g_prefix(code, mods),
-                    None,
-                    "{code:?} with {mods:?} must not map"
-                );
+                for mods in [
+                    KeyModifiers::CONTROL,
+                    KeyModifiers::ALT,
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
+                ] {
+                    assert_eq!(
+                        translate_second_key(key, code, mods),
+                        None,
+                        "{key:?} + {code:?} with {mods:?} must not map"
+                    );
+                }
             }
         }
-        // 非 `g` 前綴第二鍵不認。
-        for code in [
-            KeyCode::Char('x'),
-            KeyCode::Char('G'),
-            KeyCode::Esc,
-            KeyCode::Enter,
+        // 錯前綴或非第二鍵不認。
+        for (key, code) in [
+            (K::G, KeyCode::Char('x')),
+            (K::G, KeyCode::Char('G')),
+            (K::R, KeyCode::Char('g')),
+            (K::C, KeyCode::Esc),
+            (K::C, KeyCode::Enter),
         ] {
-            assert_eq!(translate_g_prefix(code, m), None);
+            assert_eq!(translate_second_key(key, code, m), None, "{key:?} {code:?}");
         }
     }
 

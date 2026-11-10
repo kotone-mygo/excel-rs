@@ -14,6 +14,22 @@ pub enum PendingKey {
     C,
 }
 
+/// 一個動作對待定數字的用途（#134）。
+///
+/// 宣告在 `NormalAction::count_use`／`SecondKeyAction::count_use` 旁，由
+/// 分派與第二鍵區塊各 [`NumericPrefix::resolve`] 一次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountUse {
+    /// 重複執行 N 次（無數字時 1 次）。
+    Repeat,
+    /// 當成 1-based 絕對位置（無數字時走到邊）。
+    Absolute,
+    /// 保留給第二鍵（`g`／`r`／`c`）。
+    Pending,
+    /// 丟棄。
+    Discard,
+}
+
 /// 數字前綴狀態：待定數字與待定第二鍵。
 ///
 /// `key` 是 `Option` 而非三個 bool，讓「一次至多一個前綴」由型別成立；
@@ -54,9 +70,24 @@ impl NumericPrefix {
         self.key
     }
 
-    /// 取出待定數字（不帶預設值；`None` 表示沒有前綴）。
-    pub fn take_count(&mut self) -> Option<usize> {
-        self.count.take()
+    /// 取出待定的第二鍵（第二鍵命中時消耗）。
+    pub fn take_key(&mut self) -> Option<PendingKey> {
+        self.key.take()
+    }
+
+    /// 依用途消費待定數字（唯一消費點）。
+    ///
+    /// `Repeat` 帶預設 1、`Absolute` 原樣、`Pending` 保留、`Discard` 丟棄。
+    pub fn resolve(&mut self, usage: CountUse) -> Option<usize> {
+        match usage {
+            CountUse::Repeat => Some(self.count.take().unwrap_or(1)),
+            CountUse::Absolute => self.count.take(),
+            CountUse::Pending => None,
+            CountUse::Discard => {
+                self.count.take();
+                None
+            }
+        }
     }
 
     /// 待定數字（測試查詢）。
@@ -125,7 +156,28 @@ mod tests {
         p.arm(PendingKey::G);
         assert!(p.push_digit('2'));
         assert_eq!(p.key(), Some(PendingKey::G));
-        assert_eq!(p.take_count(), Some(2));
+        assert_eq!(p.resolve(CountUse::Absolute), Some(2));
+    }
+
+    #[test]
+    fn resolve_applies_the_declared_count_use() {
+        let mut p = NumericPrefix::default();
+        assert_eq!(p.resolve(CountUse::Repeat), Some(1));
+        p.push_digit('3');
+        assert_eq!(p.resolve(CountUse::Repeat), Some(3));
+        assert_eq!(p.count(), None);
+
+        p.push_digit('4');
+        assert_eq!(p.resolve(CountUse::Absolute), Some(4));
+        assert_eq!(p.count(), None);
+        assert_eq!(p.resolve(CountUse::Absolute), None);
+
+        p.push_digit('5');
+        assert_eq!(p.resolve(CountUse::Pending), None);
+        assert_eq!(p.count(), Some(5));
+
+        assert_eq!(p.resolve(CountUse::Discard), None);
+        assert_eq!(p.count(), None);
     }
 
     #[test]
