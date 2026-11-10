@@ -1194,6 +1194,176 @@ fn csv_default_utf8_still_validates_bytes_past_the_column_limit() {
     cleanup_csv_fixture(&path);
 }
 
+// ---- CSV 檔首防呆（#142） ----
+
+/// UTF-16LE 的 ASCII 內容：每個 ASCII byte 後跟一個 NUL，恰好是合法 UTF-8；
+/// 沒有 BOM 時只能靠 NUL 防呆擋下（#142）。
+fn utf16le_ascii_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn colon_e_reports_utf16_bom_and_keeps_document() {
+    // #142：UTF-16 BOM 一律「不支援 UTF-16」，不嘗試解碼；目前文件、存檔
+    // 目標與未存檔狀態都不變。
+    let le = write_csv_fixture("utf16le.csv", b"\xFF\xFEh\x00i\x00\n\x00");
+    let be = write_csv_fixture("utf16be.csv", b"\xFE\xFF\x00h\x00i\x00\n");
+    let target = tmp_path("before-utf16.xlsx");
+    let mut h = Harness::new(160, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep");
+    h.press(KeyCode::Esc);
+    h.stage_file_path(target.clone());
+    let before = h.state.workbook_snapshot();
+    assert!(h.state.is_dirty(), "setup must leave unsaved changes");
+
+    for path in [&le, &be] {
+        assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+        assert_eq!(
+            h.state.status(),
+            Some(
+                format!(
+                    "開啟失敗：{}：不支援 UTF-16（請另存 UTF-8 CSV）",
+                    path.display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "a UTF-16 BOM open failure must keep the current document"
+        );
+        assert_eq!(
+            h.state.file_path(),
+            Some(target.as_path()),
+            "a UTF-16 BOM open failure must keep the save target"
+        );
+        assert!(
+            h.state.is_dirty(),
+            "a UTF-16 BOM open failure must keep the unsaved state"
+        );
+    }
+    cleanup_csv_fixture(&le);
+    cleanup_csv_fixture(&be);
+}
+
+#[test]
+fn colon_e_rejects_nul_bytes_as_not_csv() {
+    // #142：樣本含 NUL 一律「內容不是 CSV」。沒有 BOM 的 UTF-16LE ASCII 恰好
+    // 是合法 UTF-8，只能靠這道防呆擋下；樣本掃描不看列邊界，所以第一個
+    // 換行之後的 NUL 也要抓到。
+    let no_bom = write_csv_fixture("utf16le-ascii.csv", utf16le_ascii_bytes("hello\n"));
+    let in_first_row = write_csv_fixture("nul-in-row.csv", b"a\x00,b\nc,d\n");
+    let after_newline = write_csv_fixture("nul-after-newline.csv", b"a,b\nc,\x00\n");
+    let mut h = Harness::new(160, 20);
+    for path in [&no_bom, &in_first_row, &after_newline] {
+        assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
+        assert_eq!(
+            h.state.status(),
+            Some(
+                format!(
+                    "開啟失敗：{}：內容不是 CSV（含 NUL 位元組）",
+                    path.display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            h.state.file_path(),
+            None,
+            "a NUL failure must not open the file"
+        );
+    }
+    cleanup_csv_fixture(&no_bom);
+    cleanup_csv_fixture(&in_first_row);
+    cleanup_csv_fixture(&after_newline);
+}
+
+#[test]
+fn utf8_bom_wins_over_explicit_encoding_and_adds_no_notice() {
+    // #142：UTF-8 BOM 是檔案宣告，優先於 `++enc=big5`：內容仍以 UTF-8 解碼，
+    // 狀態列不加編碼通知（結果正確，BOM 是檔案的宣告）。
+    use crate::model::Value;
+    let path = write_csv_fixture(
+        "bom-explicit-big5.csv",
+        "\u{FEFF}姓名,城市\n小明,台北\n".as_bytes(),
+    );
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(h.state.value(0, 0), Value::Text("姓名".to_string()));
+    assert_eq!(h.state.value(1, 0), Value::Text("小明".to_string()));
+    assert_eq!(h.state.value(1, 1), Value::Text("台北".to_string()));
+    assert_eq!(
+        h.state.status(),
+        Some(read_only_status(&path).as_str()),
+        "a UTF-8 BOM open must not add an encoding notice"
+    );
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains("台北"),
+        "grid must show UTF-8 text decoded despite ++enc=big5:\n{text}"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn utf8_bom_still_requires_utf8_content_even_when_big5_is_requested() {
+    // #142：BOM 宣告 UTF-8；內容其實是 Big5 位元組時不落回指定編碼，而是
+    // 「不是 UTF-8 文字」。
+    let mut content = Vec::from("\u{FEFF}".as_bytes());
+    content.extend_from_slice(&big5_bytes("姓名,城市\n小明,台北\n"));
+    let path = write_csv_fixture("bom-bad-utf8.csv", &content);
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e! ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", path.display()).as_str())
+    );
+    assert_eq!(
+        h.state.file_path(),
+        None,
+        "a failed BOM-declared UTF-8 open must not open the file"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn nul_guard_precedes_an_explicit_encoding_decode_error() {
+    // #142：NUL 先於解碼錯誤——即使指定 big5，樣本含 NUL 就是「內容不是
+    // CSV」，不是「不是 big5 文字」。
+    let mut content = big5_bytes("ok,");
+    content.push(0);
+    content.push(0xFF);
+    content.push(b'\n');
+    let path = write_csv_fixture("nul-big5.csv", &content);
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e! ++enc=big5 {}", path.display())
+    ));
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        format!(
+            "開啟失敗：{}：內容不是 CSV（含 NUL 位元組）",
+            path.display()
+        )
+    );
+    assert!(
+        !status.contains("byte"),
+        "NUL detail must stay out of the status bar: {status}"
+    );
+    cleanup_csv_fixture(&path);
+}
+
 // ---- :e 開啟既有活頁簿與標題列（#90） ----
 
 #[test]
