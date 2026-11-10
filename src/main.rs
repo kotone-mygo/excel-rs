@@ -1,5 +1,6 @@
 //! `excel-rs` 單一 binary 入口。
 
+mod admission;
 mod app;
 mod cli;
 mod commit;
@@ -27,7 +28,6 @@ mod xlsb;
 mod xlsx;
 
 use std::io as std_io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crossterm::event::{self, Event};
@@ -144,14 +144,6 @@ impl Drop for TerminalModes {
     }
 }
 
-/// 啟動時要套用的初始文件（在進入終端機模式前完成，#93）。
-enum InitialDocument {
-    /// 新檔，路徑即存檔目標（磁碟不建立檔案）。
-    NewAt(PathBuf),
-    /// 開啟既有檔。
-    Open(PathBuf),
-}
-
 fn main() -> ExitCode {
     let invocation = match cli::parse_args(std::env::args_os().skip(1)) {
         Ok(invocation) => invocation,
@@ -171,7 +163,7 @@ fn main() -> ExitCode {
     run(startup)
 }
 
-/// 依啟動意圖建立狀態；`NewAt`／`Open` 必須在 [`TerminalModes::enter`] 前完成。
+/// 依啟動意圖建立狀態；准入計畫必須在 [`TerminalModes::enter`] 前套用完畢。
 fn run(startup: cli::Startup) -> ExitCode {
     let initial = match startup {
         cli::Startup::Help => {
@@ -183,8 +175,7 @@ fn run(startup: cli::Startup) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         cli::Startup::New => None,
-        cli::Startup::NewAt(path) => Some(InitialDocument::NewAt(path)),
-        cli::Startup::Open(path) => Some(InitialDocument::Open(path)),
+        cli::Startup::Admitted(admitted) => Some(admitted),
     };
 
     let (cfg, warning) = config::load();
@@ -204,20 +195,18 @@ fn run(startup: cli::Startup) -> ExitCode {
     }
 }
 
-/// 套用 #91／#92 的 app 操作；失敗轉成啟動訊息（不進 TUI）。
+/// 套用已准入的初始文件；讀取失敗轉成啟動訊息（不進 TUI）。
 fn apply_initial_document(
     state: &mut AppState,
-    initial: Option<InitialDocument>,
+    initial: Option<admission::Admitted>,
 ) -> Result<(), cli::StartupError> {
-    match initial {
-        None => Ok(()),
-        Some(InitialDocument::NewAt(path)) => state
-            .new_document(Some(path.clone()))
-            .map_err(|err| cli::StartupError::from_app_error(&path, err)),
-        Some(InitialDocument::Open(path)) => state
-            .open_path(&path)
-            .map_err(|err| cli::StartupError::from_app_error(&path, err)),
-    }
+    let Some(admitted) = initial else {
+        return Ok(());
+    };
+    let path = admitted.path().to_path_buf();
+    state
+        .apply_admitted(admitted)
+        .map_err(|err| cli::StartupError::load_failed(&path, err))
 }
 
 /// 進入終端機模式、跑主迴圈，並在回傳前顯式還原（錯誤路徑亦同）。

@@ -92,3 +92,10 @@ undo／redo；剪貼簿是跨文件搬格的 register，搜尋字串、vim 與�
 
 ADR-0020 加入 CSV 後，「不檢查副檔名」多了一條例外：副檔名用於選讀取器
 （`.csv` 走 CSV）與擋寫回（存檔目標是 `.csv` 時拒絕），路徑其餘語義不變。
+
+## 後續（#135）
+
+2026-11-10：#135 把開啟與新檔的路徑判定收進 `admission::admit`／`admit_startup`，
+換文件收進 `AppState::apply_admitted`；`AppState::open_path`、`new_document` 已刪除。
+上面的決策（開啟只讀、新檔只在記憶體、`:w` 仍是唯一寫檔、缺檔不對稱）全部不變；
+本段只更新實作名。原決策保留為歷史記錄。

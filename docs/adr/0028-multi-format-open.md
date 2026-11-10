@@ -171,3 +171,10 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 - 案例：`scripts/pty_cases/multi_format_open.py`
   （`./scripts/pty_accept.py scripts/pty_cases/multi_format_open.py --size 120x90
   --args tests/fixtures/xls/types.xls`；開啟路徑由 `--args` 帶入）。
+
+## 後續（#135）
+
+2026-11-10：#135 之後，共用 `Format::is_save_target` 的入口是 `app::save_to`（`:w`）、
+`admission::admit`（`Intent::New`）與 `admission::admit_startup`（啟動缺檔）；
+`app::new_document` 與 `cli::resolve_file` 已刪除。白名單決策不變，本段只更新實作名。
+原決策保留為歷史記錄。

@@ -96,7 +96,7 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 
 /// 讀取檔案成工作簿 + 載入摘要（非 CSV 的截斷恆為 false）。
 ///
-/// `app::open_path` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
+/// `app::apply_admitted` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
 /// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：
 /// CSV、xls 家族、xlsb、ods 與 xlsx 各有 source（ADR-0028、ADR-0029），
 /// 其餘（含未知副檔名）照舊當 OOXML 試。

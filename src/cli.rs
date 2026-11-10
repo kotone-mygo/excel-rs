@@ -1,13 +1,16 @@
 //! 命令列啟動參數（#93）。
 //!
 //! 分兩層： [`parse_args`] 只讀 argv（純函式，不碰檔案系統）；[`resolve_startup`]
-//! 依路徑語義（有效檔名、存在、唯讀格式、父目錄）決定「開啟」或「新檔＋存檔
-//! 目標」，是唯一會碰檔案系統的啟動解析。`main` 在進入終端機模式前完成兩層與
-//! 初始文件套用。
+//! 把位置參數交給 [`crate::admission::admit_startup`]，再把結果映射成
+//! [`Startup`] 或 [`StartupError`] 的啟動措辭。`main` 在進入終端機模式前完成
+//! 兩層與初始文件套用。
 
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use crate::admission::{self, Admitted, Refusal};
+use crate::load::LoadError;
 
 /// 解析 argv 後的啟動請求（尚未碰檔案系統）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,10 +30,8 @@ pub enum Invocation {
 pub enum Startup {
     /// 空白新簿（現狀）。
     New,
-    /// 新檔，路徑即存檔目標（磁碟不建立檔案）。
-    NewAt(PathBuf),
-    /// 開啟既有檔。
-    Open(PathBuf),
+    /// 已准入的計畫：開啟既有檔，或新檔＋存檔目標。
+    Admitted(Admitted),
     /// 印用法並以 0 結束，不載 config、不進 TUI。
     Help,
     /// 印版本並以 0 結束，不載 config、不進 TUI。
@@ -98,71 +99,52 @@ where
 
 /// 依檔案系統把啟動請求解析成可執行的 [`Startup`]（`#93`；會碰檔案系統）。
 ///
-/// 位置參數有有效檔名且存在→[`Startup::Open`]；不存在且不是 `.xlsx` 存檔
-/// 目標→[`StartupError`]（不能當新檔的存檔目標）；其餘不存在者父目錄存在才
-/// [`Startup::NewAt`]，否則 [`StartupError`]。無效檔名一律錯誤；空父目錄
-/// （裸檔名）視為 cwd。
+/// 位置參數交給 [`crate::admission::admit_startup`]：存在就開啟、缺檔就當新檔
+/// 的存檔目標（ADR-0019）；拒絕理由在這裡換成啟動措辭，訊息中的路徑只出現
+/// 一次。
 pub fn resolve_startup(invocation: Invocation) -> Result<Startup, StartupError> {
     match invocation {
         Invocation::New => Ok(Startup::New),
         Invocation::Help => Ok(Startup::Help),
         Invocation::Version => Ok(Startup::Version),
-        Invocation::File(path) => resolve_file(path),
+        Invocation::File(path) => match admission::admit_startup(&path) {
+            Ok(admitted) => Ok(Startup::Admitted(admitted)),
+            Err(refusal) => Err(StartupError::new(StartupCause::Refused(refusal), path)),
+        },
     }
-}
-
-/// 位置參數的路徑解析：有效檔名且存在→開啟；不存在且不是 `.xlsx`→錯誤；
-/// 其餘不存在者父目錄存在才是新檔目標。
-///
-/// 路徑級錯誤（無效檔名、非 xlsx 的缺檔、缺父目錄）在這裡先擋，不進 app；
-/// 因此 [`StartupError::from_app_error`] 只會看到 app 的「開啟失敗」。
-fn resolve_file(path: PathBuf) -> Result<Startup, StartupError> {
-    if !crate::path::has_file_name(&path) {
-        return Err(StartupError::new(path, "無效的檔名".to_string()));
-    }
-    if path.exists() {
-        return Ok(Startup::Open(path));
-    }
-    // 存檔目標只認 `.xlsx`（#124）：其他格式只能開啟，缺檔時不能變成
-    // 「新檔＋存檔目標」；在進 app 前就擋，啟動訊息中的路徑只出現一次。
-    if !crate::format::Format::is_save_target(&path) {
-        return Err(StartupError::new(
-            path,
-            crate::format::SAVE_TARGET_REASON.to_string(),
-        ));
-    }
-    if let Some(parent) = crate::path::missing_parent(&path) {
-        let reason = format!("目錄不存在：{}", parent.display());
-        return Err(StartupError::new(path, reason));
-    }
-    Ok(Startup::NewAt(path))
 }
 
 /// 啟動失敗（`main` 印 stderr 並以 1 結束）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct StartupError {
     path: PathBuf,
-    reason: String,
+    cause: StartupCause,
+}
+
+/// 啟動失敗的原因：准入拒絕，或套用計畫時的讀取失敗。
+#[derive(Debug)]
+enum StartupCause {
+    Refused(Refusal),
+    Load(LoadError),
 }
 
 impl StartupError {
-    fn new(path: PathBuf, reason: String) -> Self {
-        Self { path, reason }
+    fn new(cause: StartupCause, path: PathBuf) -> Self {
+        Self { path, cause }
     }
 
-    /// 包裝 app 操作（`open_path`／`new_document`）的狀態列錯誤字串。
-    ///
-    /// 路徑級錯誤（無效檔名、缺檔、缺父目錄）已由 [`resolve_file`] 先擋，
-    /// 正常啟動只會走到 app 的「開啟失敗：<路徑>：<原因>」；沿用它已帶的
-    /// 路徑、只取原因，讓 [`Display`] 的啟動前綴是訊息裡唯一一次路徑。
-    /// 非此形狀的錯誤（例如 resolve 後的檔案競態）由 [`Display`] 補前綴。
-    pub fn from_app_error(path: &Path, error: String) -> Self {
-        let prefix = format!("開啟失敗：{}：", path.display());
-        let reason = match error.strip_prefix(&prefix) {
-            Some(reason) => reason.to_string(),
-            None => error,
-        };
-        Self::new(path.to_path_buf(), reason)
+    /// 套用已准入計畫時的讀取失敗（`app::apply_admitted`）。
+    pub(crate) fn load_failed(path: &Path, error: LoadError) -> Self {
+        Self::new(StartupCause::Load(error), path.to_path_buf())
+    }
+}
+
+impl fmt::Display for StartupCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::Load(error) => error.fmt(f),
+        }
     }
 }
 
@@ -172,7 +154,7 @@ impl fmt::Display for StartupError {
             f,
             "excel-rs: 開啟失敗：{}：{}",
             self.path.display(),
-            self.reason
+            self.cause
         )
     }
 }
@@ -264,8 +246,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["book.xlsx", "BOOK.XLSX"] {
             let path = dir.join(name);
-            let resolved = resolve_startup(Invocation::File(path.clone()));
-            assert_eq!(resolved, Ok(Startup::NewAt(path)), "{name}");
+            let resolved = resolve_startup(Invocation::File(path.clone())).unwrap();
+            assert_eq!(resolved, Startup::Admitted(Admitted::New(path)), "{name}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -320,8 +302,8 @@ mod tests {
             let path = dir.join(name);
             std::fs::write(&path, "a,b\n").unwrap();
             assert_eq!(
-                resolve_startup(Invocation::File(path.clone())),
-                Ok(Startup::Open(path)),
+                resolve_startup(Invocation::File(path.clone())).unwrap(),
+                Startup::Admitted(Admitted::Open(path)),
                 "fixture {name}"
             );
         }
@@ -337,8 +319,8 @@ mod tests {
             .as_nanos();
         let path = PathBuf::from(format!("excel-rs-cli-bare-{nanos}.xlsx"));
         assert!(!path.exists(), "fixture must not exist");
-        let resolved = resolve_startup(Invocation::File(path.clone()));
-        assert_eq!(resolved, Ok(Startup::NewAt(path)));
+        let resolved = resolve_startup(Invocation::File(path.clone())).unwrap();
+        assert_eq!(resolved, Startup::Admitted(Admitted::New(path)));
     }
 
     #[test]
@@ -360,7 +342,7 @@ mod tests {
     #[test]
     fn invalid_file_names_are_startup_errors_with_the_path_once() {
         // #90 review：`/`、`..`、`dir/`、空字串都沒有可用檔名；不得當成
-        // Open／NewAt，且啟動訊息只帶一次路徑。
+        // 開啟或新檔目標，且啟動訊息只帶一次路徑。
         let missing_dir = unique_temp_path("resolve-invalid");
         let dir_slash = format!("{}/", missing_dir.display());
         let cases = [
@@ -391,28 +373,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("book.xlsx");
         std::fs::write(&path, b"not read by resolution").unwrap();
-        let resolved = resolve_startup(Invocation::File(path.clone()));
-        assert_eq!(resolved, Ok(Startup::Open(path)));
+        let resolved = resolve_startup(Invocation::File(path.clone())).unwrap();
+        assert_eq!(resolved, Startup::Admitted(Admitted::Open(path)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn app_error_keeps_the_open_failure_path_once() {
-        let path = PathBuf::from("book.xlsx");
-        let app_error = format!("開啟失敗：{}：不是有效的活頁簿", path.display());
-        let err = StartupError::from_app_error(&path, app_error);
-        assert_eq!(
-            err.to_string(),
-            format!("excel-rs: 開啟失敗：{}：不是有效的活頁簿", path.display())
-        );
-    }
-
-    #[test]
-    fn app_error_without_path_prefix_is_wrapped() {
-        // 路徑級錯誤已由 resolve 先擋；非「開啟失敗：<路徑>：」形狀的
-        // app 錯誤（少見的競態）由啟動前綴包一次。
+    fn load_failure_keeps_the_open_failure_path_once() {
         let path = PathBuf::from("sub/book.xlsx");
-        let err = StartupError::from_app_error(&path, "讀取失敗：權限不足".to_string());
+        let err = StartupError::load_failed(&path, LoadError::Read("權限不足".to_string()));
         assert_eq!(
             err.to_string(),
             format!("excel-rs: 開啟失敗：{}：讀取失敗：權限不足", path.display())
@@ -420,9 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn refusal_keeps_the_reason_and_the_path_once() {
+        let path = PathBuf::from("book.xlsx");
+        let err = StartupError::new(StartupCause::Refused(Refusal::NotSaveTarget), path.clone());
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "excel-rs: 開啟失敗：{}：{}",
+                path.display(),
+                crate::format::SAVE_TARGET_REASON
+            )
+        );
+    }
+
+    #[test]
     fn special_invocations_pass_through_resolution() {
-        assert_eq!(resolve_startup(Invocation::New), Ok(Startup::New));
-        assert_eq!(resolve_startup(Invocation::Help), Ok(Startup::Help));
-        assert_eq!(resolve_startup(Invocation::Version), Ok(Startup::Version));
+        assert_eq!(resolve_startup(Invocation::New).unwrap(), Startup::New);
+        assert_eq!(resolve_startup(Invocation::Help).unwrap(), Startup::Help);
+        assert_eq!(
+            resolve_startup(Invocation::Version).unwrap(),
+            Startup::Version
+        );
     }
 }
