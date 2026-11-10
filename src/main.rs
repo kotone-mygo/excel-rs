@@ -1,5 +1,6 @@
 //! `excel-rs` 單一 binary 入口。
 
+mod admission;
 mod app;
 mod cli;
 mod commit;
