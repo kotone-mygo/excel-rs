@@ -6,7 +6,7 @@ Status: accepted（實作見 #136）
 
 介面沒有說出它已經知道的事：`measure_row` 早已算出「這一列是不是內容驅動」與「顯示列高是多少」，公開面卻把它拆成兩種回傳型別，再由呼叫端猜。狀態列的「列高 N（顯示 M）」與滾輪步長其實是同一個問題的兩個面向。
 
-本 ADR 把單列量測收成一支 viewport-aware 查詢 `viewport::row_height`：收已推導的 `Viewport`、擁有預算夾取、回傳 `RowHeight::{Stored, Display}`；`scrolled_top` 成為它的第二個消費者，不再自行重夾。`derive` 仍是每幀唯一入口與折行文字的唯一生產者，直接呼叫私有 `measure_row`。使用者可見行為完全不變。
+本 ADR 把單列量測收成一支 viewport-aware 查詢 `viewport::row_height`：收已推導的 `Viewport`、擁有預算夾取、回傳 `RowHeight::{Stored, Display}`；`scrolled_top` 成為它的第二個消費者，不再自行重夾。`derive` 仍是每幀唯一入口與折行文字的唯一輸出者，直接呼叫私有 `measure_row`。使用者可見行為完全不變。
 
 ## Decisions
 
@@ -37,5 +37,5 @@ Status: accepted（實作見 #136）
 - ADR-0011 的推導契約不變：`derive` 仍是視窗、欄寬預算、可見行預算、顯示列高與折行文字的唯一入口；本 ADR 只收斂外部量測介面。該 ADR 以「後續」段落指向本 ADR。
 - ADR-0004、ADR-0005、ADR-0009 的顯示語意不變：折行上限、高度感知原點與編輯列列高沿用同一批規則，本 ADR 只移動公開介面。
 - `CODING_STANDARDS.md` 新增「Viewport measurement（`src/ui/viewport.rs`）」一節：量測只經 `row_height`、夾取只在 `clamped`、`derive` 是折行文字唯一生產者、`RowHeight` 兩變體不可互換、`scrolled_top` 不得反向依賴 `app`。`GLOSSARY.md` 不新增條目：這是架構語彙，不是領域語彙（詞彙表已有「列高」與「顯示列高」；ADR-0030 對 `RowDisplay` 的先例）。
-- 測試面：`viewport` 模組 30 個單元測試中，10 個斷言與 5 個滾動測試只改呼叫形狀，leaf name 不變；`measured_height` helper 刪除；新增 3 個單元測試（共 33 個）。全套 824 個 bin 測試（821 passed + 3 ignored）＋ 12 個 CLI 測試不變。
+- 測試面：`viewport` 模組 30 個單元測試中，10 個斷言與 5 個滾動測試只改呼叫形狀，leaf name 不變；`measured_height` helper 刪除；新增 3 個單元測試（共 33 個）。既有 824 個 bin 測試（821 passed + 3 ignored）維持綠；新增三條後全套 827（824 passed + 3 ignored），12 個 CLI 測試不變。
 - 驗收：行為凍結的重構不改變終端畫面，因此不需要新的 pty rendered-screen case；以 `./scripts/check.sh`（fmt、clippy `-D warnings`、全套測試）作為驗收。
