@@ -45,6 +45,14 @@ pub(crate) enum LoadError {
         /// byte offset 等細節，只進 log。
         detail: String,
     },
+    /// 檔首是 UTF-16 BOM（#142）：不支援 UTF-16，不嘗試解碼；BOM 與讀取器
+    /// 細節留在 payload 供呼叫端寫 log（ADR-0029 的分工）。
+    #[error("不支援 UTF-16（請另存 UTF-8 CSV）")]
+    CsvUtf16(String),
+    /// 檔首樣本含 NUL 位元組（#142）：不是 CSV；NUL 位置等細節留在 payload
+    /// 供呼叫端寫 log。
+    #[error("內容不是 CSV（含 NUL 位元組）")]
+    CsvNul(String),
     /// 檔首容器與副檔名預期不符（#125）：Display 只說哪個格式不是，
     /// 檔首 magic 與讀取器細節留在 payload 供呼叫端寫 log。
     #[error("內容不是 {format}（副檔名與內容不符？）")]
@@ -63,6 +71,8 @@ impl LoadError {
             Self::Parse(detail)
             | Self::Password(detail)
             | Self::CsvDecode { detail, .. }
+            | Self::CsvUtf16(detail)
+            | Self::CsvNul(detail)
             | Self::Mismatch { detail, .. } => Some(detail),
             Self::Read(_) | Self::Sheet => None,
         }

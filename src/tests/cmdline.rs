@@ -609,10 +609,61 @@ fn user_errors_surface_in_status_and_log() {
         Some(format!("開啟失敗：{}：不是 big5 文字", bad_big5.display()).as_str()),
         "a Big5 decode failure must name the selected encoding"
     );
+    // #142：UTF-16 BOM 與 NUL 的細節（BOM 種類、NUL 位置）只進 log；狀態列
+    // 只有一級訊息，且不出現「byte」。
+    let utf16_bom = dir.join("utf16-bom.csv");
+    std::fs::write(&utf16_bom, b"\xFF\xFEh\x00i\x00\n\x00").unwrap();
+    let mut h_utf16 = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_utf16,
+        &format!("e! {}", utf16_bom.display())
+    ));
+    assert_eq!(
+        h_utf16.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：不支援 UTF-16（請另存 UTF-8 CSV）",
+                utf16_bom.display()
+            )
+            .as_str()
+        ),
+        "a UTF-16 BOM failure must surface only the friendly message"
+    );
+    let nul_csv = dir.join("nul.csv");
+    std::fs::write(&nul_csv, b"a,b\nc,\x00\n").unwrap();
+    let mut h_nul = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h_nul, &format!("e! {}", nul_csv.display())));
+    assert_eq!(
+        h_nul.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：內容不是 CSV（含 NUL 位元組）",
+                nul_csv.display()
+            )
+            .as_str()
+        ),
+        "a NUL failure must surface only the friendly message"
+    );
     let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
     let bad_encoding_text = bad_encoding.display().to_string();
     let disguised_text = disguised.display().to_string();
     let bad_big5_text = bad_big5.display().to_string();
+    let utf16_bom_text = utf16_bom.display().to_string();
+    let nul_text = nul_csv.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&utf16_bom_text)
+            && line.contains("UTF-16LE BOM")
+            && !line.contains("不支援 UTF-16")),
+        "log must keep the UTF-16 BOM detail, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&nul_text)
+            && line.contains("byte 6")
+            && !line.contains("內容不是 CSV")),
+        "log must keep the NUL offset, got:\n{log_text}"
+    );
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
             && line.contains(&bad_encoding_text)
