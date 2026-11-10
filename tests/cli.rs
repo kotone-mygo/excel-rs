@@ -272,6 +272,20 @@ fn encoding_flag_reaches_the_csv_decoder_at_startup() {
         "explicit utf-8 must stay strict UTF-8: {}",
         utf8.stderr
     );
+
+    // `--encoding=<名稱>` 走同一條接線：等號形式也把 big5 帶到解碼器。
+    let big5_equals = run([
+        OsString::from("--encoding=big5"),
+        path.clone().into_os_string(),
+    ]);
+    assert_eq!(big5_equals.code, Some(1), "stderr: {}", big5_equals.stderr);
+    assert!(
+        big5_equals
+            .stderr
+            .contains(&format!("開啟失敗：{}：不是 big5 文字", path.display())),
+        "the equals form must reach the CSV decoder: {}",
+        big5_equals.stderr
+    );
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 
