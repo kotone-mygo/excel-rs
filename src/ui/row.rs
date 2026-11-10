@@ -150,9 +150,6 @@ impl<'a> RowDisplay<'a> {
     /// 從左緣往左找最近的非空顯示格（或作用中格）：非空格成為候選、空且非
     /// 作用中的欄併入前綴，空的作用中格則阻擋溢出。離屏硬換行（`\n`）不借
     /// 欄：本列不因離屏內容進入折行，前綴整個丟棄。回傳順序為左到右。
-    ///
-    /// 編輯中游標格（含已捲出左緣者）與可見欄分支共用 [`RowDisplay::display_text`]：
-    /// 取 paint 截斷頭而非模型文字，模型原文不得從編輯格溢出（#133）。
     fn prefix(&self, row: usize) -> Vec<(String, u16, bool)> {
         let left = self.slice.viewport.left;
         if left == 0 {
@@ -334,6 +331,22 @@ mod tests {
         ws.used_range().map(|(_, left, _, _)| left)
     }
 
+    /// 超寬來源 A1 與編輯截斷頭 `hi`：兩條編輯格溢出測試共用（#133）。
+    fn wide_source_with_edit_head() -> (Worksheet, Paint) {
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let paint = Paint {
+            head: "hi".to_string(),
+            lines: Vec::new(),
+        };
+        (ws, paint)
+    }
+
     #[test]
     fn prefix_middle_slice_uses_absolute_positions() {
         let mut ws = Worksheet::new("S");
@@ -446,19 +459,8 @@ mod tests {
     #[test]
     fn editing_head_replaces_model_text() {
         // 編輯格以 paint 截斷頭參與溢出，模型原文不外溢。
-        let mut ws = Worksheet::new("S");
-        ws.set(
-            0,
-            0,
-            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        )
-        .unwrap();
+        let (ws, paint) = wide_source_with_edit_head();
         let slice = flat(0, 0, 3, 1);
-        // 直接建 Paint：模組只消費截斷頭，測試不必經由 Editor（CODING_STANDARDS）。
-        let paint = Paint {
-            head: "hi".to_string(),
-            lines: Vec::new(),
-        };
         let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
         assert_eq!(out, vec!["hi".to_string(), String::new(), String::new()]);
         // 對照：沒有 paint 時模型文字照常溢出。
@@ -470,18 +472,8 @@ mod tests {
     fn offscreen_editing_cursor_prefix_uses_paint_head() {
         // 游標格捲出左緣且正在編輯（#133）：離屏前綴也取 paint 截斷頭，
         // 模型原文不得從編輯格溢進可見空欄。
-        let mut ws = Worksheet::new("S");
-        ws.set(
-            0,
-            0,
-            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        )
-        .unwrap();
+        let (ws, paint) = wide_source_with_edit_head();
         let slice = flat(0, 2, 4, 1);
-        let paint = Paint {
-            head: "hi".to_string(),
-            lines: Vec::new(),
-        };
         let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
         assert_eq!(out, vec![String::new(); 4]);
         // 對照：沒有 paint 時模型文字仍會越過左緣溢進 C 欄。

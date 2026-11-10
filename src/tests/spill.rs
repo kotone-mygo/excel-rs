@@ -669,39 +669,6 @@ mod spill_left_tests {
     }
 
     #[test]
-    fn insert_entry_restores_follow_after_horizontal_free_scroll() {
-        // #133：直接呼叫 Insert 入口（不經 `handle_key` 的副作用），入口本身
-        // 必須恢復跟隨，讓編輯格可見；前綴因此看不到編輯格，也不得讀模型文字。
-        let mut h = Harness::new(100, 20);
-        put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        h.place_cursor(0, 0);
-        h.render();
-        h.mouse(MouseEventKind::ScrollRight, 10, 5);
-        assert_eq!(
-            h.state.viewport().left,
-            1,
-            "free scroll must move the origin"
-        );
-        h.state.enter_insert(false);
-        h.render();
-        assert_eq!(
-            h.state.viewport().left,
-            0,
-            "Insert entry must restore follow so the editing cell is visible"
-        );
-        let text = h.buffer_text();
-        let line = row_line(&text, 0);
-        assert!(
-            line.contains("0123456789AB"),
-            "A1 must show the editing head:\n{text}"
-        );
-        assert!(
-            !line.contains("CDEFGHIJKL"),
-            "first visible empty column must not show the model tail:\n{text}"
-        );
-    }
-
-    #[test]
     fn spill_off_left_insert_edit_line_does_not_leak_buffer() {
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");

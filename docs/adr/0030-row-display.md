@@ -42,3 +42,11 @@ Status: accepted（實作見 #132）
 - ADR-0011 的推導契約不變：`derive` 仍是視窗、欄寬預算、可見行預算、顯示列高與折行文字的唯一入口；`draw` 改為「向 `ui::row` 要文字」，不再自行組字。該 ADR 以「後續」段落指向本 ADR。
 - 已知邊緣（#133 已補正）：`AppState::start_insert`（`enter_insert`／`enter_insert_blank`／`enter_range_insert` 的共同入口）恢復 `follow`，使「編輯格必可見」成為 Insert 入口的不變式；`RowDisplay` 的離屏前綴與可見欄分支共用 `display_text`，編輯游標格一律取 `Paint::head`，模型原文不得從編輯格溢出。可達路徑（`i`／`a` 等按鍵）原本就因 `handle_key` 恢復跟隨而無使用者可見差異，此後不再依賴該副作用。
 - `CODING_STANDARDS.md` 新增「Row display」一節：列文字只在 `RowDisplay` 組、每幀一份 `cols`／`used_left`、`spill_*` 私有、續格不得繼承作用中樣式、`ui::row` 不依賴 `app`。`GLOSSARY.md` 不新增條目：這是架構語彙，不是領域語彙（ADR-0015 的先例）。
+
+## 後續（#133）
+
+2026-11-10：#133 補正上方「凍結」與 Consequences 記錄的離屏編輯前綴邊緣；上方原決策保留為歷史記錄。
+
+- `AppState::start_insert`（`enter_insert`／`enter_insert_blank`／`enter_range_insert` 的共同收尾）恢復 `follow`：編輯格必可見是 Insert 入口的不變式，不再依賴 `handle_key` 先恢復跟隨的副作用。
+- `RowDisplay::display_text` 統一可見欄與離屏前綴的編輯格來源：`(row, col) == cursor` 且有 paint 時取 `Paint::head`；`is_active` 不變。前綴因此不會把模型原文餵進溢出計算。
+- 測試面：新增 1 個 `ui::row` 單元測試、1 個 spill screen test 與 1 個 mouse screen test（Insert 入口鋪排經新增的 `Harness::stage_insert` 情境 hook；按鍵到不了該狀態，因為任何鍵都先恢復跟隨）。`ui::row` 共 18 個單元測試；全套 806 個 bin 測試（803 passed + 3 ignored）＋ 11 個 CLI 測試。`CODING_STANDARDS.md` 的「Row display」補上編輯格覆寫來源一句。

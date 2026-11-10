@@ -109,6 +109,11 @@ impl Harness {
         self.state.stage_viewport_anchor(top, left);
     }
 
+    /// 情境 hook：不經按鍵直接進入 Insert（驗證入口的跟隨不變式，#133）。
+    pub fn stage_insert(&mut self, at_end: bool) {
+        self.state.stage_insert(at_end);
+    }
+
     /// 情境 hook：設定存檔目標（不落盤、不改未存檔基準）。
     pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
         self.state.stage_file_path(path);

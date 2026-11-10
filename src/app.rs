@@ -571,6 +571,13 @@ impl AppState {
         self.viewport.left = left;
     }
 
+    /// 情境 hook：不經按鍵直接進入 Insert（測試專用；驗證 Insert 入口的
+    /// 跟隨不變式，#133）。
+    #[cfg(test)]
+    pub fn stage_insert(&mut self, at_end: bool) {
+        self.enter_insert(at_end);
+    }
+
     /// 情境 hook：設定存檔目標（測試專用；不落盤、不改未存檔基準）。
     #[cfg(test)]
     pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
@@ -2292,8 +2299,8 @@ impl AppState {
     }
 
     /// 進入 Insert 的共同收尾：設模式、清待定前綴（目標欄由編輯器建立時清除），
-    /// 並恢復跟隨（ADR-0022）：任何入口都保證編輯格在視窗內，不依賴
-    /// `handle_key` 的副作用（#133）。
+    /// 並恢復跟隨：任何入口都保證編輯格在視窗內，不依賴 `handle_key` 的副作用
+    /// （#133、ADR-0030）。
     fn start_insert(&mut self) {
         self.mode = Mode::Insert;
         self.follow = true;

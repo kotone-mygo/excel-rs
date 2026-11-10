@@ -261,6 +261,39 @@ fn any_key_restores_follow_and_cursor_row_visibility() {
 }
 
 #[test]
+fn insert_entry_restores_follow_after_horizontal_free_scroll() {
+    // #133：任何按鍵都會先恢復跟隨（`handle_key`），所以 Insert 入口本身的
+    // 不變式只能用入口鋪排——不經按鍵直接進入 Insert。水平滾輪把 A1 捲出
+    // 左緣後，下一幀必須把游標欄拉回畫面，畫面只畫編輯格的 paint 截斷頭。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    h.place_cursor(0, 0);
+    h.render();
+    h.mouse(MouseEventKind::ScrollRight, 10, 5);
+    assert_eq!(
+        h.state.viewport().left,
+        1,
+        "free scroll must move the origin"
+    );
+    h.stage_insert(false);
+    h.render();
+    assert_eq!(
+        h.state.viewport().left,
+        0,
+        "Insert entry must restore follow so the editing cell is visible"
+    );
+    let text = h.buffer_text();
+    assert!(
+        text.contains("0123456789AB"),
+        "A1 must show the editing head:\n{text}"
+    );
+    assert!(
+        !text.contains("CDEFGHIJKL"),
+        "the first visible empty column must not show the model tail:\n{text}"
+    );
+}
+
+#[test]
 fn native_horizontal_wheel_scrolls_one_column() {
     // #106／US30：原生水平滾輪一次一欄，游標與狀態列不動；不做 Shift 映射。
     let mut h = Harness::new(80, 20);
