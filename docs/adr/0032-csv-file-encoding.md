@@ -33,8 +33,9 @@ UTF-8，**解不開才**做編碼偵測，結果在狀態列揭露為「自動�
   `Gbk`、`Gb18030`、`ShiftJis`、`EucKr`、`Windows1252`）與
   `EncodingChoice::{Auto, Explicit(FileEncoding)}`。它不進 `admission`（`Intent`／
   `Admitted`／`Refusal` 維持 path-only，CODING_STANDARDS），不是文件狀態、不寫進
-  檔案內容、不影響另存 xlsx；`Loaded` 帶 `encoding: Option<FileEncoding>` 只是讓
-  狀態列說得出「這次怎麼解的」。
+  檔案內容、不影響另存 xlsx；`Loaded` 帶 `encoding: Option<EncodingOutcome>`（`EncodingOutcome`
+  ＝實際使用的 `encoding` ＋ `origin`：`Explicit` 或 `Detected`）只是讓狀態列說得出
+  「這次怎麼解的」。
 
 - **支援清單與名稱**：canonical label 為 `utf-8`、`big5`、`gbk`、`gb18030`、
   `shift_jis`、`euc-kr`、`windows-1252`；別名 `cp950`／`ms950` → `big5`、
@@ -85,7 +86,8 @@ UTF-8，**解不開才**做編碼偵測，結果在狀態列揭露為「自動�
   `CsvNul`（`內容不是 CSV（含 NUL 位元組）`）。一律硬錯誤，不提供有損替換或
   `--lossy`；壞資料若被另存 xlsx 會無聲擴散。
 
-- **狀態列**：`opened_status` 在編碼 ≠ UTF-8 時把通知放在**第一位**——明確指定
+- **狀態列**：`opened_status` 讀 `EncodingOutcome.origin` 決定前綴（`Explicit` → label、
+  `Detected` → `自動偵測 label`），在編碼 ≠ UTF-8 時把通知放在**第一位**——明確指定
   `已開啟 data.csv（big5；唯讀格式，存檔請用 :w <檔名>.xlsx）`，自動偵測
   `已開啟 data.csv（自動偵測 big5；唯讀格式，…）`；其後才是截斷、未載入公式、
   唯讀。UTF-8（含明確 `utf-8`）不加通知，既有 UTF-8 CSV 訊息逐字不變。編碼不
@@ -177,11 +179,15 @@ UTF-8，**解不開才**做編碼偵測，結果在狀態列揭露為「自動�
 ## 驗收
 
 實機畫面用既有的 PTY 驗收工具（`docs/agents/spec-workflow.md`
-「Rendered-screen acceptance」）；兩者都先 `./scripts/cargo.sh build`：
+「Rendered-screen acceptance」）；三個案例共用 `csv_encoding_support.py` 的
+fixture 與 grid 斷言，都先 `./scripts/cargo.sh build`：
 
 - `scripts/pty_cases/csv_encoding_cli.py`：以 `--encoding big5` 啟動，斷言 grid
   中文與狀態列 canonical `big5`。
   `./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding_cli.py`
+- `scripts/pty_cases/csv_encoding_cli_eq.py`：同一個 Big5 fixture 以
+  `--encoding=big5` 啟動，斷言 grid 中文與狀態列 canonical `big5`。
+  `./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding_cli_eq.py`
 - `scripts/pty_cases/csv_encoding.py`：同一個 Big5 fixture 不指定編碼啟動（斷言
   grid 中文與 `自動偵測 big5`），再以 `:e ++enc=cp950 <csv>` 在 app 內覆寫（斷言
   grid 中文、狀態列 `big5`、沒有「自動偵測」）。

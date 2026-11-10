@@ -890,14 +890,12 @@ fn colon_e_csv_w_saves_classified_types_as_xlsx_cells() {
 /// 以 `encoding_rs` 的 Big5 編碼器由 UTF-8 原文產生 fixture 位元組（#138）：
 /// 測試輸入在測試時生成，不提交二進位檔。
 fn big5_bytes(text: &str) -> Vec<u8> {
-    let (bytes, _, unmappable) = encoding_rs::BIG5.encode(text);
-    assert!(!unmappable, "fixture text must be Big5-encodable: {text}");
-    bytes.into_owned()
+    encoded_bytes(encoding_rs::BIG5, text)
 }
 
 /// 寫一個 Big5 編碼的 `.csv` fixture（原文轉碼後落檔）。
 fn write_big5_csv(name: &str, text: &str) -> PathBuf {
-    write_csv_fixture(name, big5_bytes(text))
+    write_encoded_csv(name, encoding_rs::BIG5, text)
 }
 
 #[test]
@@ -1016,7 +1014,7 @@ fn colon_e_encoding_respects_unsaved_guard_and_bang_replaces_it() {
 
 #[test]
 fn colon_e_explicit_utf8_is_strict_and_has_no_encoding_notice() {
-    // #138：明確 `utf-8` 就是嚴格 UTF-8，關閉（本票尚未實作的）偵測；
+    // #138：明確 `utf-8` 就是嚴格 UTF-8，關閉自動偵測；
     // 成功開啟不加編碼通知，非法位元組報 `不是 UTF-8 文字`。
     use crate::model::Value;
     let good = write_csv_fixture("strict-utf8.csv", "姓名\n小明\n");
@@ -1253,25 +1251,14 @@ fn colon_e_explicit_gbk_decodes_grid_and_reports_canonical_label() {
 
 #[test]
 fn colon_e_explicit_gb18030_decodes_four_byte_sequence() {
-    // #139：GB18030 fixture 含一個 4-byte 序列（U+20000；GBK 涵蓋不到），
-    // 先斷言 encoder 真的產生 4 bytes，再斷言 `++enc=gb18030` 解碼正確、
-    // 4-byte 序列不會被當成欄位分隔。
+    // #139：GB18030 fixture 含一個 4-byte 序列（U+20000；GBK 涵蓋不到）。
+    // 4-byte 位元組是 GB18030 的固定序列（`95 32 82 36`），以位元組字面
+    // 併入 fixture；測試只斷言 `++enc=gb18030` 解碼後的 grid 與狀態列，
+    // 不斷言 `encoding_rs` 的映射。4-byte 序列也不能被當成欄位分隔。
     use crate::model::Value;
-    let content = encoded_bytes(encoding_rs::GB18030, "扩展\n𠀀\n");
-    let four_byte = encoded_bytes(encoding_rs::GB18030, "𠀀");
-    assert_eq!(
-        four_byte.len(),
-        4,
-        "U+20000 must encode as a 4-byte GB18030 sequence"
-    );
-    assert!(
-        content
-            .windows(four_byte.len())
-            .any(|w| w == four_byte.as_slice()),
-        "the fixture must contain the 4-byte sequence"
-    );
-    let (_, _, gbk_unmappable) = encoding_rs::GBK.encode("𠀀");
-    assert!(gbk_unmappable, "U+20000 is outside GBK");
+    let mut content = encoded_bytes(encoding_rs::GB18030, "扩展\n");
+    content.extend_from_slice(b"\x95\x32\x82\x36");
+    content.push(b'\n');
 
     let path = write_csv_fixture("gb18030.csv", &content);
     let mut h = Harness::new(200, 20);
@@ -1417,12 +1404,11 @@ fn colon_e_explicit_windows_1252_decodes_grid_and_reports_canonical_label() {
 #[test]
 fn colon_e_latin1_alias_uses_the_windows_1252_mapping() {
     // #139：`latin1` 依 WHATWG 對應 windows-1252，不是真正的 ISO-8859-1：
-    // 0x80 解成 `€`（U+20AC），不是 C1 控制字元。
+    // 0x80 解成 `€`（U+20AC），不是 C1 控制字元。`€` 以位元組字面放進
+    // fixture；測試只斷言 grid 與狀態列，不斷言 `encoding_rs` 的映射。
     use crate::model::Value;
-    let euro = encoded_bytes(encoding_rs::WINDOWS_1252, "€");
-    assert_eq!(euro, vec![0x80], "windows-1252 must encode `€` as 0x80");
-    let mut content = encoded_bytes(encoding_rs::WINDOWS_1252, "symbole\n");
-    content.extend_from_slice(&euro);
+    let mut content = b"symbole\n".to_vec();
+    content.push(0x80);
     content.push(b'\n');
     let path = write_csv_fixture("latin1.csv", &content);
     let mut h = Harness::new(160, 20);
@@ -1441,6 +1427,12 @@ fn colon_e_latin1_alias_uses_the_windows_1252_mapping() {
             )
             .as_str()
         )
+    );
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("€"),
+        "grid must show the decoded euro sign:\n{}",
+        h.buffer_text()
     );
     cleanup_csv_fixture(&path);
 }
@@ -1584,7 +1576,11 @@ fn colon_e_new_encoding_aliases_open_and_display_canonical_label() {
 
 // ---- CSV 編碼：UTF-8 失敗後的自動偵測（#141） ----
 
-/// Big5 自動偵測 fixture 的原文（DETECTION §6.1）。
+/// 1 MiB 樣本上限，與 `csv::SAMPLE_LIMIT` 同步：測試要跨越 production 的
+/// 取樣邊界建 fixture，但不為此提高 production 的可見度。
+const SAMPLE_LIMIT: usize = 1024 * 1024;
+
+/// Big5 自動偵測 fixture 的原文（表格／欄名／地址樣本）。
 const BIG5_AUTO_TEXT: &str = "姓名,電話,地址,金額,日期,備註\n\
 陳怡君,02-2345-6789,台北市中山區南京東路三段100號,12500,2024-01-02,已付款\n\
 林志明,04-2233-4455,台中市西屯區台灣大道二段99號,8800,2024-01-03,待確認\n";
@@ -1622,22 +1618,22 @@ fn auto_detects_big5_and_reports_the_auto_label() {
     cleanup_csv_fixture(&path);
 }
 
-/// GBK 自動偵測 fixture 的原文（DETECTION §6.1）。
+/// GBK 自動偵測 fixture 的原文（表格／欄名／地址樣本）。
 const GBK_AUTO_TEXT: &str = "姓名,电话,地址,金额,日期,备注\n\
 张伟,010-1234-5678,北京市朝阳区建国路88号,12500,2024-01-02,已付款\n\
 王芳,021-8765-4321,上海市浦东新区世纪大道100号,8800,2024-01-03,待确认\n";
 
-/// Shift_JIS 自動偵測 fixture 的原文（DETECTION §6.1）。
+/// Shift_JIS 自動偵測 fixture 的原文（表格／欄名／地址樣本）。
 const SJIS_AUTO_TEXT: &str = "氏名,電話番号,住所,金額,日付,備考\n\
 山田太郎,03-1234-5678,東京都千代田区丸の内1-1,12500,2024-01-02,支払済み\n\
 佐藤花子,06-2345-6789,大阪府大阪市北区梅田2-2,8800,2024-01-03,確認中\n";
 
-/// EUC-KR（CP949）自動偵測 fixture 的原文（DETECTION §6.1）。
+/// EUC-KR（CP949）自動偵測 fixture 的原文（表格／欄名／地址樣本）。
 const EUCKR_AUTO_TEXT: &str = "이름,전화번호,주소,금액,날짜,비고\n\
 김민준,02-1234-5678,서울특별시 강남구 테헤란로 123,12500,2024-01-02,결제 완료\n\
 이서연,031-234-5678,경기도 성남시 분당구 판교역로 45,8800,2024-01-03,확인 중\n";
 
-/// Windows-1252 法文 fixture 的原文（DETECTION §6.1）。
+/// Windows-1252 法文 fixture 的原文（表格／欄名／地址樣本）。
 const CP1252_AUTO_TEXT: &str = "Nom,Prénom,Téléphone,Adresse,Montant,Date,Remarque\n\
 Dupont,Élodie,01 23 45 67 89,12 rue de l'Église,12500,2024-01-02,Réglé\n\
 Lefèvre,François,02 34 56 78 90,45 avenue de la République,8800,2024-01-03,À confirmer\n";
@@ -1726,6 +1722,114 @@ fn auto_detects_gbk_shift_jis_euc_kr_and_windows_1252() {
             crate::format::READ_ONLY_SAVE_HINT
         );
         assert_eq!(h.state.status(), Some(expected.as_str()), "{}", case.name);
+        cleanup_csv_fixture(&path);
+    }
+}
+
+#[test]
+fn explicit_encoding_reopens_every_auto_fixture_with_its_canonical_label() {
+    // #141 AC6：自動偵測的同一批 fixture（Big5／GBK／Shift_JIS／EUC-KR／
+    // Windows-1252）都能用 `++enc=<canonical>` 明確覆寫；grid 文字正確、
+    // 狀態列是 canonical label、沒有「自動偵測」。
+    use crate::model::Value;
+    struct Case {
+        name: &'static str,
+        encoder: &'static encoding_rs::Encoding,
+        text: &'static str,
+        label: &'static str,
+        first: &'static str,
+        first_col: usize,
+        address: &'static str,
+        address_col: usize,
+    }
+    let cases = [
+        Case {
+            name: "big5-explicit.csv",
+            encoder: encoding_rs::BIG5,
+            text: BIG5_AUTO_TEXT,
+            label: "big5",
+            first: "陳怡君",
+            first_col: 0,
+            address: "台北市中山區南京東路三段100號",
+            address_col: 2,
+        },
+        Case {
+            name: "gbk-explicit.csv",
+            encoder: encoding_rs::GBK,
+            text: GBK_AUTO_TEXT,
+            label: "gbk",
+            first: "张伟",
+            first_col: 0,
+            address: "北京市朝阳区建国路88号",
+            address_col: 2,
+        },
+        Case {
+            name: "sjis-explicit.csv",
+            encoder: encoding_rs::SHIFT_JIS,
+            text: SJIS_AUTO_TEXT,
+            label: "shift_jis",
+            first: "山田太郎",
+            first_col: 0,
+            address: "東京都千代田区丸の内1-1",
+            address_col: 2,
+        },
+        Case {
+            name: "euckr-explicit.csv",
+            encoder: encoding_rs::EUC_KR,
+            text: EUCKR_AUTO_TEXT,
+            label: "euc-kr",
+            first: "김민준",
+            first_col: 0,
+            address: "서울특별시 강남구 테헤란로 123",
+            address_col: 2,
+        },
+        Case {
+            name: "cp1252-explicit.csv",
+            encoder: encoding_rs::WINDOWS_1252,
+            text: CP1252_AUTO_TEXT,
+            label: "windows-1252",
+            first: "Élodie",
+            first_col: 1,
+            address: "12 rue de l'Église",
+            address_col: 3,
+        },
+    ];
+    for case in cases {
+        let path = write_encoded_csv(case.name, case.encoder, case.text);
+        let mut h = Harness::new(240, 20);
+        assert!(
+            !type_cmd(
+                &mut h,
+                &format!("e ++enc={} {}", case.label, path.display())
+            ),
+            "{} must open with ++enc={}",
+            case.name,
+            case.label
+        );
+        assert_eq!(
+            h.state.value(1, case.first_col),
+            Value::Text(case.first.to_string()),
+            "{} grid must show decoded text",
+            case.name
+        );
+        assert_eq!(
+            h.state.value(1, case.address_col),
+            Value::Text(case.address.to_string()),
+            "{} grid must keep the whole field",
+            case.name
+        );
+        let expected = format!(
+            "已開啟 {}（{}；{}）",
+            path.display(),
+            case.label,
+            crate::format::READ_ONLY_SAVE_HINT
+        );
+        assert_eq!(h.state.status(), Some(expected.as_str()), "{}", case.name);
+        assert!(
+            !h.state.status().unwrap_or_default().contains("自動偵測"),
+            "{} must not be reported as detected",
+            case.name
+        );
         cleanup_csv_fixture(&path);
     }
 }
@@ -1956,15 +2060,15 @@ fn explicit_encoding_overrides_detection_and_explicit_utf8_stays_strict() {
 #[test]
 fn auto_detects_gb18030_four_byte_text_as_gbk_and_keeps_text() {
     // #141：GB18030 的 4-byte 檔在 Auto 下顯示 `自動偵測 gbk`——GBK decoder
-    // 與 GB18030 相同、永遠同分，tie-break 讓 gbk 贏（DETECTION §5.7）。
+    // 與 GB18030 相同、永遠同分，tie-break 讓 gbk 贏（ADR-0032 的固定順序）。
+    // fixture 主體由 GBK encoder 產生，4-byte 序列（U+20BB7＝`95 34 B2 35`）
+    // 以位元組字面併入；測試只斷言 grid 文字與狀態列，不斷言 encoder 映射。
     // 文字仍正確；`++enc=gb18030` 才是 gb18030 標籤（#139 已釘住）。
     use crate::model::Value;
-    let text = "姓名,备注\n张伟,资料𠮷\n";
-    let four_byte = encoded_bytes(encoding_rs::GB18030, "𠮷");
-    assert_eq!(four_byte.len(), 4, "fixture must contain a 4-byte sequence");
-    let (_, _, gbk_unmappable) = encoding_rs::GBK.encode("𠮷");
-    assert!(gbk_unmappable, "𠮷 is outside GBK");
-    let path = write_encoded_csv("gb18030-auto.csv", encoding_rs::GB18030, text);
+    let mut bytes = encoded_bytes(encoding_rs::GBK, "姓名,备注\n张伟,资料");
+    bytes.extend_from_slice(b"\x95\x34\xB2\x35");
+    bytes.push(b'\n');
+    let path = write_csv_fixture("gb18030-auto.csv", &bytes);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     assert_eq!(
@@ -1990,24 +2094,25 @@ fn auto_detects_gb18030_four_byte_text_as_gbk_and_keeps_text() {
 
 #[test]
 fn auto_detection_tolerates_a_sample_cut_inside_a_big5_character() {
-    // #141：1 MiB 樣本上限可能切在多 byte 字元中間；切口不是檔案的錯誤，
-    // 偵測要容許尾端 1–3 bytes 的不完整序列，正常大檔不能變「無法辨識」。
+    // #141：1 MiB 樣本上限可能切在多 byte 字元中間；樣本只是檔案的
+    // prefix，切口不是檔案的錯誤，偵測要容許尾端 1–3 bytes 的不完整序列，
+    // 正常大檔不能變「無法辨識」。
     use crate::model::Value;
     let body = encoded_bytes(
         encoding_rs::BIG5,
-        &"姓名,備註\n".repeat(crate::csv::SAMPLE_LIMIT / 10 + 64),
+        &"姓名,備註\n".repeat(SAMPLE_LIMIT / 10 + 64),
     );
     let mut fixture = None;
     for pad in 0..=64 {
         let mut bytes = vec![b'a'; pad];
         bytes.push(b',');
         bytes.extend_from_slice(&body);
-        if bytes.len() <= crate::csv::SAMPLE_LIMIT {
+        if bytes.len() <= SAMPLE_LIMIT {
             continue;
         }
         // 前置條件的獨立證據：未修剪的樣本尾端真的切在字元中間。
         if encoding_rs::BIG5
-            .decode_without_bom_handling_and_without_replacement(&bytes[..crate::csv::SAMPLE_LIMIT])
+            .decode_without_bom_handling_and_without_replacement(&bytes[..SAMPLE_LIMIT])
             .is_none()
         {
             fixture = Some(bytes);
@@ -2015,7 +2120,7 @@ fn auto_detection_tolerates_a_sample_cut_inside_a_big5_character() {
         }
     }
     let bytes = fixture.expect("some padding must cut the 1 MiB sample inside a Big5 character");
-    assert!(bytes.len() > crate::csv::SAMPLE_LIMIT);
+    assert!(bytes.len() > SAMPLE_LIMIT);
     let path = write_csv_fixture("big5-cut.csv", &bytes);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
@@ -2040,16 +2145,52 @@ fn auto_detection_tolerates_a_sample_cut_inside_a_big5_character() {
 }
 
 #[test]
+fn eof_truncated_multibyte_tail_is_not_treated_as_a_sample_cut() {
+    // #141／ADR-0032：尾端 trim 只保護 >1 MiB 的取樣切口。檔案小於上限、
+    // 在 EOF 真的殘缺時必須嚴格解碼：Big5 主體後接半個字元（0xE5 是 Big5
+    // lead byte，也是未完成的 UTF-8 3-byte 序列）→ 六個候選都無法嚴格解開，
+    // 狀態列是「無法辨識編碼」，不是「已開啟（自動偵測 X）」。
+    let mut bytes = encoded_bytes(encoding_rs::BIG5, BIG5_AUTO_TEXT);
+    bytes.extend_from_slice(b"\n\xE5");
+    assert!(
+        bytes.len() < SAMPLE_LIMIT,
+        "fixture must stay under the sample limit"
+    );
+    let path = write_csv_fixture("big5-eof-cut.csv", &bytes);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        format!(
+            "開啟失敗：{}：無法辨識編碼（請用 --encoding 指定）",
+            path.display()
+        ),
+        "a real EOF truncation must not be trimmed for detection"
+    );
+    assert!(
+        !status.contains("已開啟") && !status.contains("自動偵測"),
+        "a truncated tail must not open as a clean detection: {status}"
+    );
+    assert_eq!(
+        h.state.file_path(),
+        None,
+        "a truncated tail must not open the file"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
 fn detected_encoding_errors_after_the_sample_name_the_selected_encoding() {
     // #141：偵測只看開頭 1 MiB；樣本之後才出現的非法位元組以「選定的編碼」
     // 收場（不是 UTF-8、也不是無法辨識），byte 細節不上狀態列。
     let body = encoded_bytes(
         encoding_rs::BIG5,
-        &"姓名,備註\n".repeat(crate::csv::SAMPLE_LIMIT / 10 + 64),
+        &"姓名,備註\n".repeat(SAMPLE_LIMIT / 10 + 64),
     );
     let mut bytes = body;
     bytes.extend_from_slice(b"bad,\xFF\n");
-    assert!(bytes.len() > crate::csv::SAMPLE_LIMIT);
+    assert!(bytes.len() > SAMPLE_LIMIT);
     let path = write_csv_fixture("big5-late-bad.csv", &bytes);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));

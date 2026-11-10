@@ -32,11 +32,22 @@ pub enum Startup {
     /// 空白新簿（現狀）。
     New,
     /// 已准入的計畫與開啟它時要用的編碼選擇。
-    Admitted(Admitted, EncodingChoice),
+    Admitted(StartupDocument),
     /// 印用法並以 0 結束，不載 config、不進 TUI。
     Help,
     /// 印版本並以 0 結束，不載 config、不進 TUI。
     Version,
+}
+
+/// 啟動時要套用的文件：准入計畫與 CSV 編碼選擇。
+///
+/// `Admitted::New` 不讀檔，`encoding` 對它不適用（建構時一律 `Auto`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupDocument {
+    /// 已准入的開啟／新檔計畫。
+    pub(crate) plan: Admitted,
+    /// 這次 CSV 開啟的編碼選擇。
+    pub(crate) encoding: EncodingChoice,
 }
 
 /// 用法錯誤（`main` 印 stderr 並以 2 結束）。
@@ -84,6 +95,21 @@ fn parse_encoding_name(name: &str) -> Result<FileEncoding, UsageError> {
     FileEncoding::parse(name).ok_or_else(|| UsageError::UnsupportedEncoding(name.to_string()))
 }
 
+/// 設定 `--encoding` 的值：重複指定先於缺值，再解析名稱。
+///
+/// 兩個語法（`--encoding <名稱>` 與 `--encoding=<名稱>`）共用同一個檢查與
+/// 解析；訊息與錯誤順序不變。
+fn set_encoding(slot: &mut Option<FileEncoding>, value: Option<String>) -> Result<(), UsageError> {
+    if slot.is_some() {
+        return Err(UsageError::DuplicateEncoding);
+    }
+    let Some(value) = value else {
+        return Err(UsageError::MissingEncodingValue);
+    };
+    *slot = Some(parse_encoding_name(&value)?);
+    Ok(())
+}
+
 /// 解析 argv（不含程式名）。
 ///
 /// 0 或 1 個位置參數；`-h`／`--help`、`-V`／`--version` 為旗標；
@@ -105,19 +131,14 @@ where
             Some("-h" | "--help") => help = true,
             Some("-V" | "--version") => version = true,
             Some("--encoding") => {
-                if encoding.is_some() {
-                    return Err(UsageError::DuplicateEncoding);
-                }
-                let Some(value) = args.next() else {
-                    return Err(UsageError::MissingEncodingValue);
-                };
-                encoding = Some(parse_encoding_name(&value.to_string_lossy())?);
+                set_encoding(
+                    &mut encoding,
+                    args.next()
+                        .map(|value| value.to_string_lossy().into_owned()),
+                )?;
             }
             Some(text) if text.starts_with("--encoding=") => {
-                if encoding.is_some() {
-                    return Err(UsageError::DuplicateEncoding);
-                }
-                encoding = Some(parse_encoding_name(&text["--encoding=".len()..])?);
+                set_encoding(&mut encoding, Some(text["--encoding=".len()..].to_string()))?;
             }
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(UsageError::UnknownFlag(arg.to_string_lossy().into_owned()));
@@ -163,7 +184,10 @@ pub fn resolve_startup(invocation: Invocation) -> Result<Startup, StartupError> 
         Invocation::Help => Ok(Startup::Help),
         Invocation::Version => Ok(Startup::Version),
         Invocation::File(path, encoding) => match admission::admit_startup(&path) {
-            Ok(admitted) => Ok(Startup::Admitted(admitted, encoding)),
+            Ok(admitted) => Ok(Startup::Admitted(StartupDocument {
+                plan: admitted,
+                encoding,
+            })),
             Err(refusal) => Err(StartupError::new(StartupCause::Refused(refusal), path)),
         },
     }
@@ -252,6 +276,11 @@ mod tests {
         Invocation::File(path, EncodingChoice::Auto)
     }
 
+    /// 已准入的啟動文件（計畫＋編碼選擇）。
+    fn admitted(plan: Admitted, encoding: EncodingChoice) -> Startup {
+        Startup::Admitted(StartupDocument { plan, encoding })
+    }
+
     #[test]
     fn no_arguments_means_new_workbook() {
         assert_eq!(parse(&[]), Ok(Invocation::New));
@@ -312,7 +341,7 @@ mod tests {
             let resolved = resolve_startup(auto(path.clone())).unwrap();
             assert_eq!(
                 resolved,
-                Startup::Admitted(Admitted::New(path), EncodingChoice::Auto),
+                admitted(Admitted::New(path), EncodingChoice::Auto),
                 "{name}"
             );
         }
@@ -370,7 +399,7 @@ mod tests {
             std::fs::write(&path, "a,b\n").unwrap();
             assert_eq!(
                 resolve_startup(auto(path.clone())).unwrap(),
-                Startup::Admitted(Admitted::Open(path), EncodingChoice::Auto),
+                admitted(Admitted::Open(path), EncodingChoice::Auto),
                 "fixture {name}"
             );
         }
@@ -389,7 +418,7 @@ mod tests {
         let resolved = resolve_startup(auto(path.clone())).unwrap();
         assert_eq!(
             resolved,
-            Startup::Admitted(Admitted::New(path), EncodingChoice::Auto)
+            admitted(Admitted::New(path), EncodingChoice::Auto)
         );
     }
 
@@ -446,7 +475,7 @@ mod tests {
         let resolved = resolve_startup(auto(path.clone())).unwrap();
         assert_eq!(
             resolved,
-            Startup::Admitted(Admitted::Open(path), EncodingChoice::Auto)
+            admitted(Admitted::Open(path), EncodingChoice::Auto)
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -572,22 +601,38 @@ mod tests {
     fn help_lists_the_encoding_option_and_names() {
         // #140：`-h` 的用法行帶 `[--encoding <編碼>]`，並逐字列出七個
         // canonical 名稱與別名（全形括號）；既有格式清單與存檔規則不變。
+        // canonical 清單由 `FileEncoding::ALL` 單一來源驅動，漏改 HELP 時
+        // 這裡失敗；別名是使用者可見文案，逐字釘住。
         assert!(
             HELP.contains("用法：excel-rs [--encoding <編碼>] [檔案]"),
             "HELP usage line must offer --encoding: {HELP}"
         );
+        for encoding in FileEncoding::ALL {
+            assert!(
+                HELP.contains(encoding.label()),
+                "HELP must list the canonical label {}: {HELP}",
+                encoding.label()
+            );
+        }
         for name in [
-            "utf-8",
             "big5（cp950）",
             "gbk（gb2312）",
-            "gb18030",
             "shift_jis（sjis）",
             "euc-kr（cp949）",
             "windows-1252（cp1252）",
         ] {
             assert!(HELP.contains(name), "HELP must list {name}: {HELP}");
         }
-        for alias in ["ms950", "cp936", "cp932", "latin1"] {
+        for alias in [
+            "ms950",
+            "cp936",
+            "cp932",
+            "windows-31j",
+            "ms932",
+            "ksc5601",
+            "latin1",
+            "iso-8859-1",
+        ] {
             assert!(HELP.contains(alias), "HELP must list alias {alias}: {HELP}");
         }
     }
@@ -606,7 +651,7 @@ mod tests {
                 EncodingChoice::Explicit(FileEncoding::Big5)
             ))
             .unwrap(),
-            Startup::Admitted(
+            admitted(
                 Admitted::Open(path.clone()),
                 EncodingChoice::Explicit(FileEncoding::Big5)
             )

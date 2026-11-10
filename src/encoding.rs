@@ -37,6 +37,19 @@ pub(crate) enum FileEncoding {
 }
 
 impl FileEncoding {
+    /// 全部 canonical 編碼；測試用它釘住 HELP／`-h` 的清單（新增 variant 時
+    /// 補這裡），production 不讀。
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Utf8,
+        Self::Big5,
+        Self::Gbk,
+        Self::Gb18030,
+        Self::ShiftJis,
+        Self::EucKr,
+        Self::Windows1252,
+    ];
+
     /// 使用者可見的 canonical 名稱（狀態列與說明文字）。
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -52,14 +65,10 @@ impl FileEncoding {
 
     /// `不是 {label} 文字` 的標籤：UTF-8 沿用既有的大寫寫法，其餘 canonical。
     pub(crate) fn error_label(self) -> &'static str {
-        match self {
-            Self::Utf8 => "UTF-8",
-            Self::Big5 => "big5",
-            Self::Gbk => "gbk",
-            Self::Gb18030 => "gb18030",
-            Self::ShiftJis => "shift_jis",
-            Self::EucKr => "euc-kr",
-            Self::Windows1252 => "windows-1252",
+        if self == Self::Utf8 {
+            "UTF-8"
+        } else {
+            self.label()
         }
     }
 
@@ -104,26 +113,38 @@ pub(crate) enum EncodingChoice {
 }
 
 impl EncodingChoice {
-    /// 這次的編碼是自動判定還是使用者明確指定（狀態列要分辨）。
-    pub(crate) fn is_auto(self) -> bool {
-        matches!(self, Self::Auto)
+    /// 這次的編碼選擇對應的來源（狀態列與 [`EncodingOutcome`] 用）。
+    pub(crate) fn origin(self) -> EncodingOrigin {
+        match self {
+            Self::Auto => EncodingOrigin::Detected,
+            Self::Explicit(_) => EncodingOrigin::Explicit,
+        }
     }
 }
 
-/// 一次開啟實際使用的編碼與它的來源（明確指定或自動判定）。
+/// 這次開啟的編碼是怎麼決定的（狀態列要分辨明確指定與自動偵測）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncodingOrigin {
+    /// `--encoding` 或 `:e ++enc=` 明確指定。
+    Explicit,
+    /// 未指定，由程式判定（UTF-8 前置判斷或偵測）。
+    Detected,
+}
+
+/// 一次開啟實際使用的編碼與它的來源。
 ///
 /// `Loaded` 只帶這個結果給狀態列；不是文件狀態，下一次開啟重新決定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EncodingOutcome {
     /// 這次把位元組讀成文字用的編碼。
     pub(crate) encoding: FileEncoding,
-    /// true 代表未指定、由程式判定；false 代表 `++enc=` 明確指定。
-    pub(crate) auto: bool,
+    /// 編碼是使用者指定或程式判定；只有非 UTF-8 才會出現在狀態列。
+    pub(crate) origin: EncodingOrigin,
 }
 
 // ---- 編碼偵測（#141、ADR-0032） ----
 
-/// PUA 比例上限：超過即淘汰（正常文字不該 >10%；DETECTION §2.7）。
+/// PUA 比例上限：超過即淘汰（正常文字不該 >10%；校準自 Big5／GBK 混淆樣本）。
 const PUA_MAX_RATIO: f64 = 0.10;
 /// PUA 比例的扣分權重：5% PUA 扣 0.10，足以壓下邊緣錯誤候選。
 const PUA_WEIGHT: f64 = 2.0;
@@ -138,7 +159,7 @@ const MAX_TRAILING_TRIM: usize = 3;
 
 /// 內嵌常用字表：繁中（Big5 編得出來的字）。
 ///
-/// 手選資料集（表格／欄名、地址、姓名、高頻功能字；DETECTION §3.2）；
+/// 手選資料集（表格／欄名、地址、姓名、高頻功能字）；
 /// membership 不看順序。總量約 1–2 KiB，不是從語料產生的頻率模型。
 const TRAD_COMMON: &str = "姓名電話地址金額日期備註數量代號產客戶訂單發票付款完成待確認取消總計樓層室街巷弄市區縣鄉鎮村里路段陳怡淑芬玲婷俊宏佩珊宗翰惠傑佳蓉詩涵柏勳雯偉豪君志華建安的一是不了在人有我他這們中來上大為和國到以說時要就出會可也你對生能而子那得於著下自之年過後作裡用道行所然家種事方多經麼去法學如都同現當沒動面起看定";
 
@@ -239,18 +260,19 @@ const CANDIDATES: [Candidate; 6] = [
 /// `None`。
 ///
 /// 純函式，只看 bytes：呼叫端負責「UTF-8 有 ≥3 個錯誤序列才呼叫」與樣本
-/// 上限；不重開檔。樣本尾端允許切在多 byte 字元中間（1 MiB 取樣邊界），由
-/// [`decode_for_detection`] 容許尾端 0–3 bytes 的不完整序列。
+/// 上限；不重開檔。`truncated` 代表樣本只是檔案的 prefix（剛好停在 1 MiB）：
+/// 只有這種取樣切口可以容許尾端不完整序列；樣本是整檔（檔案真的在 EOF
+/// 結束）時，尾端殘缺必須讓候選嚴格解碼失敗而淘汰。
 ///
 /// 不做信心門檻拒絕：分數最高者當選並由狀態列揭露；選錯可由使用者以
 /// `++enc=` 覆寫。只有全部候選都低於合理性下限才回 `None`。
-pub(crate) fn detect(sample: &[u8]) -> Option<FileEncoding> {
+pub(crate) fn detect(sample: &[u8], truncated: bool) -> Option<FileEncoding> {
     if sample.is_empty() {
         return None;
     }
     let mut best: Option<(f64, FileEncoding)> = None;
     for candidate in &CANDIDATES {
-        let Some(score) = candidate.score(sample) else {
+        let Some(score) = candidate.score(sample, truncated) else {
             continue;
         };
         // strict `>`：同分時先出現的候選贏（`gbk` 先於 `gb18030`）。
@@ -264,10 +286,11 @@ pub(crate) fn detect(sample: &[u8]) -> Option<FileEncoding> {
 /// 樣本嚴格解 UTF-8 的錯誤序列數量與第一個錯誤的 byte offset（#141）。
 ///
 /// 呼叫端用 0／1–2／≥3 決定 UTF-8、維持 UTF-8 錯誤、或進入偵測（ADR-0032）。
-/// 尾端不完整的序列（`error_len() == None`，依定義只會落在樣本結尾）是
-/// 1 MiB 取樣切口，不是檔案的錯誤：忽略它，其餘位元組照常計數——否則一個
-/// 真有 2 個錯誤的 UTF-8 檔可能因為尾端被切而變成 3 個、誤觸發偵測。
-pub(crate) fn utf8_errors(sample: &[u8]) -> (usize, usize) {
+/// `truncated` 為真時，尾端不完整的序列（`error_len() == None`，依定義只會
+/// 落在樣本結尾）是 1 MiB 取樣切口，不是檔案的錯誤：忽略它，其餘位元組照常
+/// 計數——否則一個真有 2 個錯誤的 UTF-8 檔可能因為尾端被切而變成 3 個、誤觸
+/// 發偵測。樣本是整檔時，尾端殘缺就是一個真的錯誤序列，照常計入。
+pub(crate) fn utf8_errors(sample: &[u8], truncated: bool) -> (usize, usize) {
     let mut errors = 0;
     let mut first_offset = 0;
     let mut consumed = 0;
@@ -281,8 +304,12 @@ pub(crate) fn utf8_errors(sample: &[u8]) -> (usize, usize) {
                     first_offset = at;
                 }
                 let Some(len) = error.error_len() else {
-                    // 樣本尾端的不完整序列：取樣切口，不計入。
-                    return (errors, first_offset);
+                    if truncated {
+                        // 樣本尾端的不完整序列：取樣切口，不計入。
+                        return (errors, first_offset);
+                    }
+                    // 檔案真的在這裡結束：這個殘缺序列是第 errors + 1 個錯誤。
+                    return (errors + 1, first_offset);
                 };
                 errors += 1;
                 consumed += error.valid_up_to() + len;
@@ -297,9 +324,9 @@ impl Candidate {
     ///
     /// 分數 = 非 ASCII 字元的字表命中率 − PUA 比例加權（windows-1252 另扣
     /// 符號比例）。ASCII 不進分母：CSV 的逗號、數字對所有候選都一樣，不該
-    /// 稀釋腳本訊號（DETECTION §2.4）。
-    fn score(&self, sample: &[u8]) -> Option<f64> {
-        let text = decode_for_detection(self.encoding.encoding(), sample)?;
+    /// 稀釋腳本訊號。
+    fn score(&self, sample: &[u8], truncated: bool) -> Option<f64> {
+        let text = decode_for_detection(self.encoding.encoding(), sample, truncated)?;
         let high_bytes = sample.iter().filter(|&&byte| byte >= 0x80).count();
         let high_ratio = high_bytes as f64 / sample.len() as f64;
 
@@ -344,13 +371,19 @@ impl Candidate {
     }
 }
 
-/// 候選的嚴格解碼，容許樣本尾端切在多 byte 字元中間（#141、DETECTION §2.2）。
+/// 候選的嚴格解碼；`truncated` 時容許樣本尾端切在多 byte 字元中間（#141）。
 ///
-/// 逐一試尾端少 0..=3 bytes，回第一個成功者；這只影響樣本結尾的不完整序列，
-/// 不會把中間的 malformed 藏起來。不要一次硬切 3 bytes：對 2-byte 編碼可能
-/// 反而切到前一個完整字元的中間。
-fn decode_for_detection(encoding: &'static encoding_rs::Encoding, sample: &[u8]) -> Option<String> {
-    for cut in 0..=MAX_TRAILING_TRIM {
+/// 只有樣本真是檔案的 prefix 才逐一試尾端少 0..=3 bytes；EOF 的殘缺必須讓
+/// 候選淘汰，不能修剪後宣稱偵測成功（ADR-0032 的樣本上限只保護取樣切口）。
+/// 這只影響樣本結尾的不完整序列，不會把中間的 malformed 藏起來。不要一次
+/// 硬切 3 bytes：對 2-byte 編碼可能反而切到前一個完整字元的中間。
+fn decode_for_detection(
+    encoding: &'static encoding_rs::Encoding,
+    sample: &[u8],
+    truncated: bool,
+) -> Option<String> {
+    let max_trim = if truncated { MAX_TRAILING_TRIM } else { 0 };
+    for cut in 0..=max_trim {
         if cut > sample.len() {
             break;
         }
