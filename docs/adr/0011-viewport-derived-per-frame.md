@@ -47,3 +47,11 @@ Status: accepted（`EditScope` 由編輯器的 `EditRow` 取代，ADR-0014）
 視窗、欄寬預算、可見行預算、顯示列高與折行文字的唯一入口，`Slice`／`RowLayout`
 型別與語意不動；`draw` 改成向 `ui::row` 要每列文字，不再自行組字，但仍不重算
 視窗、列高或折行。原決策保留為歷史記錄。
+
+## 後續（#136／ADR-0031）
+
+2026-11-10：單列量測的公開介面收斂為 `viewport::row_height`（回
+`RowHeight::{Stored, Display}`），可見欄／可見行／欄原點的預算夾取集中到私有
+`clamped`；`scrolled_top` 改為它的消費者，不再自行重夾。推導契約不變：`derive`
+仍每幀推導一次，仍是視窗、欄寬預算、可見行預算、顯示列高與折行文字的唯一入口，
+且直接呼叫私有 `measure_row`，不經新查詢。原決策保留為歷史記錄。
