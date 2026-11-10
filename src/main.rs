@@ -7,6 +7,7 @@ mod commit;
 mod config;
 mod csv;
 mod editor;
+mod encoding;
 mod format;
 mod formula;
 mod io;
@@ -205,7 +206,7 @@ fn apply_initial_document(
     };
     let path = admitted.path().to_path_buf();
     state
-        .apply_admitted(admitted)
+        .apply_admitted(admitted, crate::encoding::EncodingChoice::Auto)
         .map_err(|err| cli::StartupError::load_failed(&path, err))
 }
 

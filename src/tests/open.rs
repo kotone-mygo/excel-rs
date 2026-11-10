@@ -694,10 +694,7 @@ fn colon_e_reports_non_utf8_csv_and_keeps_document() {
 
     assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
     assert_eq!(h.state.mode(), Mode::Normal);
-    let want = format!(
-        "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
-        path.display()
-    );
+    let want = format!("開啟失敗：{}：不是 UTF-8 文字", path.display());
     assert_eq!(h.state.status(), Some(want.as_str()));
     assert!(
         !h.state.status().unwrap_or_default().contains("byte"),
@@ -886,6 +883,315 @@ fn colon_e_csv_w_saves_classified_types_as_xlsx_cells() {
         "the string cell must keep the leading zero; got: {shared}"
     );
     cleanup_csv_fixture(&csv);
+}
+
+// ---- CSV 編碼（#138） ----
+
+/// 以 `encoding_rs` 的 Big5 編碼器由 UTF-8 原文產生 fixture 位元組（#138）：
+/// 測試輸入在測試時生成，不提交二進位檔。
+fn big5_bytes(text: &str) -> Vec<u8> {
+    let (bytes, _, unmappable) = encoding_rs::BIG5.encode(text);
+    assert!(!unmappable, "fixture text must be Big5-encodable: {text}");
+    bytes.into_owned()
+}
+
+/// 寫一個 Big5 編碼的 `.csv` fixture（原文轉碼後落檔）。
+fn write_big5_csv(name: &str, text: &str) -> PathBuf {
+    write_csv_fixture(name, big5_bytes(text))
+}
+
+#[test]
+fn colon_e_explicit_big5_decodes_grid_and_reports_canonical_label() {
+    // #138：`:e ++enc=big5` 以 Big5 解碼；grid 顯示中文，狀態列在唯讀提示
+    // 之前說 `big5`（canonical；輸入的別名不進訊息）。
+    let path = write_big5_csv("big5.csv", "姓名,城市\n小明,台北\n");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(
+        h.state.value(0, 0),
+        crate::model::Value::Text("姓名".to_string())
+    );
+    assert_eq!(
+        h.state.value(1, 0),
+        crate::model::Value::Text("小明".to_string())
+    );
+    assert_eq!(
+        h.state.value(1, 1),
+        crate::model::Value::Text("台北".to_string())
+    );
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "已開啟 {}（big5；{}）",
+                path.display(),
+                crate::format::READ_ONLY_SAVE_HINT
+            )
+            .as_str()
+        )
+    );
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        compact(&text).contains("小明"),
+        "grid must show decoded Big5 CJK:\n{text}"
+    );
+    assert!(
+        text.contains("big5"),
+        "status must show the canonical label:\n{text}"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_big5_aliases_open_and_display_canonical_label() {
+    // #138：`cp950`／`ms950` 是 `big5` 的別名；大小寫無關。狀態列一律顯示
+    // canonical `big5`，輸入的別名不進訊息。
+    use crate::model::Value;
+    let path = write_big5_csv("aliases.csv", "名稱,數量\n蘋果,3\n");
+    for alias in ["cp950", "ms950", "MS950", "BIG5"] {
+        let mut h = Harness::new(160, 20);
+        assert!(!type_cmd(
+            &mut h,
+            &format!("e ++enc={alias} {}", path.display())
+        ));
+        assert_eq!(
+            h.state.value(1, 0),
+            Value::Text("蘋果".to_string()),
+            "`{alias}` must decode the Big5 fixture"
+        );
+        let expected = format!(
+            "已開啟 {}（big5；{}）",
+            path.display(),
+            crate::format::READ_ONLY_SAVE_HINT
+        );
+        assert_eq!(h.state.status(), Some(expected.as_str()), "alias: {alias}");
+    }
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_encoding_respects_unsaved_guard_and_bang_replaces_it() {
+    // #138：`:e ++enc=big5` 受未存檔守衛（文件、存檔目標、髒狀態不變）；
+    // `:e! ++enc=big5` 才強制換檔。
+    use crate::model::Value;
+    let path = write_big5_csv("guard.csv", "甲,乙\n");
+    let target = tmp_path("encoding-guard.xlsx");
+    let mut h = Harness::new(160, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep");
+    h.press(KeyCode::Esc);
+    h.stage_file_path(target.clone());
+    let before = h.state.workbook_snapshot();
+    assert!(h.state.is_dirty(), "setup must leave unsaved changes");
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(
+        h.state.status(),
+        Some("未存檔變更，先 :w 存檔或 :e! 強制開啟")
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "guarded :e must keep the current document"
+    );
+    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert!(h.state.is_dirty());
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e! ++enc=big5 {}", path.display())
+    ));
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert!(!h.state.is_dirty(), ":e! must recompute the clean baseline");
+    assert_eq!(h.state.value(0, 0), Value::Text("甲".to_string()));
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_explicit_utf8_is_strict_and_has_no_encoding_notice() {
+    // #138：明確 `utf-8` 就是嚴格 UTF-8，關閉（本票尚未實作的）偵測；
+    // 成功開啟不加編碼通知，非法位元組報 `不是 UTF-8 文字`。
+    use crate::model::Value;
+    let good = write_csv_fixture("strict-utf8.csv", "姓名\n小明\n");
+    let bad = write_csv_fixture("bad-utf8.csv", b"ok,\xff\n");
+    let mut h = Harness::new(160, 20);
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=utf-8 {}", good.display())
+    ));
+    assert_eq!(h.state.value(1, 0), Value::Text("小明".to_string()));
+    assert_eq!(h.state.status(), Some(read_only_status(&good).as_str()));
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e! ++enc=utf-8 {}", bad.display())
+    ));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", bad.display()).as_str())
+    );
+    assert_eq!(
+        h.state.file_path(),
+        Some(good.as_path()),
+        "a failed strict UTF-8 open must keep the current document"
+    );
+    cleanup_csv_fixture(&good);
+    cleanup_csv_fixture(&bad);
+}
+
+#[test]
+fn colon_e_big5_decode_failure_keeps_document_and_save_target() {
+    // #138：指定 big5 但欄位含非法 Big5 位元組 → 硬錯誤；狀態列只說
+    // `不是 big5 文字`，文件與存檔目標不變。byte offset 只在 log（由
+    // `src/tests/cmdline.rs` 的日誌測試釘住）。
+    let mut content = big5_bytes("ok,");
+    content.push(0xFF);
+    content.push(b'\n');
+    let path = write_csv_fixture("bad-big5.csv", &content);
+    let target = tmp_path("big5-failure-target.xlsx");
+    let mut h = Harness::new(160, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "keep");
+    h.press(KeyCode::Esc);
+    h.stage_file_path(target.clone());
+    let before = h.state.workbook_snapshot();
+
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e! ++enc=big5 {}", path.display())
+    ));
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert_eq!(
+        status,
+        format!("開啟失敗：{}：不是 big5 文字", path.display())
+    );
+    assert!(
+        !status.contains("byte"),
+        "byte offset must stay out of the status bar: {status}"
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "failed Big5 decode must keep the current document"
+    );
+    assert_eq!(
+        h.state.file_path(),
+        Some(target.as_path()),
+        "failed Big5 decode must keep the save target"
+    );
+    assert!(
+        h.state.is_dirty(),
+        "failed open must not touch unsaved state"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_e_encoding_usage_errors_do_not_open_or_touch_document() {
+    // #138：未知名稱、非 CSV（存在與否）、缺路徑、未知／重複 `++` 選項都只
+    // 寫狀態列，不開檔、不動目前文件與存檔目標。
+    let csv = write_big5_csv("usage.csv", "甲\n");
+    let dir = csv.parent().expect("fixture has a dir").to_path_buf();
+    let notes = dir.join("notes.txt");
+    std::fs::write(&notes, "not a csv").expect("write non-csv fixture");
+    let missing_notes = dir.join("missing.txt");
+    let usage = "用法：:e [++enc=<編碼>] <路徑>".to_string();
+    let mut h = Harness::new(200, 20);
+    let before = h.state.workbook_snapshot();
+    for (cmd, want) in [
+        (
+            format!("e ++enc=koi8-r {}", csv.display()),
+            "不支援的編碼：koi8-r".to_string(),
+        ),
+        (
+            format!("e ++enc=big5 {}", notes.display()),
+            "編碼只適用於 CSV 檔".to_string(),
+        ),
+        (
+            format!("e ++enc=big5 {}", missing_notes.display()),
+            "編碼只適用於 CSV 檔".to_string(),
+        ),
+        ("e ++enc=big5".to_string(), usage.clone()),
+        (format!("e ++foo=bar {}", csv.display()), usage.clone()),
+        (
+            format!("e ++enc=big5 ++enc=cp950 {}", csv.display()),
+            usage.clone(),
+        ),
+    ] {
+        assert!(!type_cmd(&mut h, &cmd));
+        assert_eq!(h.state.status(), Some(want.as_str()), "command: {cmd}");
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "usage error must not touch the document: {cmd}"
+        );
+        assert_eq!(
+            h.state.file_path(),
+            None,
+            "usage error must not set a save target: {cmd}"
+        );
+    }
+    cleanup_csv_fixture(&csv);
+}
+
+#[test]
+fn colon_e_big5_notice_precedes_truncation_and_decodes_past_column_limit() {
+    // #138：編碼通知排在截斷之前；第 16,385 欄（超過上限）仍以指定的
+    // Big5 解碼驗證後丟棄——若沿用 UTF-8 驗證會開檔失敗。
+    use crate::model::Value;
+    let mut fields: Vec<String> = (0..MAX_COLS).map(|c| format!("c{c}")).collect();
+    fields[0] = "起始".to_string();
+    fields.push("末尾".to_string());
+    let path = write_big5_csv("wide-big5.csv", &format!("{}\n", fields.join(",")));
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    let expected = format!(
+        "已開啟 {}（big5；僅載入前 {} 欄；{}）",
+        path.display(),
+        MAX_COLS,
+        crate::format::READ_ONLY_SAVE_HINT
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert_eq!(h.state.value(0, 0), Value::Text("起始".to_string()));
+    assert_eq!(
+        h.state.value(0, MAX_COLS - 1),
+        Value::Text(format!("c{}", MAX_COLS - 1))
+    );
+    assert_eq!(
+        h.state.value(0, MAX_COLS),
+        Value::Empty,
+        "the 16,385th column must not enter the workbook"
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn csv_default_utf8_still_validates_bytes_past_the_column_limit() {
+    // #138 回歸：未指定編碼時，欄上限之後的非 UTF-8 位元組仍讓開檔失敗，
+    // 不因超限而靜默跳過（Big5 位元組在此是非法 UTF-8）。
+    let mut content = vec!["a".to_string(); MAX_COLS].join(",").into_bytes();
+    content.push(b',');
+    content.extend_from_slice(&big5_bytes("末尾"));
+    content.push(b'\n');
+    let path = write_csv_fixture("wide-invalid-utf8.csv", &content);
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", path.display()).as_str())
+    );
+    cleanup_csv_fixture(&path);
 }
 
 // ---- :e 開啟既有活頁簿與標題列（#90） ----
@@ -1109,9 +1415,9 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
         assert_eq!(h.state.file_path(), None, "{cmd} must keep save target");
         assert!(!h.state.is_dirty(), "{cmd} must keep unsaved state");
     }
-    // `:e` 不帶路徑＝用法錯誤，同樣不動文件。
+    // `:e` 不帶路徑＝用法錯誤，同樣不動文件（#138 的語法多了 `++enc=`）。
     assert!(!type_cmd(&mut h, "e"));
-    assert_eq!(h.state.status(), Some("用法：:e <路徑>"));
+    assert_eq!(h.state.status(), Some("用法：:e [++enc=<編碼>] <路徑>"));
     assert_eq!(h.state.workbook_snapshot(), before);
     assert_eq!(h.state.file_path(), None);
     let _ = std::fs::remove_file(&corrupt);

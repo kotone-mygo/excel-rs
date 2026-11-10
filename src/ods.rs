@@ -292,6 +292,7 @@ mod tests {
         let Loaded {
             workbook: back,
             summary,
+            ..
         } = crate::io::load_workbook_with_summary(&path).expect("Book.Ods must load");
         let _ = std::fs::remove_file(&path);
         assert_eq!(
@@ -346,6 +347,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = load_ods(&committed_fixture("ods/formulas.ods")).expect("ods must load");
         let sheet = &wb.sheets[0];
         let cases = [
@@ -413,6 +415,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = load_ods(&path).expect("synthesized ods must load");
         let sheet = &wb.sheets[0];
         let formulas: Vec<Option<String>> = (0..7)
@@ -449,6 +452,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = load_ods(&committed_fixture("ods/issues.ods")).expect("ods must load");
         let datatypes = &wb.sheets[0];
         assert_eq!(

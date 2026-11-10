@@ -555,13 +555,7 @@ fn user_errors_surface_in_status_and_log() {
     ));
     assert_eq!(
         h_encoding.state.status(),
-        Some(
-            format!(
-                "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
-                bad_encoding.display()
-            )
-            .as_str()
-        ),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", bad_encoding.display()).as_str()),
         "csv encoding failure must surface only the friendly message"
     );
     let disguised = dir.join("disguised.csv");
@@ -582,15 +576,36 @@ fn user_errors_surface_in_status_and_log() {
         ),
         "binary csv failure must surface only the friendly message"
     );
+    // #138：明確指定 big5 但含非法 Big5 位元組——狀態列說 `不是 big5 文字`，
+    // 近似 byte offset 只進 log。
+    let bad_big5 = dir.join("bad-big5.csv");
+    std::fs::write(&bad_big5, b"ok,\xff\n").unwrap();
+    let mut h_big5 = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_big5,
+        &format!("e! ++enc=big5 {}", bad_big5.display())
+    ));
+    assert_eq!(
+        h_big5.state.status(),
+        Some(format!("開啟失敗：{}：不是 big5 文字", bad_big5.display()).as_str()),
+        "a Big5 decode failure must name the selected encoding"
+    );
     let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
     let bad_encoding_text = bad_encoding.display().to_string();
     let disguised_text = disguised.display().to_string();
+    let bad_big5_text = bad_big5.display().to_string();
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
             && line.contains(&bad_encoding_text)
             && line.contains("byte 3")
             && !line.contains("僅支援")),
         "log must keep the csv byte offset, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&bad_big5_text)
+            && line.contains("不是 big5 文字（byte 3）")),
+        "log must keep the Big5 byte offset, got:\n{log_text}"
     );
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")

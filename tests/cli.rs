@@ -177,10 +177,8 @@ fn non_utf8_csv_exits_one_with_friendly_message() {
     let out = run([path.as_os_str()]);
     assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
     assert!(
-        out.stderr.contains(&format!(
-            "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
-            path.display()
-        )),
+        out.stderr
+            .contains(&format!("開啟失敗：{}：不是 UTF-8 文字", path.display())),
         "stderr: {}",
         out.stderr
     );

@@ -19,6 +19,7 @@ use std::time::SystemTime;
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
+use crate::encoding::EncodingChoice;
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{LoadError, Loaded, assemble};
 use crate::model::{Formula, MAX_COLS, MAX_ROWS, Value, Workbook};
@@ -94,13 +95,24 @@ fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
     Some((y, m, d))
 }
 
-/// 讀取檔案成工作簿 + 載入摘要（非 CSV 的截斷恆為 false）。
+/// 讀取檔案成工作簿 + 載入摘要（非 CSV 的截斷恆為 false；CSV 的編碼以
+/// [`EncodingChoice::Auto`] 決定）。
 ///
-/// `app::apply_admitted` 用這個入口把摘要組成狀態列訊息；復原與既有測試仍走
-/// [`load_workbook`]（只關心內容）。副檔名分派由 [`FileFormat`] 決定：
-/// CSV、xls 家族、xlsb、ods 與 xlsx 各有 source（ADR-0028、ADR-0029），
-/// 其餘（含未知副檔名）照舊當 OOXML 試。
+/// `app::apply_admitted` 用 [`load_workbook_with_encoding`] 把這次開啟的
+/// 編碼傳進來；復原與既有測試仍走這裡（只關心內容或摘要）。副檔名分派由
+/// [`FileFormat`] 決定：CSV、xls 家族、xlsb、ods 與 xlsx 各有 source
+/// （ADR-0028、ADR-0029），其餘（含未知副檔名）照舊當 OOXML 試。
 pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadError> {
+    load_workbook_with_encoding(path, EncodingChoice::Auto)
+}
+
+/// 讀取檔案成工作簿 + 載入摘要，CSV 依 `encoding` 解碼（#138）。
+///
+/// 編碼只是讀取參數：不進 `admission`、不是文件狀態、不影響另存 xlsx。
+pub(crate) fn load_workbook_with_encoding(
+    path: &Path,
+    encoding: EncodingChoice,
+) -> Result<Loaded, LoadError> {
     let format = FileFormat::from_path(path);
     if format == FileFormat::Csv {
         let mut source = crate::csv::CsvSource::open(
@@ -109,6 +121,7 @@ pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadErro
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
+            encoding,
         )?;
         return assemble(&mut source);
     }
@@ -775,13 +788,14 @@ mod tests {
 
     #[test]
     fn csv_non_utf8_error_shows_friendly_message_and_keeps_offset_in_payload() {
-        // #98（Seam 2）：狀態列只給「僅支援 UTF-8 CSV」，byte offset 留在
+        // #98（Seam 2）：狀態列只給「不是 UTF-8 文字」，byte offset 留在
         // payload 供 log；兩者是不同字串。
         let path = write_csv_fixture("invalid.csv", b"ok,\xff\n");
         let err = load_workbook(&path).expect_err("non-UTF-8 csv must not load");
-        assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
+        assert_eq!(err.to_string(), "不是 UTF-8 文字");
         match err {
-            LoadError::CsvNotUtf8(detail) => {
+            LoadError::CsvDecode { label, detail } => {
+                assert_eq!(label, "UTF-8");
                 assert_eq!(detail, "不是 UTF-8 文字（byte 3）");
                 assert!(
                     !detail.contains("僅支援"),
