@@ -291,6 +291,25 @@ fn colon_help_says_only_xlsx_can_be_saved() {
     );
 }
 
+// ---- 說明文字：CSV 編碼（#140） ----
+
+#[test]
+fn colon_help_mentions_the_encoding_option() {
+    // #140：`:help` 的 :e 條目顯示 `++enc=`；完整編碼清單留在 -h（狀態列
+    // 只有一行、會被截斷，測試只釘住這一段）。
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains(":e [++enc=編碼] [路徑]"),
+        ":help must show the ++enc= form, got: {msg}"
+    );
+    assert!(
+        !msg.contains(":e [路徑]"),
+        ":help must replace the old :e form, got: {msg}"
+    );
+}
+
 // ---- 命令列輸入與 :w／:q ----
 
 #[test]

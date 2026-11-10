@@ -71,8 +71,10 @@ fn help_flags_exit_zero_and_point_to_help() {
     for flag in ["--help", "-h"] {
         let out = run([flag]);
         assert_eq!(out.code, Some(0), "{flag} stderr: {}", out.stderr);
+        // #140：用法行多了 `[--encoding <編碼>]`；既有格式清單與存檔規則不變。
         assert!(
-            out.stdout.contains("excel-rs [檔案]"),
+            out.stdout
+                .contains("用法：excel-rs [--encoding <編碼>] [檔案]"),
             "{flag} stdout: {}",
             out.stdout
         );
@@ -101,7 +103,176 @@ fn help_flags_exit_zero_and_point_to_help() {
                 out.stdout
             );
         }
+        // #140：七個 canonical 編碼名稱與常用別名逐字列出（全形括號）。
+        for name in [
+            "utf-8",
+            "big5（cp950）",
+            "gbk（gb2312）",
+            "gb18030",
+            "shift_jis（sjis）",
+            "euc-kr（cp949）",
+            "windows-1252（cp1252）",
+        ] {
+            assert!(
+                out.stdout.contains(name),
+                "{flag} stdout must list encoding {name}: {}",
+                out.stdout
+            );
+        }
     }
+}
+
+#[test]
+fn encoding_usage_errors_exit_two_before_the_tui() {
+    // #140：缺值、重複、沒有位置參數、位置參數不是 .csv、未知名稱都在
+    // 進 TUI 前以 exit 2 結束；stderr 帶說明與同步的用法行，不建立檔案。
+    let dir = unique_temp_dir("encoding-usage");
+    let csv = dir.join("data.csv");
+    let xlsx = dir.join("book.xlsx");
+    let txt = dir.join("notes.txt");
+    let cases: Vec<(Vec<OsString>, &str)> = vec![
+        (vec![OsString::from("--encoding")], "--encoding 缺少值"),
+        (
+            vec![OsString::from("--encoding="), csv.clone().into_os_string()],
+            "--encoding 缺少值",
+        ),
+        (
+            vec![OsString::from("--encoding"), OsString::from("big5")],
+            "--encoding 需要一個 .csv 位置參數",
+        ),
+        (
+            vec![
+                OsString::from("--encoding"),
+                OsString::from("big5"),
+                xlsx.clone().into_os_string(),
+            ],
+            "--encoding 只適用於 .csv 檔",
+        ),
+        (
+            vec![
+                OsString::from("--encoding"),
+                OsString::from("big5"),
+                txt.clone().into_os_string(),
+            ],
+            "--encoding 只適用於 .csv 檔",
+        ),
+        (
+            vec![
+                OsString::from("--encoding"),
+                OsString::from("big5"),
+                OsString::from("--encoding=cp950"),
+                csv.clone().into_os_string(),
+            ],
+            "--encoding 只能指定一次",
+        ),
+        (
+            vec![
+                OsString::from("--encoding"),
+                OsString::from("koi8-r"),
+                csv.clone().into_os_string(),
+            ],
+            "不支援的編碼：koi8-r",
+        ),
+    ];
+    for (args, wanted) in cases {
+        let out = run(args.clone());
+        assert_eq!(
+            out.code,
+            Some(2),
+            "{args:?} must be a usage error; stderr: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains(wanted),
+            "{args:?} stderr must explain {wanted}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr
+                .contains("用法：excel-rs [--encoding <編碼>] [檔案]"),
+            "{args:?} stderr must use the shared usage line: {}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.contains("開啟失敗"),
+            "{args:?} is a usage error, not an open failure: {}",
+            out.stderr
+        );
+    }
+    for path in [&csv, &xlsx, &txt] {
+        assert!(!path.exists(), "usage errors must not create {path:?}");
+    }
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn encoding_with_missing_csv_keeps_the_save_target_refusal() {
+    // #140：`--encoding` 搭配不存在的 .csv 仍走既有准入拒絕（exit 1，
+    // 「只有 .xlsx 能存」），不是用法錯誤，也不建立檔案。
+    let dir = unique_temp_dir("encoding-missing-csv");
+    let path = dir.join("missing.csv");
+    let out = run([
+        OsString::from("--encoding"),
+        OsString::from("big5"),
+        path.clone().into_os_string(),
+    ]);
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stderr.trim_end(),
+        format!("excel-rs: 開啟失敗：{}：只有 .xlsx 能存", path.display()),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(!path.exists(), "startup must not create the CSV");
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn encoding_flag_reaches_the_csv_decoder_at_startup() {
+    // #140：成功的啟動把 `--encoding` 傳到初始文件，結果與 `:e ++enc=`
+    // 相同。這裡用解不開的 CSV 留在程序邊界上驗證選擇真的到了解碼器：
+    // 沒有旗標是 `不是 UTF-8 文字`，指定 big5 後是 `不是 big5 文字`。
+    let dir = unique_temp_dir("encoding-decode");
+    let path = dir.join("data.csv");
+    std::fs::write(&path, b"ok,\xff\n").expect("write invalid Big5 fixture");
+
+    let auto = run([path.as_os_str()]);
+    assert_eq!(auto.code, Some(1), "stderr: {}", auto.stderr);
+    assert!(
+        auto.stderr.contains("不是 UTF-8 文字"),
+        "auto must stay strict UTF-8: {}",
+        auto.stderr
+    );
+
+    let big5 = run([
+        OsString::from("--encoding"),
+        OsString::from("big5"),
+        path.clone().into_os_string(),
+    ]);
+    assert_eq!(big5.code, Some(1), "stderr: {}", big5.stderr);
+    assert!(
+        big5.stderr
+            .contains(&format!("開啟失敗：{}：不是 big5 文字", path.display())),
+        "the explicit choice must reach the CSV decoder: {}",
+        big5.stderr
+    );
+    assert!(
+        !big5.stderr.contains("byte"),
+        "byte offset must stay out of stderr: {}",
+        big5.stderr
+    );
+
+    let utf8 = run([
+        OsString::from("--encoding=utf-8"),
+        path.clone().into_os_string(),
+    ]);
+    assert_eq!(utf8.code, Some(1), "stderr: {}", utf8.stderr);
+    assert!(
+        utf8.stderr.contains("不是 UTF-8 文字"),
+        "explicit utf-8 must stay strict UTF-8: {}",
+        utf8.stderr
+    );
+    std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 
 #[test]
