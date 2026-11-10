@@ -244,6 +244,11 @@ mod tests {
         let subdir = dir.join("sub");
         std::fs::create_dir(&subdir).unwrap();
         assert_eq!(admit_startup(&subdir), Err(Refusal::Directory));
+        #[cfg(unix)]
+        assert_eq!(
+            admit_startup(Path::new("/dev/null")),
+            Err(Refusal::NotAFile)
+        );
 
         let missing_parent = dir.join("nope").join("book.xlsx");
         assert_eq!(
