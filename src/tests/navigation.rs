@@ -4,8 +4,8 @@
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 
-use crate::app::PendingKey;
 use crate::model::{MAX_COLS, MAX_ROWS};
+use crate::prefix::PendingKey;
 
 use crate::test_support::*;
 

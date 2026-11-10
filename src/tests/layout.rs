@@ -4,7 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::app::PendingKey;
+use crate::prefix::PendingKey;
 
 use crate::test_support::*;
 use crate::vim::Mode;

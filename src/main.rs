@@ -13,6 +13,7 @@ mod load;
 mod model;
 mod ods;
 mod path;
+mod prefix;
 mod structural;
 #[cfg(test)]
 mod test_support;
