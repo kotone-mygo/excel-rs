@@ -3441,13 +3441,13 @@ impl AppState {
         else {
             return;
         };
+        // Insert 點同一格只是維持編輯（不提交、不移動），不結束前綴（#134）。
+        if self.mode == Mode::Insert && (row, col) == (self.cursor_row, self.cursor_col) {
+            return;
+        }
         // 點擊是絕對移動：前綴在此結束（#134；miss 與被忽略的事件不清）。
         self.prefix.clear();
         if self.mode == Mode::Insert {
-            // 點同一格維持編輯（不提交、不移動）。
-            if (row, col) == (self.cursor_row, self.cursor_col) {
-                return;
-            }
             // 先走一般提交路徑保留已輸入內容；提交失敗留在 Insert 不移格。
             self.confirm_edit(0, 0);
             if self.mode == Mode::Insert {
