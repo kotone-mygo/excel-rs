@@ -11,21 +11,6 @@ use crossterm::event::KeyCode;
 use crate::model::{Cell as ModelCell, Value, Workbook};
 use crate::test_support::*;
 
-/// 整秒的固定瞬間（避開粗粒度 FS 的進位）。
-fn instant(secs: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-}
-
-/// 以 `set_times` 鋪排 mtime，不 sleep。
-fn set_mtime(path: &Path, at: SystemTime) {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .expect("open fixture to set times");
-    file.set_times(std::fs::FileTimes::new().set_modified(at))
-        .expect("set fixture mtime");
-}
-
 /// 以 Big5 寫一個 `.csv` fixture（#156）：測試輸入在測試時生成，不提交二進位檔。
 fn write_big5_csv(dir: &TempDir, name: &str, text: &str) -> PathBuf {
     let (bytes, _, unmappable) = encoding_rs::BIG5.encode(text);
@@ -70,14 +55,6 @@ fn missing_main_with_autosave(dir: &TempDir, name: &str) -> (PathBuf, PathBuf) {
     let auto = autosave_fixture(&main, "recovered");
     set_mtime(&auto, instant(1_000_001));
     (main, auto)
-}
-
-/// 用 Insert 在指定格提交一段文字（游標先移過去）。
-fn commit_text(h: &mut Harness, row: usize, col: usize, text: &str) {
-    h.place_cursor(row, col);
-    h.press(KeyCode::Char('i'));
-    type_str(h, text);
-    h.press(KeyCode::Esc);
 }
 
 // ---- 開檔檢查與 modal（#154） ----
@@ -147,7 +124,7 @@ fn forced_new_to_a_path_with_an_autosave_keeps_the_current_document() {
     let (target, _auto) = missing_main_with_autosave(&dir, "fresh.xlsx");
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     assert!(h.state.is_dirty());
 
     assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
@@ -167,7 +144,7 @@ fn forced_open_with_a_newer_autosave_keeps_the_current_document() {
     let (target, _auto) = crashed_pair(&dir, "saved", "recovered");
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     assert!(h.state.is_dirty());
 
     assert!(!type_cmd(&mut h, &format!("e! {}", target.display())));
@@ -441,7 +418,7 @@ fn the_modal_swallows_keys_mouse_and_paste_and_pauses_the_timer() {
     let current_auto = dir.join(".current.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     assert!(h.state.is_dirty());
     assert!(!type_cmd(&mut h, &format!("e! {}", target.display())));
     h.render();
@@ -667,7 +644,7 @@ fn colon_e_bang_on_the_current_save_target_discards_its_autosave() {
     let main = main_fixture(&dir, "report.xlsx", "saved");
     let mut h = Harness::new(160, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     assert!(h.state.is_dirty());
     let auto = autosave_fixture(&main, "recovered");
     set_mtime(&main, instant(1_000_000));
@@ -698,7 +675,7 @@ fn forced_swap_keeps_the_old_autosave_until_the_new_recovery_succeeds() {
     let current = main_fixture(&dir, "current.xlsx", "current");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     let current_auto = dir.join(".current.autosave.xlsx");
     assert!(
@@ -768,7 +745,7 @@ fn forced_new_to_a_recovered_path_cleans_the_old_documents_autosave() {
     let current = main_fixture(&dir, "current.xlsx", "current");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     let current_auto = dir.join(".current.autosave.xlsx");
     assert!(current_auto.exists());
@@ -814,7 +791,7 @@ fn bare_forced_new_cleans_the_old_documents_autosave() {
     let current = main_fixture(&dir, "current.xlsx", "current");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     let current_auto = dir.join(".current.autosave.xlsx");
     assert!(current_auto.exists());
@@ -1077,7 +1054,7 @@ fn the_autosave_timer_stays_paused_while_the_save_as_row_is_open() {
     let current_auto = dir.join(".current.autosave.xlsx");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     assert!(h.state.is_dirty());
     assert!(!type_cmd(&mut h, &format!("e! {}", target.display())));
     h.render();
@@ -1179,7 +1156,7 @@ fn forced_open_to_a_plain_path_cleans_the_old_documents_autosave() {
     let other = main_fixture(&dir, "other.xlsx", "other");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    commit_text(&mut h, 1, 0, "edit");
+    edit_commit(&mut h, 1, 0, "edit");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     let current_auto = dir.join(".current.autosave.xlsx");
     assert!(

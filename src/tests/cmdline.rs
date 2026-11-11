@@ -326,6 +326,14 @@ fn colon_help_explains_autosave_and_the_three_recovery_choices() {
         msg.contains("暫存檔"),
         ":help must name the autosave file, got: {msg}"
     );
+    assert!(
+        msg.contains("當機還原"),
+        ":help must name crash recovery, got: {msg}"
+    );
+    assert!(
+        msg.contains("不比主檔舊"),
+        ":help must state the autosave-not-older rule, got: {msg}"
+    );
     for want in ["r 取回", "d 丟棄", "s 另存"] {
         assert!(
             msg.contains(want),

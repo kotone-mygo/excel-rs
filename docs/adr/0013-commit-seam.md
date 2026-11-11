@@ -43,7 +43,7 @@ Status: accepted
 - 位址陳舊集與手動標記、公開的重算方法、三支位址 remap、八處手寫未存檔、快照內的未存檔旗標、格旗標與 `mark_all_formulas_dirty`、`formula` 內讀寫格旗標的種子與清除全部刪除；沒有兩套做法並存。
 - 每次提交都付一次全簿公式解析成本（現況已如此）；undo 仍是快照式、深度 100；xlsx 輸出形狀不變。
 - ADR-0009 的列高持久化由「非範圍」改為「不持久化是決策，只在產品重新定位時才重新考慮」；ADR-0012 的「結構調整自己標陳舊並重算」由本 ADR 取代。
-- autosave 與復原已於 #152 接線（tick、`autosave_due`、`save_autosave`、`check_recovery`、`apply_recovery` 的取回／另存）；唯一保留的 `#[allow(dead_code)]` 是 `RecoveryChoice::Discard`——app 的丟棄走編碼感知的 `apply_admitted_now`，該變體只由 `io` 測試建構。行為決策見 ADR-0019／0029 的 #152 後續段。
+- autosave 與當機還原已於 #152 接線（tick、`autosave_due`、`save_autosave`、`check_recovery`、`apply_recovery` 的取回／另存）；autosave／recovery 叢集唯一保留的 `#[allow(dead_code)]` 是 `RecoveryChoice::Discard`——app 的丟棄走編碼感知的 `apply_admitted_now`，該變體只由 `io` 測試建構（`src/model.rs` 另有既存、與本叢集無關的 allow）。行為決策見 ADR-0019／0029 的 #152 後續段。
 
 ## 後續（#90）
 

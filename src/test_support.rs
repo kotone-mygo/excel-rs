@@ -5,7 +5,8 @@
 //! must not import `io`, `format`, `load` or any format module. Helpers used by
 //! a single area stay with that area's test module.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -492,6 +493,23 @@ pub(crate) fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
         .unwrap_or_else(|| panic!("cell {reference} missing; got: {xml}"));
     let end = xml[start..].find("</c>").expect("cell element closes") + 4;
     &xml[start..start + end]
+}
+
+// ---- 檔案 mtime 鋪排（#152） ----
+
+/// 整秒的固定瞬間（避開粗粒度 FS 的進位）。
+pub(crate) fn instant(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+}
+
+/// 以 `std::fs::File::set_times` 鋪排 mtime，不 sleep。
+pub(crate) fn set_mtime(path: &Path, time: SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open fixture to set times");
+    file.set_times(std::fs::FileTimes::new().set_modified(time))
+        .expect("set fixture mtime");
 }
 
 // ---- 測試支援依賴守門（#131） ----

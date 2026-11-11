@@ -11,14 +11,6 @@ use crate::model::{Value, Workbook};
 use crate::test_support::*;
 use crate::vim::Mode;
 
-/// 以使用者路徑提交一格文字（Insert → 文字 → Esc）。
-fn commit_text(h: &mut Harness, row: usize, col: usize, text: &str) {
-    h.place_cursor(row, col);
-    h.press(KeyCode::Char('i'));
-    type_str(h, text);
-    h.press(KeyCode::Esc);
-}
-
 // ---- 自動暫存寫入與節奏（#153） ----
 
 #[test]
@@ -29,7 +21,7 @@ fn dirty_due_tick_writes_committed_content_to_the_autosave() {
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path.clone());
-    commit_text(&mut h, 0, 0, "hello");
+    edit_commit(&mut h, 0, 0, "hello");
     assert!(h.state.is_dirty());
 
     h.autosave_tick(SystemTime::now());
@@ -63,7 +55,7 @@ fn read_only_format_target_is_still_protected_by_an_xlsx_autosave() {
     let auto = dir.join(".data.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
-    commit_text(&mut h, 2, 0, "edit");
+    edit_commit(&mut h, 2, 0, "edit");
 
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
 
@@ -77,7 +69,7 @@ fn read_only_format_target_is_still_protected_by_an_xlsx_autosave() {
 
 #[test]
 fn clean_due_tick_writes_nothing_and_counts_as_passed() {
-    // 乾淨的到期 tick 不寫也算過了；恢復 dirty 後不補寫，等下一個 60 秒。
+    // 乾淨的到期 tick 不寫也算過了；之後再有未存檔變更也不補寫，等下一個 60 秒。
     let dir = TempDir::new("tick-clean");
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");
@@ -90,7 +82,7 @@ fn clean_due_tick_writes_nothing_and_counts_as_passed() {
     h.autosave_tick(due);
     assert!(!auto.exists(), "a clean due tick must not write");
 
-    commit_text(&mut h, 0, 0, "later");
+    edit_commit(&mut h, 0, 0, "later");
     h.autosave_tick(due + Duration::from_secs(1));
     assert!(!auto.exists(), "no catch-up write on a not-due tick");
     h.autosave_tick(due + Duration::from_secs(60));
@@ -105,7 +97,7 @@ fn insert_buffer_never_reaches_the_autosave() {
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "committed");
+    edit_commit(&mut h, 0, 0, "committed");
     h.place_cursor(0, 1);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "draft");
@@ -133,7 +125,7 @@ fn autosave_success_only_logs_and_keeps_the_status_line() {
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "hello");
+    edit_commit(&mut h, 0, 0, "hello");
     assert!(!type_cmd(&mut h, "set case on"));
     let before = h.state.status().expect("case status").to_string();
 
@@ -151,7 +143,7 @@ fn unnamed_dirty_document_prompts_once_and_save_makes_it_protected() {
     let path = dir.join("later.xlsx");
     let auto = dir.join(".later.autosave.xlsx");
     let mut h = Harness::new(160, 20);
-    commit_text(&mut h, 0, 0, "draft");
+    edit_commit(&mut h, 0, 0, "draft");
     let due = SystemTime::now() + Duration::from_secs(61);
 
     h.autosave_tick(due);
@@ -167,7 +159,7 @@ fn unnamed_dirty_document_prompts_once_and_save_makes_it_protected() {
 
     // `:w <路徑>`：文件有了存檔目標，之後的到期 tick 開始寫。
     assert!(!type_cmd(&mut h, &format!("w {}", path.display())));
-    commit_text(&mut h, 1, 0, "more");
+    edit_commit(&mut h, 1, 0, "more");
     h.autosave_tick(due + Duration::from_secs(121));
     assert!(
         auto.exists(),
@@ -192,7 +184,7 @@ fn document_swap_restarts_the_autosave_timer() {
     assert!(!auto.exists());
 
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    commit_text(&mut h, 0, 1, "edit");
+    edit_commit(&mut h, 0, 1, "edit");
     // 舊基準下只過 30 秒；換文件重置後已過 90 秒，因此必寫。
     h.autosave_tick(due + Duration::from_secs(30));
 
@@ -211,10 +203,10 @@ fn colon_w_success_resets_the_autosave_timer() {
     h.autosave_tick(due);
     assert!(!auto.exists());
 
-    commit_text(&mut h, 0, 0, "first");
+    edit_commit(&mut h, 0, 0, "first");
     assert!(!type_cmd(&mut h, "w"));
     assert!(!h.state.is_dirty());
-    commit_text(&mut h, 0, 1, "second");
+    edit_commit(&mut h, 0, 1, "second");
     // 舊基準下只過 30 秒；存檔重置後已過 90 秒，因此必寫。
     h.autosave_tick(due + Duration::from_secs(30));
 
@@ -233,7 +225,7 @@ fn autosave_failure_is_reported_once_per_reason_and_never_blocks_quit() {
     let tmp = dir.join(".book.autosave.xlsx.tmp");
     let mut h = Harness::new(200, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "draft");
+    edit_commit(&mut h, 0, 0, "draft");
     let mut perms = std::fs::metadata(dir.path())
         .expect("dir metadata")
         .permissions();
@@ -302,7 +294,7 @@ fn autosave_success_rearms_same_reason_reporting() {
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(200, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "draft");
+    edit_commit(&mut h, 0, 0, "draft");
     let set_mode = |mode: u32| {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
             .expect("set dir permissions");
@@ -343,7 +335,7 @@ fn colon_w_clears_the_autosave_and_keeps_the_document_clean() {
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "v1");
+    edit_commit(&mut h, 0, 0, "v1");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(auto.exists(), "seed autosave through the tick");
 
@@ -361,7 +353,7 @@ fn colon_w_as_new_path_clears_the_old_targets_autosave() {
     let old_auto = dir.join(".old.autosave.xlsx");
     let mut h = Harness::new(200, 20);
     h.stage_file_path(old);
-    commit_text(&mut h, 0, 0, "v1");
+    edit_commit(&mut h, 0, 0, "v1");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(old_auto.exists(), "seed the old target's autosave");
 
@@ -387,7 +379,7 @@ fn old_target_cleanup_failure_does_not_turn_save_into_failure() {
     std::fs::write(old_auto.join("blocker"), b"x").expect("seed blocker");
     let mut h = Harness::new(200, 20);
     h.stage_file_path(old);
-    commit_text(&mut h, 0, 0, "v1");
+    edit_commit(&mut h, 0, 0, "v1");
 
     assert!(!type_cmd(&mut h, &format!("w {}", new.display())));
 
@@ -407,7 +399,7 @@ fn undo_returning_to_the_baseline_clears_the_autosave() {
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "one");
+    edit_commit(&mut h, 0, 0, "one");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(auto.exists(), "seed autosave through the tick");
 
@@ -433,8 +425,8 @@ fn redo_returning_to_the_baseline_clears_the_autosave() {
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "one");
-    commit_text(&mut h, 1, 0, "two");
+    edit_commit(&mut h, 0, 0, "one");
+    edit_commit(&mut h, 1, 0, "two");
     assert!(!type_cmd(&mut h, "w"), "baseline is one+two");
     // 退到基準之前（dirty）：先寫一份暫存檔，再 redo 回基準。
     h.press(KeyCode::Char('u'));
@@ -484,7 +476,7 @@ fn colon_q_bang_clears_the_autosave() {
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
     h.stage_file_path(path);
-    commit_text(&mut h, 0, 0, "draft");
+    edit_commit(&mut h, 0, 0, "draft");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(auto.exists(), "seed autosave through the tick");
 

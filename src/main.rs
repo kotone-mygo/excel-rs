@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime};
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::app::AppState;
+use crate::app::{AppState, Forced};
 
 /// 終端機模式生命週期（raw／替代螢幕／bracketed paste／滑鼠擷取）。
 ///
@@ -210,7 +210,7 @@ fn apply_initial_document(
     };
     let path = document.plan.path().to_path_buf();
     state
-        .apply_admitted(document.plan, document.encoding, false)
+        .apply_admitted(document.plan, document.encoding, Forced::No)
         .map_err(|err| cli::StartupError::load_failed(&path, err))
 }
 
