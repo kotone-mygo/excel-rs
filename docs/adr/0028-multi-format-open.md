@@ -178,3 +178,11 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 `admission::admit`（`Intent::New`）與 `admission::admit_startup`（啟動缺檔）；
 `app::new_document` 與 `cli::resolve_file` 已刪除。白名單決策不變，本段只更新實作名。
 原決策保留為歷史記錄。
+
+## 後續（#147）
+
+2026-11-11：#147 撤回本 ADR 的「模型不變式是『有 Formula 就能算』」——載入不再往
+「算不出來就不進模型」的方向走，改為保留公式、在重算當下揭露（ADR-0033）。「完整
+白名單是後續票」由 ADR-0033 承接為重算揭露、文案與擴充三張票（#157、#158、#159）；
+本 ADR 其餘決策（副檔名分派、唯讀邊界、非 xlsx 的 parse 守門、xlsx 的不解析例外）
+不變。原決策保留為歷史記錄。
