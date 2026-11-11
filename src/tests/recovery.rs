@@ -1120,3 +1120,32 @@ fn a_retry_replaces_the_previous_error_line() {
         "failures delete neither the main file nor the autosave"
     );
 }
+
+#[test]
+fn forced_open_to_a_plain_path_cleans_the_old_documents_autosave() {
+    // 沒有新路徑的 recovery、直接換文件的 `:e!`：成功後清舊文件的暫存檔。
+    let dir = TempDir::new("recovery-direct-swap-cleanup");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let other = main_fixture(&dir, "other.xlsx", "other");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    let current_auto = dir.join(".current.autosave.xlsx");
+    assert!(
+        current_auto.exists(),
+        "seed the current document's autosave"
+    );
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", other.display())));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "other");
+    assert_eq!(h.state.file_path(), Some(other.as_path()));
+    assert!(!h.state.is_dirty());
+    assert!(
+        !current_auto.exists(),
+        "a direct forced swap deletes the old document's autosave"
+    );
+}
