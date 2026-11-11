@@ -26,6 +26,15 @@ fn set_mtime(path: &Path, at: SystemTime) {
         .expect("set fixture mtime");
 }
 
+/// 以 Big5 寫一個 `.csv` fixture（#156）：測試輸入在測試時生成，不提交二進位檔。
+fn write_big5_csv(dir: &TempDir, name: &str, text: &str) -> PathBuf {
+    let (bytes, _, unmappable) = encoding_rs::BIG5.encode(text);
+    assert!(!unmappable, "fixture text must be encodable in Big5");
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes[..]).expect("write big5 csv fixture");
+    path
+}
+
 /// 主檔 fixture：A1 為 `text`。
 fn main_fixture(dir: &TempDir, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
@@ -520,6 +529,47 @@ fn d_discards_the_autosave_and_opens_the_main_file() {
     );
     assert_eq!(h.state.undo_depth(), 0, "discard must not enter undo");
     assert!(!auto.exists(), "a successful discard deletes the autosave");
+}
+
+#[test]
+fn d_loads_a_non_utf8_csv_with_the_pending_explicit_encoding() {
+    // #156：`++enc=` 跟著 pending 走；丟棄時用它載主檔，grid 才是解碼後文字。
+    // Fixture 只有一個 Big5 字（2 個 UTF-8 錯誤序列），Auto 依 #141 的規則
+    // 不會猜成 Big5，所以這條路徑非 explicit 不可。
+    let dir = TempDir::new("recovery-discard-encoding");
+    let csv = write_big5_csv(&dir, "data.csv", "name\n明\n");
+    let auto = autosave_fixture(&csv, "recovered");
+    set_mtime(&csv, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", csv.display())
+    ));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(
+        h.state.cell_text(1, 0),
+        "明",
+        "discard must decode the CSV with the pending encoding"
+    );
+    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    let expected = format!(
+        "已開啟 {}（big5；{}）",
+        csv.display(),
+        crate::format::READ_ONLY_SAVE_HINT
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(!h.state.is_dirty(), "the loaded main file is the baseline");
+    assert!(
+        !auto.exists(),
+        "a successful encoding-aware discard deletes the autosave"
+    );
 }
 
 #[test]

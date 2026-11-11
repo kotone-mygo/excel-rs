@@ -49,3 +49,13 @@ Status: accepted（實作見 #130）
 改 import `crate::test_support` 的 fixture helper、temp 路徑與 xlsx 內省；Decisions
 與 Consequences 的「直到 card 02」例外結束，`load` 的生產碼依賴方向不變。原決策
 保留為歷史記錄。
+
+## 後續（#152）
+
+2026-11-11：`apply_recovery` 已接線，不再是 dead code——`Recover` 用於取回、
+`SaveAs` 用於另存，兩者都由 `app` 呼叫，對外字串與錯誤型別不變。
+`RecoveryChoice::Discard` 是唯一保留的 `#[allow(dead_code)]`：app 的丟棄需要
+編碼感知的 `apply_admitted_now`（用那次開啟的 `--encoding`／`++enc=` 載主檔，
+且 `Admitted::New` 不讀檔），所以不經過 `apply_recovery(Discard)`；該變體由
+`io` 的介面測試建構，先載後刪的順序也在那裡釘住。這是刻意的例外，不是尚未
+接線的 scaffold；其餘 autosave／recovery 項目已無 allow。
