@@ -701,6 +701,15 @@ fn forced_swap_keeps_the_old_autosave_until_the_new_recovery_succeeds() {
         target_auto.exists(),
         "recover keeps the recovered path's autosave until :w"
     );
+
+    // 救援不入 undo、不進 `.` 重播：換文件接縫已清掉 repeat。
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.status(),
+        Some("無可重複的動作"),
+        "recovery must clear the dot-repeat register"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
 }
 
 #[test]
@@ -738,6 +747,14 @@ fn forced_new_to_a_recovered_path_cleans_the_old_documents_autosave() {
     assert!(
         !current_auto.exists(),
         "a successful forced swap deletes the old document's autosave"
+    );
+
+    // 丟棄同樣走換文件接縫：不進 undo、不進 `.` 重播。
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.status(),
+        Some("無可重複的動作"),
+        "discard must clear the dot-repeat register"
     );
 }
 
@@ -1053,5 +1070,53 @@ fn a_newer_main_file_keeps_the_older_autosave_without_a_prompt() {
     assert!(
         auto.exists(),
         "an autosave older than the main file must not be deleted"
+    );
+}
+
+#[test]
+fn a_retry_replaces_the_previous_error_line() {
+    // 壞主檔 + 壞暫存檔：丟棄失敗顯示開啟失敗，取回失敗只留暫存檔讀取失敗。
+    let dir = TempDir::new("recovery-error-clear");
+    let main = dir.join("report.xlsx");
+    std::fs::write(&main, b"not an xlsx").expect("write corrupt main fixture");
+    let auto = dir.join(".report.autosave.xlsx");
+    std::fs::write(&auto, b"not an xlsx").expect("write corrupt autosave fixture");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+
+    assert!(
+        !h.press(KeyCode::Char('d')),
+        "a failure must not exit the TUI"
+    );
+    h.render();
+    let screen = compact(&h.buffer_text());
+    assert!(
+        screen.contains("開啟失敗："),
+        "the discard failure reason is missing: {screen}"
+    );
+    assert!(screen.contains("當機還原"));
+
+    assert!(
+        !h.press(KeyCode::Char('r')),
+        "a failure must not exit the TUI"
+    );
+    h.render();
+    let screen = compact(&h.buffer_text());
+    assert!(
+        screen.contains("暫存檔讀取失敗："),
+        "the recover failure reason is missing: {screen}"
+    );
+    assert!(
+        !screen.contains("開啟失敗："),
+        "the previous choice's error line must be cleared: {screen}"
+    );
+    assert!(screen.contains("當機還原"), "failures never exit the modal");
+    assert_eq!(h.state.file_path(), None, "failures swap no document");
+    assert!(
+        main.exists() && auto.exists(),
+        "failures delete neither the main file nor the autosave"
     );
 }
