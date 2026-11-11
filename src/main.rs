@@ -30,7 +30,7 @@ mod xlsx;
 
 use std::io as std_io;
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -254,6 +254,11 @@ fn run_loop(
             } else {
                 let _ = modes.disable_mouse();
             }
+        }
+        // #153：阻塞讀取改成上限 1 秒的 poll；沒有事件也回到迴圈頂端 tick，
+        // 連續輸入不會餓死自動暫存。其餘事件語意不變（#40、#104）。
+        if !event::poll(Duration::from_secs(1))? {
+            continue;
         }
         // #40：貼上為獨立事件（`Event::Paste`），整段交給 `handle_paste`；
         // 按鍵行為不變。#104：滑鼠事件同樣只轉發，語意由 `AppState` 擁有。
