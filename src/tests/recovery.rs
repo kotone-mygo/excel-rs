@@ -1,4 +1,4 @@
-//! 當機還原：開檔檢查、modal 與取回（#154）。
+//! 當機還原：開檔檢查、modal、取回、丟棄、另存與換文件清理（#154、#155）。
 //!
 //! 只走 `Harness` 的按鍵／畫面／狀態列與真實 temp dir；mtime 用
 //! `std::fs::File::set_times` 鋪排，不 sleep。
@@ -485,4 +485,125 @@ fn the_modal_swallows_keys_mouse_and_paste_and_pauses_the_timer() {
     assert_eq!(h.state.file_path(), Some(current.as_path()));
     assert_eq!(h.state.cell_text(0, 0), "current");
     assert!(h.state.is_dirty());
+}
+
+// ---- 丟棄（#155） ----
+
+#[test]
+fn d_discards_the_autosave_and_opens_the_main_file() {
+    let dir = TempDir::new("recovery-discard");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    let screen = compact(&h.buffer_text());
+    assert!(
+        screen.contains("[d]丟棄"),
+        "the discard choice must be on the modal: {screen}"
+    );
+
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(
+        !screen.contains("當機還原"),
+        "a successful discard closes the modal: {screen}"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "saved");
+    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    let expected = format!("已開啟 {}", main.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(
+        !h.state.is_dirty(),
+        "the just-loaded main file is the baseline"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "discard must not enter undo");
+    assert!(!auto.exists(), "a successful discard deletes the autosave");
+}
+
+#[test]
+fn d_on_a_missing_main_file_builds_a_blank_document() {
+    // `Admitted::New`：主檔還不存在（新檔的存檔目標），丟棄後得到空白簿。
+    let dir = TempDir::new("recovery-discard-new");
+    let (target, auto) = missing_main_with_autosave(&dir, "fresh.xlsx");
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(&mut h, &format!("new {}", target.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.cell_text(0, 0), "");
+    let expected = format!("新檔：{}", target.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(!h.state.is_dirty());
+    assert!(!auto.exists(), "discard deletes the new target's autosave");
+}
+
+#[test]
+fn a_bad_main_file_keeps_the_modal_and_the_autosave_and_other_choices_work() {
+    let dir = TempDir::new("recovery-discard-bad-main");
+    let main = dir.join("report.xlsx");
+    std::fs::write(&main, b"not an xlsx").expect("write corrupt main fixture");
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(
+        screen.contains("當機還原"),
+        "a failed discard stays in the modal: {screen}"
+    );
+    let expected = format!("開啟失敗：{}：", main.display());
+    assert!(
+        screen.contains(&expected),
+        "the load failure reason must be shown: {screen}"
+    );
+    assert_eq!(h.state.file_path(), None, "no document swap on failure");
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert!(auto.exists(), "a failed discard must keep the autosave");
+
+    // 主檔修好後可以改選丟棄；錯誤行由下一次選擇清除。
+    main_fixture(&dir, "report.xlsx", "saved");
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "saved");
+    assert!(!auto.exists());
+}
+
+#[test]
+fn discard_failure_keeps_recover_available() {
+    // 主檔壞掉時丟棄失敗，但仍可取回暫存檔（三選互不阻塞）。
+    let dir = TempDir::new("recovery-discard-then-recover");
+    let main = dir.join("report.xlsx");
+    std::fs::write(&main, b"not an xlsx").expect("write corrupt main fixture");
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert!(h.state.is_dirty(), "the blank baseline makes it unsaved");
+    assert!(auto.exists(), "recover keeps the autosave until :w");
 }

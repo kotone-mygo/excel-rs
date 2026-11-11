@@ -486,19 +486,19 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(lines), status_area);
 }
 
-/// 當機還原 modal（#154）：置中覆蓋、先清底再畫框，內容逐字照 checklist。
+/// 當機還原 modal（#154、#155）：置中覆蓋、先清底再畫框，內容逐字照 checklist。
 ///
-/// 本票只提供 `[r] 取回`；`d`／`s` 由 #155 接上。錯誤行（取回失敗）排在
-/// 提示之後，下一次選擇由 `app` 清除。框寬依內容顯示寬量測，窄終端夾到
-/// 畫面寬度；不換行、不越界。
+/// 選項為 `[r] 取回   [d] 丟棄`；`s` 另存由 #155 接上。錯誤行（上一次選擇
+/// 失敗）排在提示之後，下一次選擇由 `app` 清除。框寬依內容顯示寬量測，窄
+/// 終端夾到畫面寬度；不換行、不越界。
 fn draw_recovery(frame: &mut Frame, view: &RecoveryView) {
     let mut lines = vec![
         format!("主檔    {}（{}）", view.main_path, view.main_state),
         format!("暫存檔  {}", view.autosave_path),
         format!("暫存時間 {}", view.autosave_time),
         String::new(),
-        "[r] 取回".to_string(),
-        "請選擇 r".to_string(),
+        "[r] 取回   [d] 丟棄".to_string(),
+        "請選擇 r／d".to_string(),
     ];
     if let Some(error) = &view.error {
         lines.push(error.clone());

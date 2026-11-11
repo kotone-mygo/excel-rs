@@ -3597,16 +3597,17 @@ impl AppState {
         false
     }
 
-    /// 當機還原 modal 的按鍵（#154）：只認 `r`（本票唯一的選擇），其餘吞掉。
+    /// 當機還原 modal 的按鍵（#154、#155）：只認 `r`／`d`／`s`，其餘吞掉。
     ///
-    /// `d`／`s` 由 #155 接上；錯誤行在下一次選擇時由 [`Self::recover_pending`]
-    /// 清除。
+    /// 錯誤行在下一次選擇時由各選擇方法清除。
     fn handle_recovery_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
             return;
         }
-        if code == KeyCode::Char('r') {
-            self.recover_pending();
+        match code {
+            KeyCode::Char('r') => self.recover_pending(),
+            KeyCode::Char('d') => self.discard_pending(),
+            _ => {}
         }
     }
 
@@ -3644,6 +3645,39 @@ impl AppState {
                 append_log_line(&format!("ERROR 暫存檔讀取失敗：{err}"));
                 if let Some(pending) = self.recovery.as_mut() {
                     pending.error = Some(format!("暫存檔讀取失敗：{err}"));
+                }
+            }
+        }
+    }
+
+    /// `d` 丟棄（#155）：先成功載入主檔（`Admitted::New` 則建空白簿），才刪
+    /// 暫存檔。
+    ///
+    /// 走既有的換文件接縫；失敗留在 modal 顯示 `開啟失敗：<路徑>：<原因>`，
+    /// 主檔與暫存檔都不動，其他選擇仍可用。成功沿用一般的
+    /// `已開啟 <路徑>`／`新檔：<路徑>` 狀態，未存檔基準＝剛載入的主檔內容。
+    fn discard_pending(&mut self) {
+        let Some(pending) = self.recovery.as_ref() else {
+            return;
+        };
+        let admitted = pending.admitted.clone();
+        let encoding = pending.encoding;
+        let target = admitted.path().to_path_buf();
+        // 下一次選擇先清上一次的錯誤行；失敗再寫回。
+        if let Some(pending) = self.recovery.as_mut() {
+            pending.error = None;
+        }
+        match self.apply_admitted_now(admitted, encoding) {
+            Ok(()) => {
+                self.recovery = None;
+                // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
+                self.clear_autosave_at(&target);
+            }
+            Err(err) => {
+                let reason = format!("開啟失敗：{}：{err}", target.display());
+                append_log_line(&format!("ERROR {reason}"));
+                if let Some(pending) = self.recovery.as_mut() {
+                    pending.error = Some(reason);
                 }
             }
         }
