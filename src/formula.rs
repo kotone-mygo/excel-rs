@@ -1164,9 +1164,10 @@ pub fn error_explanation(code: &CellError) -> &'static str {
 /// 錯誤值的白話原因（公式列用）；不是錯誤值回 `None`。
 ///
 /// 錯誤代碼維持 5 個無酬載 unit variant，原因在渲染時由公式原文推導。
-/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序）與支援清單；
-/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。`#VALUE!` 只在
-/// 此處（公式列）補上 `按 F1 開公式速查看語法。` 的下一步。
+/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序；函數呼叫與裸名
+/// 分開指名，#158）與支援清單；找不到名字時（例如錯誤值由參照透傳）仍給
+/// 支援清單。`#VALUE!` 只在此處（公式列）補上 `按 F1 開公式速查看語法。`
+/// 的下一步。
 pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
     let Value::Error(code) = value else {
         return None;
@@ -1183,21 +1184,39 @@ pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
 
 /// 公式原文裡的未支援名字（書寫順序、大小寫無關去重）。
 ///
-/// [`error_reason`] 的 `#NAME?` 原因與提交接縫的重算揭露共用這一份判準；
-/// 對外只回名字，不暴露 AST。語法解析不了時回空集合：錯誤值可能來自
-/// 參照透傳，原文本身沒有名字可報。
+/// [`error_reason`] 的 `#NAME?` 原因、提交接縫的重算揭露（#157）與範圍
+/// 編輯的統計（#158）共用這一份判準；對外只回名字，不暴露 AST。語法
+/// 解析不了時回空集合：錯誤值可能來自參照透傳，原文本身沒有名字可報。
 pub fn unsupported_names(formula: &str) -> Vec<String> {
-    written_names(formula).0
+    written_names(formula)
+        .unsupported
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// 落格 `#NAME?` 的指名子句（#158）：函數呼叫與裸名分開指名，各組依
+/// 書寫順序、大小寫無關去重。
+///
+/// `limit` 為 `Some(n)` 時只取前 n 個名字，還有更多就以「等」收尾；
+/// 原文沒有未支援名字（例如錯誤值由參照透傳）回 `None`。提交狀態列與
+/// 公式列共用同一組詞（ADR-0033 decision 5）。
+pub fn unsupported_cause(formula: &str, limit: Option<usize>) -> Option<String> {
+    let written = written_names(formula);
+    if written.unsupported.is_empty() {
+        return None;
+    }
+    Some(unsupported_clause(&written.unsupported, limit))
 }
 
 /// `#NAME?` 的細節：未支援名字 + 支援的函數清單。
 fn name_reason(formula: &str) -> String {
     let supported = supported_function_list();
-    let (unknown, bare_functions) = written_names(formula);
-    let cause = if !unknown.is_empty() {
+    let written = written_names(formula);
+    let cause = if !written.unsupported.is_empty() {
         // 表外函數呼叫或裸名：指名並列清單。
-        format!("不支援的名稱 {}。", unknown.join("、"))
-    } else if let Some(name) = bare_functions.first() {
+        format!("{}。", unsupported_clause(&written.unsupported, None))
+    } else if let Some(name) = written.missing_parens.first() {
         // 表內函數少了括號：不是「不支援」，而是教它怎麼接。
         let signature = function(name)
             .map(|spec| spec.signature)
@@ -1210,46 +1229,95 @@ fn name_reason(formula: &str) -> String {
     format!("{cause}支援的函數只有 {supported}。")
 }
 
+/// 表外名字在原文裡的寫法（#158）：指名時用的分類。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenAs {
+    /// 函數呼叫（`Expr::Func`），例如 `VLOOKUP(...)`。
+    Function,
+    /// 裸名（`Expr::Name`），例如 `=FOO`。
+    Name,
+}
+
+/// [`written_names`] 的結果。
+struct WrittenNames {
+    /// 表外名字與寫法（書寫順序、大小寫無關去重）。
+    unsupported: Vec<(String, WrittenAs)>,
+    /// 表內函數少了括號的裸名（書寫順序、去重）。
+    missing_parens: Vec<String>,
+}
+
+/// 把一段表外名字併成指名子句（不含句號）：呼叫列「不支援的函數」，
+/// 裸名列「不支援的名稱」；`limit` 見 [`unsupported_cause`]。
+fn unsupported_clause(names: &[(String, WrittenAs)], limit: Option<usize>) -> String {
+    let shown = match limit {
+        Some(limit) => &names[..names.len().min(limit)],
+        None => names,
+    };
+    let mut functions = Vec::new();
+    let mut bare = Vec::new();
+    for (name, written_as) in shown {
+        match written_as {
+            WrittenAs::Function => functions.push(name.as_str()),
+            WrittenAs::Name => bare.push(name.as_str()),
+        }
+    }
+    let mut clauses = Vec::new();
+    if !functions.is_empty() {
+        clauses.push(format!("不支援的函數 {}", functions.join("、")));
+    }
+    if !bare.is_empty() {
+        clauses.push(format!("不支援的名稱 {}", bare.join("、")));
+    }
+    let mut clause = clauses.join("；");
+    if !clause.is_empty() && limit.is_some_and(|limit| names.len() > limit) {
+        clause.push_str(" 等");
+    }
+    clause
+}
+
 /// 解析原文並收集兩類名字（皆書寫順序、大小寫無關去重）。
 ///
 /// - 表外名字（函數呼叫或裸名）：`#NAME?` 要指名的對象。
 /// - 表內函數但少了括號的裸名：`=SUM` 這類輸入的專屬說明。
 ///
-/// 語法無法解析時回空集合：`#NAME?` 可能是參照透傳，原文本身沒有名字可報。
-fn written_names(formula: &str) -> (Vec<String>, Vec<String>) {
-    let Ok(expr) = parse(formula) else {
-        return (Vec::new(), Vec::new());
+/// 語法無法解析時回空的結果：`#NAME?` 可能是參照透傳，原文本身沒有名字
+/// 可報。
+fn written_names(formula: &str) -> WrittenNames {
+    let mut written = WrittenNames {
+        unsupported: Vec::new(),
+        missing_parens: Vec::new(),
     };
-    let mut unknown = Vec::new();
-    let mut bare_functions = Vec::new();
-    collect_unsupported(&expr, &mut unknown, &mut bare_functions);
-    (unknown, bare_functions)
+    let Ok(expr) = parse(formula) else {
+        return written;
+    };
+    collect_unsupported(&expr, &mut written);
+    written
 }
 
 /// 走訪 AST 收集表外名字（`Func` 呼叫與 `Name` 裸名），並另收表內裸名。
-fn collect_unsupported(expr: &Expr, unknown: &mut Vec<String>, bare_functions: &mut Vec<String>) {
+fn collect_unsupported(expr: &Expr, written: &mut WrittenNames) {
     match expr {
         Expr::Func(name, args) => {
             if function(name).is_none() {
-                push_name_once(unknown, name);
+                push_name_once(&mut written.unsupported, name, WrittenAs::Function);
             }
             for arg in args {
-                collect_unsupported(arg, unknown, bare_functions);
+                collect_unsupported(arg, written);
             }
         }
         Expr::Name(name) => {
             if function(name).is_none() {
-                push_name_once(unknown, name);
+                push_name_once(&mut written.unsupported, name, WrittenAs::Name);
             } else {
-                push_name_once(bare_functions, name);
+                push_bare_once(&mut written.missing_parens, name);
             }
         }
         Expr::Binary(_, left, right) => {
-            collect_unsupported(left, unknown, bare_functions);
-            collect_unsupported(right, unknown, bare_functions);
+            collect_unsupported(left, written);
+            collect_unsupported(right, written);
         }
         Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
-            collect_unsupported(inner, unknown, bare_functions);
+            collect_unsupported(inner, written);
         }
         Expr::Number(_)
         | Expr::Text(_)
@@ -1260,8 +1328,15 @@ fn collect_unsupported(expr: &Expr, unknown: &mut Vec<String>, bare_functions: &
     }
 }
 
-/// 依書寫順序收集名字，大小寫無關去重。
-fn push_name_once(out: &mut Vec<String>, name: &str) {
+/// 依書寫順序收集名字（附寫法），大小寫無關去重。
+fn push_name_once(out: &mut Vec<(String, WrittenAs)>, name: &str, written_as: WrittenAs) {
+    if !out.iter().any(|(seen, _)| seen.eq_ignore_ascii_case(name)) {
+        out.push((name.to_string(), written_as));
+    }
+}
+
+/// 依書寫順序收集表內裸名，大小寫無關去重。
+fn push_bare_once(out: &mut Vec<String>, name: &str) {
     if !out.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
         out.push(name.to_string());
     }
@@ -2516,12 +2591,16 @@ mod tests {
     }
 
     #[test]
-    fn name_error_reason_lists_unsupported_and_supported_functions() {
+    fn name_error_reason_names_an_unsupported_call_as_a_function() {
         let reason = error_reason("=SUMIF(A1:A2)", &Value::Error(CellError::Name))
             .expect("an error value has a reason");
         assert!(
-            reason.contains("SUMIF"),
-            "must name the unsupported function: {reason}"
+            reason.contains("不支援的函數 SUMIF"),
+            "a call is a 函數: {reason}"
+        );
+        assert!(
+            !reason.contains("不支援的名稱"),
+            "a call is a 函數, not a 名稱: {reason}"
         );
         assert!(
             reason.contains(SUPPORTED_LIST),
@@ -2530,19 +2609,15 @@ mod tests {
     }
 
     #[test]
-    fn name_error_reason_names_a_bare_identifier() {
+    fn name_error_reason_names_a_bare_identifier_as_a_name() {
         // `=FOO` 與 `=SUM(FOO)` 的 `FOO` 是裸名（AST 的 `Expr::Name`），不是
-        // 函數呼叫；原因仍要指出它，並列支援清單。
+        // 函數呼叫；原因要指名為「名稱」並列支援清單（#158）。
         for formula in ["=FOO", "=SUM(FOO)"] {
             let reason = error_reason(formula, &Value::Error(CellError::Name))
                 .expect("an error value has a reason");
             assert!(
-                reason.contains("FOO"),
-                "must name the bare identifier: {reason}"
-            );
-            assert!(
-                reason.contains("不支援的名稱"),
-                "an unidentified name is a 名稱, not a 函數: {reason}"
+                reason.contains("不支援的名稱 FOO"),
+                "bare identifier must be named as a 名稱: {reason}"
             );
             assert!(
                 !reason.contains("不支援的函數"),
@@ -2553,6 +2628,27 @@ mod tests {
                 "must list all supported functions: {reason}"
             );
         }
+    }
+
+    #[test]
+    fn name_error_reason_separates_calls_from_bare_names() {
+        // 同一條原文同時有表外呼叫與裸名：兩句都要出現（函數句在前）。
+        let reason = error_reason("=SUMIF(A1)+FOO", &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        let call = reason
+            .find("不支援的函數 SUMIF")
+            .unwrap_or_else(|| panic!("must name the call: {reason}"));
+        let bare = reason
+            .find("不支援的名稱 FOO")
+            .unwrap_or_else(|| panic!("must name the bare identifier: {reason}"));
+        assert!(
+            call < bare,
+            "functions must be named before names: {reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_LIST),
+            "must still list all supported functions: {reason}"
+        );
     }
 
     #[test]
@@ -2637,6 +2733,33 @@ mod tests {
         assert!(unsupported_names("=#NAME?").is_empty());
         // 解析失敗：錯誤值可能由參照透傳，原文沒有名字可報。
         assert!(unsupported_names("=1+").is_empty());
+    }
+
+    #[test]
+    fn unsupported_cause_names_calls_and_bare_names_with_a_cap() {
+        // #158：提交狀態列與公式列共用同一組詞——呼叫是「函數」、裸名是
+        // 「名稱」；`Some(limit)` 只取前幾個名字，剩下以「等」收尾。
+        assert_eq!(
+            unsupported_cause("=SUMIF(A1:A2)", None).as_deref(),
+            Some("不支援的函數 SUMIF")
+        );
+        assert_eq!(
+            unsupported_cause("=FOO", None).as_deref(),
+            Some("不支援的名稱 FOO")
+        );
+        assert_eq!(
+            unsupported_cause("=FOO+SUMIF(A1)", None).as_deref(),
+            Some("不支援的函數 SUMIF；不支援的名稱 FOO")
+        );
+        assert_eq!(
+            unsupported_cause("=FOO+BAR+BAZ+QUX", Some(3)).as_deref(),
+            Some("不支援的名稱 FOO、BAR、BAZ 等"),
+            "最多列 3 個名字"
+        );
+        // 沒有未支援名字：表內函數、參照透傳、解析失敗都不指名。
+        assert_eq!(unsupported_cause("=SUM(A1)", None), None);
+        assert_eq!(unsupported_cause("=A1", None), None);
+        assert_eq!(unsupported_cause("=1+", None), None);
     }
 
     #[test]

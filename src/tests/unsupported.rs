@@ -1,8 +1,9 @@
-//! 未支援函數的重算揭露（#157、ADR-0033）。
+//! 未支援函數的重算揭露（#157）與落格文案（#158），ADR-0033。
 //!
 //! 值由非 `#NAME?` 變成 `#NAME?` **且**公式原文含未支援名字，才在提交接縫
 //! 揭露：狀態列一則統計、日誌逐格一行。本來就是 `#NAME?` 的格不計；呼叫端
-//! 自己回報的編輯格不重複計數。
+//! 自己回報的編輯格不重複計數。鍵入／範圍編輯的落格文案由呼叫端指名未支援
+//! 名字，並說清楚值在本機算不出來、存檔後由 Excel 重算。
 
 use std::path::PathBuf;
 
@@ -253,7 +254,7 @@ fn name_errors_from_passthrough_and_literal_are_not_reported_as_unsupported() {
 
 #[test]
 fn a_typed_unsupported_formula_is_not_double_counted_by_the_batch() {
-    // 被編輯格由 #158 的文案負責；本票的批次揭露不得再計它一次。
+    // 被編輯格由 #158 的落格文案負責；本票的批次揭露不得再計它一次。
     let log = LogSandbox::new();
     let mut h = Harness::new(120, 20);
     edit_commit(&mut h, 0, 1, "=CONCATENATE(1,2)");
@@ -261,8 +262,12 @@ fn a_typed_unsupported_formula_is_not_double_counted_by_the_batch() {
     assert_eq!(h.state.cell_text(0, 1), "#NAME?");
     let status = h.state.status().unwrap_or_default().to_string();
     assert!(
-        status.contains("公式錯誤 #NAME?"),
-        "編輯格沿用既有錯誤回報：{status}"
+        status.contains("不支援的函數 CONCATENATE"),
+        "編輯格使用落格文案：{status}"
+    );
+    assert!(
+        !status.contains("公式錯誤"),
+        "落格文案取代泛用的公式錯誤：{status}"
     );
     assert!(
         !status.contains("格公式不支援"),
@@ -347,4 +352,173 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
     );
     assert!(status.contains("CONCATENATE"), "指名函數：{status}");
     assert_eq!(log.lines_with("公式不支援"), 1, "逐格一行：{}", log.text());
+}
+
+// ---- 未支援函數的落格文案（#158） ----
+
+#[test]
+fn typing_an_unsupported_formula_names_it_instead_of_a_generic_error() {
+    // 驗收：Insert 鍵入 `=VLOOKUP(A1,B1:C2,2,FALSE)` 確認：格值 `#NAME?`；
+    // 狀態列含「不支援的函數 VLOOKUP」「F1」，不含「公式錯誤」。落在 D1：
+    // 公式才不會參照到自己（先判 `#CIRC!`）。值不變，狀態列才是說明。
+    let mut h = Harness::new(120, 20);
+    edit_commit(&mut h, 0, 3, "=VLOOKUP(A1,B1:C2,2,FALSE)");
+
+    assert_eq!(h.state.cell_text(0, 3), "#NAME?", "格子裡的值就是值");
+    assert_eq!(
+        h.state.status(),
+        Some("不支援的函數 VLOOKUP：本機顯示 #NAME?；存檔後由 Excel 重算（F1 清單）")
+    );
+    h.render();
+    let status = compact(&h.status_rows()[0]);
+    assert!(
+        status.contains(&compact("不支援的函數 VLOOKUP")),
+        "狀態列須指名函數：{:?}",
+        h.status_rows()[0]
+    );
+    assert!(status.contains("F1"), "狀態列須指向 F1 清單");
+    assert!(!status.contains("公式錯誤"), "不再共用泛用文案：{status}");
+}
+
+#[test]
+fn the_landing_message_lists_at_most_three_names_in_written_order() {
+    // 多名稱：去重、保留書寫順序、最多 3 個、其餘以「等」收尾。
+    let mut h = Harness::new(200, 20);
+    // 落在 F2：公式引用的 A1、B1、C1:D2、E1 都不含自己。
+    edit_commit(
+        &mut h,
+        1,
+        5,
+        "=SUMIF(A1)+VLOOKUP(B1,C1:D2,2,FALSE)+CONCATENATE(E1)+IFERROR(1,0)",
+    );
+
+    assert_eq!(
+        h.state.status(),
+        Some(
+            "不支援的函數 SUMIF、VLOOKUP、CONCATENATE 等：\
+             本機顯示 #NAME?；存檔後由 Excel 重算（F1 清單）"
+        )
+    );
+}
+
+#[test]
+fn a_range_edit_of_only_unsupported_formulas_counts_them_as_unsupported() {
+    // 驗收：範圍編輯含未支援公式 → `已套用 …（N 格公式不支援：VLOOKUP）`，
+    // 與揭露票同一組詞。
+    let mut h = Harness::new(160, 20);
+    select_rect(&mut h, 0, 0, 1, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=VLOOKUP(C1,D1:E2,2,FALSE)");
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.mode(), Mode::Normal);
+    for row in 0..=1 {
+        assert_eq!(
+            h.state.cell_text(row, 0),
+            "#NAME?",
+            "A{} 落在未支援公式上（列 {row}）",
+            row + 1
+        );
+    }
+    assert_eq!(
+        h.state.status(),
+        Some("已套用 2 格（2 格公式不支援：VLOOKUP）")
+    );
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0]).contains(&compact("已套用 2 格（2 格公式不支援：VLOOKUP）")),
+        "狀態列要看得到新統計：{:?}",
+        h.status_rows()[0]
+    );
+}
+
+#[test]
+fn a_range_edit_with_mixed_errors_keeps_the_generic_formula_error_count() {
+    // 「全是未支援函數」才改詞；一顆解析失敗的公式仍讓整區用泛用統計。
+    let mut h = Harness::new(160, 20);
+    edit_commit(&mut h, 1, 0, "=SUM(");
+    select_rect(&mut h, 0, 0, 1, 0);
+    h.press(KeyCode::Char('a'));
+    type_str(&mut h, "=VLOOKUP(C1,D1:E2,2,FALSE)");
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.cell_text(0, 0), "#NAME?", "A1 是未支援函數");
+    assert!(
+        matches!(h.state.value(1, 0), Value::Error(CellError::Value)),
+        "A2 是解析失敗的 #VALUE!"
+    );
+    assert_eq!(h.state.status(), Some("已套用 2 格（2 格公式錯誤）"));
+}
+
+#[test]
+fn a_name_error_passed_through_a_reference_keeps_the_generic_copy() {
+    // 判準看原文：`=D1` 的 `#NAME?` 是參照透傳，不是白名單問題——落格仍用
+    // 泛用文案，公式列给通用說明＋支援清單（#158 驗收）。
+    let mut h = Harness::new(140, 20);
+    // 落在 D1；引數取 F1:G2，才不會讓下面的 `=D1` 形成循環。
+    edit_commit(&mut h, 0, 3, "=VLOOKUP(A1,F1:G2,2,FALSE)");
+    assert_eq!(h.state.cell_text(0, 3), "#NAME?", "來源格是未支援函數");
+
+    edit_commit(&mut h, 0, 2, "=D1");
+    assert_eq!(h.state.cell_text(0, 2), "#NAME?", "參照透傳");
+    assert_eq!(h.state.status(), Some("公式錯誤 #NAME?"), "透傳不指名函數");
+    h.render();
+    let reason = compact(&h.status_rows()[1]);
+    assert!(
+        reason.contains(&compact("公式裡有不支援的名稱")),
+        "透傳仍給通用說明：{:?}",
+        h.status_rows()[1]
+    );
+    assert!(
+        reason.contains("SUM") && reason.contains("NOT"),
+        "通用說明仍要附支援清單：{:?}",
+        h.status_rows()[1]
+    );
+}
+
+#[test]
+fn the_landing_message_fits_a_100_column_status_line() {
+    // 決策：訊息長度以 100 欄狀態列為預算。單名訊息（含存檔承諾與 F1
+    // 指路）在標準 100 欄終端要整句看得到，不被截掉尾巴。
+    let mut h = Harness::new(100, 20);
+    edit_commit(&mut h, 0, 3, "=VLOOKUP(A1,B1:C2,2,FALSE)");
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        compact(&rows[0]).contains(&compact(
+            "不支援的函數 VLOOKUP：本機顯示 #NAME?；存檔後由 Excel 重算（F1 清單）"
+        )),
+        "100 欄要容納完整訊息：{:?}",
+        rows[0]
+    );
+    assert!(
+        crate::text::display_width(&rows[0]) <= 100,
+        "狀態列不得超出終端寬：{:?}",
+        rows[0]
+    );
+}
+
+#[test]
+fn the_landing_message_truncates_on_an_80_column_terminal_without_panicking() {
+    // 驗收：80 欄終端截斷不 panic；狀態列仍是單行，不換到公式列／提示列。
+    let mut h = Harness::new(80, 20);
+    edit_commit(&mut h, 0, 3, "=VLOOKUP(A1,B1:C2,2,FALSE)");
+    h.render();
+    let rows = h.status_rows();
+    assert!(
+        compact(&rows[0]).contains(&compact("不支援的函數 VLOOKUP")),
+        "指名訊息要在截斷後的前段看得到：{:?}",
+        rows[0]
+    );
+    assert!(
+        crate::text::display_width(&rows[0]) <= 80,
+        "狀態列不得超出終端寬：{:?}",
+        rows[0]
+    );
+    assert!(
+        rows[1].starts_with("#NAME?："),
+        "公式列仍是自己的那一列：{:?}",
+        rows[1]
+    );
+    assert_eq!(rows[2], "", "提示列不得被狀態列溢入");
 }

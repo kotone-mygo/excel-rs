@@ -460,6 +460,9 @@ struct RecoverySaveAs {
     cursor: usize,
 }
 
+/// 狀態列最多列出的未支援名字數（#157、#158）。
+const UNSUPPORTED_NAMES_SHOWN: usize = 3;
+
 /// 一次重算揭露的單格（#157）：新變成 `#NAME?` 的公式格與它原文裡的
 /// 未支援名字（書寫順序、去重）。
 struct RevealCell {
@@ -537,9 +540,7 @@ impl UnsupportedReveal {
         let mut names: Vec<String> = Vec::new();
         for cell in &cells {
             for name in &cell.names {
-                if !names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
-                    names.push(name.clone());
-                }
+                push_unique_name(&mut names, name);
             }
         }
         Some(Self { cells, names })
@@ -547,20 +548,13 @@ impl UnsupportedReveal {
 
     /// 狀態列一行：`N 格公式不支援（A、B、C 等），顯示 #NAME?`。
     ///
-    /// 名字去重、保留書寫順序、最多 3 個；更多以「等」收尾。
+    /// 名字去重、保留書寫順序、最多 [`UNSUPPORTED_NAMES_SHOWN`] 個；更多
+    /// 以「等」收尾。
     fn message(&self) -> String {
-        const SHOWN: usize = 3;
-        let listed = self
-            .names
-            .iter()
-            .take(SHOWN)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("、");
-        let tail = if self.names.len() > SHOWN { " 等" } else { "" };
         format!(
-            "{} 格公式不支援（{listed}{tail}），顯示 #NAME?",
-            self.cells.len()
+            "{} 格公式不支援（{}），顯示 #NAME?",
+            self.cells.len(),
+            name_list(&self.names)
         )
     }
 
@@ -593,6 +587,47 @@ struct CommitOutcome {
 /// 把重算揭露接在同一行狀態的後面（命令狀態或呼叫端訊息在前）。
 fn with_disclosure(base: impl Into<String>, disclosure: &str) -> String {
     format!("{}；{disclosure}", base.into())
+}
+
+/// 名字清單：`、` 分隔、最多 [`UNSUPPORTED_NAMES_SHOWN`] 個；更多以「等」
+/// 收尾（#157、#158）。
+fn name_list(names: &[String]) -> String {
+    let listed = names
+        .iter()
+        .take(UNSUPPORTED_NAMES_SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("、");
+    if names.len() > UNSUPPORTED_NAMES_SHOWN {
+        format!("{listed} 等")
+    } else {
+        listed
+    }
+}
+
+/// 依書寫順序收集名字，大小寫無關去重（#157、#158）。
+fn push_unique_name(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+        names.push(name.to_string());
+    }
+}
+
+/// 落格的錯誤文案（#158）：`#NAME?` 且原文含未支援名字時，指名是未支援
+/// 名字的問題、值在本機算不出來、存檔後由 Excel 重算；其餘錯誤沿用泛用
+/// 的一行。
+///
+/// 判準與公式列、重算揭露共用 [`formula::unsupported_cause`]；`#NAME?`
+/// 也可能來自檔案錯誤格、錯誤字面量或參照透傳，那時維持 `公式錯誤 #NAME?`。
+/// 值本身不變，這裡只負責說明。
+fn landed_error_message(error: &CellError, cell: &ModelCell) -> String {
+    if matches!(error, CellError::Name)
+        && let Some(cause) = cell.formula.as_ref().and_then(|formula| {
+            formula::unsupported_cause(formula.as_str(), Some(UNSUPPORTED_NAMES_SHOWN))
+        })
+    {
+        return format!("{cause}：本機顯示 #NAME?；存檔後由 Excel 重算（F1 清單）");
+    }
+    format!("公式錯誤 {error}")
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
@@ -2657,13 +2692,15 @@ impl AppState {
             Ok(())
         });
         // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫完成）。
-        // 這格由本路徑自行回報（#158 會換成未支援函數的文案），所以不進
-        // 接縫的揭露計數；同一輪其它格有揭露時接在同一行。
+        // 這格由本路徑自行回報，所以不進接縫的揭露計數；同一輪其它格有
+        // 揭露時接在同一行。`#NAME?` 若是未支援名字造成的，文案指名函數與存檔
+        // 承諾（#158），其餘錯誤沿用泛用的一行。
         let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
+            let base = landed_error_message(e, &cur);
             let message = match &outcome.disclosure {
-                Some(disclosure) => with_disclosure(format!("公式錯誤 {e}"), disclosure),
-                None => format!("公式錯誤 {e}"),
+                Some(disclosure) => with_disclosure(base, disclosure),
+                None => base,
             };
             self.report_error(message);
         }
@@ -2753,17 +2790,43 @@ impl AppState {
         }
         // 落格後的值才是最終值（重算已由接縫完成）：錯誤逐筆寫 log。
         let mut errors = 0usize;
+        // 錯誤格全是未支援名字造成的 `#NAME?` 時，統計改用與揭露同一組詞
+        // （#158）；只要有一格是別的錯誤，就維持泛用的公式錯誤統計。
+        let mut unsupported_only = true;
+        let mut unsupported: Vec<String> = Vec::new();
         for (row, col) in &addresses {
-            if let crate::model::Value::Error(e) =
-                &self.workbook.sheets[self.sheet].get(*row, *col).value
-            {
-                errors += 1;
-                append_log_line(&format!("WARN 範圍編輯 ({row},{col})：公式錯誤 {e}"));
+            let cell = self.workbook.sheets[self.sheet].get(*row, *col);
+            let crate::model::Value::Error(e) = &cell.value else {
+                continue;
+            };
+            errors += 1;
+            append_log_line(&format!("WARN 範圍編輯 ({row},{col})：公式錯誤 {e}"));
+            let names: Vec<String> = if matches!(e, CellError::Name) {
+                cell.formula
+                    .as_ref()
+                    .map(|formula| formula::unsupported_names(formula.as_str()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if names.is_empty() {
+                unsupported_only = false;
+                continue;
+            }
+            for name in names {
+                push_unique_name(&mut unsupported, &name);
             }
         }
         let mut notes = Vec::new();
         if errors > 0 {
-            notes.push(format!("{errors} 格公式錯誤"));
+            if unsupported_only {
+                notes.push(format!(
+                    "{errors} 格公式不支援：{}",
+                    name_list(&unsupported)
+                ));
+            } else {
+                notes.push(format!("{errors} 格公式錯誤"));
+            }
         }
         if precision > 0 {
             notes.push(format!("{precision} 格精度損失"));

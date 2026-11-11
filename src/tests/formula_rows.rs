@@ -173,7 +173,9 @@ fn error_cell_formula_line_shows_plain_reason_for_each_code() {
     const SUPPORTED: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
     let mut reasons = Vec::new();
     for (formula, code, detail, lists_supported) in [
-        ("=SUMIF(B1:B2)", "#NAME?", "SUMIF", true),
+        // 錯誤字面量（不是未支援名字）：`#NAME?` 走通用說明，狀態列仍是
+        // 泛用的「公式錯誤」（#158 的未支援函數文案另有一支）。
+        ("=#NAME?", "#NAME?", "不支援的名稱", true),
         ("=1+", "#VALUE!", "語法", false),
         ("=1/0", "#DIV/0!", "除數", false),
         ("=Missing!A1", "#REF!", "參照", false),
@@ -235,25 +237,100 @@ fn error_cell_formula_line_shows_plain_reason_for_each_code() {
 #[test]
 fn error_cell_formula_line_names_a_bare_identifier_and_lists_supported_functions() {
     // #81 review：`=FOO` 的裸名要出現在第 2 列，並附支援清單；用使用者可達的
-    // Insert 編輯 + Enter，不直接鋪錯誤值。
+    // Insert 編輯 + Enter，不直接鋪錯誤值。#158 起指名為「名稱」，落格狀態列
+    // 也換掉泛用的「公式錯誤」。
     const SUPPORTED: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
     let mut h = Harness::new(120, 20);
     edit_commit(&mut h, 0, 0, "=FOO");
     h.render();
     let rows = h.status_rows();
-    let row2 = compact(&rows[1]);
+    let reason = compact(&rows[1]);
     assert!(
-        row2.contains("FOO"),
-        "bare identifier must be named on row 2, got {:?}\n{}",
+        reason.contains(&compact("不支援的名稱 FOO")),
+        "bare identifier must be named as a 名稱 on row 2, got {:?}\n{}",
         rows[1],
         h.buffer_text()
     );
     assert!(
-        row2.contains(SUPPORTED),
+        !reason.contains("不支援的函數"),
+        "an unidentified name is a 名稱, not a 函數, got {:?}\n{}",
+        rows[1],
+        h.buffer_text()
+    );
+    assert!(
+        reason.contains(SUPPORTED),
         "row 2 must list all supported functions, got {:?}\n{}",
         rows[1],
         h.buffer_text()
     );
+    let status = compact(&rows[0]);
+    assert!(
+        status.contains(&compact("不支援的名稱 FOO")),
+        "status must name the unsupported name, got {:?}\n{}",
+        rows[0],
+        h.buffer_text()
+    );
+    assert!(
+        !status.contains("不支援的函數"),
+        "status must not call a bare name a 函數, got {:?}\n{}",
+        rows[0],
+        h.buffer_text()
+    );
+    assert!(
+        !status.contains("公式錯誤"),
+        "the whitelist message replaces the generic 公式錯誤, got {:?}\n{}",
+        rows[0],
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn name_error_formula_line_and_status_name_an_unsupported_call() {
+    // #158：`#NAME?` 的落格文案分流——函數呼叫指名「不支援的函數」，狀態列
+    // 同時換掉泛用的「公式錯誤」。`=SUMIF(B1:B2)` 是被覆寫的舊期望，
+    // `=CONCATENATE(A1)` 是驗收字面；兩支都走使用者路徑。
+    for (row, col, formula, name) in [
+        (0, 0, "=SUMIF(B1:B2)", "SUMIF"),
+        // 落在 B1，`A1` 才不會是自我參照（先判 `#CIRC!`）。
+        (0, 1, "=CONCATENATE(A1)", "CONCATENATE"),
+    ] {
+        let mut h = Harness::new(120, 20);
+        edit_commit(&mut h, row, col, formula);
+        h.render();
+        let rows = h.status_rows();
+        let reason = compact(&rows[1]);
+        assert!(
+            reason.contains(&compact(&format!("不支援的函數 {name}"))),
+            "{formula}: a call must be named as a 函數, got {:?}\n{}",
+            rows[1],
+            h.buffer_text()
+        );
+        assert!(
+            !reason.contains("不支援的名稱"),
+            "{formula}: a call is not a 名稱, got {:?}\n{}",
+            rows[1],
+            h.buffer_text()
+        );
+        let status = compact(&rows[0]);
+        assert!(
+            status.contains(&compact(&format!("不支援的函數 {name}"))),
+            "{formula}: status must name the unsupported function, got {:?}\n{}",
+            rows[0],
+            h.buffer_text()
+        );
+        assert!(
+            status.contains("F1"),
+            "{formula}: status must point at the F1 list, got {:?}\n{}",
+            rows[0],
+            h.buffer_text()
+        );
+        assert!(
+            !status.contains("公式錯誤"),
+            "{formula}: the whitelist message replaces the generic 公式錯誤, got {:?}\n{}",
+            rows[0],
+            h.buffer_text()
+        );
+    }
 }
 
 #[test]
