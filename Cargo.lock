@@ -481,6 +481,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "thiserror 2.0.21",
+ "time",
  "toml",
  "zip",
 ]

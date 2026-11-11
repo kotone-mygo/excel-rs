@@ -10,6 +10,8 @@
 pub mod row;
 pub mod viewport;
 
+use std::time::SystemTime;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -468,6 +470,31 @@ pub fn case_indicator(case_sensitive: bool) -> String {
     format!("[{}]", case_marker(case_sensitive))
 }
 
+/// 當機還原 modal 的暫存時間：本地時間 `YYYY-MM-DD HH:MM:SS`（#154）。
+///
+/// `time` crate 的 `local-offset` feature 取目前時區；取不到時退回 UTC，
+/// 開檔檢查不因時區查詢失敗而消失。
+#[allow(dead_code)] // #154：modal 接線後移除。
+pub fn format_autosave_time(at: SystemTime) -> String {
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    format_at_offset(at, offset)
+}
+
+/// 以指定時區格式化（單元測試釘住格式，不依賴執行環境的時區）。
+#[allow(dead_code)] // #154：modal 接線後移除。
+fn format_at_offset(at: SystemTime, offset: time::UtcOffset) -> String {
+    let local = time::OffsetDateTime::from(at).to_offset(offset);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
+    )
+}
+
 /// 左對齊右補空格至目標顯示寬（#26 直欄對齊；寬度經共用 `text` 量測）。
 fn help_pad_to(s: &str, width: usize) -> String {
     let w = display_width(s);
@@ -659,6 +686,18 @@ mod tests {
     fn hard_break_glyph_is_one_cell_wide() {
         // 編輯器為硬換行保留 1 格寬度；渲染層畫反白 `⏎` 時不得多佔一格。
         assert_eq!(crate::text::display_width("⏎"), 1);
+    }
+
+    #[test]
+    fn autosave_time_formats_wall_clock_with_seconds() {
+        // #154：固定瞬間 UTC 2023-11-14 22:13:20；+08:00 是隔日 06:13:20。
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            format_at_offset(t, time::UtcOffset::UTC),
+            "2023-11-14 22:13:20"
+        );
+        let offset = time::UtcOffset::from_hms(8, 0, 0).expect("valid UTC+8 offset");
+        assert_eq!(format_at_offset(t, offset), "2023-11-15 06:13:20");
     }
 
     #[test]
