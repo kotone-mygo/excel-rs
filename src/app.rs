@@ -3886,11 +3886,10 @@ impl AppState {
                 let baseline = commit::file_content(&workbook);
                 self.recovery = None;
                 self.replace_document_with_baseline(workbook, Some(target.clone()), baseline);
-                // 強制換文件成功才清舊文件的暫存檔（#155）。
-                if force
-                    && let Some(old) = previous.as_deref()
-                    && old != target
-                {
+                // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
+                // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
+                self.clear_autosave_at(&target);
+                if force && let Some(old) = previous.as_deref() {
                     self.clear_autosave_at(old);
                 }
                 self.set_status(format!("已另存 {}", target.display()));

@@ -886,6 +886,8 @@ fn a_manually_typed_existing_path_may_be_overwritten() {
         .set(0, 0, ModelCell::from_input("old"))
         .expect("in-bounds cell");
     crate::io::save_workbook(&old, &chosen).expect("write existing target");
+    let chosen_auto = autosave_fixture(&chosen, "stale");
+    assert!(chosen_auto.exists(), "seed the target's own autosave");
     let prefill = format!("{}.recovered.xlsx", dir.join("report").display());
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
@@ -905,6 +907,10 @@ fn a_manually_typed_existing_path_may_be_overwritten() {
     );
     assert_eq!(h.state.file_path(), Some(chosen.as_path()));
     assert!(!auto.exists());
+    assert!(
+        !chosen_auto.exists(),
+        "save-as clears the new target's own autosave like :w"
+    );
 }
 
 #[test]
