@@ -26,9 +26,6 @@ use crate::model::{Formula, MAX_COLS, MAX_ROWS, Value, Workbook};
 use thiserror::Error;
 
 /// autosave 間隔（沿 spec：60 秒）。
-// Autosave/recovery is scaffolded and test-covered, but no input path wires
-// it yet; keep the API and document the gap instead of deleting it.
-#[allow(dead_code)]
 pub const AUTOSAVE_INTERVAL_SECS: u64 = 60;
 
 /// 寫入與檔案清理的 I/O 錯誤。
@@ -323,7 +320,7 @@ pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
 /// 原檔對應 autosave 路徑：同目錄 `.<stem>.autosave.xlsx`。
 ///
 /// - `report.xlsx` → `.report.autosave.xlsx`；無副檔名亦同。
-/// - 無檔名（如 `/tmp/`）則用 `.autosave.xlsx`。
+/// - 無檔名（如 `/`）則用 `.workbook.autosave.xlsx`。
 pub fn autosave_path_for(original: &Path) -> PathBuf {
     let stem = original
         .file_stem()
@@ -338,18 +335,34 @@ pub fn autosave_path_for(original: &Path) -> PathBuf {
 }
 
 /// 上次 autosave 是否已逾 60 秒（`now - last >= 60s` 即該存）。
-#[allow(dead_code)]
 pub fn autosave_due(last: SystemTime, now: SystemTime) -> bool {
     now.duration_since(last)
         .map(|d| d.as_secs() >= AUTOSAVE_INTERVAL_SECS)
         .unwrap_or(true)
 }
 
-/// autosave 寫出（回傳實際路徑）。
-#[allow(dead_code)]
+/// autosave 同目錄的 `.tmp` 路徑（寫完 rename 成最終檔名）。
+fn autosave_tmp_path(dst: &Path) -> PathBuf {
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+/// autosave 原子寫出（回傳實際路徑）。
+///
+/// 先寫同目錄 `.<stem>.autosave.xlsx.tmp`，完成後 rename 覆蓋最終檔名；寫入
+/// 失敗清除 `.tmp`，舊暫存檔不動（#153）。
 pub fn save_autosave(workbook: &Workbook, original: &Path) -> Result<PathBuf, IoError> {
     let dst = autosave_path_for(original);
-    save_workbook(workbook, &dst)?;
+    let tmp = autosave_tmp_path(&dst);
+    if let Err(err) = save_workbook(workbook, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(IoError::Write(err.to_string()));
+    }
     Ok(dst)
 }
 
@@ -363,11 +376,29 @@ pub fn clear_autosave(original: &Path) -> Result<(), IoError> {
     }
 }
 
+/// 正常存檔的結果：主檔寫成與暫存檔清除是可分辨的兩步（#153）。
+#[derive(Debug)]
+pub enum SaveOutcome {
+    /// 主檔寫成，暫存檔已清除（或原本不存在）。
+    Complete,
+    /// 主檔寫成，但暫存檔清除失敗；只加註與寫 log，不翻轉存檔結果。
+    AutosaveClearFailed(IoError),
+}
+
 /// 正常存檔：寫主檔 + 刪 autosave。
-pub fn save_workbook_and_clear_autosave(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
+///
+/// 主檔寫入失敗回 [`Err`]，且**不**清暫存檔（安全網留給下一次成功存檔）。
+/// 主檔寫成後才嘗試清除該目標的暫存檔；清除失敗不判存檔失敗，回
+/// [`SaveOutcome::AutosaveClearFailed`] 讓呼叫端更新基準並加註。
+pub fn save_workbook_and_clear_autosave(
+    workbook: &Workbook,
+    path: &Path,
+) -> Result<SaveOutcome, IoError> {
     save_workbook(workbook, path)?;
-    clear_autosave(path)?;
-    Ok(())
+    match clear_autosave(path) {
+        Ok(()) => Ok(SaveOutcome::Complete),
+        Err(err) => Ok(SaveOutcome::AutosaveClearFailed(err)),
+    }
 }
 
 /// 啟動檢查：autosave 存在且不比主檔舊（或主檔缺）即需三選，回 `Some(autosave)`。
@@ -443,9 +474,16 @@ mod tests {
     use crate::load::{LoadSummary, Loaded};
     use crate::model::{Cell, Value};
     use crate::test_support::{
-        cell_xml, cleanup_csv_fixture, committed_fixture, sheet_xml, tmp_path, write_csv_fixture,
-        xlsx_part,
+        TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, sheet_xml, tmp_path,
+        write_csv_fixture, xlsx_part,
     };
+
+    /// autosave 原子替換的 `.tmp` 同目錄路徑（測試獨立推導，不呼叫私有 helper）。
+    fn autosave_tmp_path(auto: &Path) -> PathBuf {
+        let mut os = auto.as_os_str().to_os_string();
+        os.push(".tmp");
+        PathBuf::from(os)
+    }
 
     #[test]
     fn csv_open_maps_rows_and_names_sheet_after_file() {
@@ -1581,7 +1619,7 @@ mod tests {
 
     #[test]
     fn autosave_path_and_interval() {
-        // Seam 3 autosave：路徑形狀 + 60 秒間隔（獨立字面量）。
+        // Seam 3 autosave：路徑形狀（含無副檔名／無檔名）＋ 60 秒邊界。
         use std::time::{Duration, SystemTime};
         let orig = PathBuf::from("/tmp/report.xlsx");
         assert_eq!(
@@ -1593,6 +1631,16 @@ mod tests {
             autosave_path_for(&orig2),
             PathBuf::from(".budget.autosave.xlsx")
         );
+        let no_ext = PathBuf::from("budget");
+        assert_eq!(
+            autosave_path_for(&no_ext),
+            PathBuf::from(".budget.autosave.xlsx")
+        );
+        let no_name = PathBuf::from("/");
+        assert_eq!(
+            autosave_path_for(&no_name),
+            PathBuf::from(".workbook.autosave.xlsx")
+        );
         assert_eq!(AUTOSAVE_INTERVAL_SECS, 60);
         let t0 = SystemTime::now();
         assert!(!autosave_due(t0, t0 + Duration::from_secs(59)));
@@ -1601,30 +1649,178 @@ mod tests {
     }
 
     #[test]
+    fn autosave_write_replaces_atomically_without_leaving_temp() {
+        // 原子替換：先寫同目錄 `.tmp` 再 rename；舊 `.tmp` 不得殘留。
+        let dir = TempDir::new("autosave-atomic");
+        let orig = dir.join("report.xlsx");
+        let auto = autosave_path_for(&orig);
+        let tmp = autosave_tmp_path(&auto);
+        std::fs::write(&auto, b"old").expect("seed old autosave");
+        std::fs::write(&tmp, b"stale").expect("seed stale temp");
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("new"))
+            .expect("in-bounds cell");
+
+        let returned = save_autosave(&wb, &orig).expect("autosave");
+
+        assert_eq!(returned, auto);
+        assert!(!tmp.exists(), "the `.tmp` file must be renamed away");
+        let back = load_workbook(&auto).expect("autosave must be a readable xlsx");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("new".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn autosave_write_failure_keeps_previous_file_and_removes_temp() {
+        // 唯讀目錄：寫入失敗、舊暫存不動、`.tmp` 不殘留；權限還原後才斷言。
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("autosave-readonly");
+        let orig = dir.join("report.xlsx");
+        let mut old = Workbook::new();
+        old.sheets[0]
+            .set(0, 0, Cell::from_input("old"))
+            .expect("in-bounds cell");
+        save_autosave(&old, &orig).expect("seed autosave");
+        let auto = autosave_path_for(&orig);
+        let before = std::fs::read(&auto).expect("read seeded autosave");
+        let tmp = autosave_tmp_path(&auto);
+
+        let mut perms = std::fs::metadata(dir.path())
+            .expect("dir metadata")
+            .permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(dir.path(), perms).expect("make dir read-only");
+        let mut new = Workbook::new();
+        new.sheets[0]
+            .set(0, 0, Cell::from_input("new"))
+            .expect("in-bounds cell");
+        let result = save_autosave(&new, &orig);
+        let mut perms = std::fs::metadata(dir.path())
+            .expect("dir metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(dir.path(), perms).expect("restore dir permissions");
+
+        assert!(result.is_err(), "read-only directory must fail the write");
+        assert_eq!(
+            std::fs::read(&auto).expect("read previous autosave"),
+            before,
+            "a failed write must leave the previous autosave untouched"
+        );
+        assert!(!tmp.exists(), "a failed write must not leave `.tmp` behind");
+    }
+
+    #[test]
+    fn autosave_rename_failure_removes_temp_and_keeps_the_destination() {
+        // rename 失敗（目的地被非空目錄占住）：`.tmp` 清掉、目的地不動。
+        let dir = TempDir::new("autosave-rename-failure");
+        let orig = dir.join("report.xlsx");
+        let auto = autosave_path_for(&orig);
+        let tmp = autosave_tmp_path(&auto);
+        std::fs::create_dir_all(&auto).expect("occupy autosave path");
+        std::fs::write(auto.join("blocker"), b"x").expect("seed blocker");
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("new"))
+            .expect("in-bounds cell");
+
+        let err = save_autosave(&wb, &orig).expect_err("rename must fail");
+
+        assert!(
+            matches!(err, IoError::Write(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(auto.is_dir(), "the destination must stay untouched");
+        assert!(
+            !tmp.exists(),
+            "a failed rename must not leave `.tmp` behind"
+        );
+    }
+
+    #[test]
     fn autosave_produced_and_cleared_after_normal_save() {
-        // Seam 3 autosave：如期產出；正常存檔後刪除。
-        use crate::model::Workbook;
-        let dir = std::env::temp_dir().join(format!(
-            "excel-rs-auto-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Seam 3 autosave：如期產出；正常存檔後刪除，且回報完整成功。
+        let dir = TempDir::new("autosave-lifecycle");
         let orig = dir.join("book.xlsx");
         let mut wb = Workbook::new();
-        wb.sheets[0].set(0, 0, Cell::from_input("v1")).unwrap();
-        save_workbook(&wb, &orig).unwrap();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("v1"))
+            .expect("in-bounds cell");
+        save_workbook(&wb, &orig).expect("write main file");
         // autosave 產出。
-        let auto_p = save_autosave(&wb, &orig).unwrap();
+        let auto_p = save_autosave(&wb, &orig).expect("autosave");
         assert_eq!(auto_p, autosave_path_for(&orig));
         assert!(auto_p.exists(), "autosave must exist");
         // 正常存檔後刪除。
-        save_workbook_and_clear_autosave(&wb, &orig).unwrap();
+        let outcome =
+            save_workbook_and_clear_autosave(&wb, &orig).expect("normal save must succeed");
+        assert!(
+            matches!(outcome, SaveOutcome::Complete),
+            "a clean clear must report complete: {outcome:?}"
+        );
         assert!(!auto_p.exists(), "autosave must be cleared after save");
-        let _ = std::fs::remove_file(&orig);
-        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn save_reports_autosave_clear_failure_as_partial_success() {
+        // 主檔寫成但暫存清除失敗：回報可分辨的結果，主檔仍在、暫存不動。
+        let dir = TempDir::new("save-clear-failure");
+        let orig = dir.join("book.xlsx");
+        let auto = autosave_path_for(&orig);
+        // 用非空目錄占住暫存路徑：remove_file 必然失敗，主檔寫入不受影響。
+        std::fs::create_dir_all(&auto).expect("occupy autosave path");
+        std::fs::write(auto.join("blocker"), b"x").expect("seed blocker");
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("saved"))
+            .expect("in-bounds cell");
+
+        let outcome =
+            save_workbook_and_clear_autosave(&wb, &orig).expect("main write must succeed");
+
+        assert!(
+            matches!(outcome, SaveOutcome::AutosaveClearFailed(_)),
+            "clear failure must be distinguishable from a failed save: {outcome:?}"
+        );
+        assert!(orig.exists(), "the main file must still be written");
+        assert!(auto.is_dir(), "the stuck autosave path must be untouched");
+        let back = load_workbook(&orig).expect("main file must be readable");
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("saved".to_string())
+        );
+    }
+
+    #[test]
+    fn failed_main_write_keeps_the_autosave() {
+        // 主檔寫失敗時不得清暫存：安全網留給下一次成功存檔或還原。
+        let dir = TempDir::new("save-main-failure");
+        let orig = dir.join("book.xlsx");
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("draft"))
+            .expect("in-bounds cell");
+        let auto = save_autosave(&wb, &orig).expect("seed autosave");
+        let before = std::fs::read(&auto).expect("read autosave");
+        // 主檔路徑被目錄占住：寫主檔必然失敗。
+        std::fs::create_dir_all(&orig).expect("occupy main path");
+
+        let err = save_workbook_and_clear_autosave(&wb, &orig)
+            .expect_err("main write must fail when the path is a directory");
+
+        assert!(
+            matches!(err, IoError::Write(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&auto).expect("read autosave after failure"),
+            before,
+            "a failed main write must never delete the autosave"
+        );
     }
 
     #[test]

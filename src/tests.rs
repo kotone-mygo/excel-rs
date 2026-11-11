@@ -10,6 +10,7 @@
 //! - `layout` — wrap, row height, autofit.
 //! - `input` — Insert, multiline, formula recalc, precision, quote prefix.
 //! - `open` — multi-format open, failures, `:e`/`:new`, CSV, ODS.
+//! - `autosave` — production autosave tick, cleanup moments, failure visibility.
 //! - `cmdline` — save boundary, `:help`, command line, error reporting.
 //! - `modes` — Visual/clipboard, paste fill, vim toggle, `:set`.
 //! - `structure` — worksheet lifecycle, row/column structure.
@@ -22,6 +23,7 @@
 //! - `paste` — terminal paste.
 //! - `range_edit` — range edit, replay, preview.
 
+mod autosave;
 mod cmdline;
 mod formula_rows;
 mod history;

@@ -30,6 +30,7 @@ mod xlsx;
 
 use std::io as std_io;
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
 
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -241,6 +242,9 @@ fn run_loop(
     // 清除策略、`was_overlay` 更新與繪製都只在 `AppState::render_frame`（#74）。
     let mut was_overlay = false;
     loop {
+        // #153：每一輪都以 `now` 呼叫一次 production tick，放在畫幀前，
+        // 狀態列訊息才能在同一幀看見；它是自動暫存的唯一入口。
+        state.autosave_tick(SystemTime::now());
         state.render_frame(term, &mut was_overlay)?;
         // #104：讀事件前把終端機擷取對帳到 `AppState` 的期望值，`:set mouse off`
         // 因此在下一輪就生效（最多晚一個事件）；切換失敗不中止主迴圈。
@@ -250,6 +254,11 @@ fn run_loop(
             } else {
                 let _ = modes.disable_mouse();
             }
+        }
+        // #153：阻塞讀取改成上限 1 秒的 poll；沒有事件也回到迴圈頂端 tick，
+        // 連續輸入不會餓死自動暫存。其餘事件語意不變（#40、#104）。
+        if !event::poll(Duration::from_secs(1))? {
+            continue;
         }
         // #40：貼上為獨立事件（`Event::Paste`），整段交給 `handle_paste`；
         // 按鍵行為不變。#104：滑鼠事件同樣只轉發，語意由 `AppState` 擁有。

@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -450,6 +451,12 @@ pub struct AppState {
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
     unsaved: bool,
+    /// 上次自動暫存到期判定的時間（session／換文件／`:w` 成功起算，#153）。
+    last_autosave_tick: SystemTime,
+    /// 上次已報告的自動暫存失敗原因（同原因不重複洗版；成功後清）。
+    autosave_failure_reason: Option<String>,
+    /// 未命名文件的自動暫存提示是否已顯示過（每份文件一次）。
+    autosave_unnamed_prompted: bool,
     /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時有效）。
     cmd_buffer: Vec<char>,
     /// 命令列 / 搜尋文字游標（字元索引 `0..=len`）。
@@ -515,6 +522,9 @@ impl AppState {
             file_path: None,
             saved_content,
             unsaved: false,
+            last_autosave_tick: SystemTime::now(),
+            autosave_failure_reason: None,
+            autosave_unnamed_prompted: false,
             cmd_buffer: Vec::new(),
             cmd_cursor: 0,
             search_query: None,
@@ -1963,6 +1973,9 @@ impl AppState {
         self.restore(&entry.before);
         self.redo_stack.push(entry);
         self.set_status(format!("已復原 {label}"));
+        if !self.is_dirty() {
+            self.clear_current_autosave();
+        }
     }
 
     /// 重做一步（`Ctrl-R`；空棧則報錯可見）。
@@ -1985,6 +1998,9 @@ impl AppState {
             self.undo_stack.remove(0);
         }
         self.set_status(format!("已重做 {label}"));
+        if !self.is_dirty() {
+            self.clear_current_autosave();
+        }
     }
 
     /// `.`：在當前位置重播上次變更（#86、ADR-0017）。
@@ -2782,6 +2798,23 @@ impl AppState {
         self.mode = Mode::Normal;
     }
 
+    /// 刪除目前存檔目標的暫存檔；刪不掉只寫 log，不翻轉已完成的動作（#153）。
+    fn clear_current_autosave(&self) {
+        if let Some(path) = self.file_path.as_deref() {
+            self.clear_autosave_at(path);
+        }
+    }
+
+    /// 刪除指定目標的暫存檔；缺檔視成功，失敗只寫 log（#153）。
+    fn clear_autosave_at(&self, path: &Path) {
+        if let Err(err) = crate::io::clear_autosave(path) {
+            append_log_line(&format!(
+                "WARN 暫存檔清除失敗：{}：{err}",
+                crate::io::autosave_path_for(path).display()
+            ));
+        }
+    }
+
     /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
     pub fn save(&mut self) -> Result<(), String> {
         let path = self
@@ -2793,18 +2826,84 @@ impl AppState {
 
     /// 存檔到指定路徑：只有 `.xlsx` 能寫（#124）；只有寫出成功才把存檔目標
     /// 換過去、才更新未存檔基準（ADR-0020）。
+    ///
+    /// 「主檔寫成」與「暫存檔清除」是兩步（#153）：主檔成功、清除失敗時仍
+    /// 更新基準並回報成功，只在狀態列加註 `（暫存檔清除失敗）`。
     fn save_to(&mut self, path: &Path) -> Result<(), String> {
         if !crate::format::Format::is_save_target(path) {
             return Err(crate::format::SAVE_TARGET_REASON.to_string());
         }
-        crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
+        let previous = self.file_path.clone();
+        let outcome = crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
             .map_err(|e| e.to_string())?;
         // 先寫檔成功，才把基準換成目前檔案內容；失敗保留舊基準與髒狀態。
         self.saved_content = commit::file_content(&self.workbook);
         self.file_path = Some(path.to_path_buf());
         self.refresh_unsaved();
-        self.set_status(format!("已存檔 {}", path.display()));
+        // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
+        self.last_autosave_tick = SystemTime::now();
+        self.autosave_failure_reason = None;
+        self.autosave_unnamed_prompted = false;
+        // 存檔目標改變：舊目標的暫存檔一併清掉；刪不掉只寫 log（#153）。
+        if let Some(old) = previous
+            && old != path
+        {
+            self.clear_autosave_at(&old);
+        }
+        match outcome {
+            crate::io::SaveOutcome::Complete => {
+                self.set_status(format!("已存檔 {}", path.display()));
+            }
+            crate::io::SaveOutcome::AutosaveClearFailed(err) => {
+                append_log_line(&format!(
+                    "WARN 暫存檔清除失敗：{}：{err}",
+                    crate::io::autosave_path_for(path).display()
+                ));
+                self.set_status(format!("已存檔 {}（暫存檔清除失敗）", path.display()));
+            }
+        }
         Ok(())
+    }
+
+    /// 自動暫存 production tick（#153）。
+    ///
+    /// `main::run_loop` 每輪以 `SystemTime::now()` 呼叫；這是自動暫存的唯一
+    /// 入口。距上次 tick（session／換文件／`:w` 成功）滿 60 秒才檢查一次；
+    /// 只有 `is_dirty()` 才寫，且只寫已提交的活頁簿（Insert 編輯緩衝不在此）。
+    /// 到期而乾淨也算過了；失敗等下一個到期 tick 再試；不補寫。
+    ///
+    /// 失敗：狀態列一次 `自動暫存失敗：<原因>`＋log，同原因不重複洗版；
+    /// 不動 `[+]`（`is_dirty()` 仍是唯一答案）、不動存檔基準。成功只寫 log。
+    /// 未命名文件第一次「該存而未存」提示一次，不寫檔。
+    pub(crate) fn autosave_tick(&mut self, now: SystemTime) {
+        if !crate::io::autosave_due(self.last_autosave_tick, now) {
+            return;
+        }
+        self.last_autosave_tick = now;
+        if !self.is_dirty() {
+            return;
+        }
+        let Some(path) = self.file_path.clone() else {
+            if !self.autosave_unnamed_prompted {
+                self.autosave_unnamed_prompted = true;
+                self.set_status("未命名：不自動暫存（先用 :w 指定檔名）".to_string());
+            }
+            return;
+        };
+        match crate::io::save_autosave(&self.workbook, &path) {
+            Ok(autosave) => {
+                self.autosave_failure_reason = None;
+                append_log_line(&format!("INFO 自動暫存 {}", autosave.display()));
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                append_log_line(&format!("ERROR 自動暫存失敗：{reason}"));
+                if self.autosave_failure_reason.as_deref() != Some(reason.as_str()) {
+                    self.autosave_failure_reason = Some(reason.clone());
+                    self.set_status(format!("自動暫存失敗：{reason}"));
+                }
+            }
+        }
     }
 
     /// 換文件接縫（私有）：集中重置所有「屬於舊文件」的狀態（#91）。
@@ -2821,6 +2920,10 @@ impl AppState {
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.mode = Mode::Normal;
+        // 自動暫存從換文件起算；失敗與未命名提示屬於舊文件，一併重設（#153）。
+        self.last_autosave_tick = SystemTime::now();
+        self.autosave_failure_reason = None;
+        self.autosave_unnamed_prompted = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.editor = None;
@@ -3039,10 +3142,14 @@ impl AppState {
                     self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
                     false
                 } else {
+                    self.clear_current_autosave();
                     true
                 }
             }
-            "q!" => true,
+            "q!" => {
+                self.clear_current_autosave();
+                true
+            }
             "help" => {
                 self.set_status(format!(
                     "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
