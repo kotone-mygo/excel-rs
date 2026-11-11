@@ -77,7 +77,7 @@ fn read_only_format_target_is_still_protected_by_an_xlsx_autosave() {
 
 #[test]
 fn clean_due_tick_writes_nothing_and_counts_as_passed() {
-    // 乾淨的到期 tick 不寫也算過了；恢復 dirty 後不補寫，等下一個 60 秒。
+    // 乾淨的到期 tick 不寫也算過了；之後再有未存檔變更也不補寫，等下一個 60 秒。
     let dir = TempDir::new("tick-clean");
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");

@@ -1,4 +1,4 @@
-//! 磁碟邊界（#17、#130）：副檔名分派、檔首嗅探、寫入與 autosave 復原。
+//! 磁碟邊界（#17、#130）：副檔名分派、檔首嗅探、寫入與 autosave 當機還原。
 //!
 //! 約束：`io` 全權擁有磁碟；`model` 不碰檔案。讀取的組裝政策與錯誤分類在
 //! [`crate::load`]：每個格式只提供一個 source（表名＋單表 Cells），
@@ -10,7 +10,7 @@
 //! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
 //!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
-//! - 復原：啟動發現更新 autosave 即三選（復原/丟棄/另存）。
+//! - 當機還原：開啟時暫存檔不比主檔舊即三選（取回／丟棄／另存）。
 //! - umya 不引入（備選，ADR-0002）。
 
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ pub enum IoError {
     Write(String),
 }
 
-/// 復原三選的錯誤：讀檔走 [`crate::load::LoadError`]，寫檔／刪檔走
+/// 還原三選的錯誤：讀檔走 [`crate::load::LoadError`]，寫檔／刪檔走
 /// [`IoError`]（#130）。`Display` 轉內層，使用者可見字串與拆分前相同。
 #[derive(Debug, Error)]
 pub enum RecoveryError {
@@ -489,7 +489,7 @@ pub fn check_recovery(original: &Path) -> Option<RecoveryInfo> {
     })
 }
 
-/// 復原三選。
+/// 還原三選。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryChoice {
     /// 載入 autosave 為當前簿（不動檔案，待下次正常存檔清）。
@@ -2004,7 +2004,7 @@ mod tests {
 
     #[test]
     fn recovery_three_choices_end_to_end() {
-        // Seam 3 復原三選各走一遍端到端；mtime 用 set_times 鋪排，不 sleep。
+        // Seam 3 還原三選各走一遍端到端；mtime 用 set_times 鋪排，不 sleep。
         use crate::model::Workbook;
         let dir = TempDir::new("recovery-three-choices");
         let orig = dir.join("w.xlsx");

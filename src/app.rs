@@ -3293,7 +3293,7 @@ impl AppState {
                     "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
                      :w [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
                      自動暫存每 60 秒（未存檔變更；同目錄 .<檔名>.autosave.xlsx） | \
-                     開檔發現較新暫存檔：r 取回、d 丟棄、s 另存 | \
+                     當機還原：暫存檔不比主檔舊時 r 取回、d 丟棄、s 另存 | \
                      :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
@@ -3491,8 +3491,9 @@ impl AppState {
         // 任何鍵盤輸入都恢復跟隨（ADR-0022）：下一幀推導把視窗拉回游標，
         // 包括不移動游標、不改變任何狀態的鍵。
         self.follow = true;
-        // #154 當機還原 modal：本票只認 `r`；Esc 與其他鍵（含 Ctrl-C、`:q`、
-        // `?`、F1、`/`）一律吞掉，不離開主迴圈、不改模式。
+        // #154、#155 當機還原 modal：`r`／`d`／`s` 三選（`s` 之後是另存
+        // 輸入列）；Esc 與其他鍵（含 Ctrl-C、`:q`、`?`、F1、`/`）一律吞掉，
+        // 不離開主迴圈、不改模式。
         if self.recovery.is_some() {
             self.handle_recovery_key(code, mods);
             return false;
