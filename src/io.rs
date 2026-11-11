@@ -401,29 +401,67 @@ pub fn save_workbook_and_clear_autosave(
     }
 }
 
-/// 啟動檢查：autosave 存在且不比主檔舊（或主檔缺）即需三選，回 `Some(autosave)`。
-///
-/// 用 `>=` 而非 `>`：粗粒度 FS（秒級）下同秒寫入仍需提示，寧可多問一次
-/// 也不靜默丟失；正常存檔會刪 autosave，故無誤報。
-#[allow(dead_code)]
-pub fn check_recovery(original: &Path) -> Option<PathBuf> {
-    let auto_p = autosave_path_for(original);
-    let auto_meta = std::fs::metadata(&auto_p).ok()?;
-    let auto_mtime = auto_meta.modified().ok()?;
-    let orig_meta = std::fs::metadata(original).ok();
-    match orig_meta {
-        None => Some(auto_p),
-        Some(m) => match m.modified() {
-            Ok(orig_mtime) => {
-                if auto_mtime >= orig_mtime {
-                    Some(auto_p)
-                } else {
-                    None
-                }
-            }
-            Err(_) => Some(auto_p),
-        },
+/// 主檔相對暫存檔的時間關係：當機還原 modal 的「較舊／不存在／時間相同」。
+#[allow(dead_code)] // #154：modal 接線後移除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainFileState {
+    /// 主檔存在且比暫存檔舊；mtime 讀不到也視同較舊（寧可多問一次）。
+    Older,
+    /// 主檔不存在（含新檔的存檔目標）。
+    Missing,
+    /// 兩者 mtime 相同（粗粒度 FS 的同秒寫入仍提示）。
+    SameTime,
+}
+
+#[allow(dead_code)] // #154：modal 接線後移除。
+impl MainFileState {
+    /// modal 上的狀態字（契約：較舊／不存在／時間相同）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Older => "較舊",
+            Self::Missing => "不存在",
+            Self::SameTime => "時間相同",
+        }
     }
+}
+
+/// `check_recovery` 的結果：畫當機還原 modal 所需的全部事實（#154）。
+#[allow(dead_code)] // #154：modal 接線後移除。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryInfo {
+    /// 該主檔對應的暫存檔路徑。
+    pub autosave: PathBuf,
+    /// 暫存檔的 mtime（modal 的「暫存時間」）。
+    pub autosave_time: SystemTime,
+    /// 主檔相對暫存檔的時間關係。
+    pub main_state: MainFileState,
+}
+
+/// 開檔檢查：暫存檔存在且不比主檔舊（或主檔缺／mtime 讀不到）即需還原，
+/// 回足以畫 modal 的 [`RecoveryInfo`]。
+///
+/// 判定本身只有這一份：用 `>=` 而非 `>`，粗粒度 FS（秒級）下同秒寫入仍需
+/// 提示，寧可多問一次也不靜默丟失；正常存檔會刪 autosave，故無誤報。
+#[allow(dead_code)] // #154：開檔接線後移除。
+pub fn check_recovery(original: &Path) -> Option<RecoveryInfo> {
+    let autosave = autosave_path_for(original);
+    let autosave_time = std::fs::metadata(&autosave).ok()?.modified().ok()?;
+    let main_state = match std::fs::metadata(original) {
+        Ok(meta) => match meta.modified() {
+            Ok(main_time) if main_time > autosave_time => return None,
+            Ok(main_time) if main_time == autosave_time => MainFileState::SameTime,
+            // 主檔較舊，或 mtime 讀不到：視同較舊。
+            Ok(_) | Err(_) => MainFileState::Older,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => MainFileState::Missing,
+        // metadata 失敗但不是缺檔：mtime 讀不到，視同較舊。
+        Err(_) => MainFileState::Older,
+    };
+    Some(RecoveryInfo {
+        autosave,
+        autosave_time,
+        main_state,
+    })
 }
 
 /// 復原三選。
@@ -1823,53 +1861,154 @@ mod tests {
         );
     }
 
+    /// 鋪排固定 mtime 的瞬間（整秒，避開粗粒度 FS 的進位）。
+    fn instant(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    /// 以 `set_times` 鋪排 mtime，不 sleep。
+    fn set_mtime(path: &Path, time: SystemTime) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open fixture to set times");
+        file.set_times(std::fs::FileTimes::new().set_modified(time))
+            .expect("set fixture mtime");
+    }
+
+    /// 主檔＋暫存檔一組，mtime 分別為 `main_secs` 與 `auto_secs`。
+    fn aged_pair(dir: &TempDir, main_secs: u64, auto_secs: u64) -> (PathBuf, PathBuf) {
+        let orig = dir.join("report.xlsx");
+        let mut main = Workbook::new();
+        main.sheets[0]
+            .set(0, 0, Cell::from_input("main"))
+            .expect("in-bounds cell");
+        save_workbook(&main, &orig).expect("write main fixture");
+        let mut auto_wb = Workbook::new();
+        auto_wb.sheets[0]
+            .set(0, 0, Cell::from_input("auto"))
+            .expect("in-bounds cell");
+        let auto = save_autosave(&auto_wb, &orig).expect("seed autosave");
+        set_mtime(&orig, instant(main_secs));
+        set_mtime(&auto, instant(auto_secs));
+        (orig, auto)
+    }
+
+    #[test]
+    fn check_recovery_reports_a_newer_autosave_as_older_main() {
+        // 暫存檔比主檔新：需要還原；回傳的 mtime 與路徑足夠畫 modal。
+        let dir = TempDir::new("check-recovery-newer");
+        let (orig, auto) = aged_pair(&dir, 1_000_000, 1_000_001);
+
+        let found = check_recovery(&orig).expect("a newer autosave must prompt");
+
+        assert_eq!(found.autosave, auto);
+        assert_eq!(found.autosave_time, instant(1_000_001));
+        assert_eq!(found.main_state, MainFileState::Older);
+    }
+
+    #[test]
+    fn check_recovery_prompts_on_equal_mtimes_as_same_time() {
+        // `>=`：同秒寫入（粗粒度 FS）仍提示，狀態「時間相同」。
+        let dir = TempDir::new("check-recovery-equal");
+        let (orig, _auto) = aged_pair(&dir, 1_000_001, 1_000_001);
+
+        let found = check_recovery(&orig).expect("equal mtimes must still prompt");
+
+        assert_eq!(found.main_state, MainFileState::SameTime);
+    }
+
+    #[test]
+    fn check_recovery_ignores_a_main_file_that_is_newer() {
+        // 主檔比暫存檔新：不提示，不刪任何檔（清理不在檢查裡）。
+        let dir = TempDir::new("check-recovery-older-auto");
+        let (orig, auto) = aged_pair(&dir, 1_000_002, 1_000_001);
+
+        assert!(check_recovery(&orig).is_none());
+        assert!(orig.exists(), "the check must not touch the main file");
+        assert!(auto.exists(), "the check must not touch the autosave");
+    }
+
+    #[test]
+    fn check_recovery_ignores_a_missing_autosave() {
+        let dir = TempDir::new("check-recovery-no-autosave");
+        let orig = dir.join("report.xlsx");
+        let mut main = Workbook::new();
+        main.sheets[0]
+            .set(0, 0, Cell::from_input("main"))
+            .expect("in-bounds cell");
+        save_workbook(&main, &orig).expect("write main fixture");
+
+        assert!(check_recovery(&orig).is_none());
+    }
+
+    #[test]
+    fn check_recovery_reports_a_missing_main_file() {
+        // 主檔還不存在（新檔的存檔目標）＋暫存檔：仍要提示。
+        let dir = TempDir::new("check-recovery-missing-main");
+        let orig = dir.join("new.xlsx");
+        let auto = save_autosave(&Workbook::new(), &orig).expect("seed autosave");
+        set_mtime(&auto, instant(1_000_001));
+
+        let found = check_recovery(&orig).expect("a missing main file must prompt");
+
+        assert_eq!(found.autosave, auto);
+        assert_eq!(found.main_state, MainFileState::Missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_recovery_treats_an_unreadable_main_mtime_as_older() {
+        // 主檔 metadata 讀不到（自我參照 symlink 的 ELOOP）：視同較舊、仍提示。
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new("check-recovery-unreadable-main");
+        let orig = dir.join("report.xlsx");
+        save_autosave(&Workbook::new(), &orig).expect("seed autosave");
+        symlink("report.xlsx", &orig).expect("create self-referential symlink");
+
+        let found = check_recovery(&orig).expect("an unreadable main mtime must prompt");
+
+        assert_eq!(found.main_state, MainFileState::Older);
+    }
+
     #[test]
     fn recovery_three_choices_end_to_end() {
-        // Seam 3 復原三選各走一遍端到端。
+        // Seam 3 復原三選各走一遍端到端；mtime 用 set_times 鋪排，不 sleep。
         use crate::model::Workbook;
-        let dir = std::env::temp_dir().join(format!(
-            "excel-rs-rec-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Recover：autosave 新 → 載入 autosave。
+        let dir = TempDir::new("recovery-three-choices");
         let orig = dir.join("w.xlsx");
         let mut wb_old = Workbook::new();
         wb_old.sheets[0].set(0, 0, Cell::from_input("old")).unwrap();
         save_workbook(&wb_old, &orig).unwrap();
-        // 確保 mtime 差（sleep 10ms，跨 FS 精度）。
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let mut wb_new = Workbook::new();
         wb_new.sheets[0].set(0, 0, Cell::from_input("new")).unwrap();
         let auto_p = save_autosave(&wb_new, &orig).unwrap();
-        // mtime 保證 autosave 新（若同秒 FS 精度不足，顯式 touch）。
-        let _ = auto_p;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // 重寫 autosave 保證新（同內容，更新 mtime）。
-        save_autosave(&wb_new, &orig).unwrap();
+        set_mtime(&orig, instant(1_000_001));
+        set_mtime(&auto_p, instant(1_000_002));
 
+        // Recover：autosave 新 → 載入 autosave。
         let found = check_recovery(&orig).expect("must need recovery");
-        assert_eq!(found, autosave_path_for(&orig));
-        let rec = apply_recovery(&orig, &found, RecoveryChoice::Recover).unwrap();
+        assert_eq!(found.autosave, autosave_path_for(&orig));
+        let rec = apply_recovery(&orig, &found.autosave, RecoveryChoice::Recover).unwrap();
         assert_eq!(
             rec.sheets[0].get(0, 0).value,
             Value::Text("new".to_string())
         );
-        assert!(found.exists(), "recover keeps autosave until normal save");
+        assert!(
+            found.autosave.exists(),
+            "recover keeps autosave until normal save"
+        );
 
         // SaveAs：載 autosave 另存，主檔不動，autosave 刪。
         let alt = dir.join("alt.xlsx");
-        let via = apply_recovery(&orig, &found, RecoveryChoice::SaveAs(alt.clone())).unwrap();
+        let via =
+            apply_recovery(&orig, &found.autosave, RecoveryChoice::SaveAs(alt.clone())).unwrap();
         assert_eq!(
             via.sheets[0].get(0, 0).value,
             Value::Text("new".to_string())
         );
         assert!(alt.exists(), "save-as target must exist");
-        assert!(!found.exists(), "save-as must clear autosave");
+        assert!(!found.autosave.exists(), "save-as must clear autosave");
         let main_back = load_workbook(&orig).unwrap();
         assert_eq!(
             main_back.sheets[0].get(0, 0).value,
@@ -1878,19 +2017,17 @@ mod tests {
         );
 
         // Discard：刪 autosave，載主檔。
-        save_autosave(&wb_new, &orig).unwrap();
+        let auto_p = save_autosave(&wb_new, &orig).unwrap();
+        set_mtime(&orig, instant(1_000_001));
+        set_mtime(&auto_p, instant(1_000_003));
         let found2 = check_recovery(&orig).expect("must need recovery again");
-        let disc = apply_recovery(&orig, &found2, RecoveryChoice::Discard).unwrap();
+        let disc = apply_recovery(&orig, &found2.autosave, RecoveryChoice::Discard).unwrap();
         assert_eq!(
             disc.sheets[0].get(0, 0).value,
             Value::Text("old".to_string())
         );
-        assert!(!found2.exists(), "discard must delete autosave");
+        assert!(!found2.autosave.exists(), "discard must delete autosave");
         assert!(check_recovery(&orig).is_none(), "no recovery after discard");
-
-        let _ = std::fs::remove_file(&orig);
-        let _ = std::fs::remove_file(&alt);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
