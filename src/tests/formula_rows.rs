@@ -7,6 +7,11 @@ use crossterm::event::KeyCode;
 use crate::test_support::*;
 use crate::vim::Mode;
 
+/// #159：16 個函數的提示列（80 欄容量線的壓縮版；測試獨立於實作）。
+const FUNCTION_COUNT_HINT: &str = "支援的函數：共 16 個，F1 看清單";
+/// 上式經 `compact()`（畫面列去空白）的形式。
+const COMPACT_FUNCTION_COUNT: &str = "支援的函數共16個，F1看清單";
+
 // ---- 公式列顯示 ----
 
 #[test]
@@ -170,10 +175,11 @@ fn error_cell_formula_line_shows_plain_reason_for_each_code() {
     // #82：游標在錯誤格上時，狀態區第 2 列以白話原因取代公式原文。五種
     // 錯誤都由使用者可打出的公式產生（Insert 輸入，不是直接鋪錯誤值）。
     // 每個代碼各用一個新 harness：首幀從空白渲染，避開寬字元跨幀殘影。
-    const SUPPORTED: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
     let mut reasons = Vec::new();
     for (formula, code, detail, lists_supported) in [
-        ("=SUMIF(B1:B2)", "#NAME?", "SUMIF", true),
+        // 錯誤字面量（不是未支援名字）：`#NAME?` 走通用說明，狀態列仍是
+        // 泛用的「公式錯誤」（#158 的未支援函數文案另有一支）。
+        ("=#NAME?", "#NAME?", "不支援的名稱", true),
         ("=1+", "#VALUE!", "語法", false),
         ("=1/0", "#DIV/0!", "除數", false),
         ("=Missing!A1", "#REF!", "參照", false),
@@ -209,8 +215,8 @@ fn error_cell_formula_line_shows_plain_reason_for_each_code() {
         );
         if lists_supported {
             assert!(
-                row2.contains(SUPPORTED),
-                "row 2 must list all supported functions, got {:?}\n{}",
+                row2.contains(COMPACT_FUNCTION_COUNT),
+                "row 2 must give the supported count, got {:?}\n{}",
                 rows[1],
                 h.buffer_text()
             );
@@ -233,27 +239,102 @@ fn error_cell_formula_line_shows_plain_reason_for_each_code() {
 }
 
 #[test]
-fn error_cell_formula_line_names_a_bare_identifier_and_lists_supported_functions() {
-    // #81 review：`=FOO` 的裸名要出現在第 2 列，並附支援清單；用使用者可達的
-    // Insert 編輯 + Enter，不直接鋪錯誤值。
-    const SUPPORTED: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
+fn error_cell_formula_line_names_a_bare_identifier_and_counts_supported_functions() {
+    // #81 review：`=FOO` 的裸名要出現在第 2 列，並附支援的函數數量（#159 起
+    // 完整列舉放不下 80 欄，改成「共 16 個，F1 看清單」）；用使用者可達的
+    // Insert 編輯 + Enter，不直接鋪錯誤值。#158 起指名為「名稱」，落格狀態列
+    // 也換掉泛用的「公式錯誤」。
     let mut h = Harness::new(120, 20);
     edit_commit(&mut h, 0, 0, "=FOO");
     h.render();
     let rows = h.status_rows();
-    let row2 = compact(&rows[1]);
+    let reason = compact(&rows[1]);
     assert!(
-        row2.contains("FOO"),
-        "bare identifier must be named on row 2, got {:?}\n{}",
+        reason.contains(&compact("不支援的名稱 FOO")),
+        "bare identifier must be named as a 名稱 on row 2, got {:?}\n{}",
         rows[1],
         h.buffer_text()
     );
     assert!(
-        row2.contains(SUPPORTED),
+        !reason.contains("不支援的函數"),
+        "an unidentified name is a 名稱, not a 函數, got {:?}\n{}",
+        rows[1],
+        h.buffer_text()
+    );
+    assert!(
+        reason.contains(COMPACT_FUNCTION_COUNT),
         "row 2 must list all supported functions, got {:?}\n{}",
         rows[1],
         h.buffer_text()
     );
+    let status = compact(&rows[0]);
+    assert!(
+        status.contains(&compact("不支援的名稱 FOO")),
+        "status must name the unsupported name, got {:?}\n{}",
+        rows[0],
+        h.buffer_text()
+    );
+    assert!(
+        !status.contains("不支援的函數"),
+        "status must not call a bare name a 函數, got {:?}\n{}",
+        rows[0],
+        h.buffer_text()
+    );
+    assert!(
+        !status.contains("公式錯誤"),
+        "the whitelist message replaces the generic 公式錯誤, got {:?}\n{}",
+        rows[0],
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn name_error_formula_line_and_status_name_an_unsupported_call() {
+    // #158：`#NAME?` 的落格文案分流——函數呼叫指名「不支援的函數」，狀態列
+    // 同時換掉泛用的「公式錯誤」。`=SUMIF(B1:B2)` 是被覆寫的舊期望；
+    // `TEXTJOIN` 是 #159 之後仍未支援的函數（CONCATENATE 已進表）。
+    for (row, col, formula, name) in [
+        (0, 0, "=SUMIF(B1:B2)", "SUMIF"),
+        // 落在 B1，`A1` 才不會是自我參照（先判 `#CIRC!`）。
+        (0, 1, "=TEXTJOIN(\"-\",TRUE,A1)", "TEXTJOIN"),
+    ] {
+        let mut h = Harness::new(120, 20);
+        edit_commit(&mut h, row, col, formula);
+        h.render();
+        let rows = h.status_rows();
+        let reason = compact(&rows[1]);
+        assert!(
+            reason.contains(&compact(&format!("不支援的函數 {name}"))),
+            "{formula}: a call must be named as a 函數, got {:?}\n{}",
+            rows[1],
+            h.buffer_text()
+        );
+        assert!(
+            !reason.contains("不支援的名稱"),
+            "{formula}: a call is not a 名稱, got {:?}\n{}",
+            rows[1],
+            h.buffer_text()
+        );
+        let status = compact(&rows[0]);
+        assert!(
+            status.contains(&compact(&format!("不支援的函數 {name}"))),
+            "{formula}: status must name the unsupported function, got {:?}\n{}",
+            rows[0],
+            h.buffer_text()
+        );
+        assert!(
+            status.contains("F1"),
+            "{formula}: status must point at the F1 list, got {:?}\n{}",
+            rows[0],
+            h.buffer_text()
+        );
+        assert!(
+            !status.contains("公式錯誤"),
+            "{formula}: the whitelist message replaces the generic 公式錯誤, got {:?}\n{}",
+            rows[0],
+            h.buffer_text()
+        );
+    }
 }
 
 #[test]
@@ -301,9 +382,10 @@ fn formula_line_returns_to_raw_formula_after_leaving_error_cell() {
 // ---- 提示列（函式簽名與參照語法） ----
 
 #[test]
-fn hint_line_lists_every_table_function_after_equals_in_insert() {
-    // #84：Insert 輸入 `=` 後，狀態區第 3 列（公式提示列）列出函數表的 10 個
-    // 函數與 `F1` 速查指路；清單取自函數表，不是第二份手寫清單。
+fn hint_line_counts_the_table_functions_after_equals_in_insert() {
+    // #84 → #159：Insert 輸入 `=` 後，狀態區第 3 列是函數清單段。16 個函數
+    // 的完整列舉寬 124 欄，超過 80 欄預算，因此只給「共 16 個，F1 看清單」；
+    // 完整清單由 F1 速查自動產生，提示列不是第二份手寫清單。
     let mut h = Harness::new(120, 20);
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Char('='));
@@ -321,21 +403,17 @@ fn hint_line_lists_every_table_function_after_equals_in_insert() {
         "Insert leaves the formula line blank (#83):\n{}",
         h.buffer_text()
     );
-    let hint = compact(&rows[2]);
-    for spec in crate::formula::functions() {
-        assert!(
-            hint.contains(spec.name),
-            "the hint line must list {} from the function table, got {:?}\n{}",
-            spec.name,
-            rows[2],
-            h.buffer_text()
-        );
-    }
-    assert!(
-        hint.contains("F1速查"),
-        "the function list must point at the F1 cheat sheet, got {:?}\n{}",
+    assert_eq!(
+        compact(&rows[2]),
+        compact(FUNCTION_COUNT_HINT),
+        "the hint line must use the count form, got {:?}\n{}",
         rows[2],
         h.buffer_text()
+    );
+    assert!(
+        crate::text::display_width(&rows[2]) <= 80,
+        "the hint line must fit 80 columns, got {:?}",
+        rows[2]
     );
 }
 
@@ -396,14 +474,13 @@ fn hint_line_stops_showing_a_signature_after_the_cursor_leaves_the_call() {
         "cursor before `=` must not show SUM's signature:\n{}",
         h.buffer_text()
     );
-    for spec in crate::formula::functions() {
-        assert!(
-            before_equals.contains(spec.name),
-            "cursor before `=` must fall back to the function list, missing {}:\n{}",
-            spec.name,
-            h.buffer_text()
-        );
-    }
+    // TestBackend 的增量 diff 不會重寫被上一幀寬字蓋住的尾格，切換後的整行
+    // 可能夾著殘影；這裡只證明已回到清單段，精確字串由新開的 harness 釘住。
+    assert!(
+        before_equals.contains("支援的函數"),
+        "cursor before `=` must fall back to the function list:\n{}",
+        h.buffer_text()
+    );
 
     h.press(KeyCode::End);
     h.render();
@@ -422,19 +499,24 @@ fn hint_line_stops_showing_a_signature_after_the_cursor_leaves_the_call() {
         );
     }
 
+    // 精確字串用新開的 harness 釘住（避開 TestBackend 寬字尾格的增量 diff 殘影）。
+    let mut fresh = Harness::new(120, 20);
+    fresh.press(KeyCode::Char('i'));
+    type_str(&mut fresh, "=SUM(A1)");
     for _ in 0..5 {
-        h.press(KeyCode::Left);
+        fresh.press(KeyCode::Left);
     }
-    h.render();
-    assert!(
-        compact(&h.status_rows()[2]).contains("SUM"),
+    fresh.render();
+    assert_eq!(
+        compact(&fresh.status_rows()[2]),
+        compact(FUNCTION_COUNT_HINT),
         "moving the text cursor back into the name must show the function list:\n{}",
-        h.buffer_text()
+        fresh.buffer_text()
     );
     assert!(
-        !compact(&h.status_rows()[2]).contains(sum.signature),
+        !compact(&fresh.status_rows()[2]).contains(sum.signature),
         "a name prefix is not an open call:\n{}",
-        h.buffer_text()
+        fresh.buffer_text()
     );
 }
 
@@ -536,15 +618,22 @@ fn hint_line_appears_for_pasted_formula_text() {
     }
     h.paste("=");
     h.render();
-    let hint = compact(&h.status_rows()[2]);
-    for spec in crate::formula::functions() {
-        assert!(
-            hint.contains(spec.name),
-            "pasted `=` must list {}:\n{}",
-            spec.name,
-            h.buffer_text()
-        );
-    }
+    // TestBackend 寬字尾格的增量 diff 會留下殘影；精確字串由新 harness 釘住。
+    assert!(
+        compact(&h.status_rows()[2]).contains("支援的函數"),
+        "pasted `=` must show the function list:\n{}",
+        h.buffer_text()
+    );
+    let mut fresh = Harness::new(120, 20);
+    fresh.press(KeyCode::Char('i'));
+    fresh.paste("=");
+    fresh.render();
+    assert_eq!(
+        compact(&fresh.status_rows()[2]),
+        compact(FUNCTION_COUNT_HINT),
+        "pasted `=` must show the count form:\n{}",
+        fresh.buffer_text()
+    );
 }
 
 #[test]
@@ -580,14 +669,12 @@ fn hint_line_updates_live_while_typing_and_moving_the_text_cursor() {
     h.press(KeyCode::Char('='));
     h.render();
     let list = compact(&h.status_rows()[2]);
-    for spec in crate::formula::functions() {
-        assert!(
-            list.contains(spec.name),
-            "typing `=` must list {}:\n{}",
-            spec.name,
-            h.buffer_text()
-        );
-    }
+    assert_eq!(
+        list,
+        compact(FUNCTION_COUNT_HINT),
+        "typing `=` must show the count form:\n{}",
+        h.buffer_text()
+    );
 
     type_str(&mut h, "SU");
     h.render();
@@ -607,20 +694,24 @@ fn hint_line_updates_live_while_typing_and_moving_the_text_cursor() {
         h.buffer_text()
     );
 
-    h.press(KeyCode::Left);
-    h.render();
+    // 精確字串用新開的 harness 釘住（避開 TestBackend 寬字尾格的增量 diff 殘影）。
+    let mut fresh = Harness::new(120, 20);
+    fresh.press(KeyCode::Char('i'));
+    type_str(&mut fresh, "=SUM(");
+    fresh.press(KeyCode::Left);
+    fresh.render();
     assert_eq!(
-        compact(&h.status_rows()[2]),
+        compact(&fresh.status_rows()[2]),
         list,
         "moving the cursor back onto the name prefix must switch back to the list:\n{}",
-        h.buffer_text()
+        fresh.buffer_text()
     );
 }
 
 #[test]
-fn hint_line_truncates_at_80_and_60_columns_without_wrapping() {
-    // #84：窄窗截斷單行、不換行、不 panic；80 欄放得下整份清單，60 欄只留
-    // 前段，尾端的 `F1` 指路不得溢到別處。
+fn hint_line_fits_80_and_60_columns_and_truncates_at_20_without_wrapping() {
+    // #84 → #159：壓縮後的清單是 31 欄，80／60 欄都放得下整行；20 欄才截斷，
+    // 截斷的是單行、不換行、不 panic，`F1` 指路不得溢到別處。
     let mut full = Harness::new(120, 20);
     full.press(KeyCode::Char('i'));
     full.press(KeyCode::Char('='));
@@ -634,36 +725,49 @@ fn hint_line_truncates_at_80_and_60_columns_without_wrapping() {
         h.press(KeyCode::Char('='));
         h.render();
         let rows = h.status_rows();
-        let shown = compact(&rows[2]);
-        assert!(
-            !shown.is_empty(),
-            "{width}-column terminal must still show the hint:\n{}",
-            h.buffer_text()
-        );
-        assert!(
-            hint.starts_with(&shown),
-            "{width}-column hint must be a display-width prefix of the full list, got {:?}\n{}",
+        assert_eq!(
+            compact(&rows[2]),
+            hint,
+            "{width}-column terminal must fit the whole count line, got {:?}\n{}",
             rows[2],
             h.buffer_text()
         );
-        if width == 60 {
-            assert!(
-                shown.len() < hint.len(),
-                "60 columns must truncate the list"
-            );
-            assert!(
-                !shown.contains("F1速查"),
-                "the F1 pointer must be cut off, not wrapped:\n{}",
-                h.buffer_text()
-            );
-        } else {
-            assert_eq!(shown, hint, "80 columns fit the whole function list");
-        }
         assert_eq!(
             rows[1], "",
             "{width}-column terminal must leave the formula line blank in Insert"
         );
     }
+
+    let mut narrow = Harness::new(20, 20);
+    narrow.press(KeyCode::Char('i'));
+    narrow.press(KeyCode::Char('='));
+    narrow.render();
+    let rows = narrow.status_rows();
+    let shown = compact(&rows[2]);
+    assert!(
+        !shown.is_empty(),
+        "20-column terminal must still show the hint:\n{}",
+        narrow.buffer_text()
+    );
+    assert!(
+        hint.starts_with(&shown),
+        "20-column hint must be a display-width prefix, got {:?}\n{}",
+        rows[2],
+        narrow.buffer_text()
+    );
+    assert!(
+        shown.len() < hint.len(),
+        "20 columns must truncate the count line"
+    );
+    assert!(
+        !shown.contains("F1"),
+        "the F1 pointer must be cut off, not wrapped:\n{}",
+        narrow.buffer_text()
+    );
+    assert_eq!(
+        rows[1], "",
+        "20-column terminal must leave the formula line blank in Insert"
+    );
 }
 
 #[test]

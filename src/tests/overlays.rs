@@ -1030,16 +1030,17 @@ fn cheat_sheet_scrolls_with_keys_and_clamps_at_ends() {
 
 #[test]
 fn cheat_sheet_screen_shows_functions_references_operators_and_error_codes() {
-    // 100×40 容納全部內容：函數表、參照語法、運算子優先序、5 個錯誤代碼。
-    // 10 個函數的簽名與說明由公式模組的單元測試逐項釘住。
-    let mut h = Harness::new(100, 40);
+    // 100×60 容納全部內容：函數表、參照語法、運算子優先序、5 個錯誤代碼。
+    // #159 起有 16 個函數，內容變長，矮窗改用捲動測試覆蓋；16 個簽名與說明
+    // 由公式模組的單元測試逐項釘住。
+    let mut h = Harness::new(100, 60);
     h.press(KeyCode::F(1));
     h.render();
     let text = h.buffer_text();
     let c = compact(&text);
     for want in [
         "新手入口：i 進編輯、= 起頭即公式、Enter 確認。",
-        "函數（10 個，名稱大小寫無關）：",
+        "函數（16 個，名稱大小寫無關）：",
         "SUM(數值…)",
         "AVERAGE(數值…)",
         "IF(條件, 成立值, [不成立值])",

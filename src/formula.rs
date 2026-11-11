@@ -1,9 +1,11 @@
 //! 公式引擎（#15）：`=` 起頭 chumsky 解析、Excel 優先序、
-//! 10 函數、petgraph `toposort` 依賴圖 + 陳舊閉包增量重算。
+//! 16 函數、petgraph `toposort` 依賴圖 + 陳舊閉包增量重算。
 //!
 //! - 解析：`=` 起頭，A1 / `$` / 範圍 / 跨表（`Sheet!` / `'My Sheet'!`），
 //!   運算子優先序照 Excel（`%` > 一元 `-/+` > `^` > `*` `/` > `+` `-` > `&` > 比較），
-//!   10 函數 `SUM/AVERAGE/MIN/MAX/COUNT/COUNTA/IF/AND/OR/NOT`（大小寫無關）。
+//!   16 函數 `SUM/AVERAGE/MIN/MAX/COUNT/COUNTA/IF/AND/OR/NOT`
+//!   ＋`ABS/ROUND/LEN/CONCATENATE/ISERROR/IFERROR`（大小寫無關；檔內的
+//!   `_xlfn.` Future Function 前綴先剝掉）。
 //! - 求值：除零 `#DIV/0!`、循環圈 `#CIRC!`（自引用與互指整圈），
 //!   解析失敗 `#NAME?`（未知函數/裸名）或 `#VALUE!`（語法/型別），無效參照 `#REF!`。
 //! - 增量：`recalc` 以 petgraph `toposort` 排序依賴圖（單格節點、範圍只連矩形內
@@ -24,6 +26,7 @@ use thiserror::Error;
 use crate::model::{
     Address, Cell, CellError, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, col_name,
 };
+use crate::text::display_width;
 
 // ── 錯誤 ──────────────────────────────────────────────
 
@@ -579,7 +582,17 @@ fn expr_parser_with<'src>(
         };
 
         // — 函數呼叫：`NAME(args)`（名大小寫無關，`args` 以 `,` 分隔，可空）—
-        let func_call = chumsky::text::ascii::ident()
+        // 名字可帶 Excel 檔的 Future Function 前綴（`_xlfn.`／`_xlws.`）與
+        // 版本後綴（`STDEV.S`）；查找時由 `function` 剝掉前綴。
+        let name_token = any()
+            .filter(|c: &char| c.is_ascii_alphabetic() || *c == '_')
+            .then(
+                any()
+                    .filter(|c: &char| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    .repeated(),
+            )
+            .to_slice();
+        let func_call = name_token
             .then(
                 expr.clone()
                     .separated_by(just(',').padded())
@@ -589,7 +602,7 @@ fn expr_parser_with<'src>(
             .map(|pair: (&str, Vec<Expr>)| Expr::Func(pair.0.to_string(), pair.1));
 
         // — 布林 / 裸名（識別字保留原文；求值時才判定是否為表內函數）—
-        let bool_or_name = chumsky::text::ascii::ident().map(|s: &str| {
+        let bool_or_name = name_token.map(|s: &str| {
             if s.eq_ignore_ascii_case("true") {
                 Expr::Bool(true)
             } else if s.eq_ignore_ascii_case("false") {
@@ -804,11 +817,11 @@ fn to_bool(v: &Value) -> Result<bool, CellError> {
     }
 }
 
-/// 值 → 串接字串（空 `""`、數字顯示、布林 `TRUE/FALSE`；錯誤透傳）。
+/// 值 → 串接字串（空 `""`、Excel General 數字文字、布林 `TRUE/FALSE`；錯誤透傳）。
 fn to_concat_string(v: &Value) -> Result<String, CellError> {
     match v {
         Value::Empty => Ok(String::new()),
-        Value::Number(n) => Ok(value_number_to_string(*n)),
+        Value::Number(n) => Ok(excel_number_text(*n)),
         Value::Bool(b) => Ok(if *b {
             "TRUE".to_string()
         } else {
@@ -819,10 +832,217 @@ fn to_concat_string(v: &Value) -> Result<String, CellError> {
     }
 }
 
-/// 數字顯示（整數去尾零，與 `model::Value::Display` 一致用 `{n}` 語義但去 `42.0` 尾）。
-fn value_number_to_string(n: f64) -> String {
-    // 與 `Value::Display`（`{n}`）保持一致：直接 format。
-    format!("{n}")
+// ── Excel 十進位捨入（#159） ─────────────────────────
+
+/// Excel 的 15 位有效數字分解：`digits` 恰 15 個 `0..=9`，`exp10` 是首位
+/// 數字的十進位指數。
+struct SignificantDigits {
+    digits: Vec<u8>,
+    exp10: i32,
+}
+
+/// 把值拆成 Excel 的 15 位有效數字。
+///
+/// Excel 的數值格只有 15 位有效數字；`ROUND(2.675,2)` 的 2.675 在二進位是
+/// 2.674999…，但 Excel 先用十進位格看它再進位。`format!("{:.14e}")` 產生的
+/// 正是同一個 15 位十進位表示（含必要的進位）。
+fn excel_significant_digits(value: f64) -> SignificantDigits {
+    let sci = format!("{:.14e}", value);
+    let (mantissa, exp) = sci.split_once('e').expect("LowerExp 一定有 e");
+    SignificantDigits {
+        digits: mantissa
+            .bytes()
+            .filter(|b| b.is_ascii_digit())
+            .map(|b| b - b'0')
+            .collect(),
+        exp10: exp.parse::<i32>().expect("LowerExp 的指數是整數"),
+    }
+}
+
+/// 由有效數字與十進位位移組成 f64：`digits × 10^shift`。
+///
+/// 以十進位字串 `parse` 回到 f64，回傳值是該十進位的最鄰近 double（與
+/// 直接輸入同一個十進位相同），而不是先乘 `10^shift` 再引入二次誤差。
+/// 溢位／非有限值回 `#VALUE!`（引擎沒有 `#NUM!`）。
+fn decimal_from_parts(digits: &str, shift: i64) -> Result<f64, CellError> {
+    let mut text = String::with_capacity(digits.len() + shift.unsigned_abs() as usize + 2);
+    if shift >= 0 {
+        text.push_str(digits);
+        for _ in 0..shift {
+            text.push('0');
+        }
+    } else {
+        let point = digits.len() as i64 + shift;
+        if point > 0 {
+            let point = point as usize;
+            text.push_str(&digits[..point]);
+            text.push('.');
+            text.push_str(&digits[point..]);
+        } else {
+            text.push_str("0.");
+            for _ in 0..(-point) {
+                text.push('0');
+            }
+            text.push_str(digits);
+        }
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or(CellError::Value)
+}
+
+/// Excel `ROUND` 的十進位 half away from zero（不是二進位、不是 banker's）。
+///
+/// `num_digits` 先截成整數；超過 ±400 對 f64 已是「不動」或「歸零」。
+/// `ROUND(2.675,2)`＝2.68、`ROUND(2.15,1)`＝2.2：先把值取 15 位有效數字，
+/// 再看要保留的十進位位置進位。Excel 對少數結果會存成與直接輸入差 1 ULP
+/// 的 double；本函數回傳四捨五入後十進位的最鄰近 double，顯示值一致。
+fn round_excel(number: f64, num_digits: f64) -> Result<f64, CellError> {
+    if number == 0.0 {
+        return Ok(0.0);
+    }
+    if !number.is_finite() || !num_digits.is_finite() {
+        return Err(CellError::Value);
+    }
+    let places = num_digits.trunc().clamp(-400.0, 400.0) as i64;
+    let negative = number < 0.0;
+    let parts = excel_significant_digits(number.abs());
+    let digits = parts.digits;
+    let exp10 = parts.exp10 as i64;
+    // 要保留的有效位數：首位指數 + 1 位 + 小數位數。
+    let keep = exp10 + 1 + places;
+    if keep >= digits.len() as i64 {
+        // 精度已達 15 位有效數字的格上限：Excel 的數值格只有 15 位，回傳
+        // 該十進位值（本模型可能保留更多位的原始 double，不能直接回原值）。
+        let text: String = digits
+            .iter()
+            .map(|digit| char::from(b'0' + digit))
+            .collect();
+        let value = decimal_from_parts(&text, exp10 - (digits.len() as i64 - 1))?;
+        return Ok(if negative && value != 0.0 {
+            -value
+        } else {
+            value
+        });
+    }
+    if keep < 0 {
+        return Ok(0.0);
+    }
+    let rounded = if keep == 0 {
+        // 連一位有效數字都不保留：結果只可能是 0 或一個進位單位。
+        if digits[0] < 5 {
+            0.0
+        } else {
+            let unit = 10f64.powi((-places) as i32);
+            if !unit.is_finite() {
+                return Err(CellError::Value);
+            }
+            unit
+        }
+    } else {
+        let mut kept = digits[..keep as usize].to_vec();
+        if digits[keep as usize] >= 5 {
+            // half away from zero：只看絕對值，進位往上。
+            let mut i = kept.len();
+            loop {
+                if i == 0 {
+                    kept.insert(0, 1);
+                    break;
+                }
+                i -= 1;
+                if kept[i] == 9 {
+                    kept[i] = 0;
+                } else {
+                    kept[i] += 1;
+                    break;
+                }
+            }
+        }
+        let text: String = kept.iter().map(|digit| char::from(b'0' + digit)).collect();
+        // 小數點位置由原本保留的位數決定（進位多一位時指數自然加一）。
+        decimal_from_parts(&text, exp10 - (keep - 1))?
+    };
+    Ok(if negative && rounded != 0.0 {
+        -rounded
+    } else {
+        rounded
+    })
+}
+
+/// Excel General 格式的數字轉文字（`&` 與 `CONCATENATE`／`LEN` 共用）。
+///
+/// 規則：最多 15 位有效數字、去尾零、不用千分位；小於 1 且一般寫法超過
+/// 20 欄、或首位指數大於 19 時改科學記號（`E+`／`E-`，指數至少兩位）。
+/// 這是 Excel 數字轉文字的單一入口；`model::Value::Display` 的 `{n}` 是
+/// 格子顯示用的最短表示，兩者刻意不同（Excel 的 grid 與文字轉換也不同）。
+fn excel_number_text(number: f64) -> String {
+    if number == 0.0 {
+        return "0".to_string();
+    }
+    if !number.is_finite() {
+        return format!("{number}");
+    }
+    // Excel（與 POI 的 NumberToTextConverter）把非正規化 double 印成 "0"。
+    if number.abs() < f64::MIN_POSITIVE {
+        return "0".to_string();
+    }
+    let negative = number < 0.0;
+    let parts = excel_significant_digits(number.abs());
+    let digits = parts.digits;
+    let exp10 = parts.exp10;
+    let mut last = digits.len();
+    while last > 1 && digits[last - 1] == 0 {
+        last -= 1;
+    }
+    let digits = &digits[..last];
+    let count = digits.len();
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    let push_digits = |out: &mut String, digits: &[u8]| {
+        out.extend(digits.iter().map(|digit| char::from(b'0' + digit)));
+    };
+    if exp10 < 0 {
+        let leading = (-exp10 - 1) as usize;
+        if 2 + leading + count > 20 {
+            out.push(char::from(b'0' + digits[0]));
+            if count > 1 {
+                out.push('.');
+                push_digits(&mut out, &digits[1..]);
+            }
+            out.push_str("E-");
+            out.push_str(&format!("{:02}", -exp10));
+        } else {
+            out.push_str("0.");
+            for _ in 0..leading {
+                out.push('0');
+            }
+            push_digits(&mut out, digits);
+        }
+    } else if exp10 > 19 {
+        out.push(char::from(b'0' + digits[0]));
+        if count > 1 {
+            out.push('.');
+            push_digits(&mut out, &digits[1..]);
+        }
+        out.push_str("E+");
+        out.push_str(&format!("{exp10:02}"));
+    } else {
+        let before = exp10 as usize + 1;
+        if before >= count {
+            push_digits(&mut out, digits);
+            for _ in 0..(before - count) {
+                out.push('0');
+            }
+        } else {
+            push_digits(&mut out, &digits[..before]);
+            out.push('.');
+            push_digits(&mut out, &digits[before..]);
+        }
+    }
+    out
 }
 
 /// 型別秩（混合比較用）：數字 0 < 文字 1 < 布林 2（空視數字）。
@@ -954,10 +1174,10 @@ pub struct FunctionSpec {
     pub max_args: Option<usize>,
 }
 
-/// 支援的 10 項函數（固定順序：SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、
-/// IF、AND、OR、NOT）。
+/// 支援的 16 項函數（固定順序：SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、
+/// IF、AND、OR、NOT、ABS、ROUND、LEN、CONCATENATE、ISERROR、IFERROR）。
 pub fn functions() -> &'static [FunctionSpec] {
-    static FUNCTIONS: [FunctionSpec; 10] = [
+    static FUNCTIONS: [FunctionSpec; 16] = [
         FunctionSpec {
             name: "SUM",
             signature: "SUM(數值…)",
@@ -1028,12 +1248,74 @@ pub fn functions() -> &'static [FunctionSpec] {
             min_args: 1,
             max_args: Some(1),
         },
+        FunctionSpec {
+            name: "ABS",
+            signature: "ABS(數值)",
+            summary: "取數值的絕對值。",
+            min_args: 1,
+            max_args: Some(1),
+        },
+        FunctionSpec {
+            name: "ROUND",
+            signature: "ROUND(數值, 位數)",
+            summary: "把數值四捨五入到指定位數。",
+            min_args: 2,
+            max_args: Some(2),
+        },
+        FunctionSpec {
+            name: "LEN",
+            signature: "LEN(文字)",
+            summary: "數出文字的字元數，空白也算。",
+            min_args: 1,
+            max_args: Some(1),
+        },
+        FunctionSpec {
+            name: "CONCATENATE",
+            signature: "CONCATENATE(文字…)",
+            summary: "把多個文字串接成一段。",
+            min_args: 1,
+            max_args: Some(255),
+        },
+        FunctionSpec {
+            name: "ISERROR",
+            signature: "ISERROR(值)",
+            summary: "值是錯誤時回傳 TRUE。",
+            min_args: 1,
+            max_args: Some(1),
+        },
+        FunctionSpec {
+            name: "IFERROR",
+            signature: "IFERROR(值, 錯誤值)",
+            summary: "值為錯誤時改回第二個；未支援名稱的 #NAME? 不吸收。",
+            min_args: 2,
+            max_args: Some(2),
+        },
     ];
     &FUNCTIONS
 }
 
-/// 函數名 → 表項（大小寫無關）；不支援的名字回 `None`。
+/// 剝掉 Excel 檔內的 Future Function 前綴（`_xlfn.`／`_xlws.`，可疊加）。
+///
+/// OOXML 把檔案規格之後新增的函數存成 `_xlfn.IFERROR`、`_xlfn._xlws.FILTERXML`
+/// 這類名字；Excel 的公式列不顯示前綴。查找與指名都先剝掉它，否則真實
+/// 檔案裡的 `IFERROR` 會被當成未支援。前綴是 ASCII，切片長度不變。
+fn normalize_function_name(name: &str) -> &str {
+    let mut name = name;
+    loop {
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower
+            .strip_prefix("_xlfn.")
+            .or_else(|| lower.strip_prefix("_xlws."));
+        match stripped {
+            Some(rest) => name = &name[name.len() - rest.len()..],
+            None => return name,
+        }
+    }
+}
+
+/// 函數名 → 表項（大小寫無關；檔內的 `_xlfn.` 前綴先剝掉）；不支援回 `None`。
 pub fn function(name: &str) -> Option<&'static FunctionSpec> {
+    let name = normalize_function_name(name);
     functions()
         .iter()
         .find(|spec| spec.name.eq_ignore_ascii_case(name))
@@ -1046,6 +1328,24 @@ fn supported_function_list() -> String {
         .map(|spec| spec.name)
         .collect::<Vec<_>>()
         .join("、")
+}
+
+/// 提示列與 `#NAME?` 原因共用的單行預算（80 欄終端）。
+const FUNCTION_LIST_BUDGET: usize = 80;
+
+/// 完整列舉放進提示列的那一行。
+fn function_list_line(list: &str) -> String {
+    format!("支援的函數：{list}　F1 速查")
+}
+
+/// 完整列舉放進提示列是否還容得下（以顯示寬量，CJK 佔 2 欄）。
+fn function_list_fits(list: &str) -> bool {
+    display_width(&function_list_line(list)) <= FUNCTION_LIST_BUDGET
+}
+
+/// 壓縮版列舉：只給個數與 `F1` 指路（放不下時替代整份清單）。
+fn compact_function_list() -> String {
+    format!("共 {} 個，F1 看清單", functions().len())
 }
 
 /// 公式提示列文字（#84）：Insert 中依文字游標前的內容回傳三段之一。
@@ -1076,8 +1376,29 @@ pub fn hint(buffer: &str, before_cursor: &str) -> Option<String> {
 }
 
 /// 函數清單段（取自函數表，附公式速查的 `F1` 指路）。
+///
+/// 完整列舉超出 80 欄預算時改成「共 N 個，F1 看清單」：單行不換行，速查
+/// 仍是唯一的完整清單（`FunctionSpec` 自動產生）。
 fn function_list_hint() -> String {
-    format!("支援的函數：{}　F1 速查", supported_function_list())
+    function_list_hint_for(&supported_function_list())
+}
+
+/// [`function_list_hint`] 的格式化本體（以 `list` 參數供容量邊界測試）。
+fn function_list_hint_for(list: &str) -> String {
+    if function_list_fits(list) {
+        function_list_line(list)
+    } else {
+        format!("支援的函數：{}", compact_function_list())
+    }
+}
+
+/// `#NAME?` 原因的函數清單句（與提示列共用 80 欄容量線）。
+fn function_list_sentence(list: &str) -> String {
+    if function_list_fits(list) {
+        format!("支援的函數只有 {list}。")
+    } else {
+        format!("支援的函數{}。", compact_function_list())
+    }
 }
 
 /// `typed` 只含字母且是某個表內函數名的前綴（大小寫無關）。
@@ -1164,9 +1485,10 @@ pub fn error_explanation(code: &CellError) -> &'static str {
 /// 錯誤值的白話原因（公式列用）；不是錯誤值回 `None`。
 ///
 /// 錯誤代碼維持 5 個無酬載 unit variant，原因在渲染時由公式原文推導。
-/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序）與支援清單；
-/// 找不到名字時（例如錯誤值由參照透傳）仍給支援清單。`#VALUE!` 只在
-/// 此處（公式列）補上 `按 F1 開公式速查看語法。` 的下一步。
+/// `#NAME?` 會依原文補上表外名字（去重、保留書寫順序；函數呼叫與裸名
+/// 分開指名，#158）與支援清單；找不到名字時（例如錯誤值由參照透傳）仍給
+/// 支援清單。`#VALUE!` 只在此處（公式列）補上 `按 F1 開公式速查看語法。`
+/// 的下一步。
 pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
     let Value::Error(code) = value else {
         return None;
@@ -1181,14 +1503,44 @@ pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
     Some(format!("{code}：{reason}"))
 }
 
+/// 公式原文裡的未支援名字（書寫順序、大小寫無關去重）。
+///
+/// [`error_reason`] 的 `#NAME?` 原因、提交接縫的重算揭露（#157）與範圍
+/// 編輯的統計（#158）共用這一份判準；對外只回名字，不暴露 AST。語法
+/// 解析不了時回空集合：錯誤值可能來自參照透傳，原文本身沒有名字可報。
+pub fn unsupported_names(formula: &str) -> Vec<String> {
+    written_names(formula)
+        .unsupported
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// 落格 `#NAME?` 的指名子句（#158）：函數呼叫與裸名分開指名，各組依
+/// 書寫順序、大小寫無關去重。
+///
+/// `limit` 為 `Some(n)` 時只取前 n 個名字，還有更多就以「等」收尾；
+/// 原文沒有未支援名字（例如錯誤值由參照透傳）回 `None`。提交狀態列與
+/// 公式列共用同一組詞（ADR-0033 decision 5）。
+pub fn unsupported_cause(formula: &str, limit: Option<usize>) -> Option<String> {
+    let written = written_names(formula);
+    if written.unsupported.is_empty() {
+        return None;
+    }
+    Some(unsupported_clause(&written.unsupported, limit))
+}
+
 /// `#NAME?` 的細節：未支援名字 + 支援的函數清單。
+///
+/// 函數清單與提示列共用同一條 80 欄容量線：完整列舉放得下才列舉，否則
+/// 只給「共 N 個，F1 看清單」（與提示列同一組詞）。
 fn name_reason(formula: &str) -> String {
     let supported = supported_function_list();
-    let (unknown, bare_functions) = written_names(formula);
-    let cause = if !unknown.is_empty() {
+    let written = written_names(formula);
+    let cause = if !written.unsupported.is_empty() {
         // 表外函數呼叫或裸名：指名並列清單。
-        format!("不支援的名稱 {}。", unknown.join("、"))
-    } else if let Some(name) = bare_functions.first() {
+        format!("{}。", unsupported_clause(&written.unsupported, None))
+    } else if let Some(name) = written.missing_parens.first() {
         // 表內函數少了括號：不是「不支援」，而是教它怎麼接。
         let signature = function(name)
             .map(|spec| spec.signature)
@@ -1198,7 +1550,66 @@ fn name_reason(formula: &str) -> String {
         // 原文沒有名字可報（例如錯誤值由參照透傳）：沿用通用說明。
         error_explanation(&CellError::Name).to_string()
     };
-    format!("{cause}支援的函數只有 {supported}。")
+    format!("{cause}{}", function_list_sentence(&supported))
+}
+
+/// 表外名字在原文裡的寫法（#158）：指名時用的分類。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenAs {
+    /// 函數呼叫（`Expr::Func`），例如 `VLOOKUP(...)`。
+    Function,
+    /// 裸名（`Expr::Name`），例如 `=FOO`。
+    Name,
+}
+
+/// 子樹是否含表外名字（IFERROR 的 `#NAME?` 誠實條款用）。
+///
+/// 未支援名字造成的 `#NAME?` 若被 IFERROR 換成 fallback，等於把「本機算
+/// 不出來」偽裝成一個看起來成功的值；這條判斷讓它透傳，照 ADR-0033 揭露。
+fn expr_has_unsupported_names(expr: &Expr) -> bool {
+    let mut written = WrittenNames {
+        unsupported: Vec::new(),
+        missing_parens: Vec::new(),
+    };
+    collect_unsupported(expr, &mut written);
+    !written.unsupported.is_empty()
+}
+
+/// [`written_names`] 的結果。
+struct WrittenNames {
+    /// 表外名字與寫法（書寫順序、大小寫無關去重）。
+    unsupported: Vec<(String, WrittenAs)>,
+    /// 表內函數少了括號的裸名（書寫順序、去重）。
+    missing_parens: Vec<String>,
+}
+
+/// 把一段表外名字併成指名子句（不含句號）：呼叫列「不支援的函數」，
+/// 裸名列「不支援的名稱」；`limit` 見 [`unsupported_cause`]。
+fn unsupported_clause(names: &[(String, WrittenAs)], limit: Option<usize>) -> String {
+    let shown = match limit {
+        Some(limit) => &names[..names.len().min(limit)],
+        None => names,
+    };
+    let mut functions = Vec::new();
+    let mut bare = Vec::new();
+    for (name, written_as) in shown {
+        match written_as {
+            WrittenAs::Function => functions.push(name.as_str()),
+            WrittenAs::Name => bare.push(name.as_str()),
+        }
+    }
+    let mut clauses = Vec::new();
+    if !functions.is_empty() {
+        clauses.push(format!("不支援的函數 {}", functions.join("、")));
+    }
+    if !bare.is_empty() {
+        clauses.push(format!("不支援的名稱 {}", bare.join("、")));
+    }
+    let mut clause = clauses.join("；");
+    if !clause.is_empty() && limit.is_some_and(|limit| names.len() > limit) {
+        clause.push_str(" 等");
+    }
+    clause
 }
 
 /// 解析原文並收集兩類名字（皆書寫順序、大小寫無關去重）。
@@ -1206,41 +1617,49 @@ fn name_reason(formula: &str) -> String {
 /// - 表外名字（函數呼叫或裸名）：`#NAME?` 要指名的對象。
 /// - 表內函數但少了括號的裸名：`=SUM` 這類輸入的專屬說明。
 ///
-/// 語法無法解析時回空集合：`#NAME?` 可能是參照透傳，原文本身沒有名字可報。
-fn written_names(formula: &str) -> (Vec<String>, Vec<String>) {
-    let Ok(expr) = parse(formula) else {
-        return (Vec::new(), Vec::new());
+/// 語法無法解析時回空的結果：`#NAME?` 可能是參照透傳，原文本身沒有名字
+/// 可報。
+fn written_names(formula: &str) -> WrittenNames {
+    let mut written = WrittenNames {
+        unsupported: Vec::new(),
+        missing_parens: Vec::new(),
     };
-    let mut unknown = Vec::new();
-    let mut bare_functions = Vec::new();
-    collect_unsupported(&expr, &mut unknown, &mut bare_functions);
-    (unknown, bare_functions)
+    let Ok(expr) = parse(formula) else {
+        return written;
+    };
+    collect_unsupported(&expr, &mut written);
+    written
 }
 
 /// 走訪 AST 收集表外名字（`Func` 呼叫與 `Name` 裸名），並另收表內裸名。
-fn collect_unsupported(expr: &Expr, unknown: &mut Vec<String>, bare_functions: &mut Vec<String>) {
+fn collect_unsupported(expr: &Expr, written: &mut WrittenNames) {
     match expr {
         Expr::Func(name, args) => {
             if function(name).is_none() {
-                push_name_once(unknown, name);
+                push_name_once(
+                    &mut written.unsupported,
+                    normalize_function_name(name),
+                    WrittenAs::Function,
+                );
             }
             for arg in args {
-                collect_unsupported(arg, unknown, bare_functions);
+                collect_unsupported(arg, written);
             }
         }
         Expr::Name(name) => {
+            let name = normalize_function_name(name);
             if function(name).is_none() {
-                push_name_once(unknown, name);
+                push_name_once(&mut written.unsupported, name, WrittenAs::Name);
             } else {
-                push_name_once(bare_functions, name);
+                push_bare_once(&mut written.missing_parens, name);
             }
         }
         Expr::Binary(_, left, right) => {
-            collect_unsupported(left, unknown, bare_functions);
-            collect_unsupported(right, unknown, bare_functions);
+            collect_unsupported(left, written);
+            collect_unsupported(right, written);
         }
         Expr::Neg(inner) | Expr::Pos(inner) | Expr::Percent(inner) => {
-            collect_unsupported(inner, unknown, bare_functions);
+            collect_unsupported(inner, written);
         }
         Expr::Number(_)
         | Expr::Text(_)
@@ -1251,8 +1670,15 @@ fn collect_unsupported(expr: &Expr, unknown: &mut Vec<String>, bare_functions: &
     }
 }
 
-/// 依書寫順序收集名字，大小寫無關去重。
-fn push_name_once(out: &mut Vec<String>, name: &str) {
+/// 依書寫順序收集名字（附寫法），大小寫無關去重。
+fn push_name_once(out: &mut Vec<(String, WrittenAs)>, name: &str, written_as: WrittenAs) {
+    if !out.iter().any(|(seen, _)| seen.eq_ignore_ascii_case(name)) {
+        out.push((name.to_string(), written_as));
+    }
+}
+
+/// 依書寫順序收集表內裸名，大小寫無關去重。
+fn push_bare_once(out: &mut Vec<String>, name: &str) {
     if !out.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
         out.push(name.to_string());
     }
@@ -1313,7 +1739,26 @@ pub fn cheat_sheet_lines() -> Vec<String> {
     lines
 }
 
-/// 求 10 函數（`IF` 惰性短路，其餘 eager；名大小寫無關；未知 `#NAME?`）。
+/// 直接範圍引數 → `#VALUE!`（MVP 無 spill）。
+///
+/// Excel 365 對範圍會溢出、舊版靠隱含交集；本機沒有動態陣列，一律型別錯誤。
+/// `ISERROR`／`IFERROR` 的第一個引數要先過這一關，否則範圍的錯誤會被當成
+/// 可吸收的錯誤值。
+fn reject_range_arg(expr: &Expr) -> Result<(), CellError> {
+    if matches!(expr, Expr::Range(_)) {
+        Err(CellError::Value)
+    } else {
+        Ok(())
+    }
+}
+
+/// 求純量引數（範圍 → `#VALUE!`；MVP 無 spill）。
+fn eval_scalar_arg(expr: &Expr, ctx: &Ctx) -> Result<Value, CellError> {
+    reject_range_arg(expr)?;
+    eval_expr(expr, ctx)
+}
+
+/// 求函數（`IF`／`IFERROR` 惰性，其餘 eager；名大小寫無關；未知 `#NAME?`）。
 ///
 /// 分派先以 [`function`] 查找為閘門（#82），參數個數只由表項決定；未知名字
 /// 與表外名字一律 `#NAME?`。
@@ -1380,11 +1825,8 @@ fn eval_func(name: &str, args: &[Expr], ctx: &Ctx) -> Result<Value, CellError> {
             Ok(Value::Number(n as f64))
         }
         "IF" => {
-            // 條件若為範圍 → `#VALUE!`（MVP 無 spill）。
-            if matches!(args[0], Expr::Range(_)) {
-                return Err(CellError::Value);
-            }
-            let cond_v = eval_expr(&args[0], ctx)?;
+            // 條件若為範圍 → `#VALUE!`（MVP 無 spill；由 `eval_scalar_arg` 擋）。
+            let cond_v = eval_scalar_arg(&args[0], ctx)?;
             let cond = to_bool(&cond_v)?;
             if cond {
                 eval_expr(&args[1], ctx)
@@ -1422,11 +1864,62 @@ fn eval_func(name: &str, args: &[Expr], ctx: &Ctx) -> Result<Value, CellError> {
             Ok(Value::Bool(false))
         }
         "NOT" => {
-            if matches!(args[0], Expr::Range(_)) {
-                return Err(CellError::Value);
-            }
-            let v = eval_expr(&args[0], ctx)?;
+            let v = eval_scalar_arg(&args[0], ctx)?;
             Ok(Value::Bool(!to_bool(&v)?))
+        }
+        "ABS" => {
+            let v = eval_scalar_arg(&args[0], ctx)?;
+            Ok(Value::Number(to_number(&v)?.abs()))
+        }
+        "ROUND" => {
+            let number = to_number(&eval_scalar_arg(&args[0], ctx)?)?;
+            let digits = to_number(&eval_scalar_arg(&args[1], ctx)?)?;
+            Ok(Value::Number(round_excel(number, digits)?))
+        }
+        "LEN" => {
+            let text = to_concat_string(&eval_scalar_arg(&args[0], ctx)?)?;
+            Ok(Value::Number(text.chars().count() as f64))
+        }
+        "ISERROR" => {
+            // 範圍不是 TRUE：先擋範圍，再吸收其他錯誤值。求值器的錯誤有兩種
+            // 形狀：函數／運算以 `Err` 回報，儲存格參照以 `Ok(Value::Error)`
+            // 回報（錯誤值是值的一種），兩者都算「是錯誤」。
+            reject_range_arg(&args[0])?;
+            let is_error = match eval_expr(&args[0], ctx) {
+                Err(_) | Ok(Value::Error(_)) => true,
+                Ok(_) => false,
+            };
+            Ok(Value::Bool(is_error))
+        }
+        "IFERROR" => {
+            // 第一個引數是範圍：沒有 spill，型別錯誤（不是 fallback）。
+            reject_range_arg(&args[0])?;
+            match eval_expr(&args[0], ctx) {
+                // 正常的值（含 Empty）直接回傳：第二個引數不需求值。
+                Ok(value) if !matches!(value, Value::Error(_)) => Ok(value),
+                // 未支援名字的 #NAME?：不透傳成 fallback（見 ADR-0033）。
+                Err(CellError::Name) if expr_has_unsupported_names(&args[0]) => {
+                    Err(CellError::Name)
+                }
+                // 其他錯誤（函數的 `Err` 或參照讀到的 `Ok(Error)`）：吸收並
+                // 求第二個引數；第二個引數自己的錯誤照常透傳。
+                _ => eval_scalar_arg(&args[1], ctx),
+            }
+        }
+        "CONCATENATE" => {
+            // 純量串接：範圍不展平（Excel 的 CONCATENATE 不吃範圍），
+            // 錯誤透傳。Excel 上限：255 個引數、結果 32,767 字元。
+            let mut out = String::new();
+            let mut chars = 0usize;
+            for arg in args {
+                let text = to_concat_string(&eval_scalar_arg(arg, ctx)?)?;
+                chars += text.chars().count();
+                if chars > 32_767 {
+                    return Err(CellError::Value);
+                }
+                out.push_str(&text);
+            }
+            Ok(Value::Text(out))
         }
         // 表項沒有分派行為時回 `#NAME?`；由「每個表項以最小合法參數求值不得
         // 回 `#NAME?`」的測試抓到（表內不得有孤兒）。
@@ -1998,6 +2491,339 @@ mod tests {
         assert_eq!(value_at(&wb, "B10"), Value::Bool(true));
     }
 
+    // ── 函數擴充第一批（#159） ─────────────────────────
+
+    #[test]
+    fn abs_returns_the_magnitude_with_excel_coercion() {
+        // Excel：ABS 是數值函數，會做型別強制（文字數字、布林、空白＝0），
+        // 錯誤透傳；範圍沒有 spill，直接引數一律 #VALUE!。
+        let wb = wb_with(&[("A1", "5")]);
+        assert_eq!(evaluate("=ABS(-2)", &wb, 0), Value::Number(2.0));
+        assert_eq!(evaluate("=ABS(-0.5)", &wb, 0), Value::Number(0.5));
+        assert_eq!(evaluate("=ABS(\"-2\")", &wb, 0), Value::Number(2.0));
+        assert_eq!(evaluate("=ABS(TRUE)", &wb, 0), Value::Number(1.0));
+        assert_eq!(evaluate("=ABS(B9)", &wb, 0), Value::Number(0.0), "空白＝0");
+        assert_eq!(
+            evaluate("=ABS(\"abc\")", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        assert_eq!(evaluate("=ABS(1/0)", &wb, 0), Value::Error(CellError::Div0));
+        assert_eq!(
+            evaluate("=ABS(A1:A2)", &wb, 0),
+            Value::Error(CellError::Value),
+            "沒有 spill，範圍引數是 #VALUE!"
+        );
+        assert_eq!(evaluate("=ABS()", &wb, 0), Value::Error(CellError::Value));
+        assert_eq!(
+            evaluate("=ABS(1,2)", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        // 超大值仍有限，不得變成 inf。
+        assert_eq!(evaluate("=ABS(-1E308)", &wb, 0), Value::Number(1e308));
+    }
+
+    #[test]
+    fn round_uses_excel_decimal_half_away_from_zero() {
+        // #159 陷阱：Excel 在十進位格（最多 15 位有效數字）上 half away from
+        // zero，不是二進位、也不是 banker's rounding。naive
+        // `(x*100).round()/100` 會把 2.675 給成 2.67、2.15 給成 2.1。
+        let wb = Workbook::new();
+        let cases = [
+            ("=ROUND(2.675,2)", 2.68),
+            ("=ROUND(1.005,2)", 1.01),
+            ("=ROUND(2.15,1)", 2.2),
+            ("=ROUND(2.149,1)", 2.1),
+            ("=ROUND(-1.475,2)", -1.48),
+            ("=ROUND(23.7825,2)", 23.78),
+            ("=ROUND(0.1+0.2,2)", 0.3),
+            ("=ROUND(2.5,0)", 3.0),
+            ("=ROUND(-2.5,0)", -3.0),
+            ("=ROUND(0.5,0)", 1.0),
+            ("=ROUND(21.5,-1)", 20.0),
+            ("=ROUND(626.3,-3)", 1000.0),
+            ("=ROUND(1.98,-1)", 0.0),
+            ("=ROUND(950,-2)", 1000.0),
+            ("=ROUND(-0.4,0)", 0.0),
+            ("=ROUND(1.234567890123456,20)", 1.23456789012346),
+            ("=ROUND(1.234567890123456,14)", 1.23456789012346),
+            ("=ROUND(0.1+0.2,20)", 0.3),
+            ("=ROUND(\"2.5\",0)", 3.0),
+        ];
+        for (formula, want) in cases {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Number(want),
+                "{formula} 必須符合 Excel 的十進位捨入"
+            );
+        }
+        // 參數邊界與錯誤透傳。
+        for formula in [
+            "=ROUND(1)",
+            "=ROUND(1,2,3)",
+            "=ROUND(A1:A2,0)",
+            "=ROUND(1,\"x\")",
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(CellError::Value),
+                "{formula} 是型別錯誤"
+            );
+        }
+        assert_eq!(
+            evaluate("=ROUND(1/0,2)", &wb, 0),
+            Value::Error(CellError::Div0)
+        );
+    }
+
+    #[test]
+    fn concat_operator_uses_excel_general_number_text() {
+        // #159：Excel 的 `&` 與 CONCATENATE 都把數字轉成 General 文字——最多
+        // 15 位有效數字、不用最短 round-trip 表示、必要時才用科學記號（指數
+        // 至少兩位、正號也寫）。`{n}` 的 0.30000000000000004 不是 Excel。
+        let wb = Workbook::new();
+        for (formula, want) in [
+            ("=1/3&\"\"", "0.333333333333333"),
+            ("=0.1+0.2&\"\"", "0.3"),
+            ("=1E20&\"\"", "1E+20"),
+            ("=1E-8&\"\"", "0.00000001"),
+            ("=1E-19&\"\"", "1E-19"),
+            ("=1E-320&\"\"", "0"),
+            ("=1.2345678901234568E15&\"\"", "1234567890123460"),
+            ("=-1.5&\"\"", "-1.5"),
+            ("=TRUE&\"\"", "TRUE"),
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Text(want.to_string()),
+                "{formula} 必須用 Excel 的 General 數字文字"
+            );
+        }
+    }
+
+    #[test]
+    fn len_counts_excel_version_two_characters() {
+        // #159 陷阱：Excel 365 Compatibility Version 2（2026-04 起新檔預設）
+        // 把代理對 emoji 算 1 個字元；舊檔（Version 1）算 2。組合字元仍分開
+        // 算。本機採 Version 2，即 Unicode scalar 數。
+        let wb = Workbook::new();
+        for (formula, want) in [
+            ("=LEN(\"abc\")", 3.0),
+            ("=LEN(\"\")", 0.0),
+            ("=LEN(\"你\")", 1.0),
+            ("=LEN(\"😀\")", 1.0),
+            ("=LEN(\"e\u{301}\")", 2.0),
+            ("=LEN(1/3)", 17.0),
+            ("=LEN(123)", 3.0),
+            ("=LEN(-1.5)", 4.0),
+            ("=LEN(TRUE)", 4.0),
+            ("=LEN(1E20)", 5.0),
+            ("=LEN(B9)", 0.0),
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Number(want),
+                "{formula} 必須符合 Excel 的字元數"
+            );
+        }
+        for formula in ["=LEN()", "=LEN(1,2)", "=LEN(A1:A2)"] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(CellError::Value),
+                "{formula} 是型別錯誤"
+            );
+        }
+        assert_eq!(evaluate("=LEN(1/0)", &wb, 0), Value::Error(CellError::Div0));
+    }
+
+    #[test]
+    fn concatenate_joins_scalars_with_excel_text_rules() {
+        // #159：CONCATENATE 只吃純量，不吃範圍（CONCAT 才吃）；數字用
+        // General 文字、布林 TRUE/FALSE、空白是空字串、錯誤透傳不吸收。
+        let wb = Workbook::new();
+        for (formula, want) in [
+            ("=CONCATENATE(\"a\",\"b\",\"c\")", "abc"),
+            ("=CONCATENATE(1,2)", "12"),
+            ("=CONCATENATE(1/3,\"\")", "0.333333333333333"),
+            ("=CONCATENATE(0.1+0.2)", "0.3"),
+            ("=CONCATENATE(TRUE,FALSE)", "TRUEFALSE"),
+            ("=CONCATENATE(1E20)", "1E+20"),
+            ("=CONCATENATE(1E-320)", "0"),
+            ("=CONCATENATE(B9,\"x\")", "x"),
+            ("=CONCATENATE(\"\")", ""),
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Text(want.to_string()),
+                "{formula} 必須符合 Excel 的文字串接"
+            );
+        }
+        // 範圍／陣列：Excel 的 CONCATENATE 回 #VALUE!（這是與 SUM 展平不同
+        // 的語義，不能沿用 flatten_args）。
+        for formula in ["=CONCATENATE(A1:A2)", "=CONCATENATE(A1:A1)"] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(CellError::Value),
+                "{formula} 不得展平範圍"
+            );
+        }
+        assert_eq!(
+            evaluate("=CONCATENATE(\"a\",1/0)", &wb, 0),
+            Value::Error(CellError::Div0)
+        );
+        assert_eq!(
+            evaluate("=CONCATENATE()", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        // Excel：1–255 個引數。
+        let ok = vec!["1"; 255].join(",");
+        assert_eq!(
+            evaluate(&format!("=CONCATENATE({ok})"), &wb, 0),
+            Value::Text("1".repeat(255))
+        );
+        let too_many = vec!["1"; 256].join(",");
+        assert_eq!(
+            evaluate(&format!("=CONCATENATE({too_many})"), &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        // Excel：結果超過 32,767 字元＝#VALUE!；剛好 32,767 可以。
+        let full = "a".repeat(32767);
+        assert_eq!(
+            evaluate(&format!("=CONCATENATE(\"{full}\")"), &wb, 0),
+            Value::Text(full)
+        );
+        assert_eq!(
+            evaluate(
+                &format!("=CONCATENATE(\"{}\",\"b\")", "a".repeat(32767)),
+                &wb,
+                0
+            ),
+            Value::Error(CellError::Value)
+        );
+    }
+
+    #[test]
+    fn iserror_absorbs_errors_but_not_ranges() {
+        // #159：ISERROR 把任何錯誤值轉成 TRUE，錯誤不往外傳；範圍沒有
+        // spill，直接範圍引數是 #VALUE!（不是 TRUE）。未支援函數的
+        // `#NAME?` 也是錯誤值 → TRUE，這是誠實的「本機有錯」布林。
+        let mut wb = wb_with(&[("A1", "=1/0"), ("A2", "=#NAME?")]);
+        recalc_all(&mut wb);
+        assert_eq!(
+            value_at(&wb, "A1"),
+            Value::Error(CellError::Div0),
+            "fixture A1"
+        );
+        assert_eq!(
+            value_at(&wb, "A2"),
+            Value::Error(CellError::Name),
+            "fixture A2"
+        );
+        for (formula, want) in [
+            ("=ISERROR(1/0)", true),
+            ("=ISERROR(\"x\")", false),
+            ("=ISERROR(1)", false),
+            ("=ISERROR(B9)", false),
+            ("=ISERROR(#NAME?)", true),
+            ("=ISERROR(A1)", true),
+            ("=ISERROR(A2)", true),
+            ("=ISERROR(VLOOKUP(1,A1:A2,2,FALSE))", true),
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Bool(want),
+                "{formula} 必須回布林、不把錯誤往外傳"
+            );
+        }
+        for formula in ["=ISERROR()", "=ISERROR(1,2)", "=ISERROR(A1:A2)"] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(CellError::Value),
+                "{formula} 是型別錯誤（範圍不是 TRUE）"
+            );
+        }
+    }
+
+    #[test]
+    fn iferror_absorbs_errors_lazily_but_not_unsupported_name_errors() {
+        // #159：IFERROR 只吸收第一個引數的錯誤；第二個引數只在需要時求值、
+        // 它的錯誤要透傳（Excel 同）。誠實條款：未支援名字造成的 `#NAME?`
+        // 不吸收——否則 `IFERROR(VLOOKUP(...), "找不到")` 會把每一列都變成
+        // 「找不到」，偽裝成成功的資料值（ADR-0033「值不假裝」）。
+        let mut wb = wb_with(&[("A1", "=1/0"), ("A2", "=#NAME?")]);
+        recalc_all(&mut wb);
+        for (formula, want) in [
+            ("=IFERROR(1/0,\"x\")", Value::Text("x".to_string())),
+            ("=IFERROR(A1,\"x\")", Value::Text("x".to_string())),
+            ("=IFERROR(1,\"x\")", Value::Number(1.0)),
+            ("=IFERROR(\"ok\",1/0)", Value::Text("ok".to_string())),
+            ("=IFERROR(TRUE,\"x\")", Value::Bool(true)),
+            ("=IFERROR(B9,\"x\")", Value::Empty),
+            ("=IFERROR(#NAME?,\"x\")", Value::Text("x".to_string())),
+            ("=IFERROR(A2,\"x\")", Value::Text("x".to_string())),
+            ("=IFERROR(SUM,\"x\")", Value::Text("x".to_string())),
+            ("=IFERROR(1,VLOOKUP(1,A1:A2,2,FALSE))", Value::Number(1.0)),
+            (
+                "=IFERROR(IF(FALSE,VLOOKUP(1,A1:A2,2,FALSE),0),\"x\")",
+                Value::Number(0.0),
+            ),
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                want,
+                "{formula} 的 IFERROR 語義不符"
+            );
+        }
+        // 第二個引數的錯誤不被 IFERROR 吸收（Excel 同）。
+        for (formula, want) in [
+            ("=IFERROR(1/0,1/0)", CellError::Div0),
+            ("=IFERROR(1/0,VLOOKUP(1,A1:A2,2,FALSE))", CellError::Name),
+            ("=IFERROR(1/0,A1:A2)", CellError::Value),
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(want.clone()),
+                "{formula} 的第二個引數錯誤必須透傳"
+            );
+        }
+        // 誠實條款：未支援名字的 #NAME? 不透傳成 fallback。
+        for formula in [
+            "=IFERROR(VLOOKUP(1,A1:A2,2,FALSE),\"x\")",
+            "=IFERROR(IF(TRUE,VLOOKUP(1,A1:A2,2,FALSE),0),\"x\")",
+            "=IFERROR(FOO,\"x\")",
+            "=IFERROR(SUM(FOO),\"x\")",
+        ] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(CellError::Name),
+                "{formula} 不得把未支援名字的 #NAME? 換成 fallback"
+            );
+        }
+        // xlsx 檔把「檔案規格之後」的函數存成 `_xlfn.IFERROR`；查找要剝掉
+        // 前綴，否則真實檔案裡的 IFERROR 會被當成未支援。指名時也回不帶前綴
+        // 的名字（Excel 的 UI 不顯示它）。
+        assert_eq!(
+            evaluate("=_xlfn.IFERROR(1/0,\"x\")", &wb, 0),
+            Value::Text("x".to_string())
+        );
+        assert_eq!(
+            function("_xlfn.IFERROR").map(|spec| spec.name),
+            Some("IFERROR")
+        );
+        assert_eq!(unsupported_names("=_xlfn.TEXTJOIN(A1)"), vec!["TEXTJOIN"]);
+        // 第一個引數是直接範圍：Excel 沒有 spill，這是型別錯誤，不是 fallback。
+        assert_eq!(
+            evaluate("=IFERROR(A1:A2,\"x\")", &wb, 0),
+            Value::Error(CellError::Value)
+        );
+        for formula in ["=IFERROR(1)", "=IFERROR(1,2,3)"] {
+            assert_eq!(
+                evaluate(formula, &wb, 0),
+                Value::Error(CellError::Value),
+                "{formula} 的參數個數錯誤"
+            );
+        }
+    }
+
     #[test]
     fn formula_accepts_the_full_excel_grid_and_rejects_beyond_it() {
         // #117：grid 內每個位址都有效（含 XFD1048576）；0-based 第 1,048,576
@@ -2165,15 +2991,31 @@ mod tests {
     // ── 函數表與錯誤說明（#82） ─────────────────────────
 
     #[test]
-    fn function_table_has_ten_entries_in_fixed_order() {
-        // 函數表是唯一真相源：名稱、順序固定 10 項；查找大小寫無關。
+    fn function_table_has_sixteen_entries_in_fixed_order() {
+        // 函數表是唯一真相源：既有 10 項順序不變，#159 的 6 項接在後面；
+        // 查找大小寫無關。
         let names: Vec<&str> = functions().iter().map(|spec| spec.name).collect();
         assert_eq!(
             names,
             [
-                "SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "IF", "AND", "OR", "NOT"
+                "SUM",
+                "AVERAGE",
+                "MIN",
+                "MAX",
+                "COUNT",
+                "COUNTA",
+                "IF",
+                "AND",
+                "OR",
+                "NOT",
+                "ABS",
+                "ROUND",
+                "LEN",
+                "CONCATENATE",
+                "ISERROR",
+                "IFERROR"
             ],
-            "函數表必須恰好是這 10 項且順序固定"
+            "函數表必須恰好是這 16 項且順序固定"
         );
         for spec in functions() {
             assert_eq!(
@@ -2201,22 +3043,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn future_function_prefixes_normalize_for_lookup_and_naming() {
+        // xlsx／xlsb 檔把檔案規格之後的函數存成 `_xlfn.IFERROR`；查找與
+        // 指名都剝掉前綴（Excel 的 UI 不顯示它），但公式原文不動。
+        for (written, want) in [
+            ("_xlfn.IFERROR", "IFERROR"),
+            ("_XLFN.IFERROR", "IFERROR"),
+            ("_xlws.WEBSERVICE", "WEBSERVICE"),
+            ("_xlfn._xlws.FILTERXML", "FILTERXML"),
+            ("IFERROR", "IFERROR"),
+        ] {
+            assert_eq!(normalize_function_name(written), want, "{written}");
+        }
+        assert_eq!(function("_xlfn.ROUND").map(|spec| spec.name), Some("ROUND"));
+        assert!(function("_xlfn.NOT_A_FUNCTION").is_none());
+    }
+
     // ── 公式提示列（#84） ────────────────────────────────
 
     #[test]
-    fn hint_lists_the_table_functions_before_any_call() {
-        // 還沒進函數：清單取自函數表（不得手寫第二份），附 `F1` 速查指路。
-        // 判定只看游標前文字：空白、大小寫與函數名前綴都算「還沒進函數」。
+    fn hint_counts_the_table_functions_before_any_call() {
+        // 還沒進函數：清單取自函數表（不得手寫第二份）。#159 起 16 個函數
+        // 的完整列舉放不下 80 欄，所以是「共 16 個，F1 看清單」；判定只看
+        // 游標前文字：空白、大小寫與函數名前綴都算「還沒進函數」。
         let list = hint("=", "=").expect("formula input needs a hint");
-        for spec in functions() {
-            assert!(
-                list.contains(spec.name),
-                "the hint must list {} from the function table:\n{list}",
-                spec.name
-            );
-        }
+        assert_eq!(
+            list, COMPACT_HINT,
+            "the hint must use the count form when the enumeration exceeds 80 columns"
+        );
         assert!(
-            list.contains("F1 速查"),
+            list.contains("F1"),
             "the function list must point at F1 公式速查:\n{list}"
         );
         for (buffer, before_cursor) in [
@@ -2245,6 +3102,45 @@ mod tests {
     }
 
     #[test]
+    fn function_list_capacity_is_eighty_display_columns() {
+        // #159：容量線是實際顯示寬（CJK 2 欄）的 80 欄，不是函數個數。
+        // 提示列：12（標籤）＋列舉＋9（F1 指路），所以 55 欄放得下、60 欄不行。
+        assert!(function_list_fits(&"A".repeat(55)));
+        assert!(!function_list_fits(&"A".repeat(60)));
+        assert_eq!(
+            function_list_hint_for("SUM、ABS"),
+            "支援的函數：SUM、ABS　F1 速查",
+            "放得下時仍列舉全部名字"
+        );
+        assert_eq!(
+            function_list_hint_for(&"A".repeat(60)),
+            COMPACT_HINT,
+            "放不下時只給個數與 F1 指路"
+        );
+        // 原因句用同一條容量線與同一組詞。
+        assert_eq!(
+            function_list_sentence("SUM、ABS"),
+            "支援的函數只有 SUM、ABS。"
+        );
+        assert_eq!(
+            function_list_sentence(&"A".repeat(60)),
+            format!("{SUPPORTED_SUMMARY}。")
+        );
+        // 目前 16 個函數的完整列舉寬 124 欄：兩個表面都必須壓縮且 ≤ 80 欄。
+        let full = supported_function_list();
+        assert!(!function_list_fits(&full));
+        let hint = hint("=", "=").expect("formula input needs a hint");
+        assert_eq!(hint, COMPACT_HINT);
+        assert!(display_width(&hint) <= 80, "{hint}");
+        for formula in ["=SUMIF(A1:A2)", "=A1"] {
+            let reason = error_reason(formula, &Value::Error(CellError::Name))
+                .expect("an error value has a reason");
+            assert!(reason.contains(SUPPORTED_SUMMARY), "{reason}");
+            assert!(display_width(&reason) <= 80, "{formula}: {reason}");
+        }
+    }
+
+    #[test]
     fn hint_shows_the_open_functions_signature_and_summary() {
         // 最內層未閉合 `(` 的識別字是表內函數（名稱與括號間允許空白）。
         for (buffer, before_cursor, name) in [
@@ -2254,6 +3150,8 @@ mod tests {
             ("=SUM(A1, B1)", "=SUM(A1,", "SUM"),
             ("=IF(1,SUM(A1)", "=IF(1,SUM(", "SUM"),
             ("=IF(SUM(1),2)", "=IF(SUM(1),", "IF"),
+            // 檔內前綴不影響簽名提示（不改原文）。
+            ("=_xlfn.IFERROR(1,", "=_xlfn.IFERROR(1,", "IFERROR"),
         ] {
             let text = hint(buffer, before_cursor).expect("inside a call needs a hint");
             let spec = function(name).expect("table lookup");
@@ -2348,6 +3246,12 @@ mod tests {
                 "AND" => ("", Value::Bool(true)),
                 "OR" => ("", Value::Bool(false)),
                 "NOT" => ("TRUE", Value::Bool(false)),
+                "ABS" => ("-1", Value::Number(1.0)),
+                "ROUND" => ("1.5,0", Value::Number(2.0)),
+                "LEN" => ("\"x\"", Value::Number(1.0)),
+                "CONCATENATE" => ("\"x\"", Value::Text("x".to_string())),
+                "ISERROR" => ("1/0", Value::Bool(true)),
+                "IFERROR" => ("1/0,\"x\"", Value::Text("x".to_string())),
                 other => panic!("表項 {other} 沒有分派期望；補上分派與此清單"),
             };
             let formula = format!("={}({args})", spec.name);
@@ -2374,7 +3278,8 @@ mod tests {
 
     #[test]
     fn function_table_argument_counts_match_dispatch_boundaries() {
-        // 參數個數：IF 2–3、NOT 恰好 1、其餘依既有語義接受 0 個以上。
+        // 參數個數：IF 2–3、NOT／ABS／LEN／ISERROR 恰好 1、ROUND／IFERROR
+        // 恰好 2、CONCATENATE 1–255、其餘依既有語義接受 0 個以上。
         let wb = Workbook::new();
         let expected = [
             ("SUM", 0, None),
@@ -2387,6 +3292,12 @@ mod tests {
             ("AND", 0, None),
             ("OR", 0, None),
             ("NOT", 1, Some(1)),
+            ("ABS", 1, Some(1)),
+            ("ROUND", 2, Some(2)),
+            ("LEN", 1, Some(1)),
+            ("CONCATENATE", 1, Some(255)),
+            ("ISERROR", 1, Some(1)),
+            ("IFERROR", 2, Some(2)),
         ];
         for (name, min, max) in expected {
             let spec = function(name).unwrap_or_else(|| panic!("{name} must be in the table"));
@@ -2420,8 +3331,10 @@ mod tests {
         assert_eq!(evaluate("=SUM(1,2,3)", &wb, 0), Value::Number(6.0));
     }
 
-    /// 表內 10 個名稱的人工清單（獨立於實作，釘住 `#NAME?` 支援清單）。
-    const SUPPORTED_LIST: &str = "SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT";
+    /// 16 個函數的壓縮列舉（獨立於實作，釘住 80 欄容量線的文案）。
+    const SUPPORTED_SUMMARY: &str = "支援的函數共 16 個，F1 看清單";
+    /// 壓縮版提示列（`function_list_hint` 的輸出口徑）。
+    const COMPACT_HINT: &str = "支援的函數：共 16 個，F1 看清單";
 
     #[test]
     fn error_reason_is_none_for_non_error_values() {
@@ -2507,43 +3420,64 @@ mod tests {
     }
 
     #[test]
-    fn name_error_reason_lists_unsupported_and_supported_functions() {
+    fn name_error_reason_names_an_unsupported_call_as_a_function() {
         let reason = error_reason("=SUMIF(A1:A2)", &Value::Error(CellError::Name))
             .expect("an error value has a reason");
         assert!(
-            reason.contains("SUMIF"),
-            "must name the unsupported function: {reason}"
+            reason.contains("不支援的函數 SUMIF"),
+            "a call is a 函數: {reason}"
         );
         assert!(
-            reason.contains(SUPPORTED_LIST),
-            "must list all supported functions from the table: {reason}"
+            !reason.contains("不支援的名稱"),
+            "a call is a 函數, not a 名稱: {reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_SUMMARY),
+            "must give the supported-function count from the table: {reason}"
         );
     }
 
     #[test]
-    fn name_error_reason_names_a_bare_identifier() {
+    fn name_error_reason_names_a_bare_identifier_as_a_name() {
         // `=FOO` 與 `=SUM(FOO)` 的 `FOO` 是裸名（AST 的 `Expr::Name`），不是
-        // 函數呼叫；原因仍要指出它，並列支援清單。
+        // 函數呼叫；原因要指名為「名稱」並列支援清單（#158）。
         for formula in ["=FOO", "=SUM(FOO)"] {
             let reason = error_reason(formula, &Value::Error(CellError::Name))
                 .expect("an error value has a reason");
             assert!(
-                reason.contains("FOO"),
-                "must name the bare identifier: {reason}"
-            );
-            assert!(
-                reason.contains("不支援的名稱"),
-                "an unidentified name is a 名稱, not a 函數: {reason}"
+                reason.contains("不支援的名稱 FOO"),
+                "bare identifier must be named as a 名稱: {reason}"
             );
             assert!(
                 !reason.contains("不支援的函數"),
                 "an unidentified name is a 名稱, not a 函數: {reason}"
             );
             assert!(
-                reason.contains(SUPPORTED_LIST),
-                "must list all supported functions: {reason}"
+                reason.contains(SUPPORTED_SUMMARY),
+                "must give the supported-function count: {reason}"
             );
         }
+    }
+
+    #[test]
+    fn name_error_reason_separates_calls_from_bare_names() {
+        // 同一條原文同時有表外呼叫與裸名：兩句都要出現（函數句在前）。
+        let reason = error_reason("=SUMIF(A1)+FOO", &Value::Error(CellError::Name))
+            .expect("an error value has a reason");
+        let call = reason
+            .find("不支援的函數 SUMIF")
+            .unwrap_or_else(|| panic!("must name the call: {reason}"));
+        let bare = reason
+            .find("不支援的名稱 FOO")
+            .unwrap_or_else(|| panic!("must name the bare identifier: {reason}"));
+        assert!(
+            call < bare,
+            "functions must be named before names: {reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_SUMMARY),
+            "must still give the supported-function count: {reason}"
+        );
     }
 
     #[test]
@@ -2565,8 +3499,8 @@ mod tests {
             "a supported function is not an unsupported name: {reason}"
         );
         assert!(
-            reason.contains(SUPPORTED_LIST),
-            "must still list all supported functions: {reason}"
+            reason.contains(SUPPORTED_SUMMARY),
+            "must still give the supported-function count: {reason}"
         );
     }
 
@@ -2604,19 +3538,64 @@ mod tests {
         );
         assert!(first < second, "written order must be kept: {reason}");
         assert!(
-            reason.contains(SUPPORTED_LIST),
-            "must still list all supported functions: {reason}"
+            reason.contains(SUPPORTED_SUMMARY),
+            "must still give the supported-function count: {reason}"
         );
     }
 
     #[test]
-    fn name_error_reason_without_a_written_name_still_lists_supported_functions() {
+    fn unsupported_names_query_returns_only_names_outside_the_table() {
+        // 與公式列的 `#NAME?` 原因共用判準：書寫順序、大小寫無關去重；只回
+        // 名字，不暴露 AST。呼叫端（提交接縫的重算揭露）不得自行再判一次。
+        assert_eq!(
+            unsupported_names("=SUMIF(A1:A2)+FOO(1)+sumif(3)"),
+            vec!["SUMIF", "FOO"]
+        );
+        assert_eq!(unsupported_names("=TEXTJOIN(A1,B1)"), vec!["TEXTJOIN"]);
+        // 表內函數與參照不是未支援名字；裸名是，錯誤字面量沒有名字可報。
+        assert!(unsupported_names("=SUM(A1)").is_empty());
+        assert_eq!(unsupported_names("=FOO"), vec!["FOO"], "裸名是未支援名字");
+        assert!(unsupported_names("=A1").is_empty());
+        assert!(unsupported_names("=#NAME?").is_empty());
+        // 解析失敗：錯誤值可能由參照透傳，原文沒有名字可報。
+        assert!(unsupported_names("=1+").is_empty());
+    }
+
+    #[test]
+    fn unsupported_cause_names_calls_and_bare_names_with_a_cap() {
+        // #158：提交狀態列與公式列共用同一組詞——呼叫是「函數」、裸名是
+        // 「名稱」；`Some(limit)` 只取前幾個名字，剩下以「等」收尾。
+        assert_eq!(
+            unsupported_cause("=SUMIF(A1:A2)", None).as_deref(),
+            Some("不支援的函數 SUMIF")
+        );
+        assert_eq!(
+            unsupported_cause("=FOO", None).as_deref(),
+            Some("不支援的名稱 FOO")
+        );
+        assert_eq!(
+            unsupported_cause("=FOO+SUMIF(A1)", None).as_deref(),
+            Some("不支援的函數 SUMIF；不支援的名稱 FOO")
+        );
+        assert_eq!(
+            unsupported_cause("=FOO+BAR+BAZ+QUX", Some(3)).as_deref(),
+            Some("不支援的名稱 FOO、BAR、BAZ 等"),
+            "最多列 3 個名字"
+        );
+        // 沒有未支援名字：表內函數、參照透傳、解析失敗都不指名。
+        assert_eq!(unsupported_cause("=SUM(A1)", None), None);
+        assert_eq!(unsupported_cause("=A1", None), None);
+        assert_eq!(unsupported_cause("=1+", None), None);
+    }
+
+    #[test]
+    fn name_error_reason_without_a_written_name_still_gives_the_supported_count() {
         // 錯誤值透傳（例如參照到錯誤格）找不到未支援名字，仍給支援清單。
         let reason = error_reason("=A1", &Value::Error(CellError::Name))
             .expect("an error value has a reason");
         assert!(
-            reason.contains(SUPPORTED_LIST),
-            "generic #NAME? reason must list supported functions: {reason}"
+            reason.contains(SUPPORTED_SUMMARY),
+            "generic #NAME? reason must give the supported count: {reason}"
         );
         assert!(
             !reason.contains("SUMIF"),
@@ -2671,7 +3650,7 @@ mod tests {
                 "cheat sheet must start beginners at {want}:\n{joined}"
             );
         }
-        // 10 個函數：簽名與說明出自同一表項、同一行。
+        // 16 個函數：簽名與說明出自同一表項、同一行。
         for spec in functions() {
             let line = lines
                 .iter()
