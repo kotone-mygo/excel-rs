@@ -462,10 +462,10 @@ pub fn check_recovery(original: &Path) -> Option<RecoveryInfo> {
 pub enum RecoveryChoice {
     /// 載入 autosave 為當前簿（不動檔案，待下次正常存檔清）。
     Recover,
-    /// 刪 autosave，載入主檔（#155 接線）。
+    /// 載入主檔成功後刪 autosave；主檔讀失敗則不刪（#155）。
     #[allow(dead_code)]
     Discard,
-    /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪；#155 接線）。
+    /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪；#155）。
     #[allow(dead_code)]
     SaveAs(PathBuf),
 }
@@ -479,12 +479,15 @@ pub fn apply_recovery(
     match choice {
         RecoveryChoice::Recover => Ok(load_workbook(autosave)?),
         RecoveryChoice::Discard => {
+            // #155：先成功載入主檔，才刪暫存檔；主檔讀失敗時暫存檔（安全網）
+            // 必須原封不動。順序由呼叫端保證，這裡也照同一順序做。
+            let workbook = load_workbook(original)?;
             match std::fs::remove_file(autosave) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(IoError::Read(e.to_string()).into()),
             }
-            Ok(load_workbook(original)?)
+            Ok(workbook)
         }
         RecoveryChoice::SaveAs(dst) => {
             let wb = load_workbook(autosave)?;
@@ -2021,6 +2024,31 @@ mod tests {
         );
         assert!(!found2.autosave.exists(), "discard must delete autosave");
         assert!(check_recovery(&orig).is_none(), "no recovery after discard");
+    }
+
+    #[test]
+    fn discard_keeps_the_autosave_when_the_main_file_cannot_be_loaded() {
+        // #155：丟棄是「先成功載入主檔才刪暫存檔」；主檔壞掉時暫存檔必須還在。
+        use crate::model::Workbook;
+        let dir = TempDir::new("discard-load-failure");
+        let orig = dir.join("report.xlsx");
+        std::fs::write(&orig, b"not an xlsx").expect("write corrupt main fixture");
+        let auto = save_autosave(&Workbook::new(), &orig).expect("seed autosave");
+        let before = std::fs::read(&auto).expect("read seeded autosave");
+
+        let err = apply_recovery(&orig, &auto, RecoveryChoice::Discard)
+            .expect_err("a corrupt main file must fail the discard");
+
+        assert!(
+            matches!(err, RecoveryError::Load(_)),
+            "the load failure must surface as a load error, got: {err:?}"
+        );
+        assert!(auto.exists(), "a failed discard must keep the autosave");
+        assert_eq!(
+            std::fs::read(&auto).expect("read autosave after failure"),
+            before,
+            "a failed discard must not rewrite the autosave"
+        );
     }
 
     #[test]
