@@ -35,7 +35,6 @@ pub const AUTOSAVE_INTERVAL_SECS: u64 = 60;
 #[derive(Debug, Error)]
 pub enum IoError {
     /// 讀取／刪除檔案失敗（僅 recovery 的檔案清理使用）。
-    #[allow(dead_code)]
     #[error("讀取失敗：{0}")]
     Read(String),
     /// 寫入失敗。
@@ -45,7 +44,6 @@ pub enum IoError {
 
 /// 復原三選的錯誤：讀檔走 [`crate::load::LoadError`]，寫檔／刪檔走
 /// [`IoError`]（#130）。`Display` 轉內層，使用者可見字串與拆分前相同。
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub enum RecoveryError {
     /// 讀取活頁簿失敗。
@@ -219,7 +217,6 @@ fn escalate_container_mismatch(
 }
 
 /// 讀取檔案成工作簿：依副檔名分派（ADR-0028）；只回內容，摘要丟棄。
-#[allow(dead_code)]
 pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
     load_workbook_with_summary(path).map(|loaded| loaded.workbook)
 }
@@ -402,7 +399,6 @@ pub fn save_workbook_and_clear_autosave(
 }
 
 /// 主檔相對暫存檔的時間關係：當機還原 modal 的「較舊／不存在／時間相同」。
-#[allow(dead_code)] // #154：modal 接線後移除。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainFileState {
     /// 主檔存在且比暫存檔舊；mtime 讀不到也視同較舊（寧可多問一次）。
@@ -413,7 +409,6 @@ pub enum MainFileState {
     SameTime,
 }
 
-#[allow(dead_code)] // #154：modal 接線後移除。
 impl MainFileState {
     /// modal 上的狀態字（契約：較舊／不存在／時間相同）。
     pub fn label(self) -> &'static str {
@@ -426,7 +421,6 @@ impl MainFileState {
 }
 
 /// `check_recovery` 的結果：畫當機還原 modal 所需的全部事實（#154）。
-#[allow(dead_code)] // #154：modal 接線後移除。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryInfo {
     /// 該主檔對應的暫存檔路徑。
@@ -442,7 +436,6 @@ pub struct RecoveryInfo {
 ///
 /// 判定本身只有這一份：用 `>=` 而非 `>`，粗粒度 FS（秒級）下同秒寫入仍需
 /// 提示，寧可多問一次也不靜默丟失；正常存檔會刪 autosave，故無誤報。
-#[allow(dead_code)] // #154：開檔接線後移除。
 pub fn check_recovery(original: &Path) -> Option<RecoveryInfo> {
     let autosave = autosave_path_for(original);
     let autosave_time = std::fs::metadata(&autosave).ok()?.modified().ok()?;
@@ -465,19 +458,19 @@ pub fn check_recovery(original: &Path) -> Option<RecoveryInfo> {
 }
 
 /// 復原三選。
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryChoice {
     /// 載入 autosave 為當前簿（不動檔案，待下次正常存檔清）。
     Recover,
-    /// 刪 autosave，載入主檔。
+    /// 刪 autosave，載入主檔（#155 接線）。
+    #[allow(dead_code)]
     Discard,
-    /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪）。
+    /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪；#155 接線）。
+    #[allow(dead_code)]
     SaveAs(PathBuf),
 }
 
 /// 執行三選，回載入後活頁簿（檔案副作用見各變體註）。
-#[allow(dead_code)]
 pub fn apply_recovery(
     original: &Path,
     autosave: &Path,
