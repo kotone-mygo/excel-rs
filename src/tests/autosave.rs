@@ -292,6 +292,48 @@ fn autosave_failure_is_reported_once_per_reason_and_never_blocks_quit() {
     assert!(type_cmd(&mut h, "q!"));
 }
 
+#[cfg(unix)]
+#[test]
+fn autosave_success_rearms_same_reason_reporting() {
+    // 成功後清掉失敗原因：同一種原因再次失敗要重新報告。
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("tick-rearm");
+    let path = dir.join("book.xlsx");
+    let auto = dir.join(".book.autosave.xlsx");
+    let mut h = Harness::new(200, 20);
+    h.stage_file_path(path);
+    commit_text(&mut h, 0, 0, "draft");
+    let set_mode = |mode: u32| {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+            .expect("set dir permissions");
+    };
+    set_mode(0o555);
+    let due = SystemTime::now() + Duration::from_secs(61);
+    h.autosave_tick(due);
+    let first = h.state.status().expect("first failure").to_string();
+    assert!(first.starts_with("自動暫存失敗："));
+
+    // 修好權限：下一個到期 tick 成功寫出，只寫 log、不動狀態列。
+    set_mode(0o755);
+    h.autosave_tick(due + Duration::from_secs(60));
+    assert!(auto.exists(), "the retry after a failure must write");
+    assert_eq!(
+        h.state.status(),
+        Some(first.as_str()),
+        "success must not touch the status line"
+    );
+
+    // 同一種原因再次失敗：成功已重新武裝，必須再報告一次。
+    assert!(!type_cmd(&mut h, "set case on"));
+    set_mode(0o555);
+    h.autosave_tick(due + Duration::from_secs(120));
+    assert_eq!(
+        h.state.status(),
+        Some(first.as_str()),
+        "a success must re-arm reporting of the same reason"
+    );
+}
+
 // ---- 自動暫存清理（#153） ----
 
 #[test]
