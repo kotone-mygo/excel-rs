@@ -100,6 +100,41 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `tests/cli.rs` seams. No new test seam is added (ADR-0015's four are
   unchanged).
 
+## Autosave and crash recovery (`src/io.rs`, `src/app.rs`)
+
+- `AppState::autosave_tick` is the only autosave entry. `main::run_loop` calls
+  it once per poll iteration (at most 1 s) before the frame; tests inject `now`
+  through `Harness::autosave_tick`. Do not add a second caller, a background
+  thread, or a config switch.
+- A tick is due 60 s after the session, a document swap or the last successful
+  `:w`. Only a dirty document writes, and only committed workbook content
+  (never the Insert buffer). A clean due tick still counts as elapsed; a
+  failed tick waits for the next due tick, with no catch-up writes. Success
+  is log-only; failure reports `自動暫存失敗：<原因>` once per distinct reason,
+  logs it, and leaves `[+]` and the baseline untouched. An unnamed dirty
+  document gets the one-time prompt and is never written.
+- Autosave is not a save: it never changes the save target, the baseline or
+  the undo history, and a failure must not block `:q`.
+- Clear an autosave only after the action it belongs to succeeded: a
+  successful `:w` (its target), a changed save target (the old target),
+  undo/redo back to the baseline, clean `:q`, `:q!`, successful
+  `:e!`/`:new!`/recovery save-as (the old document), and a successful
+  recovery discard. Recover keeps the autosave until the next `:w`.
+  Deletion failure only logs; when the main write succeeded it is reported as
+  `已存檔 …（暫存檔清除失敗）`, never as a failed save. Never delete an
+  autosave before its main file loaded successfully.
+- The recovery check runs once, in `apply_admitted`, after path admission and
+  before loading the main file; same-target `:e!` skips it. The pending keeps
+  that open's encoding: discard loads the main file with it, recover loads the
+  xlsx autosave and uses the encoding only for the unsaved baseline. Startup
+  builds the pending before `TerminalModes::enter`, so the first frame already
+  draws the modal; a missing or corrupt main plus a recoverable autosave is
+  not a startup error. Without an autosave the admission/read/exit-1 boundary
+  is unchanged.
+- While `recovery` is `Some`, no other input path runs: only `r`/`d`/`s`
+  (plus the save-as input row) act, and the autosave timer is paused. Do not
+  add a second modal frame path or clear the overlay outside `render_frame`.
+
 ## CSV encoding (`src/encoding.rs`)
 
 - Detection lives only in `encoding::detect`. The CSV reader decides *whether*

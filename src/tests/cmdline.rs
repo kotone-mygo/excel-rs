@@ -310,6 +310,38 @@ fn colon_help_mentions_the_encoding_option() {
     );
 }
 
+// ---- 說明文字：自動暫存與還原三選（#156） ----
+
+#[test]
+fn colon_help_explains_autosave_and_the_three_recovery_choices() {
+    // #156：`:help` 要說明自動暫存存在，以及當機還原的取回／丟棄／另存。
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains("自動暫存"),
+        ":help must name autosave, got: {msg}"
+    );
+    assert!(
+        msg.contains("暫存檔"),
+        ":help must name the autosave file, got: {msg}"
+    );
+    assert!(
+        msg.contains("當機還原"),
+        ":help must name crash recovery, got: {msg}"
+    );
+    assert!(
+        msg.contains("不比主檔舊"),
+        ":help must state the autosave-not-older rule, got: {msg}"
+    );
+    for want in ["r 取回", "d 丟棄", "s 另存"] {
+        assert!(
+            msg.contains(want),
+            ":help must describe the recovery choice {want}, got: {msg}"
+        );
+    }
+}
+
 // ---- 命令列輸入與 :w／:q ----
 
 #[test]

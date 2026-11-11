@@ -5,7 +5,8 @@
 //! must not import `io`, `format`, `load` or any format module. Helpers used by
 //! a single area stay with that area's test module.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -117,6 +118,13 @@ impl Harness {
     /// 情境 hook：設定存檔目標（不落盤、不改未存檔基準）。
     pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
         self.state.stage_file_path(path);
+    }
+
+    /// 情境 hook：以注入的 `now` 呼叫 production 自動暫存 tick（#153）。
+    ///
+    /// 測試不 sleep 60 秒；到期邊界由呼叫端給的 `SystemTime` 決定。
+    pub fn autosave_tick(&mut self, now: std::time::SystemTime) {
+        self.state.autosave_tick(now);
     }
 
     /// 情境 hook：全量餵公式種子後驅動引擎（略過提交接縫）。
@@ -392,6 +400,43 @@ pub(crate) fn tmp_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("excel-rs-test-{nanos}-{name}"))
 }
 
+/// 專屬 temp 目錄：`Drop` 時還原可寫權限（權限測試用）並刪除整棵目錄。
+///
+/// 每個用到真實檔案的行為測試各自建立、各自清理；不共用固定路徑。
+pub(crate) struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// 建立唯一目錄（名稱只用於除錯）。
+    pub(crate) fn new(name: &str) -> Self {
+        let path = tmp_path(&format!("dir-{name}"));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    /// 目錄路徑。
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// 目錄下的路徑（不建立）。
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
 pub(crate) fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
     let path = tmp_path("baseline.xlsx");
@@ -448,6 +493,23 @@ pub(crate) fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
         .unwrap_or_else(|| panic!("cell {reference} missing; got: {xml}"));
     let end = xml[start..].find("</c>").expect("cell element closes") + 4;
     &xml[start..start + end]
+}
+
+// ---- 檔案 mtime 鋪排（#152） ----
+
+/// 整秒的固定瞬間（避開粗粒度 FS 的進位）。
+pub(crate) fn instant(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+}
+
+/// 以 `std::fs::File::set_times` 鋪排 mtime，不 sleep。
+pub(crate) fn set_mtime(path: &Path, time: SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open fixture to set times");
+    file.set_times(std::fs::FileTimes::new().set_modified(time))
+        .expect("set fixture mtime");
 }
 
 // ---- 測試支援依賴守門（#131） ----

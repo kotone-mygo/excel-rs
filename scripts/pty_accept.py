@@ -26,6 +26,7 @@ import importlib.util
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -152,6 +153,23 @@ class Session:
     def running(self) -> bool:
         """True while the session, and so the binary, is alive."""
         return self._tmux("has-session", "-t", self.name).returncode == 0
+
+    def kill(self) -> None:
+        """SIGKILL the pane's process, simulating a crash (no cleanup runs)."""
+        pane = self._tmux("list-panes", "-t", self.name, "-F", "#{pane_pid}")
+        pids = pane.stdout.split()
+        if pane.returncode != 0 or not pids:
+            raise RuntimeError(f"cannot find the pane pid for {self.name}")
+        os.kill(int(pids[0]), signal.SIGKILL)
+
+    def wait_gone(self, timeout: float = 5.0) -> bool:
+        """Wait until the session (and so the binary) is gone; return whether it is."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.running():
+                return True
+            time.sleep(0.1)
+        return not self.running()
 
     def wait_ready(self, timeout: float = 6.0) -> "Screen":
         """Wait for the `ready` marker, then return the screen either way."""

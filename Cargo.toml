@@ -24,6 +24,8 @@ thiserror = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+# #154：當機還原 modal 的暫存時間（本地時區 `YYYY-MM-DD HH:MM:SS`；取不到時退回 UTC）。
+time = { version = "0.3", features = ["local-offset"] }
 
 [dev-dependencies]
 insta = "1"

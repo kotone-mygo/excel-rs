@@ -49,3 +49,19 @@ Status: accepted（實作見 #130）
 改 import `crate::test_support` 的 fixture helper、temp 路徑與 xlsx 內省；Decisions
 與 Consequences 的「直到 card 02」例外結束，`load` 的生產碼依賴方向不變。原決策
 保留為歷史記錄。
+
+## 後續（#152）
+
+2026-11-11：`apply_recovery` 已接線，不再是 dead code——`Recover` 用於取回、
+`SaveAs` 用於另存，兩者都由 `app` 呼叫，對外字串與錯誤型別不變。
+`RecoveryChoice::Discard` 是 autosave／recovery 叢集唯一保留的
+`#[allow(dead_code)]`：spec #152 的 Testing Decisions 明文要求
+`apply_recovery(Discard)` 與「先載後刪」的順序由 `io` 介面測試釘住，而 app 的
+丟棄必須走編碼感知的 `apply_admitted_now`（用那次開啟的 `--encoding`／
+`++enc=` 載主檔，且 `Admitted::New` 不讀檔），所以該變體只由 `io` 的介面測試
+建構。這是刻意的 spec 例外，不是尚未接線的 scaffold；其餘 autosave／recovery
+項目已無 allow（`src/model.rs` 的既存 allow 不在本叢集）。
+
+另存還有一個由凍結介面造成的角落：`apply_recovery(SaveAs)` 若已寫出新檔，
+卻在刪除暫存檔時失敗，app 會回報 `另存失敗`，實際上檔案已經寫出。這個失敗
+可安全重試——手動輸入的既有路徑允許覆蓋，且暫存檔仍在。
