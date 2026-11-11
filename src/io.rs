@@ -495,6 +495,10 @@ pub enum RecoveryChoice {
     /// 載入 autosave 為當前簿（不動檔案，待下次正常存檔清）。
     Recover,
     /// 載入主檔成功後刪 autosave；主檔讀失敗則不刪（#155）。
+    ///
+    /// `app` 的 `d` 走 `apply_admitted_now`（保留那次開啟的編碼，且
+    /// `Admitted::New` 不讀主檔），所以這個變體只由本模組的介面測試建構；
+    /// binary crate 的一般建置仍需要 allow。
     #[allow(dead_code)]
     Discard,
     /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪；#155）。
