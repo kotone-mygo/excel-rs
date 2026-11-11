@@ -543,8 +543,8 @@ mod tests {
     use crate::load::{LoadSummary, Loaded};
     use crate::model::{Cell, Value};
     use crate::test_support::{
-        TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, sheet_xml, tmp_path,
-        write_csv_fixture, xlsx_part,
+        TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, instant, set_mtime, sheet_xml,
+        tmp_path, write_csv_fixture, xlsx_part,
     };
 
     /// autosave 原子替換的 `.tmp` 同目錄路徑（測試獨立推導，不呼叫私有 helper）。
@@ -1890,21 +1890,6 @@ mod tests {
             before,
             "a failed main write must never delete the autosave"
         );
-    }
-
-    /// 鋪排固定 mtime 的瞬間（整秒，避開粗粒度 FS 的進位）。
-    fn instant(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
-    }
-
-    /// 以 `set_times` 鋪排 mtime，不 sleep。
-    fn set_mtime(path: &Path, time: SystemTime) {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open fixture to set times");
-        file.set_times(std::fs::FileTimes::new().set_modified(time))
-            .expect("set fixture mtime");
     }
 
     /// 主檔＋暫存檔一組，mtime 分別為 `main_secs` 與 `auto_secs`。
