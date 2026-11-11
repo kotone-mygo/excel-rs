@@ -1022,3 +1022,30 @@ fn the_autosave_timer_stays_paused_while_the_save_as_row_is_open() {
     assert_eq!(h.state.file_path(), Some(current.as_path()));
     assert!(h.state.is_dirty());
 }
+
+// ---- 舊暫存（#155） ----
+
+#[test]
+fn a_newer_main_file_keeps_the_older_autosave_without_a_prompt() {
+    let dir = TempDir::new("recovery-older-autosave");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    // 主檔比暫存檔新：不提示、不刪（孤兒／過期暫存檔沒有清理機制）。
+    set_mtime(&main, instant(1_000_002));
+    let mut h = Harness::new(160, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+
+    assert!(
+        !compact(&h.buffer_text()).contains("當機還原"),
+        "an older autosave must not prompt"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "saved");
+    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    let expected = format!("已開啟 {}", main.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(
+        auto.exists(),
+        "an autosave older than the main file must not be deleted"
+    );
+}

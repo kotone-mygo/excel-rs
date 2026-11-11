@@ -3030,6 +3030,14 @@ impl AppState {
             });
             return Ok(());
         }
+        if !same_target {
+            // 暫存檔存在但不需要還原（主檔較新，或暫存時間讀不到）：不提示、
+            // 不刪，只寫 log；孤兒／過期暫存檔沒有清理機制（#155）。
+            let autosave = crate::io::autosave_path_for(&target);
+            if autosave.exists() {
+                append_log_line(&format!("INFO 略過暫存檔：{}", autosave.display()));
+            }
+        }
         self.apply_admitted_now(admitted, encoding)?;
         if force {
             // 換文件成功才清舊文件的暫存檔；同路徑 `:e!` 清該路徑自己的（#155）。
