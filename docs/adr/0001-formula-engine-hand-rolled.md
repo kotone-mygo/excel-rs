@@ -13,6 +13,6 @@ Status: accepted
 2026-11-11：#159 依 ADR-0033 decision 6 的第一批把支援的函數從 10 個擴到 16 個
 （`ABS`、`ROUND`、`LEN`、`CONCATENATE`、`ISERROR`、`IFERROR`）。本 ADR 的
 「10 函數」是當時的 MVP 基線，原決策保留為歷史；函數表的單一真相源仍是
-`formula::functions()`。生產路徑新增函數只增加 `FunctionSpec` 條目與
+`formula::functions()`。生產路徑新增同類純量函數只增加 `FunctionSpec` 條目與
 `eval_func` 分派；函數表的固定順序／個數測試需同步。`SUMIF`／`VLOOKUP`
 因保真門檻未過而延後（排序見 #159 留言）。
