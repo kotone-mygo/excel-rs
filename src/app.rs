@@ -2984,14 +2984,19 @@ impl AppState {
                 self.autosave_failure_reason = None;
                 append_log_line(&format!("INFO 自動暫存 {}", autosave.display()));
             }
-            Err(err) => {
-                let reason = err.to_string();
-                append_log_line(&format!("ERROR 自動暫存失敗：{reason}"));
-                if self.autosave_failure_reason.as_deref() != Some(reason.as_str()) {
-                    self.autosave_failure_reason = Some(reason.clone());
-                    self.set_status(format!("自動暫存失敗：{reason}"));
-                }
-            }
+            Err(err) => self.report_autosave_failure(&err.to_string()),
+        }
+    }
+
+    /// 自動暫存失敗（#153）：每次嘗試都寫 log，狀態列同一原因只報一次。
+    ///
+    /// 這不是 [`Self::report_error`]：失敗不動 `[+]` 也不動存檔基準，狀態列
+    /// 只在原因改變（或成功後再失敗）時重新報告，避免每分鐘洗版。
+    fn report_autosave_failure(&mut self, reason: &str) {
+        append_log_line(&format!("ERROR 自動暫存失敗：{reason}"));
+        if self.autosave_failure_reason.as_deref() != Some(reason) {
+            self.autosave_failure_reason = Some(reason.to_string());
+            self.set_status(format!("自動暫存失敗：{reason}"));
         }
     }
 
@@ -3748,6 +3753,17 @@ impl AppState {
         }
     }
 
+    /// 還原選擇失敗（#154、#155）：寫 log、把原因放進 modal 的錯誤行。
+    ///
+    /// 狀態機留在原地（modal 或另存輸入列），不刪檔、不換文件、不退出；
+    /// 下一次選擇由各 handler 先清錯誤行。
+    fn fail_recovery(&mut self, reason: String) {
+        append_log_line(&format!("ERROR {reason}"));
+        if let Some(pending) = self.recovery.as_mut() {
+            pending.error = Some(reason);
+        }
+    }
+
     /// `r` 取回（#154）：暫存檔成為目前文件，存檔目標＝原路徑，未存檔基準＝
     /// 主檔內容（主檔讀不到用空白簿）。
     ///
@@ -3782,12 +3798,7 @@ impl AppState {
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
                 self.set_status(recovered_status(&original));
             }
-            Err(err) => {
-                append_log_line(&format!("ERROR 暫存檔讀取失敗：{err}"));
-                if let Some(pending) = self.recovery.as_mut() {
-                    pending.error = Some(format!("暫存檔讀取失敗：{err}"));
-                }
-            }
+            Err(err) => self.fail_recovery(format!("暫存檔讀取失敗：{err}")),
         }
     }
 
@@ -3818,13 +3829,7 @@ impl AppState {
                 // 強制換文件成功才清舊文件的暫存檔（#155）。
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
             }
-            Err(err) => {
-                let reason = format!("開啟失敗：{}：{err}", target.display());
-                append_log_line(&format!("ERROR {reason}"));
-                if let Some(pending) = self.recovery.as_mut() {
-                    pending.error = Some(reason);
-                }
-            }
+            Err(err) => self.fail_recovery(format!("開啟失敗：{}：{err}", target.display())),
         }
     }
 
@@ -3904,11 +3909,7 @@ impl AppState {
             pending.error = None;
         }
         if !crate::format::Format::is_save_target(&target) {
-            let reason = crate::format::SAVE_TARGET_REASON.to_string();
-            append_log_line(&format!("ERROR 另存失敗：{reason}"));
-            if let Some(pending) = self.recovery.as_mut() {
-                pending.error = Some(format!("另存失敗：{reason}"));
-            }
+            self.fail_recovery(format!("另存失敗：{}", crate::format::SAVE_TARGET_REASON));
             return;
         }
         match crate::io::apply_recovery(
@@ -3927,12 +3928,7 @@ impl AppState {
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
                 self.set_status(format!("已另存 {}", target.display()));
             }
-            Err(err) => {
-                append_log_line(&format!("ERROR 另存失敗：{err}"));
-                if let Some(pending) = self.recovery.as_mut() {
-                    pending.error = Some(format!("另存失敗：{err}"));
-                }
-            }
+            Err(err) => self.fail_recovery(format!("另存失敗：{err}")),
         }
     }
 
