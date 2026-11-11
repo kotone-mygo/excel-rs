@@ -30,6 +30,7 @@ mod xlsx;
 
 use std::io as std_io;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -241,6 +242,9 @@ fn run_loop(
     // 清除策略、`was_overlay` 更新與繪製都只在 `AppState::render_frame`（#74）。
     let mut was_overlay = false;
     loop {
+        // #153：每一輪都以 `now` 呼叫一次 production tick，放在畫幀前，
+        // 狀態列訊息才能在同一幀看見；它是自動暫存的唯一入口。
+        state.autosave_tick(SystemTime::now());
         state.render_frame(term, &mut was_overlay)?;
         // #104：讀事件前把終端機擷取對帳到 `AppState` 的期望值，`:set mouse off`
         // 因此在下一輪就生效（最多晚一個事件）；切換失敗不中止主迴圈。
