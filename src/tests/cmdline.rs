@@ -517,18 +517,10 @@ fn colon_help_lists_commands_in_status() {
 #[test]
 fn user_errors_surface_in_status_and_log() {
     // 錯誤一律 status bar 一行 + log 檔：壞公式、IO 失敗、命名違規。
-    let dir = std::env::temp_dir().join(format!(
-        "excel-rs-log-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let prev = std::env::var("XDG_DATA_HOME").ok();
-    // SAFETY: 單測行程內設 env；並行他測僅多寫幾行 log，不影響斷言。
-    unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
-    let log_p = crate::app::log_path();
+    // 日誌沙箱持有專屬 `XDG_DATA_HOME`，並與其他讀日誌的測試互斥。
+    let log = LogSandbox::new();
+    let dir = log.dir().to_path_buf();
+    let log_p = log.path();
     // 壞公式：`=1/0` 落格即 status + log。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('i'));
@@ -837,13 +829,4 @@ fn user_errors_surface_in_status_and_log() {
         log_text.contains("WARN") && log_text.contains("1 條公式無法解析"),
         "skipped 須寫 log，got:\n{log_text}"
     );
-    // 還原 env。
-    unsafe {
-        if let Some(v) = prev {
-            std::env::set_var("XDG_DATA_HOME", v);
-        } else {
-            std::env::remove_var("XDG_DATA_HOME");
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }

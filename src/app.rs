@@ -19,8 +19,8 @@ use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS, MAX_ROWS,
-    MIN_COL_WIDTH, Workbook, col_name,
+    Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS,
+    MAX_ROWS, MIN_COL_WIDTH, Value, Workbook, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
@@ -458,6 +458,141 @@ struct RecoverySaveAs {
     text: Vec<char>,
     /// 文字游標（字元索引 `0..=len`）。
     cursor: usize,
+}
+
+/// 一次重算揭露的單格（#157）：新變成 `#NAME?` 的公式格與它原文裡的
+/// 未支援名字（書寫順序、去重）。
+struct RevealCell {
+    /// 格位址。
+    addr: Address,
+    /// 該格公式原文的未支援名字。
+    names: Vec<String>,
+}
+
+/// 提交接縫的一次重算揭露（#157、ADR-0033）。
+///
+/// 只由提交前後快照的差集推導，不改 [`crate::formula::recalc`] 的簽名：
+/// 值由非 `#NAME?` 變成 `#NAME?` **且**公式原文含未支援名字才計。第二個
+/// 條件是判準：`#NAME?` 也來自檔案錯誤格、`=#NAME?` 字面量與參照透傳
+/// （`=A1` 而 A1 是 `#NAME?`），只看錯誤值會誤報成白名單問題。
+///
+/// 放在 app 而非 `commit`：文案與狀態列屬 app 層，且 `commit` 被
+/// `commit_has_no_sibling_dependency` 釘成只依賴 `model`。
+struct UnsupportedReveal {
+    /// 逐格結果，依 `(表, 列, 欄)` 排序。
+    cells: Vec<RevealCell>,
+    /// 跨格去重的名字，保留書寫順序（狀態列最多列 3 個）。
+    names: Vec<String>,
+}
+
+impl UnsupportedReveal {
+    /// 由提交前後活頁簿推導；沒有可揭露的格回 `None`。
+    ///
+    /// `reported_by_caller` 是呼叫端自己會回報錯誤的格（單格編輯／範圍
+    /// 編輯）；那些格不重複計數。
+    fn detect(before: &Workbook, after: &Workbook, reported_by_caller: &[Address]) -> Option<Self> {
+        let mut cells = Vec::new();
+        for (sheet, after_sheet) in after.sheets.iter().enumerate() {
+            // 表可能剛改名：先以表名配對；改名不改索引，名字配不到才退回同
+            // 索引。重排由表名配對，配不到時視為新表、對照值為空。
+            let before_sheet = before
+                .sheets
+                .iter()
+                .find(|candidate| candidate.name == after_sheet.name)
+                .or_else(|| before.sheets.get(sheet));
+            let mut flips: Vec<((usize, usize), &ModelCell)> = after_sheet
+                .iter_cells()
+                .filter(|(_, cell)| matches!(&cell.value, Value::Error(CellError::Name)))
+                .collect();
+            // `iter_cells` 是稀疏映射順序；揭露順序要可重現。
+            flips.sort_unstable_by_key(|(position, _)| *position);
+            for ((row, col), cell) in flips {
+                let addr = Address::new(sheet, row, col);
+                if reported_by_caller.contains(&addr) {
+                    continue;
+                }
+                let Some(formula) = &cell.formula else {
+                    continue;
+                };
+                let names = formula::unsupported_names(formula.as_str());
+                if names.is_empty() {
+                    continue;
+                }
+                // 本來就是 `#NAME?` 的公式格不計。只認本來就有公式的格：無
+                // 公式的檔案錯誤格不是同一格的身分，結構位移可能把公式搬到
+                // 它的座標上，那確實是新的 `#NAME?`。
+                let already_named = before_sheet.is_some_and(|ws| {
+                    let old = ws.get(row, col);
+                    old.formula.is_some() && matches!(&old.value, Value::Error(CellError::Name))
+                });
+                if already_named {
+                    continue;
+                }
+                cells.push(RevealCell { addr, names });
+            }
+        }
+        if cells.is_empty() {
+            return None;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for cell in &cells {
+            for name in &cell.names {
+                if !names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        Some(Self { cells, names })
+    }
+
+    /// 狀態列一行：`N 格公式不支援（A、B、C 等），顯示 #NAME?`。
+    ///
+    /// 名字去重、保留書寫順序、最多 3 個；更多以「等」收尾。
+    fn message(&self) -> String {
+        const SHOWN: usize = 3;
+        let listed = self
+            .names
+            .iter()
+            .take(SHOWN)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("、");
+        let tail = if self.names.len() > SHOWN { " 等" } else { "" };
+        format!(
+            "{} 格公式不支援（{listed}{tail}），顯示 #NAME?",
+            self.cells.len()
+        )
+    }
+
+    /// 逐格寫日誌（沿用 [`append_log_line`] 的 `WARN` 一行格式）。
+    fn log(&self, workbook: &Workbook) {
+        for cell in &self.cells {
+            let sheet = workbook
+                .sheets
+                .get(cell.addr.sheet)
+                .map(|ws| ws.name.as_str())
+                .unwrap_or_default();
+            append_log_line(&format!(
+                "WARN 重算 {sheet}!{}：公式不支援 {}，顯示 #NAME?",
+                cell.addr.to_a1(),
+                cell.names.join("、")
+            ));
+        }
+    }
+}
+
+/// 一次提交的結果：可觀測統計與本輪揭露文案。
+#[derive(Default)]
+struct CommitOutcome {
+    /// 提交統計（對外仍然是 [`Commit`]）。
+    commit: Commit,
+    /// 本輪揭露的狀態列文案；沒有可揭露的格為 `None`。
+    disclosure: Option<String>,
+}
+
+/// 把重算揭露接在同一行狀態的後面（命令狀態或呼叫端訊息在前）。
+fn with_disclosure(base: impl Into<String>, disclosure: &str) -> String {
+    format!("{}；{disclosure}", base.into())
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
@@ -1904,11 +2039,31 @@ impl AppState {
     where
         F: FnOnce(&mut AppState) -> Result<(), String>,
     {
+        self.commit_reporting(label, &[], command).commit
+    }
+
+    /// [`AppState::commit`] 的完整版本：重算後揭露未支援函數造成的 `#NAME?`
+    /// （#157）。
+    ///
+    /// `self_reported` 是呼叫端自己會回報錯誤的格（單格編輯／範圍編輯），
+    /// 不重複計入揭露；這是回報責任的分工，不是陳舊集的第二個答案。
+    /// 回傳本輪揭露文案，呼叫端之後要覆寫狀態列時可接回同一行。
+    fn commit_reporting<F>(
+        &mut self,
+        label: impl Into<String>,
+        self_reported: &[Address],
+        command: F,
+    ) -> CommitOutcome
+    where
+        F: FnOnce(&mut AppState) -> Result<(), String>,
+    {
         let before = self.snapshot();
+        // 命令自己在閉包裡設的狀態（結構調整、貼上…）不能被揭露洗掉。
+        let status_before = self.status_message.clone();
         if let Err(error) = command(self) {
             self.restore_workbook_and_cursor(&before);
             self.report_error(error);
-            return Commit::default();
+            return CommitOutcome::default();
         }
         let stale = commit::stale_diff(&before.workbook, &self.workbook);
         if stale.is_empty() {
@@ -1917,25 +2072,48 @@ impl AppState {
             if self.workbook != before.workbook {
                 self.refresh_unsaved();
                 let pushed = self.push_history(label, before);
-                return Commit {
-                    evaluated: 0,
-                    circ: 0,
-                    pushed,
+                return CommitOutcome {
+                    commit: Commit {
+                        evaluated: 0,
+                        circ: 0,
+                        pushed,
+                    },
+                    disclosure: None,
                 };
             }
             // 活頁簿完全相同＝不是一次變更。結構命令在空白表仍會依位移搬
             // 游標；還原它，游標移動本身不得推歷史。
             self.restore_sheet_and_cursor(&before);
-            return Commit::default();
+            return CommitOutcome::default();
         }
         let mut seed: HashSet<Address> = stale.seed(&self.workbook).into_iter().collect();
         let stats = crate::formula::recalc(&mut self.workbook, &mut seed);
+        // 揭露由前後快照推導（不動 recalc 簽名）；必須在 `push_history`
+        // 取走前快照之前完成。
+        let reveal = UnsupportedReveal::detect(&before.workbook, &self.workbook, self_reported);
         self.refresh_unsaved();
         let pushed = self.push_history(label, before);
-        Commit {
-            evaluated: stats.evaluated,
-            circ: stats.circ,
-            pushed,
+        let disclosure = reveal.as_ref().map(|reveal| {
+            reveal.log(&self.workbook);
+            let disclosure = reveal.message();
+            // 命令已設狀態（例如「已插入一列」「工作表 Data」）時接在後面，
+            // 一則訊息講完整次提交，不逐格洗版。
+            let command_reported = self.status_message.as_ref() != status_before.as_ref();
+            match self.status_message.take() {
+                Some(base) if command_reported => {
+                    self.set_status(with_disclosure(base, &disclosure));
+                }
+                _ => self.set_status(disclosure.clone()),
+            }
+            disclosure
+        });
+        CommitOutcome {
+            commit: Commit {
+                evaluated: stats.evaluated,
+                circ: stats.circ,
+                pushed,
+            },
+            disclosure,
         }
     }
 
@@ -2466,7 +2644,7 @@ impl AppState {
         let sheet = self.sheet;
         let row = self.cursor_row;
         let col = self.cursor_col;
-        let committed = self.commit(format!("編輯 {a1}"), move |state| {
+        let outcome = self.commit_reporting(format!("編輯 {a1}"), &[addr], move |state| {
             state.workbook.sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
@@ -2479,11 +2657,17 @@ impl AppState {
             Ok(())
         });
         // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫完成）。
+        // 這格由本路徑自行回報（#158 會換成未支援函數的文案），所以不進
+        // 接縫的揭露計數；同一輪其它格有揭露時接在同一行。
         let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
-            self.report_error(format!("公式錯誤 {e}"));
+            let message = match &outcome.disclosure {
+                Some(disclosure) => with_disclosure(format!("公式錯誤 {e}"), disclosure),
+                None => format!("公式錯誤 {e}"),
+            };
+            self.report_error(message);
         }
-        committed
+        outcome.commit
     }
 
     /// 範圍編輯的逐格結果（確認與重播共用）：真會改變的格與精度損失格數。
@@ -2548,7 +2732,12 @@ impl AppState {
             changes.iter().map(|(row, col, _)| (*row, *col)).collect();
         let label = format!("範圍編輯 {rows}x{cols}");
         let sheet = self.sheet;
-        let committed = self.commit(label, move |state| {
+        // 這些格由下面的逐格錯誤統計自行回報，不重複進揭露計數（#157）。
+        let reported: Vec<Address> = addresses
+            .iter()
+            .map(|(row, col)| Address::new(sheet, *row, *col))
+            .collect();
+        let outcome = self.commit_reporting(label, &reported, move |state| {
             for (row, col, cell) in &changes {
                 state.workbook.sheets[sheet]
                     .set(*row, *col, cell.clone())
@@ -2558,6 +2747,7 @@ impl AppState {
             finish(state);
             Ok(())
         });
+        let committed = outcome.commit;
         if !committed.pushed {
             return (committed, n);
         }
@@ -2582,6 +2772,11 @@ impl AppState {
             format!("已套用 {n} 格")
         } else {
             format!("已套用 {n} 格（{}）", notes.join("、"))
+        };
+        // 相依格的重算揭露接在同一行，不讓「已套用」洗掉它（#157）。
+        let status = match &outcome.disclosure {
+            Some(disclosure) => with_disclosure(status, disclosure),
+            None => status,
         };
         self.set_status(status);
         (committed, n)

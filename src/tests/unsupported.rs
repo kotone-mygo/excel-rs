@@ -1,0 +1,350 @@
+//! 未支援函數的重算揭露（#157、ADR-0033）。
+//!
+//! 值由非 `#NAME?` 變成 `#NAME?` **且**公式原文含未支援名字，才在提交接縫
+//! 揭露：狀態列一則統計、日誌逐格一行。本來就是 `#NAME?` 的格不計；呼叫端
+//! 自己回報的編輯格不重複計數。
+
+use std::path::PathBuf;
+
+use crossterm::event::KeyCode;
+
+use crate::model::{Cell as ModelCell, CellError, Formula, Value, Workbook};
+use crate::test_support::*;
+use crate::vim::Mode;
+
+// ---- fixture（#157） ----
+
+/// 寫出「公式 + 快取值」的 xlsx：xlsx 來源保留快取，開檔不重算。
+///
+/// 公式放 B1、引數取自 A1 與 B2。票上的字面 `=CONCATENATE(A1,B1)` 落在 B1
+/// 會先被循環參照判成 `#CIRC!`（求值前的 SCC 判定），就看不到 `#NAME?` 了；
+/// 這裡保留「編輯 A1 → B1 變 `#NAME?`」的驗收形狀，只把自我參照換成 B2。
+fn write_cached_formula(name: &str, formula: &str, cached: Value) -> PathBuf {
+    let path = tmp_path(name);
+    let mut wb = Workbook::new();
+    wb.sheets[0]
+        .set(0, 0, ModelCell::from_input("1"))
+        .expect("A1 is in bounds");
+    wb.sheets[0]
+        .set(1, 1, ModelCell::from_input("2"))
+        .expect("B2 is in bounds");
+    wb.sheets[0]
+        .set(
+            0,
+            1,
+            ModelCell {
+                formula: Some(Formula::new(formula)),
+                value: cached,
+            },
+        )
+        .expect("B1 is in bounds");
+    crate::io::save_workbook(&wb, &path).expect("write xlsx fixture");
+    path
+}
+
+fn open(h: &mut Harness, path: &std::path::Path) {
+    assert!(!type_cmd(h, &format!("e! {}", path.display())));
+}
+
+// ---- 相依格的重算揭露（#157） ----
+
+#[test]
+fn editing_a_source_cell_surfaces_the_dependent_unsupported_formula() {
+    // 驗收：載入含 `=CONCATENATE(...)`（有快取值）的檔案，編輯 A1 → B1 變
+    // `#NAME?`；狀態列含 `1 格公式不支援` 與函數名，log 有對應一行。票上
+    // 字面的 `B1` 引數是自我參照，fixture 改用 B2（見 `write_cached_formula`）。
+    let log = LogSandbox::new();
+    let path = write_cached_formula(
+        "cached-concat.xlsx",
+        "=CONCATENATE(A1,B2)",
+        Value::Number(12.0),
+    );
+    let mut h = Harness::new(120, 20);
+    open(&mut h, &path);
+    assert_eq!(h.state.cell_text(0, 1), "12", "載入沿檔案快取值、不先重算");
+
+    edit_commit(&mut h, 0, 0, "2");
+
+    assert_eq!(h.state.cell_text(0, 1), "#NAME?");
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert!(status.contains("1 格公式不支援"), "狀態列須計數：{status}");
+    assert!(status.contains("CONCATENATE"), "狀態列須指名函數：{status}");
+    assert!(status.contains("#NAME?"), "狀態列須說明顯示值：{status}");
+    let logged = log.text();
+    assert!(
+        logged.lines().any(|line| line.contains("WARN")
+            && line.contains("B1")
+            && line.contains("CONCATENATE")),
+        "log 須逐格留下揭露：{logged}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn resubmitting_an_unrelated_cell_does_not_repeat_the_disclosure() {
+    // 驗收：值沒再變（B1 已是 `#NAME?`）就不得重複通報，日誌也不再添行。
+    let log = LogSandbox::new();
+    let path = write_cached_formula("no-repeat.xlsx", "=CONCATENATE(A1,B2)", Value::Number(12.0));
+    let mut h = Harness::new(120, 20);
+    open(&mut h, &path);
+    edit_commit(&mut h, 0, 0, "2");
+    assert_eq!(
+        log.lines_with("公式不支援"),
+        1,
+        "第一次揭露逐格一行：{}",
+        log.text()
+    );
+
+    edit_commit(&mut h, 4, 4, "unrelated");
+
+    assert_eq!(
+        log.lines_with("公式不支援"),
+        1,
+        "值沒再變不得重複通報：{}",
+        log.text()
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn the_tickets_literal_formula_flips_when_its_source_changes() {
+    // 票上的字面 `=CONCATENATE(A1,B1)` 落在 B1 是自我參照（先判 `#CIRC!`）；
+    // 同一條原文放 C1，就能驗到「編輯 A1 → 公式格變 `#NAME?`」的驗收行為。
+    let log = LogSandbox::new();
+    let path = tmp_path("ticket-literal.xlsx");
+    let mut wb = Workbook::new();
+    wb.sheets[0]
+        .set(0, 0, ModelCell::from_input("1"))
+        .expect("A1 is in bounds");
+    wb.sheets[0]
+        .set(0, 1, ModelCell::from_input("2"))
+        .expect("B1 is in bounds");
+    wb.sheets[0]
+        .set(
+            0,
+            2,
+            ModelCell {
+                formula: Some(Formula::new("=CONCATENATE(A1,B1)")),
+                value: Value::Number(12.0),
+            },
+        )
+        .expect("C1 is in bounds");
+    crate::io::save_workbook(&wb, &path).expect("write xlsx fixture");
+
+    let mut h = Harness::new(120, 20);
+    open(&mut h, &path);
+    assert_eq!(h.state.cell_text(0, 2), "12", "載入沿檔案快取值");
+    edit_commit(&mut h, 0, 0, "3");
+
+    assert_eq!(h.state.cell_text(0, 2), "#NAME?");
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert!(status.contains("1 格公式不支援"), "狀態列須計數：{status}");
+    assert!(status.contains("CONCATENATE"), "狀態列須指名函數：{status}");
+    assert_eq!(log.lines_with("公式不支援"), 1, "逐格一行：{}", log.text());
+    let _ = std::fs::remove_file(&path);
+}
+
+// ---- 整簿重算：去重、上限與一則訊息（#157） ----
+
+#[test]
+fn whole_workbook_recalc_lists_deduped_names_up_to_three_in_one_message() {
+    // 驗收：改工作表名造成整簿重算，函數名去重、最多 3 個、訊息只出現一次
+    // （狀態列一則；日誌仍逐格一行）。
+    let log = LogSandbox::new();
+    let mut h = Harness::new(160, 20);
+    for (row, formula) in [
+        "=CONCATENATE(1,2)",
+        "=VLOOKUP(1,C1:D2,2,FALSE)",
+        "=SUMIF(C1:C2,1,D1:D2)",
+        "=IFERROR(1,0)",
+        "=CONCATENATE(3,4)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.stage_cell(
+            row,
+            0,
+            ModelCell {
+                formula: Some(Formula::new(formula)),
+                // 快取值非 `#NAME?`：重算才發生「由非 `#NAME?` 變成 `#NAME?`」。
+                value: Value::Number(1.0),
+            },
+        );
+    }
+
+    h.state.rename_sheet(0, "Data");
+
+    for row in 0..5 {
+        assert_eq!(
+            h.state.cell_text(row, 0),
+            "#NAME?",
+            "整簿重算後每格都應是 #NAME?（列 {row}）"
+        );
+    }
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert_eq!(
+        status, "工作表 Data；5 格公式不支援（CONCATENATE、VLOOKUP、SUMIF 等），顯示 #NAME?",
+        "去重、保留書寫順序、上限 3 個並接在命令狀態後"
+    );
+    assert_eq!(
+        status.matches("格公式不支援").count(),
+        1,
+        "同一則訊息只出現一次：{status}"
+    );
+    let logged = log.text();
+    assert_eq!(
+        log.lines_with("公式不支援"),
+        5,
+        "逐筆寫 log、不逐格洗狀態列：{logged}"
+    );
+    for row in 1..=5 {
+        assert!(
+            logged.contains(&format!("Data!A{row}：公式不支援")),
+            "每格都要有一行（A{row}）：{logged}"
+        );
+    }
+}
+
+// ---- 不誤報與不重複計數（#157） ----
+
+#[test]
+fn name_errors_from_passthrough_and_literal_are_not_reported_as_unsupported() {
+    // 驗收：`#NAME?` 也來自檔案錯誤格、`=#NAME?` 字面量與參照透傳（`=A1`
+    // 而 A1 是 `#NAME?`）。判準看公式原文，不看錯誤值。
+    let log = LogSandbox::new();
+    let mut h = Harness::new(120, 20);
+    h.stage_cell(
+        0,
+        0,
+        ModelCell {
+            formula: None,
+            value: Value::Error(CellError::Name),
+        },
+    );
+    for (col, formula) in [(1, "=A1"), (2, "=#NAME?")] {
+        h.stage_cell(
+            0,
+            col,
+            ModelCell {
+                formula: Some(Formula::new(formula)),
+                // 快取值非 `#NAME?`：整簿重算會把它們變成 `#NAME?`。
+                value: Value::Number(1.0),
+            },
+        );
+    }
+
+    h.state.rename_sheet(0, "Data");
+
+    assert_eq!(h.state.cell_text(0, 1), "#NAME?", "參照透傳");
+    assert_eq!(h.state.cell_text(0, 2), "#NAME?", "錯誤字面量");
+    assert_eq!(
+        h.state.status(),
+        Some("工作表 Data"),
+        "透傳與字面量不是白名單問題，不得觸發揭露"
+    );
+    assert_eq!(
+        log.lines_with("公式不支援"),
+        0,
+        "日誌不得把透傳誤報成未支援函數：{}",
+        log.text()
+    );
+}
+
+#[test]
+fn a_typed_unsupported_formula_is_not_double_counted_by_the_batch() {
+    // 被編輯格由 #158 的文案負責；本票的批次揭露不得再計它一次。
+    let log = LogSandbox::new();
+    let mut h = Harness::new(120, 20);
+    edit_commit(&mut h, 0, 1, "=CONCATENATE(1,2)");
+
+    assert_eq!(h.state.cell_text(0, 1), "#NAME?");
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        status.contains("公式錯誤 #NAME?"),
+        "編輯格沿用既有錯誤回報：{status}"
+    );
+    assert!(
+        !status.contains("格公式不支援"),
+        "編輯格不得重複進批次揭露：{status}"
+    );
+    assert_eq!(
+        log.lines_with("公式不支援"),
+        0,
+        "編輯格不得留下批次揭露的日誌：{}",
+        log.text()
+    );
+}
+
+#[test]
+fn a_range_edit_keeps_the_dependent_disclosure_in_the_status_line() {
+    // 範圍編輯的「已套用」狀態不得洗掉相依格的揭露；被編輯格本身不計。
+    let log = LogSandbox::new();
+    let mut h = Harness::new(160, 20);
+    put_cell(&mut h, 0, 0, "1");
+    put_cell(&mut h, 1, 0, "2");
+    h.stage_cell(
+        0,
+        1,
+        ModelCell {
+            formula: Some(Formula::new("=CONCATENATE(A1,A2)")),
+            value: Value::Number(12.0),
+        },
+    );
+
+    select_rect(&mut h, 0, 0, 1, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "1");
+    h.press(KeyCode::Enter);
+
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 1), "#NAME?");
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert!(status.contains("已套用 2 格"), "範圍編輯統計：{status}");
+    assert!(status.contains("1 格公式不支援"), "相依格揭露：{status}");
+    assert!(status.contains("CONCATENATE"), "指名函數：{status}");
+    assert_eq!(
+        status.matches("格公式不支援").count(),
+        1,
+        "一則訊息：{status}"
+    );
+    assert_eq!(log.lines_with("公式不支援"), 1, "逐格一行：{}", log.text());
+}
+
+// ---- 結構調整的重算揭露（#157） ----
+
+#[test]
+fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
+    // 結構位移把公式搬到一個「本來是錯誤值格」的座標：那不是同一格的身分，
+    // 值確實由非 `#NAME?` 變成 `#NAME?`，必須揭露。
+    let log = LogSandbox::new();
+    let mut h = Harness::new(160, 20);
+    h.stage_cell(
+        0,
+        0,
+        ModelCell {
+            formula: Some(Formula::new("=CONCATENATE(1,2)")),
+            value: Value::Number(5.0),
+        },
+    );
+    h.stage_cell(
+        1,
+        0,
+        ModelCell {
+            formula: None,
+            value: Value::Error(CellError::Name),
+        },
+    );
+
+    h.state.insert_row_at(0);
+
+    assert_eq!(h.state.cell_text(1, 0), "#NAME?", "A2 是搬過來的公式");
+    let status = h.state.status().unwrap_or_default().to_string();
+    assert!(status.contains("已插入一列"), "命令狀態保留：{status}");
+    assert!(
+        status.contains("1 格公式不支援"),
+        "位移後仍要揭露：{status}"
+    );
+    assert!(status.contains("CONCATENATE"), "指名函數：{status}");
+    assert_eq!(log.lines_with("公式不支援"), 1, "逐格一行：{}", log.text());
+}

@@ -1181,6 +1181,15 @@ pub fn error_reason(formula: &str, value: &Value) -> Option<String> {
     Some(format!("{code}：{reason}"))
 }
 
+/// 公式原文裡的未支援名字（書寫順序、大小寫無關去重）。
+///
+/// [`error_reason`] 的 `#NAME?` 原因與提交接縫的重算揭露共用這一份判準；
+/// 對外只回名字，不暴露 AST。語法解析不了時回空集合：錯誤值可能來自
+/// 參照透傳，原文本身沒有名字可報。
+pub fn unsupported_names(formula: &str) -> Vec<String> {
+    written_names(formula).0
+}
+
 /// `#NAME?` 的細節：未支援名字 + 支援的函數清單。
 fn name_reason(formula: &str) -> String {
     let supported = supported_function_list();
@@ -2607,6 +2616,27 @@ mod tests {
             reason.contains(SUPPORTED_LIST),
             "must still list all supported functions: {reason}"
         );
+    }
+
+    #[test]
+    fn unsupported_names_query_returns_only_names_outside_the_table() {
+        // 與公式列的 `#NAME?` 原因共用判準：書寫順序、大小寫無關去重；只回
+        // 名字，不暴露 AST。呼叫端（提交接縫的重算揭露）不得自行再判一次。
+        assert_eq!(
+            unsupported_names("=SUMIF(A1:A2)+FOO(1)+sumif(3)"),
+            vec!["SUMIF", "FOO"]
+        );
+        assert_eq!(
+            unsupported_names("=CONCATENATE(A1,B1)"),
+            vec!["CONCATENATE"]
+        );
+        // 表內函數與參照不是未支援名字；裸名是，錯誤字面量沒有名字可報。
+        assert!(unsupported_names("=SUM(A1)").is_empty());
+        assert_eq!(unsupported_names("=FOO"), vec!["FOO"], "裸名是未支援名字");
+        assert!(unsupported_names("=A1").is_empty());
+        assert!(unsupported_names("=#NAME?").is_empty());
+        // 解析失敗：錯誤值可能由參照透傳，原文沒有名字可報。
+        assert!(unsupported_names("=1+").is_empty());
     }
 
     #[test]

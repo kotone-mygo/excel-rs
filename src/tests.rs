@@ -23,6 +23,7 @@
 //! - `prefix` — numeric prefix.
 //! - `paste` — terminal paste.
 //! - `range_edit` — range edit, replay, preview.
+//! - `unsupported` — unsupported-function recalc disclosure (#157).
 
 mod autosave;
 mod cmdline;
@@ -42,3 +43,4 @@ mod recovery;
 mod search;
 mod spill;
 mod structure;
+mod unsupported;

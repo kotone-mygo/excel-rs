@@ -362,6 +362,82 @@ pub(crate) fn left_up(h: &mut Harness, column: u16, row: u16) {
     h.mouse(MouseEventKind::Up(MouseButton::Left), column, row);
 }
 
+// ---- 日誌沙箱（#157） ----
+
+/// 序列化會設定行程層級 `XDG_DATA_HOME` 並讀日誌檔的測試。
+///
+/// `log_path()` 每次呼叫都讀環境變數；兩支以上的測試各自改寫它時，日誌行
+/// 會落到對方目錄。設定與讀取整段都在這把鎖內完成。
+static LOG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 專屬 `XDG_DATA_HOME` 的日誌沙箱：與其他讀日誌的測試互斥。
+///
+/// 持鎖直到 `Drop`（還原環境變數、刪除目錄）；`text()` 在沙箱內讀日誌，
+/// 測試因此不必各自抄一份存檔／還原儀式。
+pub(crate) struct LogSandbox {
+    /// 序列化環境變數的鎖（`Drop` 時才放開）。
+    _lock: std::sync::MutexGuard<'static, ()>,
+    /// 這次的資料目錄。
+    dir: PathBuf,
+    /// 進來前的值。
+    previous: Option<std::ffi::OsString>,
+}
+
+impl LogSandbox {
+    /// 建立專屬資料目錄並把 `XDG_DATA_HOME` 指過去。
+    pub(crate) fn new() -> Self {
+        let lock = LOG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tmp_path("log-sandbox");
+        std::fs::create_dir_all(&dir).expect("create log sandbox");
+        let previous = std::env::var_os("XDG_DATA_HOME");
+        // SAFETY: 單測行程內設 env；LOG_ENV_LOCK 序列化所有讀寫此變數的測試。
+        unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
+        Self {
+            _lock: lock,
+            dir,
+            previous,
+        }
+    }
+
+    /// 沙箱的資料目錄（放其他 fixture 檔用）。
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 目前日誌檔路徑（環境變數仍指向沙箱）。
+    pub(crate) fn path(&self) -> PathBuf {
+        crate::app::log_path()
+    }
+
+    /// 目前日誌檔全文。
+    pub(crate) fn text(&self) -> String {
+        std::fs::read_to_string(self.path()).unwrap_or_default()
+    }
+
+    /// 日誌中含 `needle` 的行數。
+    pub(crate) fn lines_with(&self, needle: &str) -> usize {
+        self.text()
+            .lines()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+}
+
+impl Drop for LogSandbox {
+    fn drop(&mut self) {
+        // SAFETY: 同 `new`。
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 // ---- fixture 與 temp 檔（#131） ----
 
 /// 讀 repo 內已提交的 fixture（`tests/fixtures/<relative>`）。

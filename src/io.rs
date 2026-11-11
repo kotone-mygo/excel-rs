@@ -1664,24 +1664,41 @@ mod tests {
     fn save_newline_text_sets_wrap_text() {
         // #49：只有含格內換行的文字格寫入 wrapText 樣式。
         use crate::model::Workbook;
-        use std::io::Read;
         let mut wb = Workbook::new();
         wb.sheets[0].set(0, 0, Cell::from_input("a\nb")).unwrap();
         wb.sheets[0].set(0, 1, Cell::from_input("plain")).unwrap();
         let path = tmp_path("wrap.xlsx");
         save_workbook(&wb, &path).expect("save must succeed");
-        let file = std::fs::File::open(&path).expect("open xlsx");
-        let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
-        let mut styles = String::new();
-        archive
-            .by_name("xl/styles.xml")
-            .expect("styles.xml exists")
-            .read_to_string(&mut styles)
-            .expect("read styles.xml");
+        let styles = xlsx_part(&path, "xl/styles.xml");
         assert_eq!(
             styles.matches("wrapText=\"1\"").count(),
             1,
             "expected exactly one wrapText style; styles.xml: {styles}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn saved_workbook_requests_full_recalculation_on_load() {
+        // ADR-0033：存檔承諾「我們寫出的檔案一律要求開啟端全量重算」由
+        // rust_xlsxwriter 無條件寫出的 `fullCalcOnLoad="1"` 承擔。以測試釘住，
+        // 防依賴升級默默拿掉旗標（或把旗標搬到別的元素），讓 `#NAME?` 快取值
+        // 變成檔案的真相。
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("=CONCATENATE(1,2)"))
+            .expect("in-bounds formula");
+        let path = tmp_path("full-calc.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+        let workbook_xml = xlsx_part(&path, "xl/workbook.xml");
+        let calc_pr = workbook_xml
+            .split_once("<calcPr")
+            .and_then(|(_, rest)| rest.split_once("/>"))
+            .map(|(attributes, _)| attributes)
+            .expect("xl/workbook.xml must contain a self-closing <calcPr .../> element");
+        assert!(
+            calc_pr.contains("fullCalcOnLoad=\"1\""),
+            "the <calcPr> element must request a full recalc on load: <calcPr{calc_pr}/>"
         );
         let _ = std::fs::remove_file(&path);
     }
