@@ -2880,6 +2880,26 @@ impl AppState {
         }
     }
 
+    /// 強制換文件（`:e!`／`:new!`）成功後清被換掉那份文件的暫存檔（#155）。
+    ///
+    /// 只在強制且舊目標不同於新目標時刪除；一般換文件不動任何暫存檔。
+    /// 同路徑 `:e!`（新舊目標相同）由 [`Self::apply_admitted`] 自己清該路徑，
+    /// 因為那是「重載同一個檔、丟棄它的暫存檔」，不是換掉舊文件。刪不掉只
+    /// 寫 log。
+    fn clear_replaced_autosave(
+        &self,
+        forced: Forced,
+        previous: Option<&Path>,
+        new_target: Option<&Path>,
+    ) {
+        if forced == Forced::Yes
+            && let Some(old) = previous
+            && Some(old) != new_target
+        {
+            self.clear_autosave_at(old);
+        }
+    }
+
     /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
     pub fn save(&mut self) -> Result<(), String> {
         let path = self
@@ -3059,14 +3079,12 @@ impl AppState {
             }
         }
         self.apply_admitted_now(admitted, encoding)?;
-        if forced == Forced::Yes {
-            // 換文件成功才清舊文件的暫存檔；同路徑 `:e!` 清該路徑自己的（#155）。
-            if same_target {
-                self.clear_autosave_at(&target);
-            } else if let Some(old) = previous {
-                self.clear_autosave_at(&old);
-            }
+        if forced == Forced::Yes && same_target {
+            // 同路徑 `:e!`：重載這條路徑，丟棄它的暫存檔（#155）。
+            self.clear_autosave_at(&target);
         }
+        // 換到別的路徑時才清舊文件的暫存檔；刪不掉只寫 log（#155）。
+        self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
         Ok(())
     }
 
@@ -3111,11 +3129,7 @@ impl AppState {
     pub(crate) fn new_untitled(&mut self, forced: Forced) {
         let previous = self.file_path.clone();
         self.replace_document(Workbook::new(), None);
-        if forced == Forced::Yes
-            && let Some(old) = previous
-        {
-            self.clear_autosave_at(&old);
-        }
+        self.clear_replaced_autosave(forced, previous.as_deref(), None);
         self.set_status("新檔：未命名".to_string());
     }
 
@@ -3738,12 +3752,7 @@ impl AppState {
                 self.recovery = None;
                 self.replace_document_with_baseline(workbook, Some(original.clone()), baseline);
                 // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
-                if forced == Forced::Yes
-                    && let Some(old) = previous.as_deref()
-                    && old != original
-                {
-                    self.clear_autosave_at(old);
-                }
+                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
                 self.set_status(recovered_status(&original));
             }
             Err(err) => {
@@ -3780,12 +3789,7 @@ impl AppState {
                 // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
                 self.clear_autosave_at(&target);
                 // 強制換文件成功才清舊文件的暫存檔（#155）。
-                if forced == Forced::Yes
-                    && let Some(old) = previous.as_deref()
-                    && old != target
-                {
-                    self.clear_autosave_at(old);
-                }
+                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
             }
             Err(err) => {
                 let reason = format!("開啟失敗：{}：{err}", target.display());
@@ -3914,11 +3918,7 @@ impl AppState {
                 // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
                 // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
                 self.clear_autosave_at(&target);
-                if forced == Forced::Yes
-                    && let Some(old) = previous.as_deref()
-                {
-                    self.clear_autosave_at(old);
-                }
+                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
                 self.set_status(format!("已另存 {}", target.display()));
             }
             Err(err) => {
