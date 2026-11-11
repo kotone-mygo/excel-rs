@@ -198,6 +198,18 @@ fn opened_status(
     }
 }
 
+/// 取回後的狀態列（#154）：內容來自暫存檔、尚未存回主檔；唯讀來源附存檔指引。
+fn recovered_status(path: &Path) -> String {
+    if crate::format::Format::is_read_only(path) {
+        format!(
+            "已取回（未存檔） {}（來源唯讀，用 :w <新路徑>.xlsx 存檔）",
+            path.display()
+        )
+    } else {
+        format!("已取回（未存檔） {}", path.display())
+    }
+}
+
 /// 狀態列的拒絕措辭（#135）：沿用 #91／#92 的句子，路徑位置各自不同。
 ///
 /// 准入理由不重複被准入的路徑（`MissingParent` 只帶它指名的父目錄）；哪一句
@@ -398,6 +410,22 @@ fn axis_blocks(region: usize, clip: usize) -> Option<usize> {
     }
 }
 
+/// 當機還原待決（#154）：一次被攔下的開啟意圖，等使用者決定暫存檔怎麼處理。
+///
+/// `admitted` 與 `encoding` 是那次開啟的原始計畫（#155 的丟棄／另存會用到）；
+/// `info` 是 [`crate::io::check_recovery`] 的結果；取回失敗的原因放 `error`，
+/// 下一次選擇時清除。
+struct RecoveryPending {
+    /// 准入後的開啟計畫（`r` 取回時只拿路徑；#155 的丟棄用它載主檔）。
+    admitted: Admitted,
+    /// 那次開啟的 CSV 編碼（#154 取回時用來讀主檔基準）。
+    encoding: EncodingChoice,
+    /// 暫存檔路徑、暫存時間與主檔關係。
+    info: crate::io::RecoveryInfo,
+    /// 上一次選擇的失敗原因（modal 錯誤行）。
+    error: Option<String>,
+}
+
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
     /// 活頁簿（測試只能經具名查詢或情境 hook 存取）。
@@ -485,6 +513,8 @@ pub struct AppState {
     /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
     /// 更新；已扣上下邊框與固定 footer，#85／#107）。
     cheat_sheet_vis_lines: usize,
+    /// 當機還原待決（`Some` 期間 modal 吃掉輸入、暫停自動暫存；#154）。
+    recovery: Option<RecoveryPending>,
 }
 
 impl AppState {
@@ -538,6 +568,7 @@ impl AppState {
             cheat_sheet_visible: false,
             cheat_sheet_scroll: 0,
             cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
+            recovery: None,
         }
     }
 
@@ -2876,6 +2907,10 @@ impl AppState {
     /// 不動 `[+]`（`is_dirty()` 仍是唯一答案）、不動存檔基準。成功只寫 log。
     /// 未命名文件第一次「該存而未存」提示一次，不寫檔。
     pub(crate) fn autosave_tick(&mut self, now: SystemTime) {
+        // #154：當機還原待決期間計時器暫停；解析成功後由換文件接縫重新起算。
+        if self.recovery.is_some() {
+            return;
+        }
         if !crate::io::autosave_due(self.last_autosave_tick, now) {
             return;
         }
@@ -2912,8 +2947,23 @@ impl AppState {
     /// 與編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，
     /// 一律保留。
     fn replace_document(&mut self, workbook: Workbook, path: Option<PathBuf>) {
+        let saved_content = commit::file_content(&workbook);
+        self.replace_document_with_baseline(workbook, path, saved_content);
+    }
+
+    /// 換文件接縫的基準變體（#154）：未存檔基準可不同於目前的簿。
+    ///
+    /// 當機還原的「取回」用主檔內容當基準（主檔讀不到則用空白簿），所以
+    /// 取回的內容會顯示 `[+]`、`:q` 被擋；其餘重置與 [`Self::replace_document`]
+    /// 完全相同。
+    fn replace_document_with_baseline(
+        &mut self,
+        workbook: Workbook,
+        path: Option<PathBuf>,
+        saved_content: commit::FileContent,
+    ) {
         self.workbook = workbook;
-        self.saved_content = commit::file_content(&self.workbook);
+        self.saved_content = saved_content;
         self.refresh_unsaved();
         self.file_path = path;
         self.sheet = 0;
@@ -2935,13 +2985,40 @@ impl AppState {
         self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
     }
 
-    /// 套用已准入的計畫（#135）：讀取既有檔或換成新檔；失敗不動目前文件。
+    /// 套用已准入的計畫（#135）；載入主檔前先做當機還原檢查（#154）。
     ///
     /// 路徑級檢查（檔名、存在、目錄、存檔目標、父目錄）已由
-    /// [`crate::admission`] 完成；這裡只讀取、換文件與寫狀態列。`encoding`
-    /// 是這次開啟的 CSV 檔案編碼（#138），只有 `Admitted::Open` 會用到。
-    /// 讀取器的解析細節寫 log，狀態列只放一級原因。
+    /// [`crate::admission`] 完成；這裡先查目標路徑的暫存檔：需要還原就只進
+    /// [`RecoveryPending`]，不載主檔、不換文件；否則才交給
+    /// [`AppState::apply_admitted_now`]。目標等於目前文件的存檔目標時不查
+    /// （同路徑是 `:e!` 的既有語義，清理屬 #155）。
     pub(crate) fn apply_admitted(
+        &mut self,
+        admitted: Admitted,
+        encoding: EncodingChoice,
+    ) -> Result<(), crate::load::LoadError> {
+        let target = admitted.path().to_path_buf();
+        if self.file_path.as_deref() != Some(target.as_path())
+            && let Some(info) = crate::io::check_recovery(&target)
+        {
+            self.recovery = Some(RecoveryPending {
+                admitted,
+                encoding,
+                info,
+                error: None,
+            });
+            return Ok(());
+        }
+        self.apply_admitted_now(admitted, encoding)
+    }
+
+    /// 套用已准入的計畫：讀取既有檔或換成新檔；失敗不動目前文件。
+    ///
+    /// 呼叫端負責當機還原檢查（#154）；`:e!` 同路徑與 #155 的丟棄在確定要
+    /// 載入主檔後直接走這裡，不再重查。`encoding` 是這次開啟的 CSV 檔案
+    /// 編碼（#138），只有 `Admitted::Open` 會用到。讀取器的解析細節寫 log，
+    /// 狀態列只放一級原因。
+    fn apply_admitted_now(
         &mut self,
         admitted: Admitted,
         encoding: EncodingChoice,
@@ -3351,6 +3428,12 @@ impl AppState {
         // 任何鍵盤輸入都恢復跟隨（ADR-0022）：下一幀推導把視窗拉回游標，
         // 包括不移動游標、不改變任何狀態的鍵。
         self.follow = true;
+        // #154 當機還原 modal：本票只認 `r`；Esc 與其他鍵（含 Ctrl-C、`:q`、
+        // `?`、F1、`/`）一律吞掉，不離開主迴圈、不改模式。
+        if self.recovery.is_some() {
+            self.handle_recovery_key(code, mods);
+            return false;
+        }
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
@@ -3514,6 +3597,58 @@ impl AppState {
         false
     }
 
+    /// 當機還原 modal 的按鍵（#154）：只認 `r`（本票唯一的選擇），其餘吞掉。
+    ///
+    /// `d`／`s` 由 #155 接上；錯誤行在下一次選擇時由 [`Self::recover_pending`]
+    /// 清除。
+    fn handle_recovery_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
+            return;
+        }
+        if code == KeyCode::Char('r') {
+            self.recover_pending();
+        }
+    }
+
+    /// `r` 取回（#154）：暫存檔成為目前文件，存檔目標＝原路徑，未存檔基準＝
+    /// 主檔內容（主檔讀不到用空白簿）。
+    ///
+    /// 走既有的換文件接縫（清 undo／redo／編輯器／錨點／repeat／貼上未確認／
+    /// 視窗，計時器重新起算），救援本身不入 undo 棧、不進 `.` 重播。暫存檔
+    /// 保留到下一次 `:w` 成功。失敗留在 modal 顯示原因，不刪檔、不換文件、
+    /// 不退出；下一次選擇先清錯誤行，可重試。
+    fn recover_pending(&mut self) {
+        let Some(pending) = self.recovery.as_ref() else {
+            return;
+        };
+        let original = pending.admitted.path().to_path_buf();
+        let autosave = pending.info.autosave.clone();
+        let encoding = pending.encoding;
+        // 下一次選擇先清上一次的錯誤行；失敗再寫回。
+        if let Some(pending) = self.recovery.as_mut() {
+            pending.error = None;
+        }
+        match crate::io::apply_recovery(&original, &autosave, crate::io::RecoveryChoice::Recover) {
+            Ok(workbook) => {
+                // 未存檔基準＝主檔的檔案內容；主檔讀不起來用空白簿，救援不
+                // 因壞主檔失效。`[+]` 仍由基準比較推導，不手寫旗標（ADR-0013）。
+                let baseline = match crate::io::load_workbook_with_encoding(&original, encoding) {
+                    Ok(loaded) => commit::file_content(&loaded.workbook),
+                    Err(_) => commit::file_content(&Workbook::new()),
+                };
+                self.recovery = None;
+                self.replace_document_with_baseline(workbook, Some(original.clone()), baseline);
+                self.set_status(recovered_status(&original));
+            }
+            Err(err) => {
+                append_log_line(&format!("ERROR 暫存檔讀取失敗：{err}"));
+                if let Some(pending) = self.recovery.as_mut() {
+                    pending.error = Some(format!("暫存檔讀取失敗：{err}"));
+                }
+            }
+        }
+    }
+
     /// 處理終端機貼上（單一事件；#40）：一般字元落當前輸入緩衝、控制字元
     /// 忽略；Normal／Visual／兩個全螢幕覆蓋忽略整段，永不觸發確認或離開主迴圈。
     ///
@@ -3521,6 +3656,10 @@ impl AppState {
     /// 換行下移一列並回到貼上起始欄；空段只移動不寫入，尾端分隔符結束於
     /// Normal；最後一段留在 Insert 待確認。
     pub fn handle_paste(&mut self, text: &str) {
+        // #154：當機還原 modal 期間貼上一律吞掉。
+        if self.recovery.is_some() {
+            return;
+        }
         if self.help_visible || self.cheat_sheet_visible {
             return;
         }
@@ -3554,6 +3693,10 @@ impl AppState {
         // 讓「任何 Down(Left)」沒有例外。
         if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.follow = true;
+        }
+        // #154：當機還原 modal 期間滑鼠完全忽略（點擊、拖曳、滾輪都不作用）。
+        if self.recovery.is_some() {
+            return;
         }
         // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
         // 其餘滑鼠事件一律忽略；公式速查優先於命令列／搜尋，再優先於一覽。
@@ -3884,6 +4027,17 @@ impl AppState {
             .as_deref()
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned());
+        // #154：當機還原 modal 的顯示內容由 `app` 組一次，`ui` 只排版。
+        let recovery = self
+            .recovery
+            .as_ref()
+            .map(|pending| crate::ui::RecoveryView {
+                main_path: pending.admitted.path().display().to_string(),
+                main_state: pending.info.main_state.label(),
+                autosave_path: pending.info.autosave.display().to_string(),
+                autosave_time: crate::ui::format_autosave_time(pending.info.autosave_time),
+                error: pending.error.clone(),
+            });
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
             sheet: self.sheet,
@@ -3911,6 +4065,7 @@ impl AppState {
             cheat_sheet_visible: self.cheat_sheet_visible,
             cheat_sheet_scroll: self.cheat_sheet_scroll,
             cheat_sheet_lines: &cheat_sheet_lines,
+            recovery,
         };
         crate::ui::draw(frame, &rs);
     }
@@ -3926,7 +4081,8 @@ impl AppState {
         terminal: &mut ratatui::Terminal<B>,
         was_overlay: &mut bool,
     ) -> Result<(), B::Error> {
-        let overlay_visible = self.help_visible || self.cheat_sheet_visible;
+        let overlay_visible =
+            self.help_visible || self.cheat_sheet_visible || self.recovery.is_some();
         if *was_overlay || overlay_visible {
             terminal.clear()?;
         }

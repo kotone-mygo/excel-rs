@@ -1,0 +1,488 @@
+//! 當機還原：開檔檢查、modal 與取回（#154）。
+//!
+//! 只走 `Harness` 的按鍵／畫面／狀態列與真實 temp dir；mtime 用
+//! `std::fs::File::set_times` 鋪排，不 sleep。
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crossterm::event::KeyCode;
+
+use crate::model::{Cell as ModelCell, Workbook};
+use crate::test_support::*;
+
+/// 整秒的固定瞬間（避開粗粒度 FS 的進位）。
+fn instant(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+/// 以 `set_times` 鋪排 mtime，不 sleep。
+fn set_mtime(path: &Path, at: SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open fixture to set times");
+    file.set_times(std::fs::FileTimes::new().set_modified(at))
+        .expect("set fixture mtime");
+}
+
+/// 主檔 fixture：A1 為 `text`。
+fn main_fixture(dir: &TempDir, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    let mut wb = Workbook::new();
+    wb.sheets[0]
+        .set(0, 0, ModelCell::from_input(text))
+        .expect("in-bounds cell");
+    crate::io::save_workbook(&wb, &path).expect("write main fixture");
+    path
+}
+
+/// 該主檔的暫存檔 fixture：A1 為 `text`，回傳暫存檔路徑。
+fn autosave_fixture(main: &Path, text: &str) -> PathBuf {
+    let mut wb = Workbook::new();
+    wb.sheets[0]
+        .set(0, 0, ModelCell::from_input(text))
+        .expect("in-bounds cell");
+    crate::io::save_autosave(&wb, main).expect("write autosave fixture")
+}
+
+/// 主檔與「較新」的暫存檔：暫存檔晚 1 秒。
+fn crashed_pair(dir: &TempDir, main_text: &str, auto_text: &str) -> (PathBuf, PathBuf) {
+    let main = main_fixture(dir, "report.xlsx", main_text);
+    let auto = autosave_fixture(&main, auto_text);
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    (main, auto)
+}
+
+/// 主檔還不存在（新檔的存檔目標）＋暫存檔。
+fn missing_main_with_autosave(dir: &TempDir, name: &str) -> (PathBuf, PathBuf) {
+    let main = dir.join(name);
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&auto, instant(1_000_001));
+    (main, auto)
+}
+
+/// 用 Insert 在指定格提交一段文字（游標先移過去）。
+fn commit_text(h: &mut Harness, row: usize, col: usize, text: &str) {
+    h.place_cursor(row, col);
+    h.press(KeyCode::Char('i'));
+    type_str(h, text);
+    h.press(KeyCode::Esc);
+}
+
+// ---- 開檔檢查與 modal（#154） ----
+
+#[test]
+fn colon_e_with_a_newer_autosave_shows_the_modal_before_loading_the_main_file() {
+    let dir = TempDir::new("recovery-e-modal");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    let mut h = Harness::new(120, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(screen.contains("當機還原"), "modal title missing: {screen}");
+    assert!(
+        screen.contains(&main.display().to_string()),
+        "the main path must be on the modal: {screen}"
+    );
+    assert!(screen.contains("較舊"), "main relation missing: {screen}");
+    assert!(
+        screen.contains(&auto.display().to_string()),
+        "the autosave path must be on the modal: {screen}"
+    );
+    assert!(
+        screen.contains("暫存時間"),
+        "autosave time missing: {screen}"
+    );
+    assert!(
+        screen.contains("[r]取回"),
+        "the only choice missing: {screen}"
+    );
+    // 主檔尚未載入、目前文件未換：仍是啟動的空白簿。
+    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert_eq!(h.state.status(), None);
+    assert!(auto.exists(), "the check must never delete the autosave");
+}
+
+#[test]
+fn colon_new_with_an_autosave_shows_the_modal() {
+    let dir = TempDir::new("recovery-new-modal");
+    let (target, _auto) = missing_main_with_autosave(&dir, "fresh.xlsx");
+    let mut h = Harness::new(120, 20);
+
+    assert!(!type_cmd(&mut h, &format!("new {}", target.display())));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(screen.contains("當機還原"), "modal title missing: {screen}");
+    assert!(
+        screen.contains("不存在"),
+        "a missing main file must read as 不存在: {screen}"
+    );
+    assert_eq!(
+        h.state.file_path(),
+        None,
+        "the new document must not be applied"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "");
+}
+
+#[test]
+fn forced_new_to_a_path_with_an_autosave_keeps_the_current_document() {
+    let dir = TempDir::new("recovery-new-bang-modal");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let (target, _auto) = missing_main_with_autosave(&dir, "fresh.xlsx");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    assert!(h.state.is_dirty());
+
+    assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
+    h.render();
+
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.cell_text(0, 0), "current");
+    assert_eq!(h.state.cell_text(1, 0), "edit");
+    assert!(h.state.is_dirty(), "the current document must stay dirty");
+}
+
+#[test]
+fn forced_open_with_a_newer_autosave_keeps_the_current_document() {
+    let dir = TempDir::new("recovery-e-bang-modal");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let (target, _auto) = crashed_pair(&dir, "saved", "recovered");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    assert!(h.state.is_dirty());
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", target.display())));
+    h.render();
+
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.cell_text(0, 0), "current");
+    assert!(h.state.is_dirty());
+}
+
+#[test]
+fn older_autosave_or_no_autosave_opens_normally_without_the_modal() {
+    let dir = TempDir::new("recovery-no-prompt");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    // 主檔比暫存檔新：不提示，載入主檔。
+    set_mtime(&main, instant(1_000_002));
+    let mut h = Harness::new(120, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    let screen = compact(&h.buffer_text());
+    assert!(!screen.contains("當機還原"), "no modal expected: {screen}");
+    assert_eq!(h.state.cell_text(0, 0), "saved");
+    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    let expected = format!("已開啟 {}", main.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(auto.exists(), "the check must not delete an older autosave");
+
+    // 沒有暫存檔：行為與今日相同。
+    let plain = main_fixture(&dir, "plain.xlsx", "plain");
+    set_mtime(&plain, instant(1_000_000));
+    assert!(!type_cmd(&mut h, &format!("e {}", plain.display())));
+    h.render();
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "plain");
+}
+
+#[test]
+fn equal_mtimes_still_prompt_with_the_same_time_state() {
+    let dir = TempDir::new("recovery-equal");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    set_mtime(&main, instant(1_000_001));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(120, 20);
+
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(
+        screen.contains("當機還原"),
+        "equal mtimes must prompt: {screen}"
+    );
+    assert!(
+        screen.contains("時間相同"),
+        "relation wording missing: {screen}"
+    );
+    assert_eq!(
+        h.state.cell_text(0, 0),
+        "",
+        "the main file must not be loaded"
+    );
+}
+
+#[test]
+fn colon_e_bang_on_the_current_save_target_skips_the_check() {
+    let dir = TempDir::new("recovery-same-path");
+    let main = main_fixture(&dir, "report.xlsx", "saved");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+
+    // 開著同一路徑時出現較新的暫存檔：`!` 重載是既有語義，不進 modal。
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_001));
+    set_mtime(&auto, instant(1_000_002));
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", main.display())));
+    h.render();
+
+    assert!(
+        !compact(&h.buffer_text()).contains("當機還原"),
+        "same-path :e! must not prompt"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "saved");
+    let expected = format!("已開啟 {}", main.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+}
+
+// ---- 取回（#154） ----
+
+#[test]
+fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
+    let dir = TempDir::new("recovery-recover");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    // 夠寬讓狀態列的 `[+]` 不被長 temp 路徑截掉（狀態列是一行）。
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+    let screen = compact(&h.buffer_text());
+    assert!(
+        !screen.contains("當機還原"),
+        "the modal must close: {screen}"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    let expected = format!("已取回（未存檔） {}", main.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(h.state.is_dirty(), "a recovered document is unsaved");
+    assert_eq!(h.state.undo_depth(), 0, "recovery must not enter undo");
+    assert!(auto.exists(), "the autosave must survive until :w");
+    assert!(
+        h.status_rows()[0].contains("[+]"),
+        "the [ + ] marker must light"
+    );
+
+    // `:q` 被擋：還有未存檔的取回內容。
+    assert!(!type_cmd(&mut h, "q"));
+    assert!(h.state.is_dirty());
+    let blocked = h.state.status().expect("blocked :q sets a status");
+    assert!(
+        blocked.contains("未存檔變更"),
+        "unexpected status: {blocked}"
+    );
+    assert!(auto.exists(), "a blocked :q must keep the autosave");
+
+    // `:w` 成功：主檔寫成、暫存檔清掉、`[+]` 消失。
+    assert!(!type_cmd(&mut h, "w"));
+    assert!(!auto.exists(), ":w must clear the autosave");
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+    assert!(!h.state.is_dirty(), ":w updates the baseline");
+    h.render();
+    assert!(!h.status_rows()[0].contains("[+]"));
+    let saved = format!("已存檔 {}", main.display());
+    assert_eq!(h.state.status(), Some(saved.as_str()));
+}
+
+#[test]
+fn recover_restarts_the_autosave_timer_from_the_resolution() {
+    let dir = TempDir::new("recovery-timer-restart");
+    let (main, auto) = crashed_pair(&dir, "saved", "recovered");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    assert!(!h.press(KeyCode::Char('r')));
+    assert!(h.state.is_dirty());
+    let before = std::fs::metadata(&auto)
+        .expect("autosave metadata")
+        .modified()
+        .expect("autosave mtime");
+
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(30));
+
+    let after = std::fs::metadata(&auto)
+        .expect("autosave metadata after an early tick")
+        .modified()
+        .expect("autosave mtime");
+    assert_eq!(after, before, "the timer restarts at the resolution time");
+}
+
+#[test]
+fn a_bad_autosave_keeps_the_modal_with_the_reason_and_allows_a_retry() {
+    let dir = TempDir::new("recovery-bad-autosave");
+    let main = main_fixture(&dir, "report.xlsx", "saved");
+    let auto = dir.join(".report.autosave.xlsx");
+    std::fs::write(&auto, b"not an xlsx").expect("write corrupt autosave fixture");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(
+        screen.contains("暫存檔讀取失敗："),
+        "the failure reason must be shown: {screen}"
+    );
+    assert!(
+        screen.contains("當機還原"),
+        "must stay in the modal: {screen}"
+    );
+    assert_eq!(h.state.file_path(), None, "no document swap on failure");
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert!(
+        auto.exists(),
+        "a failed recover must not delete the autosave"
+    );
+    assert_eq!(
+        std::fs::read(&auto).expect("read corrupt autosave"),
+        b"not an xlsx",
+        "a failed recover must not rewrite the autosave"
+    );
+
+    // 換成好的暫存檔後可重試；成功即離開 modal。
+    autosave_fixture(&main, "recovered");
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+}
+
+#[test]
+fn recover_uses_a_blank_baseline_when_the_main_file_cannot_be_loaded() {
+    let dir = TempDir::new("recovery-bad-main");
+    let main = dir.join("report.xlsx");
+    std::fs::write(&main, b"not an xlsx").expect("write corrupt main fixture");
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+    assert!(
+        h.state.is_dirty(),
+        "the blank baseline differs, so the recovered document is unsaved"
+    );
+    assert!(auto.exists());
+}
+
+#[test]
+fn recover_from_a_read_only_source_shows_the_save_as_hint() {
+    let dir = TempDir::new("recovery-read-only");
+    let csv = dir.join("data.csv");
+    std::fs::write(&csv, "a,b\n1,2\n").expect("write csv fixture");
+    let auto = autosave_fixture(&csv, "recovered");
+    set_mtime(&csv, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+
+    let expected = format!(
+        "已取回（未存檔） {}（來源唯讀，用 :w <新路徑>.xlsx 存檔）",
+        csv.display()
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(
+        h.status_rows()[0].contains(":w <新路徑>.xlsx"),
+        "the read-only hint must reach the screen: {}",
+        h.status_rows()[0]
+    );
+    assert!(h.state.is_dirty());
+    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    assert!(
+        csv.exists(),
+        "recovery must not write the read-only main file"
+    );
+}
+
+#[test]
+fn the_modal_swallows_keys_mouse_and_paste_and_pauses_the_timer() {
+    let dir = TempDir::new("recovery-input");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let (target, _auto) = crashed_pair(&dir, "saved", "recovered");
+    let current_auto = dir.join(".current.autosave.xlsx");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    assert!(h.state.is_dirty());
+    assert!(!type_cmd(&mut h, &format!("e! {}", target.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    // 只認 `r`：`:q`、`?`、F1、`/`、Esc、Ctrl-C 全部被吃掉且不離開。
+    for code in [
+        KeyCode::Char('?'),
+        KeyCode::F(1),
+        KeyCode::Char('/'),
+        KeyCode::Esc,
+        KeyCode::Char('q'),
+        KeyCode::Enter,
+    ] {
+        assert!(!h.press(code), "the modal must not exit on {code:?}");
+    }
+    assert!(
+        !h.press_with_mods(KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL),
+        "Ctrl-C must not exit the modal"
+    );
+    assert!(!h.press(KeyCode::Char(':')));
+    type_str(&mut h, "q");
+    assert!(!h.press(KeyCode::Enter));
+    assert_eq!(
+        h.state.mode(),
+        crate::vim::Mode::Normal,
+        "no key may change the mode while the modal is open"
+    );
+    h.paste("injected");
+    let cursor_before = h.state.cursor();
+    left_click(&mut h, 10, 3);
+    h.mouse(crossterm::event::MouseEventKind::ScrollDown, 10, 3);
+    assert_eq!(h.state.cursor(), cursor_before, "mouse must be ignored");
+    assert_eq!(h.state.cell_text(1, 0), "edit", "paste must be ignored");
+
+    // 計時器暫停：目前文件 dirty 也不得寫自己的暫存檔。
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    assert!(
+        !current_auto.exists(),
+        "the autosave timer must pause while the modal is open"
+    );
+
+    h.render();
+    let screen = compact(&h.buffer_text());
+    assert!(screen.contains("當機還原"), "the modal must stay: {screen}");
+    assert!(
+        !screen.contains("點擊移動"),
+        "no overlay may open: {screen}"
+    );
+    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.cell_text(0, 0), "current");
+    assert!(h.state.is_dirty());
+}

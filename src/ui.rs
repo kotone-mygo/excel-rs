@@ -10,6 +10,8 @@
 pub mod row;
 pub mod viewport;
 
+use std::time::SystemTime;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -84,6 +86,22 @@ pub struct RenderState<'a> {
     pub cheat_sheet_scroll: usize,
     /// 公式速查內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#85）。
     pub cheat_sheet_lines: &'a [String],
+    /// 當機還原 modal（`Some` 時置中覆蓋在一般畫面上；#154）。
+    pub recovery: Option<RecoveryView>,
+}
+
+/// 當機還原 modal 的顯示內容（`app` 組，`ui` 只排版；#154）。
+pub struct RecoveryView {
+    /// 主檔路徑。
+    pub main_path: String,
+    /// 主檔狀態字（較舊／不存在／時間相同）。
+    pub main_state: &'static str,
+    /// 暫存檔路徑。
+    pub autosave_path: String,
+    /// 暫存時間（本地 `YYYY-MM-DD HH:MM:SS`）。
+    pub autosave_time: String,
+    /// 上一次選擇的失敗原因（下一次選擇時由 `app` 清除）。
+    pub error: Option<String>,
 }
 
 /// 組合「游標前文字、反白游標格、游標後文字」的一行；空的 raw 段不佔 span。
@@ -236,9 +254,10 @@ pub(crate) fn grid_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
 }
 
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
+///
+/// 全螢幕覆蓋（一覽／公式速查）優先且與當機還原 modal 互斥；modal 疊在
+/// 一般畫面上，只有一條畫幀路徑（#154）。
 pub fn draw(frame: &mut Frame, state: &RenderState) {
-    use crate::model::Address;
-
     // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
     if state.help_visible {
         draw_help(frame, state.help_scroll);
@@ -249,6 +268,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         draw_cheat_sheet(frame, state.cheat_sheet_lines, state.cheat_sheet_scroll);
         return;
     }
+    draw_main(frame, state);
+    if let Some(recovery) = &state.recovery {
+        draw_recovery(frame, recovery);
+    }
+}
+
+/// grid 與狀態列（一般畫面）；覆蓋層由 [`draw`] 在其上疊加。
+fn draw_main(frame: &mut Frame, state: &RenderState) {
+    use crate::model::Address;
 
     let area = frame.area();
     let (grid_area, status_area) = split_areas(area);
@@ -458,6 +486,46 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(lines), status_area);
 }
 
+/// 當機還原 modal（#154）：置中覆蓋、先清底再畫框，內容逐字照 checklist。
+///
+/// 本票只提供 `[r] 取回`；`d`／`s` 由 #155 接上。錯誤行（取回失敗）排在
+/// 提示之後，下一次選擇由 `app` 清除。框寬依內容顯示寬量測，窄終端夾到
+/// 畫面寬度；不換行、不越界。
+fn draw_recovery(frame: &mut Frame, view: &RecoveryView) {
+    let mut lines = vec![
+        format!("主檔    {}（{}）", view.main_path, view.main_state),
+        format!("暫存檔  {}", view.autosave_path),
+        format!("暫存時間 {}", view.autosave_time),
+        String::new(),
+        "[r] 取回".to_string(),
+        "請選擇 r".to_string(),
+    ];
+    if let Some(error) = &view.error {
+        lines.push(error.clone());
+    }
+    let area = frame.area();
+    let content_width = lines
+        .iter()
+        .map(|line| display_width(line))
+        .max()
+        .unwrap_or(0);
+    let width = content_width.saturating_add(2).min(area.width as usize) as u16;
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let text: Vec<ratatui::text::Line> = lines.into_iter().map(ratatui::text::Line::from).collect();
+    // 沿用全螢幕覆蓋的清除策略：先清 modal 面積，底下的 grid 不得透出殘影。
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("當機還原")),
+        popup,
+    );
+}
+
 /// 搜尋大小寫標記（#122）：`aa` 不敏感、`Aa` 敏感；命中訊息與輸入列共用。
 pub fn case_marker(case_sensitive: bool) -> &'static str {
     if case_sensitive { "Aa" } else { "aa" }
@@ -466,6 +534,29 @@ pub fn case_marker(case_sensitive: bool) -> &'static str {
 /// 搜尋輸入列右端指示（`[aa]`／`[Aa]`，#122；寬度由顯示寬量測）。
 pub fn case_indicator(case_sensitive: bool) -> String {
     format!("[{}]", case_marker(case_sensitive))
+}
+
+/// 當機還原 modal 的暫存時間：本地時間 `YYYY-MM-DD HH:MM:SS`（#154）。
+///
+/// `time` crate 的 `local-offset` feature 取目前時區；取不到時退回 UTC，
+/// 開檔檢查不因時區查詢失敗而消失。
+pub fn format_autosave_time(at: SystemTime) -> String {
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    format_at_offset(at, offset)
+}
+
+/// 以指定時區格式化（單元測試釘住格式，不依賴執行環境的時區）。
+fn format_at_offset(at: SystemTime, offset: time::UtcOffset) -> String {
+    let local = time::OffsetDateTime::from(at).to_offset(offset);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
+    )
 }
 
 /// 左對齊右補空格至目標顯示寬（#26 直欄對齊；寬度經共用 `text` 量測）。
@@ -659,6 +750,18 @@ mod tests {
     fn hard_break_glyph_is_one_cell_wide() {
         // 編輯器為硬換行保留 1 格寬度；渲染層畫反白 `⏎` 時不得多佔一格。
         assert_eq!(crate::text::display_width("⏎"), 1);
+    }
+
+    #[test]
+    fn autosave_time_formats_wall_clock_with_seconds() {
+        // #154：固定瞬間 UTC 2023-11-14 22:13:20；+08:00 是隔日 06:13:20。
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            format_at_offset(t, time::UtcOffset::UTC),
+            "2023-11-14 22:13:20"
+        );
+        let offset = time::UtcOffset::from_hms(8, 0, 0).expect("valid UTC+8 offset");
+        assert_eq!(format_at_offset(t, offset), "2023-11-15 06:13:20");
     }
 
     #[test]
