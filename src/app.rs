@@ -3292,6 +3292,8 @@ impl AppState {
                 self.set_status(format!(
                     "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
                      :w [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
+                     自動暫存每 60 秒（未存檔變更；同目錄 .<檔名>.autosave.xlsx） | \
+                     開檔發現較新暫存檔：r 取回、d 丟棄、s 另存 | \
                      :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
