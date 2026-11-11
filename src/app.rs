@@ -3374,38 +3374,65 @@ impl AppState {
         self.cmd_cursor += 1;
     }
 
-    /// 命令列單鍵（`Enter` 執行回傳是否離開，其餘永不離開）。
-    fn handle_cmdline_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        match translate_commandline(code, mods) {
-            Some(CmdlineAction::Type(ch)) => self.insert_cmd_char(ch),
-            Some(CmdlineAction::Backspace) => {
-                if self.cmd_cursor > 0 {
-                    self.cmd_cursor -= 1;
-                    self.cmd_buffer.remove(self.cmd_cursor);
+    /// 命令列類輸入列共用的文字編輯：字元、Backspace、左右移動。
+    ///
+    /// `text`／`cursor` 是呼叫端的緩衝與文字游標；回傳 `false` 表示這個動作
+    /// 不是純編輯——`Confirm`／`Cancel`／`ToggleCase` 的效果因呼叫端而異，
+    /// 留在各自的 handler。
+    fn apply_text_edit(text: &mut Vec<char>, cursor: &mut usize, action: &CmdlineAction) -> bool {
+        match action {
+            CmdlineAction::Type(ch) => {
+                text.insert(*cursor, *ch);
+                *cursor += 1;
+            }
+            CmdlineAction::Backspace => {
+                if *cursor > 0 {
+                    *cursor -= 1;
+                    text.remove(*cursor);
                 }
             }
-            Some(CmdlineAction::MoveLeft) => {
-                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+            CmdlineAction::MoveLeft => {
+                *cursor = cursor.saturating_sub(1);
             }
-            Some(CmdlineAction::MoveRight) => {
-                self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_buffer.len());
+            CmdlineAction::MoveRight => {
+                *cursor = (*cursor + 1).min(text.len());
             }
-            Some(CmdlineAction::Confirm) => {
+            CmdlineAction::Confirm | CmdlineAction::Cancel | CmdlineAction::ToggleCase => {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 命令列單鍵（`Enter` 執行回傳是否離開，其餘永不離開）。
+    fn handle_cmdline_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        let Some(action) = translate_commandline(code, mods) else {
+            return false;
+        };
+        if Self::apply_text_edit(&mut self.cmd_buffer, &mut self.cmd_cursor, &action) {
+            return false;
+        }
+        match action {
+            CmdlineAction::Confirm => {
                 let text: String = self.cmd_buffer.iter().collect();
                 if self.mode == Mode::Search {
                     return self.run_search(&text);
                 }
                 return self.exec_command(&text);
             }
-            Some(CmdlineAction::Cancel) => self.cancel_cmdline(),
+            CmdlineAction::Cancel => self.cancel_cmdline(),
             // `Alt+C`（#122）：只有搜尋輸入且 Vim 開啟才翻旗標；命令列忽略。
             // 只翻選項、不重算不移動游標，`Enter` 才以新模式執行。
-            Some(CmdlineAction::ToggleCase) if self.mode == Mode::Search && self.vim_enabled => {
+            CmdlineAction::ToggleCase if self.mode == Mode::Search && self.vim_enabled => {
                 self.case_sensitive = !self.case_sensitive;
             }
             // 命令列輸入或 vim 關閉：忽略。
-            Some(CmdlineAction::ToggleCase) => {}
-            None => {}
+            CmdlineAction::ToggleCase => {}
+            // 純編輯動作已由 `apply_text_edit` 消費。
+            CmdlineAction::Type(_)
+            | CmdlineAction::Backspace
+            | CmdlineAction::MoveLeft
+            | CmdlineAction::MoveRight => {}
         }
         false
     }
@@ -3821,56 +3848,35 @@ impl AppState {
     /// 另存輸入列的按鍵（#155）：沿用命令列的編輯語義（字元、Backspace、
     /// 左右移動、Enter 確認、Esc／Ctrl-C 回 modal）；其餘鍵吞掉。
     fn handle_save_as_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        match translate_commandline(code, mods) {
-            Some(CmdlineAction::Type(ch)) => {
-                if let Some(input) = self
-                    .recovery
-                    .as_mut()
-                    .and_then(|pending| pending.save_as.as_mut())
-                {
-                    input.text.insert(input.cursor, ch);
-                    input.cursor += 1;
-                }
-            }
-            Some(CmdlineAction::Backspace) => {
-                if let Some(input) = self
-                    .recovery
-                    .as_mut()
-                    .and_then(|pending| pending.save_as.as_mut())
-                    && input.cursor > 0
-                {
-                    input.cursor -= 1;
-                    input.text.remove(input.cursor);
-                }
-            }
-            Some(CmdlineAction::MoveLeft) => {
-                if let Some(input) = self
-                    .recovery
-                    .as_mut()
-                    .and_then(|pending| pending.save_as.as_mut())
-                {
-                    input.cursor = input.cursor.saturating_sub(1);
-                }
-            }
-            Some(CmdlineAction::MoveRight) => {
-                if let Some(input) = self
-                    .recovery
-                    .as_mut()
-                    .and_then(|pending| pending.save_as.as_mut())
-                {
-                    input.cursor = (input.cursor + 1).min(input.text.len());
-                }
-            }
-            Some(CmdlineAction::Confirm) => self.confirm_save_as(),
-            Some(CmdlineAction::Cancel) => {
+        let Some(action) = translate_commandline(code, mods) else {
+            return;
+        };
+        let edited = self
+            .recovery
+            .as_mut()
+            .and_then(|pending| pending.save_as.as_mut())
+            .is_some_and(|input| {
+                Self::apply_text_edit(&mut input.text, &mut input.cursor, &action)
+            });
+        if edited {
+            return;
+        }
+        match action {
+            CmdlineAction::Confirm => self.confirm_save_as(),
+            CmdlineAction::Cancel => {
                 // Esc 回 modal；預填與錯誤行都丟棄（下一次 `s` 重新預填）。
                 if let Some(pending) = self.recovery.as_mut() {
                     pending.save_as = None;
                     pending.error = None;
                 }
             }
-            // `Alt+C` 只屬於搜尋輸入；另存輸入列沒有大小寫選項。
-            Some(CmdlineAction::ToggleCase) | None => {}
+            // `Alt+C` 只屬於搜尋輸入；另存輸入列沒有大小寫選項。純編輯動作
+            // 已由 `apply_text_edit` 消費。
+            CmdlineAction::ToggleCase
+            | CmdlineAction::Type(_)
+            | CmdlineAction::Backspace
+            | CmdlineAction::MoveLeft
+            | CmdlineAction::MoveRight => {}
         }
     }
 
