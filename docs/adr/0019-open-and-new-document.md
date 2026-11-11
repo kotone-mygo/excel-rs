@@ -133,3 +133,7 @@ ADR-0020 加入 CSV 後，「不檢查副檔名」多了一條例外：副檔名
 - 正常 `:w` 成功會清該目標自己的暫存檔；主檔寫失敗時保留暫存檔，清除失敗只在
   成功訊息後加註 `（暫存檔清除失敗）`，不翻轉成存檔失敗。另存成功也會清新目標
   自己的暫存檔。
+- **Rendered-screen 驗收**（手動、不進 CI）：`scripts/pty_cases/autosave_crash_recovery.py`
+  （真實 60 秒 tick → SIGKILL → 重開第一幀 modal → `r` 逐格比對 → `:w` 清暫存檔）、
+  `autosave_qbang_cleanup.py`、`autosave_csv_recovery.py`、
+  `autosave_corrupt_main.py`。
