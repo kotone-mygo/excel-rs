@@ -147,8 +147,8 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 - 行為變更：`.txt`／`.dat`／無副檔名不再是存檔目標；CSV 開啟訊息多一段
   唯讀提示；未知副檔名仍當 OOXML 試（US7 不回歸）。
 - 巨集不執行：`.xlsm`／`.xltm`／`.xlam` 只讀 OOXML 內容，不執行 VBA。
-- 隱藏工作表照舊載入（calamine 的 `sheet_names` 含隱藏表）；autosave 仍未
-  接線，不受來源格式影響（US33、US34）。
+- 隱藏工作表照舊載入（calamine 的 `sheet_names` 含隱藏表）；autosave 於 #152
+  接線後仍是 xlsx，不受來源格式影響（US33、US34）。
 - 說明文字分工：`-h` 與 `:help` 都列 11 個副檔名並說「只有 .xlsx 能存」；
   `:help` 是單行狀態列，清單與規則放訊息開頭（100 欄可見），其餘命令接在
   後面，狀態列只截斷、不換行。
