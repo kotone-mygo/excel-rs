@@ -316,8 +316,10 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     let mut h = Harness::new(200, 20);
 
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    // #159：`User(_xlfn.CONCAT,…)` 現在解析得過、保留原文，沒有「部分公式
+    // 未載入」提示；唯讀存檔提示照舊。
     let expected = format!(
-        "已開啟 {}（部分公式未載入 1 格；{}）",
+        "已開啟 {}（{}）",
         path.display(),
         crate::format::READ_ONLY_SAVE_HINT
     );

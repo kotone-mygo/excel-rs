@@ -17,9 +17,10 @@ use crate::vim::Mode;
 
 /// 寫出「公式 + 快取值」的 xlsx：xlsx 來源保留快取，開檔不重算。
 ///
-/// 公式放 B1、引數取自 A1 與 B2。票上的字面 `=CONCATENATE(A1,B1)` 落在 B1
-/// 會先被循環參照判成 `#CIRC!`（求值前的 SCC 判定），就看不到 `#NAME?` 了；
-/// 這裡保留「編輯 A1 → B1 變 `#NAME?`」的驗收形狀，只把自我參照換成 B2。
+/// 公式放 B1、引數取自 A1 與 B2。`TEXTJOIN` 是 #159 之後仍未支援的名字
+/// （#157 原本用 `CONCATENATE`，它在 #159 進表後會真的算出值）；票上的
+/// `=CONCATENATE(A1,B1)` 落在 B1 也會先被循環參照判成 `#CIRC!`，這裡保留
+/// 「編輯 A1 → B1 變 `#NAME?`」的驗收形狀，只把自我參照換成 B2。
 fn write_cached_formula(name: &str, formula: &str, cached: Value) -> PathBuf {
     let path = tmp_path(name);
     let mut wb = Workbook::new();
@@ -51,13 +52,13 @@ fn open(h: &mut Harness, path: &std::path::Path) {
 
 #[test]
 fn editing_a_source_cell_surfaces_the_dependent_unsupported_formula() {
-    // 驗收：載入含 `=CONCATENATE(...)`（有快取值）的檔案，編輯 A1 → B1 變
+    // 驗收：載入含 `=TEXTJOIN(...)`（有快取值）的檔案，編輯 A1 → B1 變
     // `#NAME?`；狀態列含 `1 格公式不支援` 與函數名，log 有對應一行。票上
     // 字面的 `B1` 引數是自我參照，fixture 改用 B2（見 `write_cached_formula`）。
     let log = LogSandbox::new();
     let path = write_cached_formula(
-        "cached-concat.xlsx",
-        "=CONCATENATE(A1,B2)",
+        "cached-textjoin.xlsx",
+        "=TEXTJOIN(A1,B2)",
         Value::Number(12.0),
     );
     let mut h = Harness::new(120, 20);
@@ -69,13 +70,13 @@ fn editing_a_source_cell_surfaces_the_dependent_unsupported_formula() {
     assert_eq!(h.state.cell_text(0, 1), "#NAME?");
     let status = h.state.status().unwrap_or_default().to_string();
     assert!(status.contains("1 格公式不支援"), "狀態列須計數：{status}");
-    assert!(status.contains("CONCATENATE"), "狀態列須指名函數：{status}");
+    assert!(status.contains("TEXTJOIN"), "狀態列須指名函數：{status}");
     assert!(status.contains("#NAME?"), "狀態列須說明顯示值：{status}");
     let logged = log.text();
     assert!(
-        logged.lines().any(|line| line.contains("WARN")
-            && line.contains("B1")
-            && line.contains("CONCATENATE")),
+        logged
+            .lines()
+            .any(|line| line.contains("WARN") && line.contains("B1") && line.contains("TEXTJOIN")),
         "log 須逐格留下揭露：{logged}"
     );
     let _ = std::fs::remove_file(&path);
@@ -85,7 +86,7 @@ fn editing_a_source_cell_surfaces_the_dependent_unsupported_formula() {
 fn resubmitting_an_unrelated_cell_does_not_repeat_the_disclosure() {
     // 驗收：值沒再變（B1 已是 `#NAME?`）就不得重複通報，日誌也不再添行。
     let log = LogSandbox::new();
-    let path = write_cached_formula("no-repeat.xlsx", "=CONCATENATE(A1,B2)", Value::Number(12.0));
+    let path = write_cached_formula("no-repeat.xlsx", "=TEXTJOIN(A1,B2)", Value::Number(12.0));
     let mut h = Harness::new(120, 20);
     open(&mut h, &path);
     edit_commit(&mut h, 0, 0, "2");
@@ -109,8 +110,9 @@ fn resubmitting_an_unrelated_cell_does_not_repeat_the_disclosure() {
 
 #[test]
 fn the_tickets_literal_formula_flips_when_its_source_changes() {
-    // 票上的字面 `=CONCATENATE(A1,B1)` 落在 B1 是自我參照（先判 `#CIRC!`）；
-    // 同一條原文放 C1，就能驗到「編輯 A1 → 公式格變 `#NAME?`」的驗收行為。
+    // #157 的原始字面 `=CONCATENATE(A1,B1)` 在 #159 已進表；改用仍未支援的
+    // `TEXTJOIN` 保持同一形狀：落在 B1 是自我參照（先判 `#CIRC!`），同一條
+    // 原文放 C1，就能驗到「編輯 A1 → 公式格變 `#NAME?`」的驗收行為。
     let log = LogSandbox::new();
     let path = tmp_path("ticket-literal.xlsx");
     let mut wb = Workbook::new();
@@ -125,7 +127,7 @@ fn the_tickets_literal_formula_flips_when_its_source_changes() {
             0,
             2,
             ModelCell {
-                formula: Some(Formula::new("=CONCATENATE(A1,B1)")),
+                formula: Some(Formula::new("=TEXTJOIN(A1,B1)")),
                 value: Value::Number(12.0),
             },
         )
@@ -140,7 +142,7 @@ fn the_tickets_literal_formula_flips_when_its_source_changes() {
     assert_eq!(h.state.cell_text(0, 2), "#NAME?");
     let status = h.state.status().unwrap_or_default().to_string();
     assert!(status.contains("1 格公式不支援"), "狀態列須計數：{status}");
-    assert!(status.contains("CONCATENATE"), "狀態列須指名函數：{status}");
+    assert!(status.contains("TEXTJOIN"), "狀態列須指名函數：{status}");
     assert_eq!(log.lines_with("公式不支援"), 1, "逐格一行：{}", log.text());
     let _ = std::fs::remove_file(&path);
 }
@@ -154,11 +156,11 @@ fn whole_workbook_recalc_lists_deduped_names_up_to_three_in_one_message() {
     let log = LogSandbox::new();
     let mut h = Harness::new(160, 20);
     for (row, formula) in [
-        "=CONCATENATE(1,2)",
+        "=TEXTJOIN(1,2)",
         "=VLOOKUP(1,C1:D2,2,FALSE)",
         "=SUMIF(C1:C2,1,D1:D2)",
-        "=IFERROR(1,0)",
-        "=CONCATENATE(3,4)",
+        "=IFNA(1,0)",
+        "=TEXTJOIN(3,4)",
     ]
     .into_iter()
     .enumerate()
@@ -185,7 +187,7 @@ fn whole_workbook_recalc_lists_deduped_names_up_to_three_in_one_message() {
     }
     let status = h.state.status().unwrap_or_default().to_string();
     assert_eq!(
-        status, "工作表 Data；5 格公式不支援（CONCATENATE、VLOOKUP、SUMIF 等），顯示 #NAME?",
+        status, "工作表 Data；5 格公式不支援（TEXTJOIN、VLOOKUP、SUMIF 等），顯示 #NAME?",
         "去重、保留書寫順序、上限 3 個並接在命令狀態後"
     );
     assert_eq!(
@@ -257,12 +259,12 @@ fn a_typed_unsupported_formula_is_not_double_counted_by_the_batch() {
     // 被編輯格由 #158 的落格文案負責；本票的批次揭露不得再計它一次。
     let log = LogSandbox::new();
     let mut h = Harness::new(120, 20);
-    edit_commit(&mut h, 0, 1, "=CONCATENATE(1,2)");
+    edit_commit(&mut h, 0, 1, "=TEXTJOIN(1,2)");
 
     assert_eq!(h.state.cell_text(0, 1), "#NAME?");
     let status = h.state.status().unwrap_or_default().to_string();
     assert!(
-        status.contains("不支援的函數 CONCATENATE"),
+        status.contains("不支援的函數 TEXTJOIN"),
         "編輯格使用落格文案：{status}"
     );
     assert!(
@@ -292,7 +294,7 @@ fn a_range_edit_keeps_the_dependent_disclosure_in_the_status_line() {
         0,
         1,
         ModelCell {
-            formula: Some(Formula::new("=CONCATENATE(A1,A2)")),
+            formula: Some(Formula::new("=TEXTJOIN(A1,A2)")),
             value: Value::Number(12.0),
         },
     );
@@ -307,7 +309,7 @@ fn a_range_edit_keeps_the_dependent_disclosure_in_the_status_line() {
     let status = h.state.status().unwrap_or_default().to_string();
     assert!(status.contains("已套用 2 格"), "範圍編輯統計：{status}");
     assert!(status.contains("1 格公式不支援"), "相依格揭露：{status}");
-    assert!(status.contains("CONCATENATE"), "指名函數：{status}");
+    assert!(status.contains("TEXTJOIN"), "指名函數：{status}");
     assert_eq!(
         status.matches("格公式不支援").count(),
         1,
@@ -328,7 +330,7 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
         0,
         0,
         ModelCell {
-            formula: Some(Formula::new("=CONCATENATE(1,2)")),
+            formula: Some(Formula::new("=TEXTJOIN(1,2)")),
             value: Value::Number(5.0),
         },
     );
@@ -350,7 +352,7 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
         status.contains("1 格公式不支援"),
         "位移後仍要揭露：{status}"
     );
-    assert!(status.contains("CONCATENATE"), "指名函數：{status}");
+    assert!(status.contains("TEXTJOIN"), "指名函數：{status}");
     assert_eq!(log.lines_with("公式不支援"), 1, "逐格一行：{}", log.text());
 }
 
@@ -389,13 +391,13 @@ fn the_landing_message_lists_at_most_three_names_in_written_order() {
         &mut h,
         1,
         5,
-        "=SUMIF(A1)+VLOOKUP(B1,C1:D2,2,FALSE)+CONCATENATE(E1)+IFERROR(1,0)",
+        "=SUMIF(A1)+VLOOKUP(B1,C1:D2,2,FALSE)+TEXTJOIN(E1)+IFNA(1,0)",
     );
 
     assert_eq!(
         h.state.status(),
         Some(
-            "不支援的函數 SUMIF、VLOOKUP、CONCATENATE 等：\
+            "不支援的函數 SUMIF、VLOOKUP、TEXTJOIN 等：\
              本機顯示 #NAME?；存檔後由 Excel 重算（F1 清單）"
         )
     );
@@ -470,8 +472,8 @@ fn a_name_error_passed_through_a_reference_keeps_the_generic_copy() {
         h.status_rows()[1]
     );
     assert!(
-        reason.contains("SUM") && reason.contains("NOT"),
-        "通用說明仍要附支援清單：{:?}",
+        reason.contains(&compact("支援的函數共 16 個，F1 看清單")),
+        "通用說明仍要附支援函數的數量與 F1 指路：{:?}",
         h.status_rows()[1]
     );
 }

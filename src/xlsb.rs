@@ -154,10 +154,11 @@ mod tests {
     }
 
     #[test]
-    fn xlsb_drops_an_unparseable_formula_but_keeps_its_cached_value() {
-        // #127 Seam 1：calamine 的 `formula_values.xlsb` 三格都是公式格；
-        // `User(_xlfn.CONCAT,…)` 不是引擎語法 → 退回只有值並計數；
-        // 另外兩格保留公式原文（補 `=` 頭）與快取值。
+    fn xlsb_keeps_a_future_function_formula_with_its_cached_value() {
+        // #127 Seam 1 → #159：calamine 的 `formula_values.xlsb` 三格都是公式格；
+        // `User(_xlfn.CONCAT,…)` 現在解析得過（函數名可帶 `_xlfn.` 前綴），
+        // 依 ADR-0033 保留原文與快取值、不計入 dropped_formulas。真正的解析
+        // 失敗路徑仍由 xls／ods 的 fixtures 覆蓋。
         let path = committed_fixture("xlsb/formula_values.xlsb");
         let Loaded {
             workbook: wb,
@@ -174,14 +175,14 @@ mod tests {
         assert_eq!(sheet.get(0, 0).value, Value::Number(3.0));
 
         assert_eq!(
-            sheet.get(1, 0).formula,
-            None,
-            "an unparseable formula must not reach the model"
+            sheet.get(1, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=User(_xlfn.CONCAT,\"A\",\"b\")"),
+            "a parseable future-function formula must reach the model unchanged"
         );
         assert_eq!(
             sheet.get(1, 0).value,
             Value::Text("Ab".to_string()),
-            "the cached value must survive the dropped formula"
+            "the cached value must survive load"
         );
 
         assert_eq!(
@@ -190,7 +191,7 @@ mod tests {
         );
         assert_eq!(sheet.get(2, 0).value, Value::Bool(false));
 
-        assert_eq!(summary.dropped_formulas, 1);
+        assert_eq!(summary.dropped_formulas, 0);
     }
 
     #[test]

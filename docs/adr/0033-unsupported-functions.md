@@ -1,6 +1,6 @@
 # 未支援的函數：保留公式、重算時揭露、擴充另票
 
-Status: accepted（實作見 #157、#158；擴充見 #159）
+Status: accepted（實作見 #157、#158、#159）
 
 公式引擎只認 10 個函數（ADR-0001），而白名單只擋在求值分派：解析器對函數呼叫
 是通用的，任何識別字接括號都解析得過。於是 Excel 有、我們沒有的函數
@@ -90,3 +90,49 @@ opt-out。
 - #157 未支援函數的重算揭露
 - #158 未支援函數的文案
 - #159 函數擴充第一批
+
+## 後續（#159）
+
+2026-11-11：#159 落地第一批六個函數並處理三個原本藏著的相容性問題。原決策
+（保留公式、重算揭露、文案分流、`fullCalcOnLoad`）不變。
+
+- **支援的函數 10 → 16**：`ABS`、`ROUND`、`LEN`、`CONCATENATE`、`ISERROR`、`IFERROR`。
+  排序與證據見 #159 留言：`VLOOKUP`／`SUMIF` 頻率高但保真與表面成本過不了
+  decision 6，延後而不是半套實作。函數表仍是唯一真相源，生產路徑新增只動
+  `FunctionSpec` 與 `eval_func`；測試的固定順序／個數斷言需同步（提示列與速查
+  本身會自動跟上）。
+- **表面容量線**：函數列舉放不進 80 欄（顯示寬，CJK 2 欄）時，提示列改成
+  「支援的函數：共 N 個，F1 看清單」，`#NAME?` 原因的函數句改成「支援的
+  函數共 N 個，F1 看清單。」。判斷用實際列舉寬度，不是函數個數；速查仍由
+  表自動產生全部條目。這是 decision 5 所說的「擴充那天再改」。
+- **`_xlfn.`／`_xlws.` 前綴**：OOXML 把檔案規格之後的函數存成
+  `_xlfn.IFERROR`（真實檔案裡的 IFERROR 就是這個樣子），`_xlfn._xlws.` 可
+  疊加。解析器的函數名接受點號，`function()` 與指名（`unsupported_names`／
+  公式列原因／狀態列）剝掉前綴；公式原文不動，仍是檔案裡的真相。沒有這個
+  處理，新支援的 `IFERROR` 對真實檔案等於沒支援。
+- **IFERROR 的誠實條款**：`IFERROR` 吸收第一個引數的一般錯誤，但**不吸收
+  由未支援名字造成的 `#NAME?`**（以第一個引數子樹是否含表外名字判斷）。
+  理由：`IFERROR(VLOOKUP(...), "找不到")` 在 Excel 只對查不到的列回
+  「找不到」，本機的 VLOOKUP 是未支援的 `#NAME?`；若照 Excel 吸收，每一列
+  都會變成「找不到」，把「本機算不出來」偽裝成成功的資料值，違反本 ADR 的
+  「值不假裝」與「未支援函數的行為不因擴充改變」。其他來源的 `#NAME?`
+  （錯誤字面量、參照到 `#NAME?` 的格）仍吸收。這是與 Excel 的刻意分歧，
+  測試釘住。`ISERROR` 不同：它只回傳「本機有沒有錯誤」的布林，不替換成
+  看起來成功的資料值，因此照 Excel 吸收所有錯誤值。
+- **數值語義**：`CONCATENATE` 與既有的 `&` 共用 Excel General 的數字轉文字
+  （最多 15 位有效數字、去尾零、必要時科學記號；對照 Apache POI 的
+  `NumberToTextConverter`），所以 `=1/3&""` 與 `=CONCATENATE(1/3)` 都是
+  `0.333333333333333`（非正規化 double 與 Excel／POI 一樣印成 `0`）。`ROUND`
+  在 15 位有效數字的十進位格上 half away from zero（`ROUND(2.675,2)`＝2.68、
+  `ROUND(2.15,1)`＝2.2），不是二進位捨入；精度達 15 位時回傳該 15 位十進位
+  值，不是本模型可能多一位的原始 double。Excel 少數結果會存成差 1 ULP 的
+  double，本機回傳十進位的最鄰近 double，顯示值一致、位元不保證一致。`LEN`
+  採 Excel 365 Compatibility Version 2 的
+  Unicode scalar 計數（`LEN("😀")`＝1；舊檔 Version 1 是 2）。
+- **範圍**：新增的一批都是純量函數，直接範圍引數沒有 spill 時回 `#VALUE!`；
+  `CONCATENATE` 不吃範圍（Excel 的 `CONCAT` 才吃），不沿用 `flatten_args`。
+- **測試面**：`CONCATENATE`／`IFERROR` 原本被當成「未支援函數」的 fixtures
+  改用仍未支援的 `TEXTJOIN`／`IFNA`；xlsb 的 `User(_xlfn.CONCAT,…)` 現在解析
+  得過，改為釘住「保留公式＋快取值、dropped_formulas 為 0」；真正的解析失敗
+  路徑仍由 xls／ods fixtures 覆蓋。80 欄提示列、速查畫面與 `#NAME?` 原因
+  長度各有測試。
