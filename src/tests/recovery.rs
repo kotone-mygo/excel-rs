@@ -607,3 +607,159 @@ fn discard_failure_keeps_recover_available() {
     assert!(h.state.is_dirty(), "the blank baseline makes it unsaved");
     assert!(auto.exists(), "recover keeps the autosave until :w");
 }
+
+// ---- 換文件清理（#155） ----
+
+#[test]
+fn colon_e_bang_on_the_current_save_target_discards_its_autosave() {
+    // 同路徑 `:e!` 是明示丟棄：重載主檔並刪該路徑的暫存檔，不進 modal。
+    let dir = TempDir::new("recovery-same-path-cleanup");
+    let main = main_fixture(&dir, "report.xlsx", "saved");
+    let mut h = Harness::new(160, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    assert!(h.state.is_dirty());
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", main.display())));
+    h.render();
+
+    assert!(
+        !compact(&h.buffer_text()).contains("當機還原"),
+        "same-path :e! must not prompt"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "saved");
+    assert_eq!(
+        h.state.cell_text(1, 0),
+        "",
+        "same-path :e! discards the in-memory edit"
+    );
+    assert!(!h.state.is_dirty());
+    let expected = format!("已開啟 {}", main.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(!auto.exists(), "same-path :e! deletes that path's autosave");
+}
+
+#[test]
+fn forced_swap_keeps_the_old_autosave_until_the_new_recovery_succeeds() {
+    let dir = TempDir::new("recovery-swap-cleanup");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    let current_auto = dir.join(".current.autosave.xlsx");
+    assert!(
+        current_auto.exists(),
+        "seed the current document's autosave"
+    );
+
+    // 目標路徑有較新的暫存檔，但它是壞的：取回失敗必須留在原文件。
+    let target = main_fixture(&dir, "report.xlsx", "saved");
+    let target_auto = dir.join(".report.autosave.xlsx");
+    std::fs::write(&target_auto, b"not an xlsx").expect("write corrupt autosave");
+    set_mtime(&target, instant(1_000_000));
+    set_mtime(&target_auto, instant(1_000_001));
+
+    assert!(!type_cmd(&mut h, &format!("e! {}", target.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("當機還原"),
+        "a failed recover keeps the modal"
+    );
+    assert_eq!(
+        h.state.file_path(),
+        Some(current.as_path()),
+        "a failed swap keeps the old document"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "current");
+    assert_eq!(h.state.cell_text(1, 0), "edit");
+    assert!(
+        current_auto.exists(),
+        "a failed swap must leave the old document's autosave untouched"
+    );
+
+    // 修好新路徑的暫存檔後取回成功：舊文件的暫存檔才消失。
+    autosave_fixture(&target, "recovered");
+    assert!(!h.press(KeyCode::Char('r')));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert!(
+        !current_auto.exists(),
+        "a successful forced swap deletes the old document's autosave"
+    );
+    assert!(
+        target_auto.exists(),
+        "recover keeps the recovered path's autosave until :w"
+    );
+}
+
+#[test]
+fn forced_new_to_a_recovered_path_cleans_the_old_documents_autosave() {
+    let dir = TempDir::new("recovery-new-swap-cleanup");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    let current_auto = dir.join(".current.autosave.xlsx");
+    assert!(current_auto.exists());
+
+    let (target, target_auto) = missing_main_with_autosave(&dir, "fresh.xlsx");
+    assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+    assert!(
+        current_auto.exists(),
+        "the old autosave survives until success"
+    );
+
+    assert!(!h.press(KeyCode::Char('d')));
+    h.render();
+
+    assert!(!compact(&h.buffer_text()).contains("當機還原"));
+    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.cell_text(0, 0), "");
+    let expected = format!("新檔：{}", target.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    assert!(
+        !target_auto.exists(),
+        "discard deletes the target's autosave"
+    );
+    assert!(
+        !current_auto.exists(),
+        "a successful forced swap deletes the old document's autosave"
+    );
+}
+
+#[test]
+fn bare_forced_new_cleans_the_old_documents_autosave() {
+    let dir = TempDir::new("recovery-new-untitled-cleanup");
+    let current = main_fixture(&dir, "current.xlsx", "current");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    commit_text(&mut h, 1, 0, "edit");
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    let current_auto = dir.join(".current.autosave.xlsx");
+    assert!(current_auto.exists());
+
+    assert!(!type_cmd(&mut h, "new!"));
+    h.render();
+
+    assert_eq!(h.state.status(), Some("新檔：未命名"));
+    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert!(
+        !current_auto.exists(),
+        "a successful :new! discard cleans the old document's autosave"
+    );
+}

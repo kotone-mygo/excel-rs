@@ -424,6 +424,10 @@ struct RecoveryPending {
     info: crate::io::RecoveryInfo,
     /// 上一次選擇的失敗原因（modal 錯誤行）。
     error: Option<String>,
+    /// 這次換文件是否為強制（`:e!`／`:new!`）；成功後才清舊文件的暫存檔（#155）。
+    force: bool,
+    /// 舊文件的存檔目標：換文件成功後清它的暫存檔（#155）。
+    previous_target: Option<PathBuf>,
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
@@ -2991,25 +2995,40 @@ impl AppState {
     /// [`crate::admission`] 完成；這裡先查目標路徑的暫存檔：需要還原就只進
     /// [`RecoveryPending`]，不載主檔、不換文件；否則才交給
     /// [`AppState::apply_admitted_now`]。目標等於目前文件的存檔目標時不查
-    /// （同路徑是 `:e!` 的既有語義，清理屬 #155）。
+    /// （同路徑是 `:e!` 的既有語義，不進 modal）。
+    ///
+    /// `force` 是這次換文件是否為 `:e!`／`:new!`：強制換文件等於明示丟棄，
+    /// 成功後才清舊文件（同路徑則是自己）的暫存檔；失敗不動任何檔案（#155）。
     pub(crate) fn apply_admitted(
         &mut self,
         admitted: Admitted,
         encoding: EncodingChoice,
+        force: bool,
     ) -> Result<(), crate::load::LoadError> {
         let target = admitted.path().to_path_buf();
-        if self.file_path.as_deref() != Some(target.as_path())
-            && let Some(info) = crate::io::check_recovery(&target)
-        {
+        let previous = self.file_path.clone();
+        let same_target = previous.as_deref() == Some(target.as_path());
+        if !same_target && let Some(info) = crate::io::check_recovery(&target) {
             self.recovery = Some(RecoveryPending {
                 admitted,
                 encoding,
                 info,
                 error: None,
+                force,
+                previous_target: previous,
             });
             return Ok(());
         }
-        self.apply_admitted_now(admitted, encoding)
+        self.apply_admitted_now(admitted, encoding)?;
+        if force {
+            // 換文件成功才清舊文件的暫存檔；同路徑 `:e!` 清該路徑自己的（#155）。
+            if same_target {
+                self.clear_autosave_at(&target);
+            } else if let Some(old) = previous {
+                self.clear_autosave_at(&old);
+            }
+        }
+        Ok(())
     }
 
     /// 套用已准入的計畫：讀取既有檔或換成新檔；失敗不動目前文件。
@@ -3048,8 +3067,14 @@ impl AppState {
     }
 
     /// 無路徑的 `:new`（#92）：換成未命名空白簿。
-    pub(crate) fn new_untitled(&mut self) {
+    ///
+    /// `force`（`:new!`）成功後清舊文件的暫存檔：強制換文件等於明示丟棄（#155）。
+    pub(crate) fn new_untitled(&mut self, force: bool) {
+        let previous = self.file_path.clone();
         self.replace_document(Workbook::new(), None);
+        if force && let Some(old) = previous {
+            self.clear_autosave_at(&old);
+        }
         self.set_status("新檔：未命名".to_string());
     }
 
@@ -3057,10 +3082,17 @@ impl AppState {
     ///
     /// `Admitted::New` 不讀檔，套用不會失敗；錯誤只可能來自 `Open` 的讀取。
     /// `encoding` 只隨著 `:e` 的 `++enc=` 進來（`:new` 不適用，傳 `Auto`）。
-    fn admit_and_apply(&mut self, path: &Path, intent: Intent, encoding: EncodingChoice) {
+    /// `force` 是 `!` 變體：成功後清舊文件的暫存檔（#155）。
+    fn admit_and_apply(
+        &mut self,
+        path: &Path,
+        intent: Intent,
+        encoding: EncodingChoice,
+        force: bool,
+    ) {
         match admission::admit(path, intent) {
             Ok(admitted) => {
-                if let Err(err) = self.apply_admitted(admitted, encoding) {
+                if let Err(err) = self.apply_admitted(admitted, encoding, force) {
                     self.report_error(format!("開啟失敗：{}：{err}", path.display()));
                 }
             }
@@ -3184,7 +3216,12 @@ impl AppState {
                         if head == "e" && self.is_dirty() {
                             self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
                         } else {
-                            self.admit_and_apply(Path::new(path), Intent::Open, encoding);
+                            self.admit_and_apply(
+                                Path::new(path),
+                                Intent::Open,
+                                encoding,
+                                head == "e!",
+                            );
                         }
                     }
                 }
@@ -3194,9 +3231,14 @@ impl AppState {
                 if head == "new" && self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
                 } else if rest.is_empty() {
-                    self.new_untitled();
+                    self.new_untitled(head == "new!");
                 } else {
-                    self.admit_and_apply(Path::new(&rest), Intent::New, EncodingChoice::Auto);
+                    self.admit_and_apply(
+                        Path::new(&rest),
+                        Intent::New,
+                        EncodingChoice::Auto,
+                        head == "new!",
+                    );
                 }
                 false
             }
@@ -3625,6 +3667,8 @@ impl AppState {
         let original = pending.admitted.path().to_path_buf();
         let autosave = pending.info.autosave.clone();
         let encoding = pending.encoding;
+        let force = pending.force;
+        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
@@ -3639,6 +3683,13 @@ impl AppState {
                 };
                 self.recovery = None;
                 self.replace_document_with_baseline(workbook, Some(original.clone()), baseline);
+                // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
+                if force
+                    && let Some(old) = previous.as_deref()
+                    && old != original
+                {
+                    self.clear_autosave_at(old);
+                }
                 self.set_status(recovered_status(&original));
             }
             Err(err) => {
@@ -3663,6 +3714,8 @@ impl AppState {
         let admitted = pending.admitted.clone();
         let encoding = pending.encoding;
         let target = admitted.path().to_path_buf();
+        let force = pending.force;
+        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
@@ -3672,6 +3725,13 @@ impl AppState {
                 self.recovery = None;
                 // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
                 self.clear_autosave_at(&target);
+                // 強制換文件成功才清舊文件的暫存檔（#155）。
+                if force
+                    && let Some(old) = previous.as_deref()
+                    && old != target
+                {
+                    self.clear_autosave_at(old);
+                }
             }
             Err(err) => {
                 let reason = format!("開啟失敗：{}：{err}", target.display());
