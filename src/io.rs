@@ -331,6 +331,38 @@ pub fn autosave_path_for(original: &Path) -> PathBuf {
     }
 }
 
+/// `s` 另存（#155）的預填路徑：同目錄 `<stem>.recovered.xlsx`。
+///
+/// 預設路徑已存在時依序找 `<stem>.recovered-1.xlsx`、`-2`… 的第一個空位，
+/// 預設永不覆蓋；無檔名時沿用 autosave 的 `workbook` 兜底。只算路徑形狀與
+/// 存在性，不建立檔案；xlsx 白名單與父目錄規則沿用 `:w`（呼叫端／writer 判）。
+pub fn recovered_path_for(original: &Path) -> PathBuf {
+    let stem = original
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workbook");
+    let dir = original.parent().filter(|p| !p.as_os_str().is_empty());
+    let make = |suffix: &str| {
+        let file = format!("{stem}{suffix}");
+        match dir {
+            Some(parent) => parent.join(file),
+            None => PathBuf::from(file),
+        }
+    };
+    let base = make(".recovered.xlsx");
+    if !base.exists() {
+        return base;
+    }
+    for n in 1u64.. {
+        let candidate = make(&format!(".recovered-{n}.xlsx"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the recovered-name suffix space is unbounded")
+}
+
 /// 上次 autosave 是否已逾 60 秒（`now - last >= 60s` 即該存）。
 pub fn autosave_due(last: SystemTime, now: SystemTime) -> bool {
     now.duration_since(last)
@@ -466,7 +498,6 @@ pub enum RecoveryChoice {
     #[allow(dead_code)]
     Discard,
     /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪；#155）。
-    #[allow(dead_code)]
     SaveAs(PathBuf),
 }
 
