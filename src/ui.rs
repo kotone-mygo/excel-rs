@@ -102,6 +102,16 @@ pub struct RecoveryView {
     pub autosave_time: String,
     /// 上一次選擇的失敗原因（下一次選擇時由 `app` 清除）。
     pub error: Option<String>,
+    /// `s` 之後的另存輸入列（#155；`None` 時只有三選）。
+    pub save_as: Option<RecoverySaveAsView>,
+}
+
+/// 當機還原 modal 的另存輸入列（#155）：路徑文字與文字游標。
+pub struct RecoverySaveAsView {
+    /// 目前輸入的路徑（字元）。
+    pub text: Vec<char>,
+    /// 文字游標（字元索引 `0..=len`）。
+    pub cursor: usize,
 }
 
 /// 組合「游標前文字、反白游標格、游標後文字」的一行；空的 raw 段不佔 span。
@@ -486,29 +496,33 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     frame.render_widget(Paragraph::new(lines), status_area);
 }
 
-/// 當機還原 modal（#154）：置中覆蓋、先清底再畫框，內容逐字照 checklist。
+/// 當機還原 modal（#154、#155）：置中覆蓋、先清底再畫框，內容逐字照 checklist。
 ///
-/// 本票只提供 `[r] 取回`；`d`／`s` 由 #155 接上。錯誤行（取回失敗）排在
-/// 提示之後，下一次選擇由 `app` 清除。框寬依內容顯示寬量測，窄終端夾到
+/// 三選為 `[r] 取回   [d] 丟棄   [s] 另存`；`s` 之後在提示下方多一列另存
+/// 輸入列（預填路徑、與命令列同一種游標反白）。錯誤行（上一次選擇失敗）
+/// 排在最後，下一次選擇由 `app` 清除。框寬依內容顯示寬量測，窄終端夾到
 /// 畫面寬度；不換行、不越界。
 fn draw_recovery(frame: &mut Frame, view: &RecoveryView) {
-    let mut lines = vec![
-        format!("主檔    {}（{}）", view.main_path, view.main_state),
-        format!("暫存檔  {}", view.autosave_path),
-        format!("暫存時間 {}", view.autosave_time),
-        String::new(),
-        "[r] 取回".to_string(),
-        "請選擇 r".to_string(),
+    use ratatui::text::{Line, Span};
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!("主檔    {}（{}）", view.main_path, view.main_state)),
+        Line::from(format!("暫存檔  {}", view.autosave_path)),
+        Line::from(format!("暫存時間 {}", view.autosave_time)),
+        Line::from(String::new()),
+        Line::from("[r] 取回   [d] 丟棄   [s] 另存"),
+        Line::from("請選擇 r／d／s"),
     ];
+    if let Some(save_as) = &view.save_as {
+        let mut spans = vec![Span::raw("另存為 ")];
+        spans.extend(edit_line(&save_as.text, save_as.cursor).spans);
+        lines.push(Line::from(spans));
+    }
     if let Some(error) = &view.error {
-        lines.push(error.clone());
+        lines.push(Line::from(error.clone()));
     }
     let area = frame.area();
-    let content_width = lines
-        .iter()
-        .map(|line| display_width(line))
-        .max()
-        .unwrap_or(0);
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0);
     let width = content_width.saturating_add(2).min(area.width as usize) as u16;
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect {
@@ -517,11 +531,10 @@ fn draw_recovery(frame: &mut Frame, view: &RecoveryView) {
         width,
         height,
     };
-    let text: Vec<ratatui::text::Line> = lines.into_iter().map(ratatui::text::Line::from).collect();
     // 沿用全螢幕覆蓋的清除策略：先清 modal 面積，底下的 grid 不得透出殘影。
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("當機還原")),
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("當機還原")),
         popup,
     );
 }

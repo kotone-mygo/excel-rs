@@ -210,7 +210,7 @@ fn apply_initial_document(
     };
     let path = document.plan.path().to_path_buf();
     state
-        .apply_admitted(document.plan, document.encoding)
+        .apply_admitted(document.plan, document.encoding, false)
         .map_err(|err| cli::StartupError::load_failed(&path, err))
 }
 

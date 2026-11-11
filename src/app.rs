@@ -424,6 +424,20 @@ struct RecoveryPending {
     info: crate::io::RecoveryInfo,
     /// 上一次選擇的失敗原因（modal 錯誤行）。
     error: Option<String>,
+    /// 這次換文件是否為強制（`:e!`／`:new!`）；成功後才清舊文件的暫存檔（#155）。
+    force: bool,
+    /// 舊文件的存檔目標：換文件成功後清它的暫存檔（#155）。
+    previous_target: Option<PathBuf>,
+    /// `s` 之後的另存輸入列；`Some` 期間 modal 只編輯路徑（#155）。
+    save_as: Option<RecoverySaveAs>,
+}
+
+/// 另存輸入列（#155）：路徑文字與文字游標，編輯語義沿用命令列。
+struct RecoverySaveAs {
+    /// 目前輸入的路徑（字元）。
+    text: Vec<char>,
+    /// 文字游標（字元索引 `0..=len`）。
+    cursor: usize,
 }
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
@@ -2991,25 +3005,49 @@ impl AppState {
     /// [`crate::admission`] 完成；這裡先查目標路徑的暫存檔：需要還原就只進
     /// [`RecoveryPending`]，不載主檔、不換文件；否則才交給
     /// [`AppState::apply_admitted_now`]。目標等於目前文件的存檔目標時不查
-    /// （同路徑是 `:e!` 的既有語義，清理屬 #155）。
+    /// （同路徑是 `:e!` 的既有語義，不進 modal）。
+    ///
+    /// `force` 是這次換文件是否為 `:e!`／`:new!`：強制換文件等於明示丟棄，
+    /// 成功後才清舊文件（同路徑則是自己）的暫存檔；失敗不動任何檔案（#155）。
     pub(crate) fn apply_admitted(
         &mut self,
         admitted: Admitted,
         encoding: EncodingChoice,
+        force: bool,
     ) -> Result<(), crate::load::LoadError> {
         let target = admitted.path().to_path_buf();
-        if self.file_path.as_deref() != Some(target.as_path())
-            && let Some(info) = crate::io::check_recovery(&target)
-        {
+        let previous = self.file_path.clone();
+        let same_target = previous.as_deref() == Some(target.as_path());
+        if !same_target && let Some(info) = crate::io::check_recovery(&target) {
             self.recovery = Some(RecoveryPending {
                 admitted,
                 encoding,
                 info,
                 error: None,
+                force,
+                previous_target: previous,
+                save_as: None,
             });
             return Ok(());
         }
-        self.apply_admitted_now(admitted, encoding)
+        if !same_target {
+            // 暫存檔存在但不需要還原（主檔較新，或暫存時間讀不到）：不提示、
+            // 不刪，只寫 log；孤兒／過期暫存檔沒有清理機制（#155）。
+            let autosave = crate::io::autosave_path_for(&target);
+            if autosave.exists() {
+                append_log_line(&format!("INFO 略過暫存檔：{}", autosave.display()));
+            }
+        }
+        self.apply_admitted_now(admitted, encoding)?;
+        if force {
+            // 換文件成功才清舊文件的暫存檔；同路徑 `:e!` 清該路徑自己的（#155）。
+            if same_target {
+                self.clear_autosave_at(&target);
+            } else if let Some(old) = previous {
+                self.clear_autosave_at(&old);
+            }
+        }
+        Ok(())
     }
 
     /// 套用已准入的計畫：讀取既有檔或換成新檔；失敗不動目前文件。
@@ -3048,8 +3086,14 @@ impl AppState {
     }
 
     /// 無路徑的 `:new`（#92）：換成未命名空白簿。
-    pub(crate) fn new_untitled(&mut self) {
+    ///
+    /// `force`（`:new!`）成功後清舊文件的暫存檔：強制換文件等於明示丟棄（#155）。
+    pub(crate) fn new_untitled(&mut self, force: bool) {
+        let previous = self.file_path.clone();
         self.replace_document(Workbook::new(), None);
+        if force && let Some(old) = previous {
+            self.clear_autosave_at(&old);
+        }
         self.set_status("新檔：未命名".to_string());
     }
 
@@ -3057,10 +3101,17 @@ impl AppState {
     ///
     /// `Admitted::New` 不讀檔，套用不會失敗；錯誤只可能來自 `Open` 的讀取。
     /// `encoding` 只隨著 `:e` 的 `++enc=` 進來（`:new` 不適用，傳 `Auto`）。
-    fn admit_and_apply(&mut self, path: &Path, intent: Intent, encoding: EncodingChoice) {
+    /// `force` 是 `!` 變體：成功後清舊文件的暫存檔（#155）。
+    fn admit_and_apply(
+        &mut self,
+        path: &Path,
+        intent: Intent,
+        encoding: EncodingChoice,
+        force: bool,
+    ) {
         match admission::admit(path, intent) {
             Ok(admitted) => {
-                if let Err(err) = self.apply_admitted(admitted, encoding) {
+                if let Err(err) = self.apply_admitted(admitted, encoding, force) {
                     self.report_error(format!("開啟失敗：{}：{err}", path.display()));
                 }
             }
@@ -3184,7 +3235,12 @@ impl AppState {
                         if head == "e" && self.is_dirty() {
                             self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
                         } else {
-                            self.admit_and_apply(Path::new(path), Intent::Open, encoding);
+                            self.admit_and_apply(
+                                Path::new(path),
+                                Intent::Open,
+                                encoding,
+                                head == "e!",
+                            );
                         }
                     }
                 }
@@ -3194,9 +3250,14 @@ impl AppState {
                 if head == "new" && self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
                 } else if rest.is_empty() {
-                    self.new_untitled();
+                    self.new_untitled(head == "new!");
                 } else {
-                    self.admit_and_apply(Path::new(&rest), Intent::New, EncodingChoice::Auto);
+                    self.admit_and_apply(
+                        Path::new(&rest),
+                        Intent::New,
+                        EncodingChoice::Auto,
+                        head == "new!",
+                    );
                 }
                 false
             }
@@ -3597,16 +3658,27 @@ impl AppState {
         false
     }
 
-    /// 當機還原 modal 的按鍵（#154）：只認 `r`（本票唯一的選擇），其餘吞掉。
+    /// 當機還原 modal 的按鍵（#154、#155）：只認 `r`／`d`／`s`，其餘吞掉。
     ///
-    /// `d`／`s` 由 #155 接上；錯誤行在下一次選擇時由 [`Self::recover_pending`]
-    /// 清除。
+    /// `s` 之後進入另存輸入列：Enter 確認、Esc 回 modal、其餘按鍵語義沿用
+    /// 命令列；錯誤行在下一次選擇時由各選擇方法清除。
     fn handle_recovery_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|pending| pending.save_as.is_some())
+        {
+            self.handle_save_as_key(code, mods);
+            return;
+        }
         if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
             return;
         }
-        if code == KeyCode::Char('r') {
-            self.recover_pending();
+        match code {
+            KeyCode::Char('r') => self.recover_pending(),
+            KeyCode::Char('d') => self.discard_pending(),
+            KeyCode::Char('s') => self.begin_save_as(),
+            _ => {}
         }
     }
 
@@ -3624,6 +3696,8 @@ impl AppState {
         let original = pending.admitted.path().to_path_buf();
         let autosave = pending.info.autosave.clone();
         let encoding = pending.encoding;
+        let force = pending.force;
+        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
@@ -3638,12 +3712,192 @@ impl AppState {
                 };
                 self.recovery = None;
                 self.replace_document_with_baseline(workbook, Some(original.clone()), baseline);
+                // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
+                if force
+                    && let Some(old) = previous.as_deref()
+                    && old != original
+                {
+                    self.clear_autosave_at(old);
+                }
                 self.set_status(recovered_status(&original));
             }
             Err(err) => {
                 append_log_line(&format!("ERROR 暫存檔讀取失敗：{err}"));
                 if let Some(pending) = self.recovery.as_mut() {
                     pending.error = Some(format!("暫存檔讀取失敗：{err}"));
+                }
+            }
+        }
+    }
+
+    /// `d` 丟棄（#155）：先成功載入主檔（`Admitted::New` 則建空白簿），才刪
+    /// 暫存檔。
+    ///
+    /// 走既有的換文件接縫；失敗留在 modal 顯示 `開啟失敗：<路徑>：<原因>`，
+    /// 主檔與暫存檔都不動，其他選擇仍可用。成功沿用一般的
+    /// `已開啟 <路徑>`／`新檔：<路徑>` 狀態，未存檔基準＝剛載入的主檔內容。
+    fn discard_pending(&mut self) {
+        let Some(pending) = self.recovery.as_ref() else {
+            return;
+        };
+        let admitted = pending.admitted.clone();
+        let encoding = pending.encoding;
+        let target = admitted.path().to_path_buf();
+        let force = pending.force;
+        let previous = pending.previous_target.clone();
+        // 下一次選擇先清上一次的錯誤行；失敗再寫回。
+        if let Some(pending) = self.recovery.as_mut() {
+            pending.error = None;
+        }
+        match self.apply_admitted_now(admitted, encoding) {
+            Ok(()) => {
+                self.recovery = None;
+                // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
+                self.clear_autosave_at(&target);
+                // 強制換文件成功才清舊文件的暫存檔（#155）。
+                if force
+                    && let Some(old) = previous.as_deref()
+                    && old != target
+                {
+                    self.clear_autosave_at(old);
+                }
+            }
+            Err(err) => {
+                let reason = format!("開啟失敗：{}：{err}", target.display());
+                append_log_line(&format!("ERROR {reason}"));
+                if let Some(pending) = self.recovery.as_mut() {
+                    pending.error = Some(reason);
+                }
+            }
+        }
+    }
+
+    /// `s` 另存（#155）：在 modal 下方開輸入列，預填同目錄的第一個空位
+    /// `<stem>.recovered.xlsx`（已存在則 `-1`、`-2`…），預設永不覆蓋。
+    fn begin_save_as(&mut self) {
+        let Some(pending) = self.recovery.as_ref() else {
+            return;
+        };
+        let original = pending.admitted.path().to_path_buf();
+        let path = crate::io::recovered_path_for(&original);
+        let text: Vec<char> = path.to_string_lossy().chars().collect();
+        let cursor = text.len();
+        // 選 `s` 是新的選擇：清上一次的錯誤行，重新以預填路徑開始。
+        if let Some(pending) = self.recovery.as_mut() {
+            pending.error = None;
+            pending.save_as = Some(RecoverySaveAs { text, cursor });
+        }
+    }
+
+    /// 另存輸入列的按鍵（#155）：沿用命令列的編輯語義（字元、Backspace、
+    /// 左右移動、Enter 確認、Esc／Ctrl-C 回 modal）；其餘鍵吞掉。
+    fn handle_save_as_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        match translate_commandline(code, mods) {
+            Some(CmdlineAction::Type(ch)) => {
+                if let Some(input) = self
+                    .recovery
+                    .as_mut()
+                    .and_then(|pending| pending.save_as.as_mut())
+                {
+                    input.text.insert(input.cursor, ch);
+                    input.cursor += 1;
+                }
+            }
+            Some(CmdlineAction::Backspace) => {
+                if let Some(input) = self
+                    .recovery
+                    .as_mut()
+                    .and_then(|pending| pending.save_as.as_mut())
+                    && input.cursor > 0
+                {
+                    input.cursor -= 1;
+                    input.text.remove(input.cursor);
+                }
+            }
+            Some(CmdlineAction::MoveLeft) => {
+                if let Some(input) = self
+                    .recovery
+                    .as_mut()
+                    .and_then(|pending| pending.save_as.as_mut())
+                {
+                    input.cursor = input.cursor.saturating_sub(1);
+                }
+            }
+            Some(CmdlineAction::MoveRight) => {
+                if let Some(input) = self
+                    .recovery
+                    .as_mut()
+                    .and_then(|pending| pending.save_as.as_mut())
+                {
+                    input.cursor = (input.cursor + 1).min(input.text.len());
+                }
+            }
+            Some(CmdlineAction::Confirm) => self.confirm_save_as(),
+            Some(CmdlineAction::Cancel) => {
+                // Esc 回 modal；預填與錯誤行都丟棄（下一次 `s` 重新預填）。
+                if let Some(pending) = self.recovery.as_mut() {
+                    pending.save_as = None;
+                    pending.error = None;
+                }
+            }
+            // `Alt+C` 只屬於搜尋輸入；另存輸入列沒有大小寫選項。
+            Some(CmdlineAction::ToggleCase) | None => {}
+        }
+    }
+
+    /// Enter 確認另存（#155）：規則同 `:w`（只收 xlsx、父目錄由 writer 判定、
+    /// 手動指定的既有路徑可覆蓋）。
+    ///
+    /// 成功後文件＝新路徑、未存檔基準＝剛寫出的內容（乾淨）、暫存檔已刪、
+    /// 狀態列 `已另存 <路徑>`；失敗留在輸入列顯示 `另存失敗：<原因>` 並保留
+    /// 文字，不換文件、不刪檔。
+    fn confirm_save_as(&mut self) {
+        let Some(pending) = self.recovery.as_ref() else {
+            return;
+        };
+        let Some(input) = pending.save_as.as_ref() else {
+            return;
+        };
+        let text: String = input.text.iter().collect();
+        let original = pending.admitted.path().to_path_buf();
+        let autosave = pending.info.autosave.clone();
+        let force = pending.force;
+        let previous = pending.previous_target.clone();
+        let target = PathBuf::from(text.trim());
+        // 這一次選擇（含重試）先清上一次的錯誤行；失敗再寫回。
+        if let Some(pending) = self.recovery.as_mut() {
+            pending.error = None;
+        }
+        if !crate::format::Format::is_save_target(&target) {
+            let reason = crate::format::SAVE_TARGET_REASON.to_string();
+            append_log_line(&format!("ERROR 另存失敗：{reason}"));
+            if let Some(pending) = self.recovery.as_mut() {
+                pending.error = Some(format!("另存失敗：{reason}"));
+            }
+            return;
+        }
+        match crate::io::apply_recovery(
+            &original,
+            &autosave,
+            crate::io::RecoveryChoice::SaveAs(target.clone()),
+        ) {
+            Ok(workbook) => {
+                // 剛寫出的內容就是基準：另存後的文件是乾淨的。
+                let baseline = commit::file_content(&workbook);
+                self.recovery = None;
+                self.replace_document_with_baseline(workbook, Some(target.clone()), baseline);
+                // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
+                // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
+                self.clear_autosave_at(&target);
+                if force && let Some(old) = previous.as_deref() {
+                    self.clear_autosave_at(old);
+                }
+                self.set_status(format!("已另存 {}", target.display()));
+            }
+            Err(err) => {
+                append_log_line(&format!("ERROR 另存失敗：{err}"));
+                if let Some(pending) = self.recovery.as_mut() {
+                    pending.error = Some(format!("另存失敗：{err}"));
                 }
             }
         }
@@ -4037,6 +4291,13 @@ impl AppState {
                 autosave_path: pending.info.autosave.display().to_string(),
                 autosave_time: crate::ui::format_autosave_time(pending.info.autosave_time),
                 error: pending.error.clone(),
+                save_as: pending
+                    .save_as
+                    .as_ref()
+                    .map(|input| crate::ui::RecoverySaveAsView {
+                        text: input.text.clone(),
+                        cursor: input.cursor,
+                    }),
             });
         let rs = crate::ui::RenderState {
             workbook: &self.workbook,
