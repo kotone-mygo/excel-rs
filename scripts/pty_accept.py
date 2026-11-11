@@ -11,6 +11,9 @@ and the status line are checked against what a terminal actually shows.
 A case is a module with `def case(session, check)`: `session` sends keys and
 captures the screen, `check(name, cond)` records a PASS/FAIL and dumps the
 screen on FAIL. Start a spec's own case from `scripts/pty_cases/smoke.py`.
+A case may also define `def startup_arguments() -> list[str]`; when `--args`
+is not given, its return value is the binary's argv (so a case can write a
+fixture to a temp file before launch).
 
 tmux is required. `HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a temp dir,
 so a case never reads or writes the real config and log.
@@ -193,7 +196,7 @@ def load_case(path: str):
     case = getattr(module, "case", None)
     if not callable(case):
         raise SystemExit(f"{path} must define `def case(session, check)`")
-    return case
+    return module
 
 
 def parse_size(text: str) -> tuple[int, int]:
@@ -216,7 +219,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--size", type=parse_size, default=DEFAULT_SIZE, help="terminal size WxH (default: 100x24)"
     )
     parser.add_argument(
-        "--args", default="", help="arguments passed to the binary"
+        "--args",
+        default="",
+        help="arguments passed to the binary (default: the case's startup_arguments)",
     )
     parser.add_argument(
         "--ready",
@@ -233,11 +238,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    case = load_case(args.case)
+    module = load_case(args.case)
+    case = module.case
+    arguments = shlex.split(args.args)
+    if not arguments:
+        startup = getattr(module, "startup_arguments", None)
+        if callable(startup):
+            arguments = [str(argument) for argument in startup()]
     session = Session(
         binary=args.bin,
         size=args.size,
-        arguments=shlex.split(args.args),
+        arguments=arguments,
         ready=args.ready,
         keep=args.keep,
     )

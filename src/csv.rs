@@ -8,17 +8,33 @@
 //!
 //! 寬容規則：`"` 只在欄位開頭才是引號、中段 `"` 是字面、引號內 `""` 還原
 //! 一個 `"`；未閉合引號吃到 EOF 不報錯；引號內 CRLF／CR 正規化成 LF；
-//! LF／CRLF／單獨 CR 都是列分隔。UTF-8 逐欄位驗證，錯誤帶 byte offset。
-//! 檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」（#98），不剖析二進位內容。
+//! LF／CRLF／單獨 CR 都是列分隔。逐欄位以這次開啟的[檔案編碼]嚴格解碼
+//! （#138、ADR-0032），解不開即硬錯誤、不做有損替換，錯誤帶近似 byte
+//! offset（只進 log）。檔首是 ZIP／OLE magic 時直接回報「內容不是 CSV」
+//! （#98），不剖析二進位內容。
+//!
+//! 檔首防呆（#142、ADR-0032）：讀檔首最多 1 MiB 的樣本，依序判定 ZIP／OLE
+//! magic（既有）、UTF-16 BOM（不支援，不嘗試解碼）、UTF-8 BOM（剝除並一律
+//! 定為 UTF-8，優先於明確指定）、NUL 位元組（不是 CSV）；樣本讀完接回剖析器
+//! 續讀，不整檔進記憶體、不重開檔。
+//!
+//! 未指定編碼時（#141）：同一份樣本嚴格解 UTF-8，0 個錯誤序列就是 UTF-8、
+//! 1–2 個維持 UTF-8 錯誤、3 個以上才交給 [`crate::encoding::detect`] 評分；
+//! 六個候選全部淘汰才是「無法辨識編碼」。明確指定（含 `utf-8`）跳過偵測。
+//! 樣本可能只是檔案的 prefix（>1 MiB）：只有這種切口可以容許尾端不完整的
+//! 多位元組序列；樣本就是整檔時，EOF 的殘缺照嚴格解碼與錯誤序列計數。
+//!
+//! [檔案編碼]: crate::encoding::FileEncoding
 //!
 //! 上限（#97、#116）：列／欄上限由呼叫端傳入，剖析器不讀模型常數；逐列
 //! 讀入，不把整檔放進記憶體。讀到第 `rows + 1` 列即停並回報列截斷，第
 //! `cols + 1` 欄之後仍逐欄位驗證 UTF-8、內容丟棄並回報欄截斷。剛好 `rows`
 //! 列／`cols` 欄不算截斷（尾端換行不是新列；尾端逗號才是新欄）。
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
+use crate::encoding::{self, EncodingChoice, EncodingOutcome, FileEncoding};
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{CsvTruncation, LoadError, LoadSummary, SheetLoad, Source};
 use crate::model::{Cell, Worksheet};
@@ -32,18 +48,121 @@ pub(crate) struct CsvLimits {
     pub(crate) cols: usize,
 }
 
-/// CSV 讀取失敗：底層讀取錯誤、欄位不是 UTF-8，或檔首是二進位 magic。
+/// CSV 讀取失敗：底層讀取錯誤、欄位不是指定編碼的文字、檔首是二進位
+/// magic／UTF-16 BOM，或樣本含 NUL 位元組。
 #[derive(Debug)]
 pub(crate) enum CsvError {
     /// 底層讀取失敗。
     Io(std::io::Error),
-    /// 欄位不是 UTF-8；`offset` 是檔案中的 byte 位置。
-    Utf8 { offset: usize },
+    /// 欄位解不開；`encoding` 是這次用的編碼，`offset` 是檔案中的近似 byte
+    /// 位置（只進 log）。
+    Decode {
+        /// 這次解碼失敗的編碼。
+        encoding: FileEncoding,
+        /// 失敗欄位的起始 byte 位置（UTF-8 是 `valid_up_to` 的近似值）。
+        offset: usize,
+    },
     /// 檔首是 ZIP／OLE magic，其實不是 CSV；`magic` 是 log 用的標籤。
     NotCsv { magic: &'static str },
+    /// 檔首是 UTF-16 BOM（#142）：不支援，不嘗試解碼；`detail` 是 log 用的
+    /// BOM 說明。
+    Utf16 { detail: &'static str },
+    /// 樣本含 NUL 位元組（#142）：不是 CSV；`offset` 是第一個 NUL 的位置，
+    /// 只進 log。
+    Nul { offset: usize },
+    /// 樣本 UTF-8 錯誤 ≥3 個、六個候選編碼全部淘汰（#141）：無法辨識編碼；
+    /// `detail` 是 log 用的評分摘要。
+    Unidentified { detail: String },
 }
 
-/// 剖析結果：已剖析的列與截斷旗標。
+/// 檔首防呆與偵測樣本上限：最多 1 MiB 或 EOF（#142、#141、ADR-0032）。
+const SAMPLE_LIMIT: usize = 1024 * 1024;
+
+/// UTF-8 BOM（#142）：檔案宣告自己是 UTF-8，優先於明確指定。
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// 讀取檔首樣本供防呆判斷（#142）：最多 [`SAMPLE_LIMIT`] 或 EOF。
+///
+/// 回傳 `(sample, truncated)`：`truncated` 代表樣本只是檔案的 prefix（讀滿
+/// 上限後輸入還有資料），不是整檔。呼叫端用它決定可不可以容許尾端不完整
+/// 的多位元組序列；讀完由呼叫端把樣本接回剖析器
+/// （`Cursor::new(sample).chain(input)`）續讀，這裡不重開檔，也不把整檔放進
+/// 記憶體。
+fn read_sample<R: BufRead>(input: &mut R) -> Result<(Vec<u8>, bool), CsvError> {
+    let mut sample = Vec::new();
+    (&mut *input)
+        .take(SAMPLE_LIMIT as u64)
+        .read_to_end(&mut sample)
+        .map_err(CsvError::Io)?;
+    // 讀滿上限才可能還有後續；`fill_buf` 只看下一個 byte 是否已在緩衝，不會
+    // 消耗它，之後的剖析仍從同一個 `input` 續讀。
+    let truncated =
+        sample.len() == SAMPLE_LIMIT && !input.fill_buf().map_err(CsvError::Io)?.is_empty();
+    Ok((sample, truncated))
+}
+
+/// 檔首樣本的分類（#142）：防呆判定與 BOM 的處理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleKind {
+    /// 檔首是 ZIP／OLE magic：不是 CSV（既有，#98）。
+    NotCsv {
+        /// log 用的容器標籤。
+        magic: &'static str,
+    },
+    /// UTF-16 BOM：不支援，不嘗試解碼。
+    Utf16 {
+        /// log 用的 BOM 說明。
+        detail: &'static str,
+    },
+    /// UTF-8 BOM：剝除並一律以 UTF-8 解碼（優先於明確指定）。
+    Utf8Bom,
+    /// 樣本含 NUL 位元組：不是 CSV。
+    Nul {
+        /// 第一個 NUL 的 byte 位置（只進 log）。
+        offset: usize,
+    },
+    /// 沒有 BOM 也沒有 NUL：照這次的編碼選擇。
+    Plain,
+}
+
+/// 檢查檔首樣本（#142）：ZIP／OLE → UTF-16 BOM → UTF-8 BOM → NUL。
+///
+/// 純函式，只看 bytes；#141 的偵測接在 [`SampleKind::Plain`] 之後，評分的
+/// 是同一份樣本。
+fn classify_sample(sample: &[u8]) -> SampleKind {
+    if let Some(magic) = Container::from_head(sample).log_label() {
+        return SampleKind::NotCsv { magic };
+    }
+    if sample.starts_with(b"\xFF\xFE") {
+        return SampleKind::Utf16 {
+            detail: "檔首是 UTF-16LE BOM（FF FE），不嘗試解碼",
+        };
+    }
+    if sample.starts_with(b"\xFE\xFF") {
+        return SampleKind::Utf16 {
+            detail: "檔首是 UTF-16BE BOM（FE FF），不嘗試解碼",
+        };
+    }
+    let bom_len = if sample.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    // NUL 判定在 BOM 剝除之後：BOM 本身不含 0x00，順序不影響答案。含 NUL
+    // 的檔案是二進位（或沒有 BOM 的 UTF-16），不是 CSV。
+    if let Some(offset) = sample[bom_len..].iter().position(|&b| b == 0) {
+        return SampleKind::Nul {
+            offset: bom_len + offset,
+        };
+    }
+    if bom_len > 0 {
+        SampleKind::Utf8Bom
+    } else {
+        SampleKind::Plain
+    }
+}
+
+/// 剖析結果：已剖析的列、截斷旗標，與這次用的編碼。
 pub(crate) struct CsvRows {
     /// 已剖析的列；每列是欄位原文（不 `trim`），列數不超過 `limits.rows`、
     /// 每列欄數不超過 `limits.cols`。
@@ -52,29 +171,52 @@ pub(crate) struct CsvRows {
     pub(crate) rows_truncated: bool,
     /// 某列還有第 `limits.cols + 1` 欄，資料已被截斷。
     pub(crate) cols_truncated: bool,
+    /// 這次把位元組讀成文字用的編碼（#138）。
+    pub(crate) encoding: FileEncoding,
 }
 
 /// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標；上限由呼叫端傳入。
 ///
-/// 檔首判斷容器用的 byte 數（`Container::HEAD_LEN`）：先驗 ZIP／OLE magic
-/// （#98、#124，先於 BOM 剝除），之後才逐列讀入；不會把整檔放進記憶體。
-pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<CsvRows, CsvError> {
-    // 只看檔首 `Container::HEAD_LEN` 個原始 byte：二進位格式不進 CSV 剖析
-    // （ADR-0020）。OLE magic 佔滿 8 bytes，ZIP magic 的前 4 bytes 已足夠。
-    let mut prefix = [0u8; Container::HEAD_LEN];
-    let mut prefix_len = 0;
-    while prefix_len < prefix.len() {
-        match input.read(&mut prefix[prefix_len..]) {
-            Ok(0) => break,
-            Ok(n) => prefix_len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(CsvError::Io(e)),
+/// 先讀檔首樣本（[`read_sample`]，最多 1 MiB 或 EOF）做防呆判定
+/// （[`classify_sample`]）：ZIP／OLE magic、UTF-16 BOM、UTF-8 BOM、NUL
+/// 都在這裡處理（#142）；樣本接著接回剖析器，不會把整檔放進記憶體、也不
+/// 重開檔。樣本只是檔案 prefix 時，只有樣本尾端的不完整序列可以是取樣切口；
+/// 檔案小於上限、在 EOF 真的殘缺的多位元組序列照嚴格解碼失敗。
+///
+/// `choice` 是這次開啟的編碼選擇（#138）：`Auto` 先嚴格解 UTF-8，0 個錯誤
+/// 序列就是 UTF-8、1–2 個維持 UTF-8 錯誤、≥3 個才偵測（#141）；`Explicit`
+/// 一律跳過偵測、以指定編碼逐欄嚴格解碼。解不開是硬錯誤，不做 `�` 有損
+/// 替換。UTF-8 BOM 是檔案的宣告，優先於明確指定（#142）。
+pub(crate) fn read_rows<R: BufRead>(
+    mut input: R,
+    limits: CsvLimits,
+    choice: EncodingChoice,
+) -> Result<CsvRows, CsvError> {
+    // 檔首樣本（#142）：容器 magic、BOM 與 NUL 都看同一份，最多 1 MiB 或
+    // EOF；看完把樣本接回剖析器續讀，不整檔進記憶體、不重開檔。#141 的
+    // 偵測也用這一份樣本，不另外讀檔。
+    let (mut sample, truncated) = read_sample(&mut input)?;
+    let bom_len = match classify_sample(&sample) {
+        SampleKind::NotCsv { magic } => return Err(CsvError::NotCsv { magic }),
+        SampleKind::Utf16 { detail } => return Err(CsvError::Utf16 { detail }),
+        SampleKind::Nul { offset } => return Err(CsvError::Nul { offset }),
+        SampleKind::Utf8Bom => UTF8_BOM.len(),
+        SampleKind::Plain => 0,
+    };
+    if bom_len > 0 {
+        sample.drain(..bom_len);
+    }
+    // BOM 是檔案宣告：UTF-8 BOM 一律 UTF-8，優先於 `:e ++enc=`；明確指定
+    // 一律跳過偵測（含明確 `utf-8`：嚴格解碼、不回退）。
+    let encoding = if bom_len > 0 {
+        FileEncoding::Utf8
+    } else {
+        match choice {
+            EncodingChoice::Explicit(encoding) => encoding,
+            EncodingChoice::Auto => resolve_auto_encoding(&sample, truncated)?,
         }
-    }
-    let prefix = &prefix[..prefix_len];
-    if let Some(magic) = Container::from_head(prefix).log_label() {
-        return Err(CsvError::NotCsv { magic });
-    }
+    };
+    let mut input = BufReader::new(Cursor::new(sample).chain(input));
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut fields: Vec<String> = Vec::new();
     let mut field: Vec<u8> = Vec::new();
@@ -88,27 +230,14 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<C
     // 每次只讀一列（含換行）進 `line`；引號內換行是欄位內容，狀態跨列延續。
     let mut line: Vec<u8> = Vec::new();
     let mut offset = 0usize;
-    let mut first_line = true;
 
     'lines: loop {
         line.clear();
-        if first_line {
-            // 探測 magic 用的前 4 個 byte 屬於第一列，接回來一起剖析。
-            line.extend_from_slice(prefix);
-        }
         let n = input.read_until(b'\n', &mut line).map_err(CsvError::Io)?;
         if n == 0 && line.is_empty() {
             break;
         }
         let mut i = 0usize;
-        if first_line {
-            first_line = false;
-            // 檔首 BOM 不是資料（ADR-0020）。
-            if line.starts_with(b"\xEF\xBB\xBF") {
-                i = 3;
-                field_start = 3;
-            }
-        }
         while i < line.len() {
             // 第 `limits.rows + 1` 列的第一個 byte 出現即停；尾端換行只收掉
             // 第 `limits.rows` 列。
@@ -158,6 +287,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<C
                         field_start,
                         limits.cols,
                         &mut cols_truncated,
+                        encoding,
                     )?;
                     at_field_start = true;
                     row_started = true;
@@ -171,6 +301,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<C
                         field_start,
                         limits.cols,
                         &mut cols_truncated,
+                        encoding,
                     )?;
                     rows.push(std::mem::take(&mut fields));
                     at_field_start = true;
@@ -199,6 +330,7 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<C
             field_start,
             limits.cols,
             &mut cols_truncated,
+            encoding,
         )?;
         rows.push(fields);
     }
@@ -206,10 +338,36 @@ pub(crate) fn read_rows<R: BufRead>(mut input: R, limits: CsvLimits) -> Result<C
         rows,
         rows_truncated,
         cols_truncated,
+        encoding,
     })
 }
 
-/// 收下一個欄位；已滿 `col_limit` 時仍驗證 UTF-8 後丟棄並記下欄截斷
+/// 未指定編碼時的 UTF-8 前置判斷（#141、ADR-0032）：對樣本嚴格解 UTF-8 並
+/// 數錯誤序列。
+///
+/// - 0 個 → UTF-8，不呼叫偵測、不加通知。
+/// - 1–2 個 → 維持既有 UTF-8 錯誤、不猜（只壞一兩個 byte 的是壞掉的 UTF-8）。
+/// - ≥3 個 → 偵測；六個候選全部淘汰 → `無法辨識編碼`。
+///
+/// 樣本尾端的不完整序列只有樣本真是檔案 prefix 時才由
+/// [`encoding::utf8_errors`] 視為取樣切口、不計入；EOF 的真殘缺照常計數。
+fn resolve_auto_encoding(sample: &[u8], truncated: bool) -> Result<FileEncoding, CsvError> {
+    let (errors, first_offset) = encoding::utf8_errors(sample, truncated);
+    if errors == 0 {
+        return Ok(FileEncoding::Utf8);
+    }
+    if errors <= 2 {
+        return Err(CsvError::Decode {
+            encoding: FileEncoding::Utf8,
+            offset: first_offset,
+        });
+    }
+    encoding::detect(sample, truncated).ok_or_else(|| CsvError::Unidentified {
+        detail: format!("樣本有 {errors} 個 UTF-8 錯誤序列；六個候選全部淘汰"),
+    })
+}
+
+/// 收下一個欄位；已滿 `col_limit` 時仍驗證解碼後丟棄並記下欄截斷
 /// （後續欄位仍被消耗）。
 fn push_field(
     fields: &mut Vec<String>,
@@ -217,29 +375,50 @@ fn push_field(
     field_start: usize,
     col_limit: usize,
     cols_truncated: &mut bool,
+    encoding: FileEncoding,
 ) -> Result<(), CsvError> {
     if fields.len() < col_limit {
-        fields.push(take_field(field, field_start)?);
+        fields.push(take_field(field, field_start, encoding)?);
     } else {
-        // 超限欄位不進活頁簿，但仍是檔案內容：UTF-8 驗證不能跳過，否則
-        // 只出現在欄上限之後的編碼錯誤會靜默開起來。
-        take_field(field, field_start)?;
+        // 超限欄位不進活頁簿，但仍是檔案內容：解碼驗證不能跳過，否則
+        // 只出現在欄上限之後的編碼錯誤會靜默開起來（#95、#138）。
+        take_field(field, field_start, encoding)?;
         *cols_truncated = true;
     }
     Ok(())
 }
 
-/// 取出欄位文字並清空緩衝；非 UTF-8 回帶來源 offset 的錯誤。
+/// 取出欄位文字並清空緩衝；解不開回帶來源 offset 的錯誤。
 ///
-/// 引號與 `""` 會讓解碼後的索引與來源差幾個 byte，offset 以欄位起點加
-/// `valid_up_to` 估算（僅供 log 定位）。
-fn take_field(field: &mut Vec<u8>, field_start: usize) -> Result<String, CsvError> {
-    let text = match std::str::from_utf8(field) {
-        Ok(text) => text.to_string(),
-        Err(e) => {
-            return Err(CsvError::Utf8 {
-                offset: field_start + e.valid_up_to(),
-            });
+/// UTF-8 走 `std::str::from_utf8` 取得精確的 `valid_up_to`；其餘編碼走
+/// `encoding_rs` 的嚴格解碼（沒有有損替換），失敗位置只能近似成欄位起點。
+/// 引號與 `""` 會讓解碼後的索引與來源差幾個 byte，offset 僅供 log 定位。
+fn take_field(
+    field: &mut Vec<u8>,
+    field_start: usize,
+    encoding: FileEncoding,
+) -> Result<String, CsvError> {
+    let text = match encoding {
+        FileEncoding::Utf8 => match std::str::from_utf8(field) {
+            Ok(text) => text.to_string(),
+            Err(e) => {
+                return Err(CsvError::Decode {
+                    encoding,
+                    offset: field_start + e.valid_up_to(),
+                });
+            }
+        },
+        _ => {
+            let Some(text) = encoding
+                .encoding()
+                .decode_without_bom_handling_and_without_replacement(field)
+            else {
+                return Err(CsvError::Decode {
+                    encoding,
+                    offset: field_start,
+                });
+            };
+            text.into_owned()
         }
     };
     field.clear();
@@ -256,24 +435,42 @@ pub(crate) struct CsvSource {
     /// 唯一一張表；`read_sheet` 取走一次。
     sheet: Option<Worksheet>,
     truncation: CsvTruncation,
+    /// 這次開啟用的編碼與來源（#138）；`Source::encoding` 讀它。
+    encoding: Option<EncodingOutcome>,
 }
 
 impl CsvSource {
     /// 剖析 CSV 並建立來源；錯誤分級與 ADR-0028 相同。
-    pub(crate) fn open(path: &Path, limits: CsvLimits) -> Result<Self, LoadError> {
+    pub(crate) fn open(
+        path: &Path,
+        limits: CsvLimits,
+        choice: EncodingChoice,
+    ) -> Result<Self, LoadError> {
         let file = std::fs::File::open(path).map_err(|e| LoadError::Read(e.to_string()))?;
-        let parsed = read_rows(BufReader::new(file), limits).map_err(|e| match e {
+        let parsed = read_rows(BufReader::new(file), limits, choice).map_err(|e| match e {
             CsvError::Io(e) => LoadError::Read(e.to_string()),
-            // 友善訊息分級（#98）：狀態列只看 Display，offset 留在 payload 進 log。
-            CsvError::Utf8 { offset } => {
-                LoadError::CsvNotUtf8(format!("不是 UTF-8 文字（byte {offset}）"))
-            }
+            // 友善訊息分級（#98、#138）：狀態列只說「不是 <編碼> 文字」，
+            // byte offset 留在 payload 進 log。
+            CsvError::Decode { encoding, offset } => LoadError::CsvDecode {
+                label: encoding.error_label(),
+                detail: format!("不是 {} 文字（byte {offset}）", encoding.error_label()),
+            },
             // 檔首是 ZIP／OLE magic（#98、#125）：與副檔名預期不符，走共用的
             // mismatch 分級；magic 類型留在 payload 進 log。
             CsvError::NotCsv { magic } => LoadError::Mismatch {
                 format: FileFormat::CSV_LABEL,
                 detail: format!("檔首是 {magic}，不是 CSV 文字"),
             },
+            // 檔首是 UTF-16 BOM（#142）：明確拒絕，不嘗試解碼；BOM 說明
+            // 留在 payload 進 log。
+            CsvError::Utf16 { detail } => LoadError::CsvUtf16(detail.to_string()),
+            // 樣本含 NUL 位元組（#142）：不是 CSV；位置留在 payload 進 log。
+            CsvError::Nul { offset } => {
+                LoadError::CsvNul(format!("樣本含 NUL 位元組（byte {offset}）"))
+            }
+            // UTF-8 失敗後六個候選全部淘汰（#141）：無法辨識編碼；評分摘要
+            // 留在 payload 進 log。
+            CsvError::Unidentified { detail } => LoadError::CsvEncodingUnidentified(detail),
         })?;
         let name = csv_sheet_name(path);
         let mut ws = Worksheet::new(name.clone());
@@ -293,6 +490,10 @@ impl CsvSource {
             name,
             sheet: Some(ws),
             truncation,
+            encoding: Some(EncodingOutcome {
+                encoding: parsed.encoding,
+                origin: choice.origin(),
+            }),
         })
     }
 }
@@ -300,6 +501,10 @@ impl CsvSource {
 impl Source for CsvSource {
     fn sheet_names(&mut self) -> Vec<String> {
         vec![self.name.clone()]
+    }
+
+    fn encoding(&self) -> Option<EncodingOutcome> {
+        self.encoding
     }
 
     fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
@@ -356,7 +561,7 @@ mod tests {
 
     /// 測試端的 source + assemble：注入小上限，回傳活頁簿與摘要。
     fn load_csv(path: &Path, limits: CsvLimits) -> Result<Loaded, LoadError> {
-        let mut source = CsvSource::open(path, limits)?;
+        let mut source = CsvSource::open(path, limits, EncodingChoice::Auto)?;
         assemble(&mut source)
     }
 
@@ -369,6 +574,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary: LoadSummary { truncation, .. },
+            ..
         } = load_csv(&path, TEST_LIMITS).expect("csv must load");
         assert!(
             truncation.rows,
@@ -407,6 +613,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary: LoadSummary { truncation, .. },
+            ..
         } = load_csv(&path, TEST_LIMITS).expect("csv must load");
         assert!(
             truncation.cols,
@@ -451,6 +658,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary: LoadSummary { truncation, .. },
+            ..
         } = load_csv(&path, TEST_LIMITS).expect("csv must load");
         assert!(truncation.rows && truncation.cols, "both flags must be set");
         assert_eq!(
@@ -485,6 +693,7 @@ mod tests {
                     truncation: row_flags,
                     ..
                 },
+            ..
         } = load_csv(&row_path, TEST_LIMITS).expect("exact-rows csv must load");
         assert_eq!(row_flags, CsvTruncation::default());
         assert_eq!(row_wb.sheets[0].iter_cells().count(), TEST_LIMITS.rows);
@@ -499,6 +708,7 @@ mod tests {
                     truncation: col_flags,
                     ..
                 },
+            ..
         } = load_csv(&col_path, TEST_LIMITS).expect("exact-cols csv must load");
         assert_eq!(col_flags, CsvTruncation::default());
         assert_eq!(col_wb.sheets[0].iter_cells().count(), TEST_LIMITS.cols);
@@ -564,13 +774,16 @@ mod tests {
         let path = write_csv_fixture("wide-invalid.csv", &content);
         let err =
             load_csv(&path, TEST_LIMITS).expect_err("non-UTF-8 past the column limit must fail");
-        assert_eq!(err.to_string(), "不是 UTF-8 文字（僅支援 UTF-8 CSV）");
+        assert_eq!(err.to_string(), "不是 UTF-8 文字");
         match err {
-            LoadError::CsvNotUtf8(detail) => assert_eq!(
-                detail,
-                format!("不是 UTF-8 文字（byte {invalid_at}）"),
-                "payload must carry the source byte offset"
-            ),
+            LoadError::CsvDecode { label, detail } => {
+                assert_eq!(label, "UTF-8");
+                assert_eq!(
+                    detail,
+                    format!("不是 UTF-8 文字（byte {invalid_at}）"),
+                    "payload must carry the source byte offset"
+                );
+            }
             other => panic!("expected csv encoding error, got {other:?}"),
         }
         cleanup_csv_fixture(&path);

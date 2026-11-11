@@ -114,6 +114,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/issues.xlsb"))
             .expect("issues.xlsb must load through the dispatcher");
         let names: Vec<&str> = wb.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
@@ -161,6 +162,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = crate::io::load_workbook_with_summary(&path).expect("formula_values must load");
         let sheet = &wb.sheets[0];
         assert_eq!(sheet.name, "formula_vals");
@@ -279,6 +281,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
             .expect("sparse.xlsb must load");
         assert_eq!(wb.sheet_count(), 1);

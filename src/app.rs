@@ -13,6 +13,7 @@ use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
+use crate::encoding::{EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding};
 use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
@@ -155,13 +156,27 @@ fn half_page_step(visible: usize) -> isize {
     (visible.max(1) / 2).max(1) as isize
 }
 
-/// 開啟成功訊息（#124）：`已開啟 <路徑>` 加一組提示。
+/// 開啟成功訊息（#124、#138）：`已開啟 <路徑>` 加一組提示。
 ///
-/// 提示依序為 CSV 截斷、未載入公式數、唯讀存檔提示，全部收在同一組括號
-/// 並以 `；` 分隔；沒有提示時（xlsx）與舊訊息相同。上限文字取自模型常數，
-/// 避免狀態列與實際載入上限漂移。
-fn opened_status(path: &Path, summary: &crate::load::LoadSummary) -> String {
+/// 提示依序為檔案編碼（只在不是 UTF-8 時；明確指定 `big5` 或自動偵測
+/// `自動偵測 big5`）、CSV 截斷、未載入公式數、唯讀存檔提示，全部收在同一
+/// 組括號並以 `；` 分隔；沒有提示時（xlsx、UTF-8 CSV）與舊訊息相同。上限
+/// 文字取自模型常數，避免狀態列與實際載入上限漂移。
+fn opened_status(
+    path: &Path,
+    summary: &crate::load::LoadSummary,
+    encoding: Option<EncodingOutcome>,
+) -> String {
     let mut notices: Vec<String> = Vec::new();
+    if let Some(outcome) = encoding
+        && outcome.encoding != FileEncoding::Utf8
+    {
+        let label = outcome.encoding.label();
+        notices.push(match outcome.origin {
+            EncodingOrigin::Detected => format!("自動偵測 {label}"),
+            EncodingOrigin::Explicit => label.to_string(),
+        });
+    }
     let truncation = summary.truncation;
     match (truncation.rows, truncation.cols) {
         (true, true) => notices.push(format!("僅載入前 {MAX_ROWS} 列、{MAX_COLS} 欄")),
@@ -200,6 +215,50 @@ fn refusal_status(path: &Path, refusal: &Refusal) -> String {
         // 理由本身就帶父目錄；沿用准入的 Display，避免同一句寫兩次。
         Refusal::MissingParent(_) => refusal.to_string(),
     }
+}
+
+/// `:e` 的用法列（#138）：`++enc=` 只能放在路徑前面。
+const OPEN_USAGE: &str = "用法：:e [++enc=<編碼>] <路徑>";
+
+/// 解析 `:e` 的引數：`[++enc=<名稱>] <路徑>`（#138）。
+///
+/// 路徑可以含空白（沿用既有行為），所以只有在 `++` 開頭時才把第一個空白前
+/// 的 token 當選項：`++enc=` 之後整段是路徑。`++` 開頭但不是 `++enc=`、
+/// 重複的 `++` 選項、缺路徑都是用法錯誤；未知編碼與非 CSV 路徑各自有訊息。
+/// 成功時回傳這次的編碼選擇與路徑（借用 `rest`）。
+fn parse_open_args(rest: &str) -> Result<(EncodingChoice, &str), String> {
+    if !rest.starts_with("++") {
+        if rest.is_empty() {
+            return Err(OPEN_USAGE.to_string());
+        }
+        return Ok((EncodingChoice::Auto, rest));
+    }
+    let (option, path) = match rest.split_once(char::is_whitespace) {
+        Some((option, path)) => (option, path.trim_start()),
+        None => (rest, ""),
+    };
+    let Some(name) = option.strip_prefix("++enc=") else {
+        // `++` 開頭但不是 `++enc=`：不猜使用者意思，給用法。
+        return Err(OPEN_USAGE.to_string());
+    };
+    if name.is_empty() {
+        return Err(OPEN_USAGE.to_string());
+    }
+    let Some(encoding) = FileEncoding::parse(name) else {
+        return Err(format!("不支援的編碼：{name}"));
+    };
+    if path.is_empty() {
+        return Err(OPEN_USAGE.to_string());
+    }
+    if path.starts_with("++") {
+        // 重複的 `++enc`（或第二個 `++` 選項）：一次開啟只有一個編碼。
+        return Err(OPEN_USAGE.to_string());
+    }
+    // 編碼只影響 CSV 的讀取；非 CSV 不默默忽略選項（存在與否都先看副檔名）。
+    if crate::format::Format::from_path(Path::new(path)) != crate::format::Format::Csv {
+        return Err("編碼只適用於 CSV 檔".to_string());
+    }
+    Ok((EncodingChoice::Explicit(encoding), path))
 }
 
 /// 列／欄插入的相對側（`ri`/`ro`、`ci`/`co`；ADR-0017）。
@@ -2776,20 +2835,26 @@ impl AppState {
     /// 套用已准入的計畫（#135）：讀取既有檔或換成新檔；失敗不動目前文件。
     ///
     /// 路徑級檢查（檔名、存在、目錄、存檔目標、父目錄）已由
-    /// [`crate::admission`] 完成；這裡只讀取、換文件與寫狀態列。讀取器的
-    /// 解析細節寫 log，狀態列只放一級原因。
+    /// [`crate::admission`] 完成；這裡只讀取、換文件與寫狀態列。`encoding`
+    /// 是這次開啟的 CSV 檔案編碼（#138），只有 `Admitted::Open` 會用到。
+    /// 讀取器的解析細節寫 log，狀態列只放一級原因。
     pub(crate) fn apply_admitted(
         &mut self,
         admitted: Admitted,
+        encoding: EncodingChoice,
     ) -> Result<(), crate::load::LoadError> {
         match admitted {
             Admitted::Open(path) => {
-                let loaded = crate::io::load_workbook_with_summary(&path).inspect_err(|e| {
-                    if let Some(detail) = e.log_detail() {
-                        append_log_line(&format!("ERROR 開啟失敗：{}：{detail}", path.display()));
-                    }
-                })?;
-                let status = opened_status(&path, &loaded.summary);
+                let loaded =
+                    crate::io::load_workbook_with_encoding(&path, encoding).inspect_err(|e| {
+                        if let Some(detail) = e.log_detail() {
+                            append_log_line(&format!(
+                                "ERROR 開啟失敗：{}：{detail}",
+                                path.display()
+                            ));
+                        }
+                    })?;
+                let status = opened_status(&path, &loaded.summary, loaded.encoding);
                 self.replace_document(loaded.workbook, Some(path));
                 self.set_status(status);
             }
@@ -2811,10 +2876,11 @@ impl AppState {
     /// 准入後套用（#135）：`:e` 與 `:new` 共用；拒絕與讀取失敗都只寫狀態列。
     ///
     /// `Admitted::New` 不讀檔，套用不會失敗；錯誤只可能來自 `Open` 的讀取。
-    fn admit_and_apply(&mut self, path: &Path, intent: Intent) {
+    /// `encoding` 只隨著 `:e` 的 `++enc=` 進來（`:new` 不適用，傳 `Auto`）。
+    fn admit_and_apply(&mut self, path: &Path, intent: Intent, encoding: EncodingChoice) {
         match admission::admit(path, intent) {
             Ok(admitted) => {
-                if let Err(err) = self.apply_admitted(admitted) {
+                if let Err(err) = self.apply_admitted(admitted, encoding) {
                     self.report_error(format!("開啟失敗：{}：{err}", path.display()));
                 }
             }
@@ -2932,12 +2998,15 @@ impl AppState {
         };
         match head.as_str() {
             "e" | "e!" => {
-                if rest.is_empty() {
-                    self.report_error("用法：:e <路徑>".to_string());
-                } else if head == "e" && self.is_dirty() {
-                    self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
-                } else {
-                    self.admit_and_apply(Path::new(&rest), Intent::Open);
+                match parse_open_args(&rest) {
+                    Err(message) => self.report_error(message),
+                    Ok((encoding, path)) => {
+                        if head == "e" && self.is_dirty() {
+                            self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
+                        } else {
+                            self.admit_and_apply(Path::new(path), Intent::Open, encoding);
+                        }
+                    }
                 }
                 false
             }
@@ -2947,7 +3016,7 @@ impl AppState {
                 } else if rest.is_empty() {
                     self.new_untitled();
                 } else {
-                    self.admit_and_apply(Path::new(&rest), Intent::New);
+                    self.admit_and_apply(Path::new(&rest), Intent::New, EncodingChoice::Auto);
                 }
                 false
             }
@@ -2977,7 +3046,7 @@ impl AppState {
             "help" => {
                 self.set_status(format!(
                     "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
-                     :w [路徑] 存檔 | :e [路徑] 開啟 | \
+                     :w [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
                      :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \

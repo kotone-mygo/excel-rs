@@ -7,6 +7,7 @@ mod commit;
 mod config;
 mod csv;
 mod editor;
+mod encoding;
 mod format;
 mod formula;
 mod io;
@@ -175,7 +176,7 @@ fn run(startup: cli::Startup) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         cli::Startup::New => None,
-        cli::Startup::Admitted(admitted) => Some(admitted),
+        cli::Startup::Admitted(document) => Some(document),
     };
 
     let (cfg, warning) = config::load();
@@ -196,16 +197,19 @@ fn run(startup: cli::Startup) -> ExitCode {
 }
 
 /// 套用已准入的初始文件；讀取失敗轉成啟動訊息（不進 TUI）。
+///
+/// 文件的 `encoding` 是 `--encoding` 的 CSV 編碼選擇（#140）；沒有位置參數
+/// 時為 `None`，行為與 `:e ++enc=` 相同。
 fn apply_initial_document(
     state: &mut AppState,
-    initial: Option<admission::Admitted>,
+    initial: Option<cli::StartupDocument>,
 ) -> Result<(), cli::StartupError> {
-    let Some(admitted) = initial else {
+    let Some(document) = initial else {
         return Ok(());
     };
-    let path = admitted.path().to_path_buf();
+    let path = document.plan.path().to_path_buf();
     state
-        .apply_admitted(admitted)
+        .apply_admitted(document.plan, document.encoding)
         .map_err(|err| cli::StartupError::load_failed(&path, err))
 }
 

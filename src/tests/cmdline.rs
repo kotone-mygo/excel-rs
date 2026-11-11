@@ -291,6 +291,25 @@ fn colon_help_says_only_xlsx_can_be_saved() {
     );
 }
 
+// ---- 說明文字：CSV 編碼（#140） ----
+
+#[test]
+fn colon_help_mentions_the_encoding_option() {
+    // #140：`:help` 的 :e 條目顯示 `++enc=`；完整編碼清單留在 -h（狀態列
+    // 只有一行、會被截斷，測試只釘住這一段）。
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(
+        msg.contains(":e [++enc=編碼] [路徑]"),
+        ":help must show the ++enc= form, got: {msg}"
+    );
+    assert!(
+        !msg.contains(":e [路徑]"),
+        ":help must replace the old :e form, got: {msg}"
+    );
+}
+
 // ---- 命令列輸入與 :w／:q ----
 
 #[test]
@@ -555,13 +574,7 @@ fn user_errors_surface_in_status_and_log() {
     ));
     assert_eq!(
         h_encoding.state.status(),
-        Some(
-            format!(
-                "開啟失敗：{}：不是 UTF-8 文字（僅支援 UTF-8 CSV）",
-                bad_encoding.display()
-            )
-            .as_str()
-        ),
+        Some(format!("開啟失敗：{}：不是 UTF-8 文字", bad_encoding.display()).as_str()),
         "csv encoding failure must surface only the friendly message"
     );
     let disguised = dir.join("disguised.csv");
@@ -582,9 +595,99 @@ fn user_errors_surface_in_status_and_log() {
         ),
         "binary csv failure must surface only the friendly message"
     );
+    // #138：明確指定 big5 但含非法 Big5 位元組——狀態列說 `不是 big5 文字`，
+    // 近似 byte offset 只進 log。
+    let bad_big5 = dir.join("bad-big5.csv");
+    std::fs::write(&bad_big5, b"ok,\xff\n").unwrap();
+    let mut h_big5 = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_big5,
+        &format!("e! ++enc=big5 {}", bad_big5.display())
+    ));
+    assert_eq!(
+        h_big5.state.status(),
+        Some(format!("開啟失敗：{}：不是 big5 文字", bad_big5.display()).as_str()),
+        "a Big5 decode failure must name the selected encoding"
+    );
+    // #141：UTF-8 解不開且六個候選全部淘汰——狀態列只說「無法辨識編碼」，
+    // 評分摘要（UTF-8 錯誤序列數）只進 log。
+    let unidentified = dir.join("unidentified.csv");
+    let (greek, _, unmappable) =
+        encoding_rs::ISO_8859_7.encode("Πελάτης,Πόλη,Ποσό\nΓιώργος,Αθήνα,12500\n");
+    assert!(!unmappable, "Greek fixture must be ISO-8859-7 encodable");
+    std::fs::write(&unidentified, &greek).unwrap();
+    let mut h_unidentified = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_unidentified,
+        &format!("e! {}", unidentified.display())
+    ));
+    assert_eq!(
+        h_unidentified.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：無法辨識編碼（請用 --encoding 指定）",
+                unidentified.display()
+            )
+            .as_str()
+        ),
+        "an unidentified encoding must surface only the friendly message"
+    );
+    // #142：UTF-16 BOM 與 NUL 的細節（BOM 種類、NUL 位置）只進 log；狀態列
+    // 只有一級訊息，且不出現「byte」。
+    let utf16_bom = dir.join("utf16-bom.csv");
+    std::fs::write(&utf16_bom, b"\xFF\xFEh\x00i\x00\n\x00").unwrap();
+    let mut h_utf16 = Harness::new(80, 20);
+    assert!(!type_cmd(
+        &mut h_utf16,
+        &format!("e! {}", utf16_bom.display())
+    ));
+    assert_eq!(
+        h_utf16.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：不支援 UTF-16（請另存 UTF-8 CSV）",
+                utf16_bom.display()
+            )
+            .as_str()
+        ),
+        "a UTF-16 BOM failure must surface only the friendly message"
+    );
+    let nul_csv = dir.join("nul.csv");
+    std::fs::write(&nul_csv, b"a,b\nc,\x00\n").unwrap();
+    let mut h_nul = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h_nul, &format!("e! {}", nul_csv.display())));
+    assert_eq!(
+        h_nul.state.status(),
+        Some(
+            format!(
+                "開啟失敗：{}：內容不是 CSV（含 NUL 位元組）",
+                nul_csv.display()
+            )
+            .as_str()
+        ),
+        "a NUL failure must surface only the friendly message"
+    );
     let log_text = std::fs::read_to_string(&log_p).unwrap_or_default();
     let bad_encoding_text = bad_encoding.display().to_string();
     let disguised_text = disguised.display().to_string();
+    let bad_big5_text = bad_big5.display().to_string();
+    let utf16_bom_text = utf16_bom.display().to_string();
+    let nul_text = nul_csv.display().to_string();
+    let unidentified_text = unidentified.display().to_string();
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&utf16_bom_text)
+            && line.contains("UTF-16LE BOM")
+            && !line.contains("不支援 UTF-16")),
+        "log must keep the UTF-16 BOM detail, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&nul_text)
+            && line.contains("byte 6")
+            && !line.contains("內容不是 CSV")),
+        "log must keep the NUL offset, got:\n{log_text}"
+    );
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
             && line.contains(&bad_encoding_text)
@@ -594,9 +697,22 @@ fn user_errors_surface_in_status_and_log() {
     );
     assert!(
         log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&bad_big5_text)
+            && line.contains("不是 big5 文字（byte 3）")),
+        "log must keep the Big5 byte offset, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
             && line.contains(&disguised_text)
             && line.contains("ZIP")),
         "log must keep the csv magic detail, got:\n{log_text}"
+    );
+    assert!(
+        log_text.lines().any(|line| line.contains("開啟失敗")
+            && line.contains(&unidentified_text)
+            && line.contains("UTF-8 錯誤序列")
+            && !line.contains("無法辨識編碼")),
+        "log must keep the detection summary, got:\n{log_text}"
     );
     // #125：密碼保護是一級訊息；讀取器細節（`Password`）只進 log。
     let password = committed_fixture("errors/password_protected.xlsx");

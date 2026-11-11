@@ -1030,7 +1030,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "命令區",
             key: ":e [路徑]",
             action: "開啟檔案",
-            desc: "換文件不寫檔；髒則擋，:e! 強制",
+            desc: "換文件不寫檔；CSV ++enc=編碼；髒則擋，:e! 強制",
             needs_vim: false,
         },
         KeybindingEntry {

@@ -11,6 +11,7 @@ use std::path::Path;
 use calamine::{CellErrorType, Data, DataRef};
 use thiserror::Error;
 
+use crate::encoding::EncodingOutcome;
 use crate::model::{Cell, CellError, Formula, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取領域錯誤（#91、#124–#128）。
@@ -34,10 +35,28 @@ pub(crate) enum LoadError {
     /// payload 供呼叫端寫 log。
     #[error("檔案有密碼保護，無法開啟")]
     Password(String),
-    /// CSV 欄位不是 UTF-8（#98）：Display 只給使用者可見的友善字串，
-    /// byte offset 留在 payload 供呼叫端寫 log。
-    #[error("不是 UTF-8 文字（僅支援 UTF-8 CSV）")]
-    CsvNotUtf8(String),
+    /// CSV 欄位不是指定（或預設 UTF-8）編碼的文字（#98、#138）：Display 只
+    /// 說「不是 <編碼> 文字」，byte offset 與細節留在 payload 供呼叫端寫
+    /// log（ADR-0029 的分工）。
+    #[error("不是 {label} 文字")]
+    CsvDecode {
+        /// canonical 編碼標籤（`UTF-8`、`big5`）。
+        label: &'static str,
+        /// byte offset 等細節，只進 log。
+        detail: String,
+    },
+    /// CSV 樣本 UTF-8 解不開、六個候選編碼全部淘汰（#141）：無法判定編碼；
+    /// 評分摘要留在 payload 供呼叫端寫 log（ADR-0029 的分工）。
+    #[error("無法辨識編碼（請用 --encoding 指定）")]
+    CsvEncodingUnidentified(String),
+    /// 檔首是 UTF-16 BOM（#142）：不支援 UTF-16，不嘗試解碼；BOM 與讀取器
+    /// 細節留在 payload 供呼叫端寫 log（ADR-0029 的分工）。
+    #[error("不支援 UTF-16（請另存 UTF-8 CSV）")]
+    CsvUtf16(String),
+    /// 檔首樣本含 NUL 位元組（#142）：不是 CSV；NUL 位置等細節留在 payload
+    /// 供呼叫端寫 log。
+    #[error("內容不是 CSV（含 NUL 位元組）")]
+    CsvNul(String),
     /// 檔首容器與副檔名預期不符（#125）：Display 只說哪個格式不是，
     /// 檔首 magic 與讀取器細節留在 payload 供呼叫端寫 log。
     #[error("內容不是 {format}（副檔名與內容不符？）")]
@@ -55,7 +74,10 @@ impl LoadError {
         match self {
             Self::Parse(detail)
             | Self::Password(detail)
-            | Self::CsvNotUtf8(detail)
+            | Self::CsvDecode { detail, .. }
+            | Self::CsvEncodingUnidentified(detail)
+            | Self::CsvUtf16(detail)
+            | Self::CsvNul(detail)
             | Self::Mismatch { detail, .. } => Some(detail),
             Self::Read(_) | Self::Sheet => None,
         }
@@ -290,6 +312,8 @@ pub(crate) struct Loaded {
     pub(crate) workbook: Workbook,
     /// 整份檔案的載入摘要。
     pub(crate) summary: LoadSummary,
+    /// CSV 這次用的檔案編碼與來源（#138）；非文字格式為 `None`。
+    pub(crate) encoding: Option<EncodingOutcome>,
 }
 
 /// 格式來源：只提供表名與一次一張表的 Cells。
@@ -304,6 +328,12 @@ pub(crate) trait Source {
 
     /// 讀一張表。`Err` 代表這張表讀不動，呼叫端不保留半套資料。
     fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError>;
+
+    /// 這次開啟實際使用的檔案編碼（#138）；容器自帶編碼的格式不適用，
+    /// 預設回 `None`。CSV 是唯一會回報的來源。
+    fn encoding(&self) -> Option<EncodingOutcome> {
+        None
+    }
 }
 
 /// 把來源組裝成 [`Loaded`]：空簿兜底、`MAX_SHEETS`、單表容忍與摘要合併的
@@ -318,6 +348,7 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
         return Ok(Loaded {
             workbook: Workbook::new(),
             summary: LoadSummary::default(),
+            encoding: source.encoding(),
         });
     }
     if names.len() > MAX_SHEETS {
@@ -339,6 +370,7 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
     Ok(Loaded {
         workbook: Workbook { sheets },
         summary,
+        encoding: source.encoding(),
     })
 }
 

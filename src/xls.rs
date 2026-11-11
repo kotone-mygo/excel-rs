@@ -160,6 +160,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = load_workbook_with_summary(&committed_fixture("xls/formulas.xls")).expect("must load");
         assert_eq!(summary.dropped_formulas, 0);
 
@@ -246,6 +247,7 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            ..
         } = load_workbook_with_summary(&path).expect("open must succeed");
         let _ = std::fs::remove_file(&path);
 

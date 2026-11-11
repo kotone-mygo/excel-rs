@@ -473,6 +473,7 @@ dependencies = [
  "calamine",
  "chumsky",
  "crossterm",
+ "encoding_rs",
  "insta",
  "petgraph",
  "pretty_assertions",
