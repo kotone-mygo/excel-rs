@@ -69,5 +69,7 @@ SBOM、容器映像、CHANGELOG 檔、效能基準、發佈門檻與 known issue
 
 ## 後續
 
-- #150 發佈門檻與 known issues：門檻清單、known issues 定稿、0.1.0 之後的節奏。
+- #150 發佈門檻與 known issues：決策見
+  [ADR-0036](0036-release-gate-and-known-limitations.md)；首發 gate 是
+  「已揭露的破壞性行為」而非零 known issues，存檔警告由 #165 實作。
 - #161 calamine 0.39.0：移除 master pin；之後才輪得到「要不要上 crates.io」這個新問題。
