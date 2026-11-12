@@ -55,6 +55,19 @@ base=https://raw.githubusercontent.com/tafia/calamine/57011cf6b1430785d0c47e5ad6
 curl -fsSLO "$base/date_1904.xls"
 curl -fsSLO "$base/xls_formula.xls" && mv xls_formula.xls formulas.xls
 curl -fsSLO "$base/password_protected.xls"
+curl -fsSLO "$base/formula_references.xls"
+```
+
+**Source — calamine MIT test corpus**, tag `v0.38.0` (`a4dba3b5`; Copyright
+2016–2026 Johann Tuffe, MIT). `formula_columns_beyond_z.xls` and
+`ptgexp_truncated_operand.xls` are upstream `xls_formula_columns_beyond_z.xls`
+and `ptgexp-truncated-operand.xls` renamed (hyphen → underscore). Exact
+generation command:
+
+```sh
+base=https://raw.githubusercontent.com/tafia/calamine/v0.38.0/tests
+curl -fsSL "$base/xls_formula_columns_beyond_z.xls" -o formula_columns_beyond_z.xls
+curl -fsSL "$base/ptgexp-truncated-operand.xls" -o ptgexp_truncated_operand.xls
 ```
 
 **SHA-256** — `types.xls`
@@ -66,7 +79,13 @@ curl -fsSLO "$base/password_protected.xls"
 `formulas.xls`
 `553f0417bacbb34c7755cbe7334ecc63f850cb099d02af503143a9c679278a87`,
 `password_protected.xls`
-`e7b4a9beb82f2297fcefa690eafc711d64fd162972ff3d2653e85c69e89bb1a4`.
+`e7b4a9beb82f2297fcefa690eafc711d64fd162972ff3d2653e85c69e89bb1a4`,
+`formula_references.xls`
+`8762418037df8dbbcb4ede729855aa0060c5eb8f0cf87280987d18ef0b4edb76`,
+`formula_columns_beyond_z.xls`
+`b17a4489da16b39b0e2c329d4448ee9e6d09efb61c385971bc63b0df9b4c3c71`,
+`ptgexp_truncated_operand.xls`
+`89596abe0c39d0bc4e5b79e9da72e9cd1ac5b55704a82515f50eb608a47fbb86`.
 
 SheetJS 0.18.5 cannot write BIFF formulas, date number formats, the 1904 flag
 or password protection (its xls writer drops all four), so the formula, 1904
@@ -89,6 +108,7 @@ where sheet names and cell coordinates are all the tests need.
 |---|---|---|---|
 | `xlsb/issues.xlsb` | `tafia/calamine` test corpus (MIT, Copyright 2016–2026 Johann Tuffe), `tests/issues.xlsb` | `curl -sfL https://raw.githubusercontent.com/tafia/calamine/57011cf6b1430785d0c47e5ad6eb76081d7c0e22/tests/issues.xlsb -o tests/fixtures/xlsb/issues.xlsb` | upstream commit `57011cf6b1430785d0c47e5ad6eb76081d7c0e22` (master, 2026-11-05); fetched 2026-11-06; sha256 `06c648de5529e022ef399a2b6ebc227040e9fdf71a0780e19e614f556bdb53d7` |
 | `xlsb/formula_values.xlsb` | same corpus, `tests/formula_values.xlsb` | same `curl -sfL …/tests/formula_values.xlsb -o …` | same upstream commit; sha256 `c34351496e7e2874504e272a696f3919da54c33939e78cafc877f1976a25a562` |
+| `xlsb/formula_references.xlsb` | same corpus, `tests/formula_references.xlsb` | same `curl -sfL …/tests/formula_references.xlsb -o …` | same upstream commit; 14 relative/absolute/mixed same-sheet and cross-sheet formula shapes; sha256 `d14eaaf1ea21056f2cf4a5ed5440aefeba4440fe7f4293a1270d7ea50708e676` |
 | `xlsb/date_1904.xlsb` | same corpus, `tests/date_1904.xlsb` | same `curl -sfL …/tests/date_1904.xlsb -o …` | same upstream commit; 1904 date system; sha256 `afc2478a94822c624c44291c8455c172d6d45cc7828849f0168950b9230cb7d8` |
 | `xlsb/any_sheets.xlsb` | same corpus, `tests/any_sheets.xlsb` | same `curl -sfL …/tests/any_sheets.xlsb -o …` | same upstream commit; its `Chart` sheet fails per sheet (`Io(UnexpectedEof)`) while the open succeeds; sha256 `ad645571475f1e30875610fc51ad7726d8b7af296850135bc593e15ead0e28c6` |
 | `xlsb/password_protected.xlsb` | same corpus, `tests/password_protected.xlsb` | same `curl -sfL …/tests/password_protected.xlsb -o …` | same upstream commit; OLE container with an `EncryptedPackage` stream, so the password tier must win over the container-mismatch tier; sha256 `f790bbce8ccad2a6f3d58f85b830d625a46924d49e356ac51d862bc18d3a938d` |
@@ -124,11 +144,7 @@ JS
 ```
 
 The mismatch test writes an 8-byte OLE header to a temp `.xlsb` (same technique
-as the xls/ods sections); no separate binary is committed for it. These files
-exercise the streaming reader only; do not use their values to assert formulas
-at or past column Z. calamine 0.36.1 mis-renders those references (`AA1` →
-`UTM1`); that is an upstream bug fixed in 0.37.0, not a contract of this
-reader.
+as the xls/ods sections); no separate binary is committed for it.
 
 ## ods
 
@@ -143,7 +159,8 @@ Fixtures live in `ods/`. Nothing here is generated in CI.
   identical.
 - **Generation command** — none. Copied byte-for-byte from
   `https://raw.githubusercontent.com/tafia/calamine/v0.36.1/tests/<name>`.
-- **Version** — calamine `v0.36.1`, the reader version in `Cargo.toml`.
+- **Version** — calamine `v0.36.1`, the tag the bytes were copied from;
+  `Cargo.toml` now pins master `57011cf6` (ADR-0034).
 - **SHA-256** —
   `issues.ods` `35b60d34e30e80b9931b5001ae9d8ff6ce0ac719983af8197a00ee59e01f07df`,
   `date.ods` `d65f3198bc73f2fad356e1b097215fc2f9a833fb802638217e5adc27fbba0466`,
@@ -157,6 +174,21 @@ the named-range formula is unparseable and is dropped).
 `date.ods` — ISO date/time and duration cells (the time part is dropped,
 durations stay text). `password_protected.ods` — the password-protected
 tier (`檔案有密碼保護，無法開啟`, #125).
+
+### `cached_error_text.ods`
+
+- **Source** — borrowed verbatim from calamine's MIT-licensed test corpus,
+  `tests/cached_error_text.ods` at tag `v0.38.0` (Copyright 2016–2026 Johann
+  Tuffe).
+- **Generation command** — none. Copied byte-for-byte:
+  `curl -fsSL https://raw.githubusercontent.com/tafia/calamine/v0.38.0/tests/cached_error_text.ods -o tests/fixtures/ods/cached_error_text.ods`.
+- **Version** — calamine `v0.38.0` (`a4dba3b5`).
+- **SHA-256** —
+  `c3a39fbd323c5df6f71e4eaa9deb030e7477034953875fa78dbdb6874881420a`.
+- What the tests pin: four `of:=1/0` cells. A1/A2 keep the displayed
+  `#DIV/0!` text, A3 keeps the empty `office:string-value`, and A4 keeps
+  `cached` rather than its `<text:p>`; calamine 0.38.0 maps all four to
+  `Value::Text`, so the test does not assert `Value::Error` (ADR-0034).
 
 ### `formulas.ods`
 

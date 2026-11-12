@@ -186,3 +186,19 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 白名單是後續票」由 ADR-0033 承接為重算揭露、文案與擴充三張票（#157、#158、#159）；
 本 ADR 其餘決策（副檔名分派、唯讀邊界、非 xlsx 的 parse 守門、xlsx 的不解析例外）
 不變。原決策保留為歷史記錄。
+
+## 後續（#151）
+
+2026-11-12：calamine 升級的決策由 ADR-0034 承接，本 ADR 的三處敘述已過期：
+
+- 「本環境的 cargo registry 是唯讀掛載…0.37／0.38 無法下載，所以這一輪不能
+  升級」——預設 `CARGO_HOME` 唯讀屬實，但 `scripts/env.sh` 現在會在不可寫時
+  fallback 到 repo 的 `.cargo-home`，0.37／0.38 可取得。
+- 「升級 calamine 是具名的 follow-up，不是遺漏」——已升；且因為 0.38.0 未含
+  #776／#779，改 pin master `57011cf6` 到 0.39.0（ADR-0034）。
+- 同段「≥ Z 欄」應為「≥ AA 欄」（0.37.0 修）；ODS 錯誤格在 0.38.0 起顯示文字，
+  仍不是 `Value::Error`。
+
+原決策保留為歷史記錄；副檔名分派、唯讀邊界、非 xlsx 的 parse 守門與 xlsx 的
+不解析例外都不變。fixtures、公式回歸測試與 `CARGO_HOME` fallback 的實作見
+#160。

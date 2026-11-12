@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::load::Loaded;
     use crate::model::Value;
-    use crate::test_support::committed_fixture;
+    use crate::test_support::{assert_formula_references, committed_fixture};
 
     #[test]
     fn xlsb_loads_values_dates_formulas_and_sheet_order() {
@@ -192,6 +192,39 @@ mod tests {
         assert_eq!(sheet.get(2, 0).value, Value::Bool(false));
 
         assert_eq!(summary.dropped_formulas, 0);
+    }
+
+    #[test]
+    fn xlsb_formula_references_match_upstream() {
+        // #160：期待清單逐字抄自上游 `tests/test.rs::test_xlsb_formula_references`
+        // （calamine `57011cf6`）。fixture 把公式放在 D 欄；0.36.1 的同一份
+        // fixture 會把欄參照重建錯，這個測試守住 #776。
+        const EXPECTED: [&str; 14] = [
+            "A1",
+            "$A$1",
+            "$A1",
+            "A$1",
+            "SUM(A1:B2)",
+            "SUM($A$1:$B$2)",
+            "SUM($A1:B$2)",
+            "Sheet2!A1",
+            "Sheet2!$A$1",
+            "Sheet2!$A1",
+            "Sheet2!A$1",
+            "SUM(Sheet2!A1:B2)",
+            "SUM(Sheet2!$A$1:$B$2)",
+            "SUM(Sheet2!$A1:B$2)",
+        ];
+        let Loaded {
+            workbook: mut wb,
+            summary,
+            ..
+        } = crate::io::load_workbook_with_summary(&committed_fixture(
+            "xlsb/formula_references.xlsb",
+        ))
+        .expect("formula_references.xlsb must load");
+        assert_eq!(summary.dropped_formulas, 0);
+        assert_formula_references(&mut wb, 0, 3, &EXPECTED);
     }
 
     #[test]
