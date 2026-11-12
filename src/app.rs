@@ -1989,18 +1989,59 @@ impl AppState {
                 .map(|(_, cell)| crate::ui::autofit_width(&crate::ui::cell_text(cell)))
                 .max()
                 .unwrap_or(0);
-            let target_width = if max_display_width == 0 {
-                DEFAULT_COL_WIDTH
-            } else {
-                u16::try_from(max_display_width)
-                    .unwrap_or(u16::MAX)
-                    .max(MIN_COL_WIDTH)
-            };
+            let target_width = Self::autofit_target_width(max_display_width);
             if self.workbook.sheets[self.sheet].col_width(col) == target_width {
                 continue;
             }
             changed.push((col, target_width));
         }
+        self.apply_autofit_widths(changed)
+    }
+
+    /// 顯示寬 → 欄寬：沒有顯示文字回預設寬，其餘取
+    /// `max(顯示寬, MIN_COL_WIDTH)`（`g=`／`:g=` 共用量測政策）。
+    fn autofit_target_width(display_width: usize) -> u16 {
+        if display_width == 0 {
+            DEFAULT_COL_WIDTH
+        } else {
+            u16::try_from(display_width)
+                .unwrap_or(u16::MAX)
+                .max(MIN_COL_WIDTH)
+        }
+    }
+
+    /// `:g=`：使用範圍內每一欄自動適寬（#163）。
+    ///
+    /// 單趟掃描使用範圍的已用格，把每欄最長顯示寬彙總進一個向量，再依欄序
+    /// 套用；成本 O(已用格＋欄數)，不退回逐欄掃全部格的
+    /// [`AppState::autofit_columns`]。空表沒有欄可調，狀態列回「欄寬未變」。
+    fn autofit_used_range(&mut self) -> Commit {
+        let sheet = self.sheet;
+        let Some((top, left, bottom, right)) = self.workbook.sheets[sheet].used_range() else {
+            return self.apply_autofit_widths(Vec::new());
+        };
+        // 使用範圍是已用格的涵蓋矩形：範圍內每一欄都要有 slot（含中間空欄）。
+        let mut max_display_widths = vec![0usize; right - left + 1];
+        for ((_, col), cell) in self.workbook.sheets[sheet].cells_in(top, left, bottom, right) {
+            let width = crate::ui::autofit_width(&crate::ui::cell_text(cell));
+            let slot = &mut max_display_widths[col - left];
+            *slot = (*slot).max(width);
+        }
+        let changed: Vec<(usize, u16)> = max_display_widths
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, &max_display_width)| {
+                let target_width = Self::autofit_target_width(max_display_width);
+                let col = left + offset;
+                (self.workbook.sheets[sheet].col_width(col) != target_width)
+                    .then_some((col, target_width))
+            })
+            .collect();
+        self.apply_autofit_widths(changed)
+    }
+
+    /// 套用已量好的一組欄寬（`g=`／`:g=`／重播共用；所有變更合併一筆 undo）。
+    fn apply_autofit_widths(&mut self, changed: Vec<(usize, u16)>) -> Commit {
         let label = match changed.as_slice() {
             [] => "自動適寬".to_string(),
             [(col, width)] => format!("自動適寬 {} → {width}", col_name(*col)),
@@ -3719,6 +3760,7 @@ impl AppState {
                      :q 離開 | :wq [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
+                     :g= 使用範圍自動適寬 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
                      Ctrl-Alt-O 切換 | :help 說明 | \
@@ -3745,6 +3787,14 @@ impl AppState {
             }
             "sheetmove" => {
                 self.exec_sheet_move(&rest);
+                false
+            }
+            "g=" => {
+                if rest.is_empty() {
+                    self.autofit_used_range();
+                } else {
+                    self.report_error("用法：:g=（無參數）".to_string());
+                }
                 false
             }
             _ => {

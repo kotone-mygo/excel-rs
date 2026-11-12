@@ -1212,6 +1212,240 @@ fn autofit_keeps_cursor_visible_after_large_width_increase() {
     );
 }
 
+// ---- 整表自動適寬（#163） ----
+
+#[test]
+fn colon_g_equals_fits_used_range_and_merges_one_undo() {
+    // #163：`:g=` 掃一次使用範圍，只改範圍涵蓋的欄；所有變更合併一筆 undo。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 1, "b");
+    put_text(&mut h, 0, 2, "cc");
+    put_text(&mut h, 0, 3, "ddddddd");
+    // 第 4 欄沒有格，仍在 B..F 的使用範圍內，應回預設寬；F 有遠端長格。
+    put_text(&mut h, 50, 5, "abcdefghij");
+    // 使用範圍外的預設寬欄不得被 `:g=` 重設；範圍內的空欄要重設回預設寬。
+    h.stage_col_width(0, 20);
+    h.stage_col_width(4, 20);
+    h.stage_col_width(6, 20);
+    h.place_cursor(0, 2);
+    let saved = save_baseline(&mut h);
+
+    assert!(!type_cmd(&mut h, "g="));
+
+    assert_eq!(h.state.col_width(1), 4);
+    assert_eq!(h.state.col_width(2), 4);
+    assert_eq!(h.state.col_width(3), 7);
+    assert_eq!(h.state.col_width(4), 12, "empty column resets to default");
+    assert_eq!(h.state.col_width(5), 10, "remote cell widens its column");
+    assert_eq!(h.state.col_width(0), 20, "column outside range untouched");
+    assert_eq!(h.state.col_width(6), 20, "column outside range untouched");
+    assert_eq!(h.state.status(), Some("自動適寬 5 欄"));
+    assert_eq!(h.state.undo_depth(), 1, "whole command is one undo");
+    assert_eq!(h.state.cursor(), (0, 2), "cursor must not move");
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert!(!h.state.is_dirty(), "auto-fit must not set dirty");
+
+    // 一筆 undo 還原全部欄寬（含空欄的原預設寬），redo 重做同一批。
+    h.press(KeyCode::Char('u'));
+    for col in 1..=3 {
+        assert_eq!(h.state.col_width(col), 12, "undo must restore column {col}");
+    }
+    assert_eq!(h.state.col_width(4), 20, "undo restores the empty column");
+    assert_eq!(h.state.col_width(5), 12);
+    assert_eq!(h.state.col_width(0), 20);
+    assert_eq!(h.state.col_width(6), 20);
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(h.state.col_width(1), 4);
+    assert_eq!(h.state.col_width(3), 7);
+    assert_eq!(h.state.col_width(4), 12);
+    assert_eq!(h.state.col_width(5), 10);
+    assert_eq!(h.state.status(), Some("已重做 自動適寬 5 欄"));
+    let _ = std::fs::remove_file(&saved);
+}
+
+#[test]
+fn colon_g_equals_matches_per_column_autofit() {
+    // #163：整表結果必須與逐欄按鍵 `g=` 相同（含公式、CJK 與格內換行）。
+    fn stage(h: &mut Harness) {
+        use crate::model::{Cell, Value};
+        h.stage_cell(
+            0,
+            1,
+            Cell {
+                formula: Some("=1".into()),
+                value: Value::Number(123456.0),
+            },
+        );
+        put_text(h, 10, 2, "abcdef");
+        put_text(h, 20, 3, "日本語");
+        put_text(h, 30, 4, "abc\ndefgh");
+        h.stage_col_width(3, 20);
+    }
+
+    let mut whole = Harness::new(120, 20);
+    let mut per_column = Harness::new(120, 20);
+    stage(&mut whole);
+    stage(&mut per_column);
+
+    assert!(!type_cmd(&mut whole, "g="));
+    for col in 1..=4 {
+        per_column.place_cursor(0, col);
+        press_autofit(&mut per_column);
+    }
+
+    for col in 0..=6 {
+        assert_eq!(
+            whole.state.col_width(col),
+            per_column.state.col_width(col),
+            "column {col} must match per-column g="
+        );
+    }
+    assert_eq!(whole.state.status(), Some("自動適寬 4 欄"));
+}
+
+#[test]
+fn colon_g_equals_from_visual_fits_whole_used_range_not_selection() {
+    // #163：從 Visual 進 `:` 後選取已收合，`:g=` 仍以整段使用範圍為準。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 1, "b");
+    put_text(&mut h, 0, 2, "cc");
+    put_text(&mut h, 0, 3, "ddddddd");
+    put_text(&mut h, 0, 4, "x");
+    put_text(&mut h, 3, 5, "abcdefgh");
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    assert_eq!(h.state.selected_bounds(), (0, 1, 0, 2));
+
+    assert!(!type_cmd(&mut h, "g="));
+
+    assert_eq!(h.state.col_width(1), 4);
+    assert_eq!(h.state.col_width(2), 4);
+    assert_eq!(h.state.col_width(3), 7, "column right of the old selection");
+    assert_eq!(h.state.col_width(4), 4, "column right of the old selection");
+    assert_eq!(h.state.col_width(5), 8, "remote row extends the range");
+    assert_eq!(h.state.status(), Some("自動適寬 5 欄"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.undo_depth(), 1);
+}
+
+#[test]
+fn colon_g_equals_empty_and_already_fitted_ranges_report_unchanged() {
+    // #163：空表沒有使用範圍；已適寬的範圍重跑不得入 undo。
+    let mut empty = Harness::new(100, 20);
+    empty.stage_col_width(0, 20);
+    assert!(!type_cmd(&mut empty, "g="));
+    assert_eq!(empty.state.status(), Some("欄寬未變"));
+    assert_eq!(empty.state.undo_depth(), 0);
+    assert_eq!(
+        empty.state.col_width(0),
+        20,
+        "an empty sheet has no used-range columns to touch"
+    );
+
+    let mut fitted = Harness::new(100, 20);
+    put_text(&mut fitted, 0, 0, "123456789012");
+    put_text(&mut fitted, 0, 1, "abcd");
+    fitted.stage_col_width(1, 4);
+    assert!(!type_cmd(&mut fitted, "g="));
+    assert_eq!(fitted.state.status(), Some("欄寬未變"));
+    assert_eq!(fitted.state.undo_depth(), 0);
+    assert_eq!(fitted.state.col_width(0), 12);
+    assert_eq!(fitted.state.col_width(1), 4);
+
+    // 單欄使用範圍：只調那一欄，狀態沿用單欄格式，範圍外預設寬不動。
+    let mut single = Harness::new(100, 20);
+    put_text(&mut single, 7, 3, "abcdef");
+    single.stage_col_width(2, 20);
+    single.stage_col_width(4, 20);
+    assert!(!type_cmd(&mut single, "g="));
+    assert_eq!(single.state.col_width(3), 6);
+    assert_eq!(single.state.col_width(2), 20);
+    assert_eq!(single.state.col_width(4), 20);
+    assert_eq!(single.state.status(), Some("自動適寬 D → 6"));
+    assert_eq!(single.state.undo_depth(), 1);
+    single.press(KeyCode::Char('u'));
+    assert_eq!(single.state.col_width(3), 12);
+}
+
+#[test]
+fn colon_g_equals_measures_formula_results_newlines_and_cjk() {
+    // #163 量測與按鍵 `g=` 共用 `ui::cell_text`／`ui::autofit_width`。
+    use crate::model::{Cell, Value};
+
+    let mut h = Harness::new(100, 20);
+    h.stage_cell(
+        0,
+        0,
+        Cell {
+            formula: Some("=1".into()),
+            value: Value::Number(123456.0),
+        },
+    );
+    put_text(&mut h, 0, 1, "abc\ndefgh");
+    put_text(&mut h, 0, 2, "日本語");
+    put_text(&mut h, 0, 3, "   ");
+
+    assert!(!type_cmd(&mut h, "g="));
+
+    assert_eq!(h.state.col_width(0), 6, "formula measured by result");
+    assert_eq!(h.state.col_width(1), 5, "longest hard line");
+    assert_eq!(h.state.col_width(2), 6, "CJK takes two columns");
+    assert_eq!(h.state.col_width(3), 4, "spaces count, MIN_COL_WIDTH caps");
+    assert_eq!(h.state.status(), Some("自動適寬 4 欄"));
+}
+
+#[test]
+fn colon_g_equals_rejects_arguments_with_usage() {
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "abcdefghij");
+    assert!(!type_cmd(&mut h, "g= 1"));
+    let status = h.state.status().unwrap_or_default();
+    assert!(
+        status.contains("用法：:g="),
+        "arguments must return usage, got: {status}"
+    );
+    assert_eq!(h.state.col_width(0), 12);
+    assert_eq!(h.state.undo_depth(), 0);
+}
+
+#[test]
+fn colon_g_equals_leaves_key_autofit_and_dot_replay_unchanged() {
+    // #163：`:g=` 不是 `.` 的重播目標；按鍵 `g=` 的單欄語意保持不變。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, "x");
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(h.state.col_width(0), 4);
+    assert_eq!(h.state.undo_depth(), 1);
+
+    put_text(&mut h, 0, 1, "cc");
+    put_text(&mut h, 0, 2, "ddddddd");
+    assert!(!type_cmd(&mut h, "g="));
+    assert_eq!(h.state.col_width(2), 7);
+    assert_eq!(h.state.undo_depth(), 2);
+
+    // 把 C 欄設回寬值、B 欄放長字：`.` 仍記按鍵的 1 欄，只改游標所在的 B 欄。
+    h.stage_col_width(2, 20);
+    put_text(&mut h, 1, 1, "abcdefgh");
+    h.place_cursor(1, 1);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.col_width(1),
+        8,
+        "dot repeats the key's one-column fit"
+    );
+    assert_eq!(
+        h.state.col_width(2),
+        20,
+        "dot must not replay the whole used range"
+    );
+    assert_eq!(h.state.status(), Some("自動適寬 B → 8"));
+    assert_eq!(h.state.undo_depth(), 3);
+}
+
 #[test]
 fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
     let mut h = Harness::new(120, 80);
@@ -1235,4 +1469,50 @@ fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
         line.contains("需Vim開啟"),
         "g= must be marked Vim-required:\n{text}"
     );
+}
+
+// ---- 整表自動適寬量測（#163） ----
+
+/// #163 手動驗收（不進一般 CI）：10 萬已用格、16k 欄稀疏表的 `:g=` 單趟量測。
+///
+/// 量測方式（`--release`，避免 debug 版的複製／差分成本污染數字）：
+///
+/// ```text
+/// ./scripts/cargo.sh test --release --bin excel-rs -- --ignored --exact \
+///     tests::layout::colon_g_equals_hundred_thousand_sparse_cells_stay_interactive \
+///     --nocapture
+/// ```
+///
+/// 取樣：10 萬已用格鋪滿 16,384 欄（每欄 6～7 格），計一次 `:g=` 的彙總＋
+/// 提交（快照、差分與一筆 undo）。逐欄掃全部格的 O(欄×格) 版本會量測
+/// 1.6e9 次、遠超互動預算；新路徑是 O(已用格＋欄數)。數字見函式尾端註解。
+#[test]
+#[ignore = "manual measurement: :g= over 100k used cells across 16k columns"]
+fn colon_g_equals_hundred_thousand_sparse_cells_stay_interactive() {
+    use std::time::{Duration, Instant};
+
+    use crate::model::MAX_COLS;
+
+    let mut h = Harness::new(120, 40);
+    const CELLS: usize = 100_000;
+    for i in 0..CELLS {
+        put_text(&mut h, i / MAX_COLS, i % MAX_COLS, "abcdefghij");
+    }
+    assert_eq!(h.state.cell_text(6, 496), "abcdefghij");
+
+    let start = Instant::now();
+    assert!(!type_cmd(&mut h, "g="));
+    let elapsed = start.elapsed();
+
+    assert_eq!(h.state.col_width(0), 10);
+    assert_eq!(h.state.col_width(MAX_COLS / 2), 10);
+    assert_eq!(h.state.col_width(MAX_COLS - 1), 10);
+    assert_eq!(h.state.status(), Some("自動適寬 16384 欄"));
+    println!("100k used cells / {MAX_COLS} cols: :g= {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        ":g= must finish within an interactive budget, took {elapsed:?}"
+    );
+    // 2026-11-12（release，本機）：三次取樣 76.4／77.9／86.7 ms；另兩次
+    // 77.0／83.6 ms。含提交接縫的兩次快照、差分與一筆 undo。
 }

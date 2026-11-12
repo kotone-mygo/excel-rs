@@ -305,7 +305,7 @@ _Avoid_: 匹配，match，結果格
 _Avoid_: 區分大小寫，忽略大小寫，ignore case
 
 **自動適寬**:
-依欄內儲存格的顯示文字量調整欄寬的操作；Normal 作用於格游標欄，Visual 作用於選取涵蓋的欄。
+依欄內儲存格的顯示文字量調整欄寬的操作；Normal 作用於格游標欄，Visual 作用於選取涵蓋的欄，`:g=` 作用於使用範圍內每一欄。
 _Avoid_: 自動調整寬度，fit width
 
 **Keybinding（按鍵綁定）**:

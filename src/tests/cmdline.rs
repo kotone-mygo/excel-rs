@@ -498,9 +498,13 @@ fn colon_help_lists_commands_in_status() {
     assert!(!type_cmd(&mut h, "help"));
     assert_eq!(h.state.mode(), Mode::Normal);
     let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":w", ":e", ":q", ":wq", ":help", "set vim", "/"] {
+    for want in [":w", ":e", ":q", ":wq", ":help", "set vim", "/", ":g="] {
         assert!(msg.contains(want), "help must mention {want}, got: {msg}");
     }
+    assert!(
+        msg.contains("使用範圍自動適寬"),
+        "help must describe :g= scope, got: {msg}"
+    );
     h.render();
     let text = h.buffer_text();
     let compact: String = text.chars().filter(|c| *c != ' ').collect();
