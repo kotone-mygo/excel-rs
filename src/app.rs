@@ -630,6 +630,32 @@ fn landed_error_message(error: &CellError, cell: &ModelCell) -> String {
     format!("公式錯誤 {error}")
 }
 
+/// 命中快取的失效鍵（#162）：查詢、大小寫、作用中工作表與內容世代。
+#[derive(PartialEq, Eq)]
+struct SearchHitKey {
+    /// 已提交的查詢字串。
+    query: String,
+    /// 比對是否大小寫敏感。
+    case_sensitive: bool,
+    /// 作用中工作表索引。
+    sheet: usize,
+    /// 活頁簿內容世代（見 [`AppState::content_revision`]）。
+    content_revision: u64,
+}
+
+/// 搜尋命中快取（#162）：每幀只讀已算好的命中序列，不重掃已用格。
+///
+/// `hits` 維持列主序（[`AppState::search_matches`] 已排序），`n`／`N`
+/// 走訪、命中統計與畫面底色共用同一份。失效鍵由 [`SearchHitKey`] 決定；
+/// 空快取（`key == None`）表示沒有已提交查詢。
+#[derive(Default)]
+struct SearchHitCache {
+    /// 目前快取對應的失效鍵；`None` 表示尚無有效快取。
+    key: Option<SearchHitKey>,
+    /// 命中格（列主序）。
+    hits: Vec<(usize, usize)>,
+}
+
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
     /// 活頁簿（測試只能經具名查詢或情境 hook 存取）。
@@ -693,8 +719,13 @@ pub struct AppState {
     cmd_buffer: Vec<char>,
     /// 命令列 / 搜尋文字游標（字元索引 `0..=len`）。
     cmd_cursor: usize,
-    /// 上次搜尋字串（`n`/`N` 走訪依據，作用中工作表即時重算）。
+    /// 上次搜尋字串（`n`/`N` 走訪依據；命中集合由 [`SearchHitCache`] 快取）。
     search_query: Option<String>,
+    /// 已提交查詢的命中快取（#162；失效鍵見 [`SearchHitKey`]）。
+    search_cache: SearchHitCache,
+    /// 活頁簿內容世代（#162）：提交、undo／redo、換文件與測試鋪排遞增；
+    /// 讓命中快取不必每幀掃描已用格。
+    content_revision: u64,
     /// 搜尋比對大小寫敏感（預設不敏感；session 狀態，`Alt+C`／`:set case` 切換，#122）。
     case_sensitive: bool,
     /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
@@ -762,6 +793,8 @@ impl AppState {
             cmd_buffer: Vec::new(),
             cmd_cursor: 0,
             search_query: None,
+            search_cache: SearchHitCache::default(),
+            content_revision: 0,
             case_sensitive: false,
             help_visible: false,
             help_scroll: 0,
@@ -1070,6 +1103,8 @@ impl AppState {
     #[cfg(test)]
     pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
         let _ = self.workbook.sheets[self.sheet].set(row, col, cell);
+        // #162：測試鋪排也算內容變更，避免先搜尋後鋪排留下過期命中。
+        self.mark_content_changed();
     }
 
     /// 情境 hook：把原始格寫到指定工作表（多表 fixture；越界忽略）。
@@ -1077,6 +1112,7 @@ impl AppState {
     pub fn stage_cell_in(&mut self, sheet: usize, row: usize, col: usize, cell: ModelCell) {
         if let Some(ws) = self.workbook.sheets.get_mut(sheet) {
             let _ = ws.set(row, col, cell);
+            self.mark_content_changed();
         }
     }
 
@@ -1101,7 +1137,10 @@ impl AppState {
     #[cfg(test)]
     pub fn recalc_for_test(&mut self) -> usize {
         let mut seed = formula::all_formula_seed(&self.workbook);
-        formula::recalc(&mut self.workbook, &mut seed).evaluated
+        let evaluated = formula::recalc(&mut self.workbook, &mut seed).evaluated;
+        // #162：公式值變了，顯示文字與命中集合都要重算。
+        self.mark_content_changed();
+        evaluated
     }
 
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。
@@ -2101,6 +2140,12 @@ impl AppState {
             return CommitOutcome::default();
         }
         let stale = commit::stale_diff(&before.workbook, &self.workbook);
+        // #162：只有顯示文字可能改變的提交才換內容世代；欄寬／列高與
+        // no-op 不讓命中快取白掃一次已用格。重算造成的相依格變更也由
+        // 非空陳舊集涵蓋。
+        if !stale.is_empty() {
+            self.mark_content_changed();
+        }
         if stale.is_empty() {
             // 空差分且有原始差異＝只差欄寬／列高：檔案內容不含檢視狀態，
             // 所以不重算也不影響未存檔；版面仍可復原。
@@ -2185,6 +2230,8 @@ impl AppState {
         self.sheet = snap.sheet;
         self.cursor_row = snap.cursor_row;
         self.cursor_col = snap.cursor_col;
+        // #162：undo／redo 與失敗回滾都換了內容，舊命中不得沿用。
+        self.mark_content_changed();
         // 存檔基準可能在條目記錄後才移動，還原後要重新比對。
         self.refresh_unsaved();
         self.ensure_sheet_valid();
@@ -2993,6 +3040,53 @@ impl AppState {
         out
     }
 
+    /// 內容世代遞增（#162）：任何可能改變顯示文字的活頁簿變更都走這裡。
+    ///
+    /// 只擋命中快取，不是檔案內容或復原狀態的一部分；溢位回繞只會多一次
+    /// 重算，不會產生錯誤命中。
+    fn mark_content_changed(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    /// 保證命中快取對應目前的查詢、大小寫、作用表與內容世代（#162）。
+    ///
+    /// 失效鍵任一不符才重掃已用格；每幀繪製只查這組常數比較。
+    fn ensure_search_cache(&mut self) {
+        let Some(query) = self.search_query.as_deref() else {
+            self.search_cache = SearchHitCache::default();
+            return;
+        };
+        let valid = self.search_cache.key.as_ref().is_some_and(|key| {
+            key.query == query
+                && key.case_sensitive == self.case_sensitive
+                && key.sheet == self.sheet
+                && key.content_revision == self.content_revision
+        });
+        if valid {
+            return;
+        }
+        let hits = self.search_matches(query);
+        let key = SearchHitKey {
+            query: query.to_string(),
+            case_sensitive: self.case_sensitive,
+            sheet: self.sheet,
+            content_revision: self.content_revision,
+        };
+        self.search_cache = SearchHitCache {
+            key: Some(key),
+            hits,
+        };
+    }
+
+    /// 目前快取的命中序列；呼叫端先跑 [`Self::ensure_search_cache`]。
+    fn cached_hits(&self) -> &[(usize, usize)] {
+        if self.search_cache.key.is_some() {
+            &self.search_cache.hits
+        } else {
+            &[]
+        }
+    }
+
     /// 執行搜尋（`Enter`）：首命中跳轉（含游標後繞回），無命中提示不跳。
     fn run_search(&mut self, query: &str) -> bool {
         let q = query.to_string();
@@ -3000,6 +3094,9 @@ impl AppState {
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
         if q.is_empty() {
+            // 空查詢＝清掉已提交查詢與命中（#162）；下次繪製不再有底色。
+            self.search_query = None;
+            self.search_cache = SearchHitCache::default();
             return false;
         }
         self.search_query = Some(q.clone());
@@ -3011,20 +3108,26 @@ impl AppState {
     ///
     /// 命中：游標（含）之後首個，否則繞回第一；無命中：游標不動並提示。
     fn seek_search(&mut self, q: &str) {
-        let hits = self.search_matches(q);
-        if hits.is_empty() {
+        self.ensure_search_cache();
+        let target = {
+            let hits = self.cached_hits();
+            if hits.is_empty() {
+                None
+            } else {
+                let pos = hits
+                    .iter()
+                    .position(|(r, c)| (*r, *c) >= (self.cursor_row, self.cursor_col))
+                    .unwrap_or(0);
+                Some((pos, hits.len(), hits[pos]))
+            }
+        };
+        let Some((pos, len, (nr, nc))) = target else {
             self.set_status(format!("無命中：{q}"));
             return;
-        }
-        let (cr, cc) = (self.cursor_row, self.cursor_col);
-        let pos = hits
-            .iter()
-            .position(|(r, c)| (*r, *c) >= (cr, cc))
-            .unwrap_or(0);
-        let (nr, nc) = hits[pos];
+        };
         self.cursor_row = nr;
         self.cursor_col = nc;
-        let status = self.hit_status(q, pos, hits.len());
+        let status = self.hit_status(q, pos, len);
         self.set_status(status);
     }
 
@@ -3079,30 +3182,37 @@ impl AppState {
                 return;
             }
         };
-        let hits = self.search_matches(&q);
-        if hits.is_empty() {
-            self.set_status(format!("無命中：{q}"));
-            return;
-        }
-        let len = hits.len();
-        let next = match hits
-            .iter()
-            .position(|(r, c)| (*r, *c) == (self.cursor_row, self.cursor_col))
-        {
-            Some(i) => (i as isize + dir).rem_euclid(len as isize) as usize,
-            None => {
-                if dir >= 0 {
-                    hits.iter()
-                        .position(|(r, c)| (*r, *c) > (self.cursor_row, self.cursor_col))
-                        .unwrap_or(0)
-                } else {
-                    hits.iter()
-                        .rposition(|(r, c)| (*r, *c) < (self.cursor_row, self.cursor_col))
-                        .unwrap_or(len - 1)
-                }
+        self.ensure_search_cache();
+        let step = {
+            let hits = self.cached_hits();
+            if hits.is_empty() {
+                None
+            } else {
+                let len = hits.len();
+                let next = match hits
+                    .iter()
+                    .position(|(r, c)| (*r, *c) == (self.cursor_row, self.cursor_col))
+                {
+                    Some(i) => (i as isize + dir).rem_euclid(len as isize) as usize,
+                    None => {
+                        if dir >= 0 {
+                            hits.iter()
+                                .position(|(r, c)| (*r, *c) > (self.cursor_row, self.cursor_col))
+                                .unwrap_or(0)
+                        } else {
+                            hits.iter()
+                                .rposition(|(r, c)| (*r, *c) < (self.cursor_row, self.cursor_col))
+                                .unwrap_or(len - 1)
+                        }
+                    }
+                };
+                Some((next, len, hits[next]))
             }
         };
-        let (nr, nc) = hits[next];
+        let Some((next, len, (nr, nc))) = step else {
+            self.set_status(format!("無命中：{q}"));
+            return;
+        };
         self.cursor_row = nr;
         self.cursor_col = nc;
         let status = self.hit_status(&q, next, len);
@@ -3281,6 +3391,8 @@ impl AppState {
     ) {
         self.workbook = workbook;
         self.saved_content = saved_content;
+        // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
+        self.mark_content_changed();
         self.refresh_unsaved();
         self.file_path = path;
         self.sheet = 0;
@@ -4521,6 +4633,9 @@ impl AppState {
     /// 繪製到給定 `Frame`：推導一次視窗，存回狀態，再把切片交給 `ui`。
     pub fn draw_to(&mut self, frame: &mut ratatui::Frame) {
         self.ensure_sheet_valid();
+        // #162：命中集合每幀只比對失效鍵；查詢、大小寫、作用表或內容世代
+        // 變了才重掃已用格。畫面只查視窗內可見格。
+        self.ensure_search_cache();
         let area = frame.area();
         // #23／#107：一覽內容可見行數跟著終端高自適應（扣邊框與 footer），
         // 偏移重夾取不 panic。
@@ -4607,6 +4722,7 @@ impl AppState {
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             case_sensitive: self.case_sensitive,
+            hits: self.cached_hits(),
             unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,

@@ -210,6 +210,20 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - `scrolled_top` consumes the same measurement rules for scrolling and must not
   depend on `app` in reverse.
 
+## Search highlight (`src/app.rs`, `src/ui.rs`)
+
+- `AppState::search_matches` is the one matcher. Its result lives in
+  `SearchHitCache`, keyed by query, `case_sensitive`, active sheet and
+  `content_revision`; `draw` must consume that cached sorted slice, never rescan
+  the used cells per frame (#162).
+- Every path that can change displayed cell text bumps `content_revision`:
+  content-changing commits, undo/redo rolls back, document replacement and test
+  staging. Width/height-only commits and no-op commits must not bump it.
+- `RenderState::hits` is the sorted hit slice and `RenderState::is_hit` is the
+  visible-cell query. Hit background applies only to visible cells; cursor and
+  selection styles keep precedence. The highlight changes no text, width,
+  wrap, spill or in-cell scroll behaviour.
+
 ## Test surface（測試面）
 
 - Behavior tests live in the crate-root `#[cfg(test)]` `tests` module
