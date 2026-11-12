@@ -489,6 +489,32 @@ mod tests {
     }
 
     #[test]
+    fn ods_cached_error_cells_keep_displayed_text() {
+        // #160／ADR-0034：0.38 起 calamine 把 ODS 錯誤格的顯示文字當字串回，
+        // `calcext:value-type="error"` 在上游 public API 之前就丟掉。使用者看
+        // 到的是文字，所以模型收 `Value::Text`，不假造 `Value::Error`。
+        // A3 沒有 `calcext:value-type`，保留空字串；A4 的 string-value 是
+        // `cached`，不是 text:p 的 `#DIV/0!`。
+        let Loaded {
+            workbook: wb,
+            summary,
+            ..
+        } = load_ods(&committed_fixture("ods/cached_error_text.ods"))
+            .expect("cached_error_text.ods must load");
+        assert_eq!(summary.dropped_formulas, 0);
+
+        let ws = &wb.sheets[0];
+        assert_eq!(ws.get(0, 0).value, Value::Text("#DIV/0!".to_string()));
+        assert_eq!(ws.get(1, 0).value, Value::Text("#DIV/0!".to_string()));
+        assert_eq!(ws.get(2, 0).value, Value::Text(String::new()));
+        assert_eq!(ws.get(3, 0).value, Value::Text("cached".to_string()));
+        assert_eq!(
+            ws.get(0, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=1/0")
+        );
+    }
+
+    #[test]
     fn ods_loads_32_sheets_and_rejects_33() {
         // #128：`MAX_SHEETS` 與 xlsx 一致——32 張照原順序載入，33 張拒絕
         // 並說明原因（不靜默降級）。

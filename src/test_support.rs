@@ -588,6 +588,49 @@ pub(crate) fn set_mtime(path: &Path, time: SystemTime) {
         .expect("set fixture mtime");
 }
 
+// ---- 上游公式參照回歸（#160） ----
+
+/// 比對上游 `formula_references` fixture 的公式原文，並確認 `recalc` 後的值
+/// 等於 fixture 的快取值。
+///
+/// 兩份上游 fixture（xls／xlsb）都把公式放在 D 欄、值在 A/B 與 D 欄；
+/// `expected` 逐字取自上游 `tests/test.rs` 的同名測試，不是目前讀取器的
+/// 輸出快照。
+pub(crate) fn assert_formula_references(
+    workbook: &mut crate::model::Workbook,
+    sheet: usize,
+    column: usize,
+    expected: &[&str],
+) {
+    let formulas: Vec<Option<String>> = (0..expected.len())
+        .map(|row| {
+            workbook.sheets[sheet]
+                .get(row, column)
+                .formula
+                .as_ref()
+                .map(|formula| formula.as_str().to_string())
+        })
+        .collect();
+    let want: Vec<Option<String>> = expected
+        .iter()
+        .map(|formula| Some(format!("={formula}")))
+        .collect();
+    assert_eq!(formulas, want, "formula text must match upstream");
+
+    let cached: Vec<crate::model::Value> = (0..expected.len())
+        .map(|row| workbook.sheets[sheet].get(row, column).value.clone())
+        .collect();
+    let mut seed = crate::formula::all_formula_seed(workbook);
+    crate::formula::recalc(workbook, &mut seed);
+    let recomputed: Vec<crate::model::Value> = (0..expected.len())
+        .map(|row| workbook.sheets[sheet].get(row, column).value.clone())
+        .collect();
+    assert_eq!(
+        recomputed, cached,
+        "recalc must reproduce the cached values of every reference shape"
+    );
+}
+
 // ---- 測試支援依賴守門（#131） ----
 
 #[cfg(test)]

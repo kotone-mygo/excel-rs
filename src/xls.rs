@@ -99,7 +99,9 @@ mod tests {
     use crate::io::{load_workbook, load_workbook_with_summary};
     use crate::load::Loaded;
     use crate::model::{CellError, Formula, Value, Workbook};
-    use crate::test_support::{committed_fixture, corrupt_xls_formula_fixture, tmp_path};
+    use crate::test_support::{
+        assert_formula_references, committed_fixture, corrupt_xls_formula_fixture, tmp_path,
+    };
 
     fn sheet_names(workbook: &Workbook) -> Vec<&str> {
         workbook
@@ -186,6 +188,88 @@ mod tests {
         );
         assert_eq!(wb.sheets[1].get(0, 0).value, Value::Number(55.0));
         assert_eq!(wb.sheets[1].get(0, 0).formula, None);
+    }
+
+    #[test]
+    fn xls_formulas_beyond_z_keep_exact_references() {
+        // #160：0.36.1 把 ≥ AA 的欄參照重建錯（`AA1` → `UTM1`）。期待值來自
+        // fixture 的輸入，不是 reader 目前的輸出。
+        let Loaded {
+            workbook: wb,
+            summary,
+            ..
+        } = load_workbook_with_summary(&committed_fixture("xls/formula_columns_beyond_z.xls"))
+            .expect("formula_columns_beyond_z.xls must load");
+        assert_eq!(summary.dropped_formulas, 0);
+
+        let ws = &wb.sheets[0];
+        assert_eq!(
+            ws.get(0, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=SUM(AA1:AA3)")
+        );
+        assert_eq!(
+            ws.get(1, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=AA1+AB1")
+        );
+        let aa = 26; // AA 欄（A = 0）
+        for (row, value) in [(0, 1.0), (1, 2.0), (2, 3.0)] {
+            assert_eq!(ws.get(row, aa).value, Value::Number(value), "AA{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn xls_truncated_ptgexp_opens_without_panic() {
+        // #160：0.36.1 對截斷的 `PtgExp` operand 直接 panic（上游 #707，0.37.0
+        // 修）；master 不再 panic，這份 fixture 的 22 條格公式全部解析得動，
+        // 所以 dropped_formulas 仍是 0。格數與唯一公式是 fixture 的輸入事實。
+        let Loaded {
+            workbook: wb,
+            summary,
+            ..
+        } = load_workbook_with_summary(&committed_fixture("xls/ptgexp_truncated_operand.xls"))
+            .expect("ptgexp_truncated_operand.xls must open");
+        assert_eq!(summary.dropped_formulas, 0);
+        assert_eq!(wb.sheet_count(), 1);
+        let ws = &wb.sheets[0];
+        assert_eq!(ws.name, "Tab 1");
+        assert_eq!(ws.iter_cells().count(), 66);
+        assert_eq!(
+            ws.get(23, 0).formula.as_ref().map(|f| f.as_str()),
+            Some("=CELL(\"filename\")")
+        );
+    }
+
+    #[test]
+    fn xls_formula_references_match_upstream() {
+        // #160：期待清單逐字抄自上游 `tests/test.rs::test_xls_formula_references`
+        // （calamine `57011cf6`）。fixture 把公式放在 D 欄；快取值在
+        // A/B 與 D 欄，重算必須得到同樣的值。
+        const EXPECTED: [&str; 16] = [
+            "A1",
+            "$A$1",
+            "$A1",
+            "A$1",
+            "SUM(A1:B2)",
+            "SUM($A$1:$B$2)",
+            "SUM($A1:B$2)",
+            "Sheet2!A1",
+            "Sheet2!$A$1",
+            "Sheet2!$A1",
+            "Sheet2!A$1",
+            "Sheet2!B2",
+            "Sheet2!$B2",
+            "SUM(Sheet2!A1:B2)",
+            "SUM(Sheet2!$A$1:$B$2)",
+            "SUM(Sheet2!$A1:B$2)",
+        ];
+        let Loaded {
+            workbook: mut wb,
+            summary,
+            ..
+        } = load_workbook_with_summary(&committed_fixture("xls/formula_references.xls"))
+            .expect("formula_references.xls must load");
+        assert_eq!(summary.dropped_formulas, 0);
+        assert_formula_references(&mut wb, 0, 3, &EXPECTED);
     }
 
     #[test]
