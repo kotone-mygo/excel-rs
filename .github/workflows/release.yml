@@ -47,6 +47,8 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # 封裝檔名只算一次：打包、上傳與 Release 附件共用同一個值。
+          echo "archive=excel-rs-v${version}-${TARGET}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: checks
         run: ./scripts/check.sh
@@ -62,20 +64,21 @@ jobs:
       - name: package
         run: |
           set -eu
-          version="${{ steps.version.outputs.version }}"
-          dist="excel-rs-v${version}-${TARGET}"
-          mkdir -p "dist/${dist}"
-          cp target/release/excel-rs "dist/${dist}/"
-          cp README.md LICENSE "dist/${dist}/"
-          tar -C dist -czf "dist/${dist}.tar.gz" "${dist}"
-          (cd dist && sha256sum "${dist}.tar.gz" > SHA256SUMS)
+          # pkg 是封裝目錄名，也是 tar.gz 去掉副檔名後的 basename。
+          archive="${{ steps.version.outputs.archive }}"
+          pkg="${archive%.tar.gz}"
+          mkdir -p "dist/${pkg}"
+          cp target/release/excel-rs "dist/${pkg}/"
+          cp README.md LICENSE "dist/${pkg}/"
+          tar -C dist -czf "dist/${archive}" "${pkg}"
+          (cd dist && sha256sum "${archive}" > SHA256SUMS)
           ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: excel-rs-${{ steps.version.outputs.version }}-linux-x86_64
           path: |
-            dist/*.tar.gz
+            dist/${{ steps.version.outputs.archive }}
             dist/SHA256SUMS
           if-no-files-found: error
 
@@ -91,5 +94,5 @@ jobs:
             --draft \
             --generate-notes \
             --title "excel-rs ${version}" \
-            "dist/excel-rs-v${version}-${TARGET}.tar.gz" \
+            "dist/${{ steps.version.outputs.archive }}" \
             dist/SHA256SUMS
