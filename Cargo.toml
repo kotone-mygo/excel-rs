@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.88"
 description = "Terminal spreadsheet with Vim-style control (single binary)"
 license = "MIT"
+# private repo：不上 crates.io。git pin 也讓上架不可能（#161）；
+# 這裡明確關掉，免得一次手滑把原始碼發佈出去就收不回來。
+publish = false
+repository = "https://github.com/kotone-mygo/excel-rs"
 
 [[bin]]
 name = "excel-rs"

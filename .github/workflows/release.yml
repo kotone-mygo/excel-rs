@@ -1,0 +1,98 @@
+name: release
+
+# push v* tag：建置 → draft Release（人工檢查後才發佈）。
+# workflow_dispatch：同一條建置與打包，但不建 Release，只留 workflow artifact，
+# 讓「第一次推 tag」之前就能驗證產物。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要打包的版本（dry-run；須與 Cargo.toml 的 version 相同）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # tag push 不會觸發 ci.yml（它只跑 main 與 PR），所以版本守門與測試
+      # 都在這裡做：標到紅 commit 或忘記 bump Cargo.toml 都要在建置前失敗。
+      - name: resolve version
+        id: version
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          manifest=$(cargo metadata --no-deps --offline --format-version 1 |
+            jq -r '.packages[0].version')
+          if [ "$version" != "$manifest" ]; then
+            echo "::error::版本不一致：tag/輸入 '${version}'，Cargo.toml '${manifest}'"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # 封裝檔名只算一次：打包、上傳與 Release 附件共用同一個值。
+          echo "archive=excel-rs-v${version}-${TARGET}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: checks
+        run: ./scripts/check.sh
+
+      - name: build
+        run: |
+          set -eu
+          # --locked 讓 git pin 與 registry 版本都照 Cargo.lock；strip 只在
+          # 這裡做，本機 --release 保留符號方便 backtrace。
+          cargo build --release --locked \
+            --config 'profile.release.strip="symbols"'
+
+      - name: package
+        run: |
+          set -eu
+          # pkg 是封裝目錄名，也是 tar.gz 去掉副檔名後的 basename。
+          archive="${{ steps.version.outputs.archive }}"
+          pkg="${archive%.tar.gz}"
+          mkdir -p "dist/${pkg}"
+          cp target/release/excel-rs "dist/${pkg}/"
+          cp README.md LICENSE "dist/${pkg}/"
+          tar -C dist -czf "dist/${archive}" "${pkg}"
+          (cd dist && sha256sum "${archive}" > SHA256SUMS)
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: excel-rs-${{ steps.version.outputs.version }}-linux-x86_64
+          path: |
+            dist/${{ steps.version.outputs.archive }}
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      # draft：人工確認附件與 release notes 後再 publish。
+      - name: draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version="${{ steps.version.outputs.version }}"
+          gh release create "v${version}" \
+            --draft \
+            --generate-notes \
+            --title "excel-rs ${version}" \
+            "dist/${{ steps.version.outputs.archive }}" \
+            dist/SHA256SUMS
