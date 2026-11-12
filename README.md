@@ -2,7 +2,7 @@
 
 Terminal spreadsheet with Vim-style control — a single binary that opens workbooks and writes xlsx.
 
-終端機 TUI 試算表：Vim 風格操作、單一 binary；可開啟 11 種試算表格式，只有 `.xlsx` 能存回。
+終端機 TUI 試算表：Vim 風格操作、單一 binary；可開啟 11 種支援格式，只有 `.xlsx` 能存回。
 
 ## 安裝
 
@@ -17,8 +17,6 @@ tar -xzf excel-rs-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 install -m 755 excel-rs-v0.1.0-x86_64-unknown-linux-gnu/excel-rs ~/.local/bin/
 ```
 
-> **Windows 原生版未驗證**：目前只在 WSL（Linux）驗證過；Windows 請直接使用 WSL 裡的 Linux 版。
-
 ### 方式二：從原始碼建置
 
 需求：Rust 1.88 以上（edition 2024）。
@@ -31,7 +29,8 @@ cd excel-rs
 ```
 
 - 第一次建置需要網路：calamine 目前是 git pin（見 ADR-0034），會從 GitHub 抓指定 revision。
-  之後 `./scripts/cargo.sh build --release --locked` 可重現同一份相依。
+  之後 `./scripts/cargo.sh build --release --locked` 可重現同一份相依；相依已在快取時可再加
+  `--offline` 離線重建。
 - `./scripts/cargo.sh` 只是 `scripts/env.sh` ＋ `cargo`：當 `CARGO_HOME` 或 `CARGO_TARGET_DIR`
   不可寫時，它會自動退回 repo 內的 `.cargo-home/` 與 `target/`。
 - 團隊成員若有 repo 權限，也可以用 `cargo install --git https://github.com/kotone-mygo/excel-rs --locked`
@@ -64,7 +63,7 @@ excel-rs -V                       # 版本
 |---|---|
 | `hjkl` 或方向鍵 | 移動一格 |
 | `i` / `a`（Vim 關閉時 `Enter`） | 進入編輯：文首／文尾 |
-| `Esc` / `Ctrl-C` | 回 Normal（丟棄目前輸入） |
+| `Esc` / `Ctrl-C` | `Esc` 結束編輯並保留內容；`Ctrl-C` 取消輸入，Normal 下離開程式 |
 | `:w` | 存檔；`:w <檔名>.xlsx` 另存 |
 | `:e <檔名>` / `:new` | 換檔案／換空白簿（未存檔會擋，`!` 強制） |
 | `:q` / `:q!` / `:wq` | 離開／不存檔離開／存檔離開 |
@@ -83,7 +82,8 @@ excel-rs -V                       # 版本
 .xlsx .xlsm .xltx .xltm .xlam .xls .xlt .xla .xlsb .ods .csv
 ```
 
-- **只有 `.xlsx` 能存回**；其餘格式唯讀，`:w` 會被拒絕並提示改存 `.xlsx`。
+- **只有 `.xlsx` 能存回**；其餘格式唯讀，`:w` 會被拒絕（「只有 .xlsx 能存」）。
+  開檔時狀態列另會提示「唯讀格式，存檔請用 :w <檔名>.xlsx」。
 - CSV 開啟後是一張工作表的活頁簿，本身是唯讀的；分隔符固定逗號。引號只在欄位開頭才有意義
   （中段的 `"` 視為字面、`""` 還原成一個 `"`），引號內的換行屬於欄位內容。
 - 沒有的副檔名會當成 OOXML 嘗試。
@@ -92,12 +92,13 @@ excel-rs -V                       # 版本
 
 - 有存檔目標且未存檔的文件，每 **60 秒**在檔案旁寫一份 `.<原名>.autosave.xlsx`
   （例：`report.xlsx` → `.report.autosave.xlsx`）；寫入是原子的（先寫 `.tmp` 再改名）。
-- 開檔時若發現比主檔新的暫存檔，會跳出還原視窗，三個選擇：
-  - `r`：取回暫存內容（之後用 `:w` 存回主檔）
+- 開檔時若發現它的暫存檔不比主檔舊（mtime 相同也算；主檔不存在同樣算），
+  會進入當機還原的提示，三個選擇：
+  - `r`：取回暫存檔的內容（之後用 `:w` 存回主檔）
   - `d`：丟棄暫存檔
   - `s`：另存新檔，預填 `<原名>.recovered.xlsx`（已存在則 `-1`、`-2`…）
 - `:w` 成功或正常離開時會清掉暫存檔；當機留下的暫存檔就是下次開檔的救援來源。
-- 暫存與主檔存檔是 **同步** 寫入：大檔案會停頓（見已知限制）。
+- 自動暫存與存檔都是 **同步** 寫入：大檔案會停頓（見已知限制）。
 
 ## 設定
 
@@ -118,15 +119,14 @@ log 檔：`$XDG_DATA_HOME/excel-rs/excel-rs.log`（否則 `~/.local/share/excel-
 ## 已知限制
 
 - **只有 `.xlsx` 能存**；xls／xlsb／ods／csv 等 10 種格式唯讀。
-- **公式只內建 16 個函數**：SUM、AVERAGE、MIN、MAX、COUNT、COUNTA、IF、AND、OR、NOT、ABS、
-  ROUND、LEN、CONCATENATE、ISERROR、IFERROR。其餘函數保留原文、重算顯示 `#NAME?`，
-  存檔時要求開啟端全量重算（ADR-0033）。
-- **xls／xlsb 的共享公式不展開**：錨格保留公式原文，被填滿的格子只剩值（ADR-0028）。
+- **公式只內建 16 個函數**；其餘函數保留原文、重算顯示 `#NAME?`，
+  存檔時要求開啟端全量重算（ADR-0033）。完整清單按 `F1`（公式速查）。
+- **xls／xlsb 的共用公式（shared formula）不展開**：錨點格保留公式原文，
+  其餘被填滿的格只有值（ADR-0028）。
 - xls 的定義名會被翻成絕對位址；ODS 的錯誤格讀成文字。
 - **密碼保護的檔案明確拒絕開啟**。
-- 自動暫存是同步寫入：約 100 萬格會停頓 0.6 秒、256 萬格約 1.2 秒；同一檔案開多個實例時最後寫入者贏。
+- 自動暫存與存檔都是同步寫入，大檔案會停頓；同一檔案開多個實例時最後寫入者贏。
 - **未命名文件不自動暫存**（沒有存檔目標就沒有檔案身分）。
-- xls／ods 讀取器整本解析，超大檔案的記憶體尖峰沒有預檢（ADR-0028）。
 - 數值以 f64 儲存，超過 15 位有效數字會有精度提示（ADR-0018）。
 - CSV 不支援 UTF-16；含 NUL 的檔案會拒絕。
 - **Windows 原生版未驗證**，請用 WSL。
