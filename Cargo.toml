@@ -11,12 +11,18 @@ name = "excel-rs"
 path = "src/main.rs"
 
 [dependencies]
+# 離線快取：registry 版本已進 Cargo.lock 與 CARGO_HOME；calamine 是 git source
+# （見下），第一次建置要抓 GitHub，之後離線建置靠 CARGO_HOME 內的 git checkout。
 # #137／#138：CSV 檔案編碼（ADR-0032）。0.8.42 已由 calamine 帶進鎖定檔與
 # registry 快取；釘版避免離線環境解析到快取沒有的新版。
 encoding_rs = "=0.8.42"
 ratatui = "0.30.2"
 crossterm = "0.29"
-calamine = "0.36.1"
+# #151／ADR-0034：pin master 到 0.39.0 發布。#776（xlsb）與 #779（xls）尚未
+# 發布，這個 rev 等於 0.38.0 ＋ 兩者；audit 範圍是 v0.38.0..57011cf6 的 4 個
+# commit，不追 master HEAD。0.39.0 發布後移除 git dep、改回 crates.io（#161）。
+# 用直接 git dep，不用 [patch.crates-io]：patch 被刪時會靜默退回 0.38.0。
+calamine = { git = "https://github.com/tafia/calamine", rev = "57011cf6b1430785d0c47e5ad6eb76081d7c0e22" }
 rust_xlsxwriter = "0.99.1"
 chumsky = { version = "0.13", features = ["pratt"] }
 petgraph = "0.8"
