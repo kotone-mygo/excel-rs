@@ -10,11 +10,6 @@ use crate::model::Cell as ModelCell;
 use crate::test_support::*;
 use crate::vim::Mode;
 
-/// 畫面某格的背景色（#105：選取矩形與狀態列範圍一致的緩衝區斷言）。
-fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
-    h.terminal.backend().buffer()[(column, row)].bg
-}
-
 // ---- 滑鼠：點擊、滾輪與跟隨（#103） ----
 
 #[test]

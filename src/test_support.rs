@@ -255,6 +255,11 @@ pub(crate) fn status_text(h: &Harness) -> String {
     h.status_rows().join("\n")
 }
 
+/// 畫面某格的背景色（#105 選取、#162 命中高亮共用的緩衝區斷言）。
+pub(crate) fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
+    h.terminal.backend().buffer()[(column, row)].bg
+}
+
 // ---- 輸入與鋪排輔助 ----
 
 pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {

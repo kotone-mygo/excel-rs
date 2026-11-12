@@ -723,6 +723,9 @@ pub struct AppState {
     search_query: Option<String>,
     /// 已提交查詢的命中快取（#162；失效鍵見 [`SearchHitKey`]）。
     search_cache: SearchHitCache,
+    /// 命中快取重算次數（#162 測試查詢：釘住「不每幀掃已用格」）。
+    #[cfg(test)]
+    search_scans: std::cell::Cell<usize>,
     /// 活頁簿內容世代（#162）：提交、undo／redo、換文件與測試鋪排遞增；
     /// 讓命中快取不必每幀掃描已用格。
     content_revision: u64,
@@ -794,6 +797,8 @@ impl AppState {
             cmd_cursor: 0,
             search_query: None,
             search_cache: SearchHitCache::default(),
+            #[cfg(test)]
+            search_scans: std::cell::Cell::new(0),
             content_revision: 0,
             case_sensitive: false,
             help_visible: false,
@@ -3065,6 +3070,8 @@ impl AppState {
         if valid {
             return;
         }
+        #[cfg(test)]
+        self.search_scans.set(self.search_scans.get() + 1);
         let hits = self.search_matches(query);
         let key = SearchHitKey {
             query: query.to_string(),
@@ -3087,6 +3094,12 @@ impl AppState {
         }
     }
 
+    /// 命中快取重算次數（測試查詢；#162 的「不每幀重掃」契約）。
+    #[cfg(test)]
+    pub fn search_scan_count(&self) -> usize {
+        self.search_scans.get()
+    }
+
     /// 執行搜尋（`Enter`）：首命中跳轉（含游標後繞回），無命中提示不跳。
     fn run_search(&mut self, query: &str) -> bool {
         let q = query.to_string();
@@ -3094,9 +3107,7 @@ impl AppState {
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
         if q.is_empty() {
-            // 空查詢＝清掉已提交查詢與命中（#162）；下次繪製不再有底色。
-            self.search_query = None;
-            self.search_cache = SearchHitCache::default();
+            // 空查詢沿用原語義：只關輸入列，不動已提交查詢（#162）。
             return false;
         }
         self.search_query = Some(q.clone());

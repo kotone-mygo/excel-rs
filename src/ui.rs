@@ -383,8 +383,8 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             } else if selected {
                 style = style.bg(Color::Yellow).fg(Color::Black);
             } else if state.is_hit(r, c) {
-                // #162：沿用選取色的亮底黑字語言；游標與選取仍優先。
-                style = style.bg(Color::Green).fg(Color::Black);
+                // #162：只加背景（沿用游標的底色語言），游標與選取仍優先。
+                style = style.bg(Color::Green);
             }
             // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
             if is_cursor
