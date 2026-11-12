@@ -32,6 +32,12 @@ a read-only `CARGO_TARGET_DIR`, and a bare `cargo` then dies at the build lock.
 When `~/.cargo` is read-only, cargo falls back to the repo's `.cargo-home`
 (see `scripts/env.sh`).
 
+## Release
+
+Follow `docs/release.md`. Tag-driven releases build a draft first; do not
+publish until the runbook's manual verification passes. User-facing known
+limitations live in `README.md` §已知限制.
+
 ## Commit Conventions
 
 All commit messages must follow the Conventional Commits spec.

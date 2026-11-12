@@ -1,0 +1,89 @@
+# 發佈 runbook
+
+適用 `excel-rs` 的 tag-driven Release。決策理由見
+[ADR-0035](adr/0035-release-channel.md)（通路）與
+[ADR-0036](adr/0036-release-gate-and-known-limitations.md)（門檻）。
+每次發佈照這份走；步驟與證據留在 draft Release 或 issue，不進 release notes。
+
+## 0. 版本與 tag
+
+- 版本在 `Cargo.toml`；tag 是 `v<version>`，必須與 manifest 一致（workflow 會擋）。
+- 0.x 政策見 ADR-0036：breaking → minor、修復 → patch；不標 pre-release。
+- published tag 不移動。只有「release 還是 draft、沒有 published asset」時，
+  才允許重打：
+  1. 刪 draft Release；
+  2. 刪 remote tag（`git push origin :refs/tags/v<version>`）；
+  3. 在新 commit 重打 annotated tag；
+  4. 重跑 release workflow。
+- 每次重打都要在 issue 留言記下原因與舊／新 commit。
+
+## 1. 發佈前檢查
+
+- [ ] `git status` 乾淨；`main` 與 tag 指向同一個 commit。
+- [ ] `./scripts/check.sh` 綠（workflow 也會跑；本機先跑一次）。
+- [ ] 沒有 open 的發佈阻擋票（目前是 #165；見 ADR-0036 的 gate，關閉後移除這條）。
+- [ ] `README.md` 的〈已知限制〉與這版行為一致；新限制已在同一個 PR 加行。
+- [ ] `Cargo.toml` 的 `version` 已 bump；`Cargo.lock` 已 commit。
+- [ ] release notes 三行摘要已寫好（見 §3）。
+
+## 2. 建置與打包
+
+- tag push 觸發 `.github/workflows/release.yml`；`workflow_dispatch` 是
+  dry-run，只留 workflow artifact，不建 Release。
+- workflow 先比對 tag 與 `Cargo.toml`，再跑 `./scripts/check.sh`，最後用
+  `--locked` 建置。
+- 產物：`excel-rs-v<version>-x86_64-unknown-linux-gnu.tar.gz`（binary＋
+  README＋LICENSE）與 `SHA256SUMS`。只出 Linux x86_64。
+- 第一次推 tag 前先用 `workflow_dispatch` 驗一次產物。
+
+## 3. draft Release
+
+- tag push 會建 **draft**；不要直接 publish。
+- 在 auto notes 前面加三行摘要（範例）：
+  1. 終端機 TUI 試算表：Vim 操作、單一 binary，可開 11 種格式，只有
+     `.xlsx` 能存回。
+  2. 公式（16 個函數）、undo/redo、搜尋、自動暫存與當機還原、CSV 編碼偵測。
+  3. 已知限制見 README；只提供 Linux x86_64（WSL 驗證）。
+- 確認標題是 `excel-rs <version>`、tag 正確、不是 pre-release。
+
+## 4. 人工驗證（draft asset）
+
+- [ ] 下載 draft 的 tar.gz 與 `SHA256SUMS`；`sha256sum -c SHA256SUMS`。
+- [ ] 解開後 `excel-rs --version` 等於 tag；`--help` 的格式清單與 README 一致。
+- [ ] 用**解開的 binary**（不是 `target/debug`）跑：
+
+      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/smoke.py
+      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/autosave_crash_recovery.py
+
+- [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到重建警告，第二次
+      存檔，重開確認值與公式；另存 `.xlsx`。
+- [ ] 把結果貼在 release issue 或 draft 的 comment。
+
+## 5. Publish
+
+- [ ] draft 的附件與 notes 都確認過。
+- [ ] 按 publish；確認 Release 頁面的 asset URL 與 `SHA256SUMS` 可下載。
+- [ ] 在 issue 貼 published URL。
+
+## 6. 發佈後 24 小時
+
+- [ ] 從 **published** Release 重新下載 tar.gz，重跑 §4 的 checksum、smoke、
+      crash recovery。
+- [ ] 若失敗：private repo、剛發佈，直接刪 release 與 tag，修好後重發；
+      不要讓壞的 asset 留著。
+- [ ] 結果貼回 issue。
+
+## 7. Triage 節奏
+
+- 每週一次 15 分鐘（例如週一）：新 issue → `needs-triage`，再分
+  `needs-info`／`ready-for-agent`／`ready-for-human`／`wontfix`。
+- `bug` 兩個工作日內回應；資料損失／crash 一週內出 patch；其他修復累積到
+  0.1.x；feature 進下一個 minor 或 #164；不做進 #144。
+- 沒有固定發佈日曆；每次發佈都從 §0 重跑。
+
+## 8. 已知限制
+
+- 唯一使用者清單是 `README.md` 的〈已知限制〉；每條一行、行為級、必要時指
+  ADR。
+- 同一個 PR 新增／移除限制就改 README；修正後刪行，不留「已修」。
+- #164 是未排程候選、#144 的 Out of scope 是不做；兩者都不列進 README。
