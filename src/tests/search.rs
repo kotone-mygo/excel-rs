@@ -430,6 +430,347 @@ fn help_overlay_lists_alt_c_and_fits_120x90() {
     );
 }
 
+// ---- 命中高亮（#162） ----
+
+/// 以欄名 + 列號取畫面格背景色（`cell_bg` 收螢幕座標；本區測試都用 A1 記法）。
+fn hit_bg(h: &Harness, column: &str, row: &str) -> ratatui::style::Color {
+    let (x, y) = screen_cell(h, column, row);
+    cell_bg(h, x, y)
+}
+
+/// 寬字元右側尾格的背景色（ratatui 以 reset 表示；#162 尾格不得殘留）。
+fn wide_tail_bg(h: &Harness, column: &str, row: &str) -> ratatui::style::Color {
+    let (x, y) = screen_cell(h, column, row);
+    cell_bg(h, x + 1, y)
+}
+
+#[test]
+fn search_highlights_visible_hits_without_changing_cursor_or_stats() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 0, 1, "banana");
+    put_cell(&mut h, 1, 0, "apple pie");
+    type_search(&mut h, "apple");
+    // #162：既有搜尋語義不變（首命中、狀態訊息）之外，其他可見命中上底色。
+    assert_eq!(h.state.cursor(), (0, 0));
+    assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 1/2"));
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "1"),
+        ratatui::style::Color::Blue,
+        "cursor keeps the existing blue style"
+    );
+    assert_eq!(
+        hit_bg(&h, "A", "2"),
+        ratatui::style::Color::Green,
+        "the other hit must be highlighted:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        hit_bg(&h, "B", "1"),
+        ratatui::style::Color::Reset,
+        "a miss must stay unstyled"
+    );
+    // n 只移動游標；命中集合不變，底色跟著游標的優先順序換格。
+    h.press(KeyCode::Char('n'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 2/2"));
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Blue);
+}
+
+#[test]
+fn search_highlight_keeps_cjk_and_spill_geometry_intact() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "筆記本");
+    put_cell(&mut h, 1, 0, "筆記本abcdefghijklmnop");
+    type_search(&mut h, "筆記");
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "1"),
+        ratatui::style::Color::Blue,
+        "cursor hit keeps the cursor style"
+    );
+    assert_eq!(
+        hit_bg(&h, "A", "2"),
+        ratatui::style::Color::Green,
+        "CJK + spilling hit must be highlighted"
+    );
+    assert_eq!(
+        hit_bg(&h, "B", "2"),
+        ratatui::style::Color::Reset,
+        "a borrowed continuation keeps its own inactive style"
+    );
+    assert_eq!(
+        wide_tail_bg(&h, "A", "2"),
+        ratatui::style::Color::Reset,
+        "a wide-character tail must not carry the hit background"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(
+        compact(&row2).contains(&compact("筆記本abcdefghijklmnop")),
+        "highlight must not change spill text or width:\n{row2}"
+    );
+}
+
+#[test]
+fn hit_cache_refills_only_on_key_changes_not_every_frame() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    assert_eq!(h.state.search_scan_count(), 1, "Enter scans once");
+    // 重繪、走訪與游標移動只查快取（#162 的效能契約）。
+    for _ in 0..5 {
+        h.render();
+    }
+    h.press(KeyCode::Char('n'));
+    h.render();
+    h.press(KeyCode::Char('j'));
+    h.render();
+    assert_eq!(
+        h.state.search_scan_count(),
+        1,
+        "redraw and navigation must not rescan used cells"
+    );
+    // 只改欄寬的提交不動顯示文字，也不算內容世代。
+    h.press(KeyCode::Char('>'));
+    h.render();
+    assert_eq!(
+        h.state.search_scan_count(),
+        1,
+        "view-only commit must keep the hit cache"
+    );
+    // 編輯、undo、redo、Alt+C、:set case 各讓失效鍵變一次。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('a'));
+    for _ in 0..5 {
+        h.press(KeyCode::Backspace);
+    }
+    type_str(&mut h, "pear");
+    h.press(KeyCode::Enter);
+    h.render();
+    assert_eq!(h.state.search_scan_count(), 2, "content commit rescans");
+    h.press(KeyCode::Char('u'));
+    h.render();
+    assert_eq!(h.state.search_scan_count(), 3, "undo rescans");
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    h.render();
+    assert_eq!(h.state.search_scan_count(), 4, "redo rescans");
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    h.render();
+    assert_eq!(h.state.search_scan_count(), 5, "case toggle rescans");
+    assert!(!type_cmd(&mut h, "set case off"));
+    h.render();
+    assert_eq!(h.state.search_scan_count(), 6, ":set case rescans");
+}
+
+#[test]
+fn edit_and_history_invalidate_stale_hits() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "banana");
+    put_cell(&mut h, 2, 0, "apple");
+    type_search(&mut h, "apple");
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Green);
+    // 把 A3 改成 pear：提交世代一變，舊命中立刻失效。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('a'));
+    for _ in 0..5 {
+        h.press(KeyCode::Backspace);
+    }
+    type_str(&mut h, "pear");
+    h.press(KeyCode::Enter);
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "3"),
+        ratatui::style::Color::Reset,
+        "edited cell must lose its stale hit:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        hit_bg(&h, "A", "1"),
+        ratatui::style::Color::Green,
+        "untouched hit must stay highlighted"
+    );
+    // undo 還原內容 → 命中回來；redo 再改回 → 命中再次消失。
+    h.press(KeyCode::Char('u'));
+    h.place_cursor(0, 1); // 離開 A3，才能看見 A3 的命中底色。
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "3"),
+        ratatui::style::Color::Green,
+        "undo must restore the hit"
+    );
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "3"),
+        ratatui::style::Color::Reset,
+        "redo must invalidate the hit again"
+    );
+}
+
+#[test]
+fn sheet_switch_recomputes_hits_for_the_active_sheet() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    put_cell(&mut h, 1, 1, "apple");
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T')); // 回 Sheet1（環繞）。
+    assert_eq!(h.state.active_sheet(), 0);
+    type_search(&mut h, "apple");
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Blue);
+    // 切到 Data：Sheet1 的命中不得殘留；Data 的 B2 要重新命中。
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('t'));
+    assert_eq!(h.state.active_sheet(), 1);
+    h.place_cursor(0, 1); // 離開 A1，讓「有無殘留底色」可觀察。
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "1"),
+        ratatui::style::Color::Reset,
+        "Sheet1's hit must not leak onto Data:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        hit_bg(&h, "B", "2"),
+        ratatui::style::Color::Green,
+        "Data's own hit must be highlighted"
+    );
+    // 切回 Sheet1：命中由作用中工作表重算，而不是沿用或清空。
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    h.place_cursor(0, 1);
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Green);
+}
+
+#[test]
+fn case_toggle_refreshes_highlights_but_keeps_hit_messages_verbatim() {
+    let mut h = Harness::new(80, 20);
+    put_case_fixture(&mut h);
+    type_search(&mut h, "apple");
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Blue);
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Green);
+    // Normal `Alt+C`：行為逐字不變（重算、跳 A3、訊息 (Aa) 1/1），畫面只剩 A3。
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert_eq!(h.state.cursor(), (2, 0));
+    assert_eq!(h.state.status(), Some("搜尋「apple」(Aa) 1/1"));
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Reset);
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Reset);
+    assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Blue);
+    // `:set case off` 只設定（游標不動、訊息不變），下一次繪製才更新高亮。
+    assert!(!type_cmd(&mut h, "set case off"));
+    assert_eq!(h.state.cursor(), (2, 0));
+    assert_eq!(h.state.status(), Some("大小寫敏感：關"));
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Blue);
+}
+
+#[test]
+fn search_highlight_survives_overlay_round_trip_without_residue() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "筆記本");
+    put_cell(&mut h, 1, 0, "筆記本");
+    type_search(&mut h, "筆記");
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Green);
+    // 覆蓋層沿用既有清除策略；關閉後命中底色與寬字元文字都要回來。
+    h.press(KeyCode::Char('?'));
+    h.render();
+    h.press(KeyCode::Esc);
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "2"),
+        ratatui::style::Color::Green,
+        "highlight must return after the overlay closes"
+    );
+    assert_eq!(
+        wide_tail_bg(&h, "A", "2"),
+        ratatui::style::Color::Reset,
+        "overlay round trip must not leave a styled wide tail"
+    );
+    let row2 = screen_row(&h, screen_cell(&h, "A", "2").1);
+    assert!(
+        row2.contains("筆記本"),
+        "wide-character text must redraw without residue:\n{row2}"
+    );
+}
+
+/// #162 手動驗收（不進一般 CI）：10 萬已用格下，搜尋只掃一次；之後的
+/// 游標移動與重繪不得重掃命中集合，也不得延遲可感知。
+///
+/// 量測方式（`--release`，避免 debug 版渲染成本污染數字）：
+///
+/// ```text
+/// ./scripts/cargo.sh test --release --no-run
+/// BIN=$(ls target/release/deps/excel_rs-* | grep -v '\.d$' | head -1)
+/// "$BIN" --ignored --exact tests::search::hundred_thousand_cells_keep_redraw_cached \
+///     --nocapture
+/// ```
+///
+/// 取樣：10 萬已用格 = 400 列 × 250 欄，一半含 `needle`（5 萬命中）；
+/// `Enter` 計一次全掃，隨後 100 幀同游標重繪與 100 次 `n` 走訪（每次都已
+/// 取快取）各自計時。數字見函式尾端註解（2026-11-12 實測）。
+#[test]
+#[ignore = "manual measurement: 100k used cells search once, then cached redraws"]
+fn hundred_thousand_cells_keep_redraw_cached() {
+    use std::time::Instant;
+
+    let mut h = Harness::new(120, 40);
+    for row in 0usize..400 {
+        for col in 0usize..250 {
+            let text = if (row + col).is_multiple_of(2) {
+                "needle"
+            } else {
+                "haystack"
+            };
+            put_cell(&mut h, row, col, text);
+        }
+    }
+    assert_eq!(h.state.cell_text(399, 249), "needle");
+    assert_eq!(h.state.cell_text(399, 248), "haystack");
+
+    let start = Instant::now();
+    type_search(&mut h, "needle");
+    let search = start.elapsed();
+
+    // 快取有效：同一視窗重繪只畫可見格，不再掃 10 萬格。
+    let start = Instant::now();
+    for _ in 0..100 {
+        h.render();
+    }
+    let redraw = start.elapsed();
+
+    // `n` 也走已快取的命中序列；每次仍重繪一幀。
+    let start = Instant::now();
+    for _ in 0..100 {
+        h.press(KeyCode::Char('n'));
+        h.render();
+    }
+    let steps = start.elapsed();
+
+    println!(
+        "100k used cells: search {search:?}; cached redraw {redraw:?} \
+         ({:.3} ms/frame); 100 n+redraw {steps:?} ({:.3} ms/step)",
+        redraw.as_secs_f64() * 1000.0 / 100.0,
+        steps.as_secs_f64() * 1000.0 / 100.0,
+    );
+    // 2026-11-12（release，本機）：search 6.9 ms；100 幀 29.9 ms（0.30
+    // ms/frame）；100 次 n+redraw 59.0 ms（0.59 ms/step）。搜尋成本只在
+    // 查詢／大小寫／工作表／內容世代變更時付一次。
+}
+
 fn type_search(h: &mut Harness, s: &str) {
     // 前導 `/` 進搜尋，逐字輸入，`Enter` 執行。
     h.press(KeyCode::Char('/'));

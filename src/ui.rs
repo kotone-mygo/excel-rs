@@ -72,6 +72,11 @@ pub struct RenderState<'a> {
     pub cmd_cursor: usize,
     /// 搜尋比對大小寫敏感（#122；輸入列右端指示與命中訊息共用）。
     pub case_sensitive: bool,
+    /// 已提交查詢的命中格（列主序；由 `app` 快取，#162）。
+    ///
+    /// `ui` 只對視窗內命中格套用底色；集合本身不在此重算，也不改寬度、
+    /// 溢出顯示、自動換行或格內捲動。
+    pub hits: &'a [(usize, usize)],
     /// 未存檔變更（狀態列尾 ` [+]` 標記）。
     pub unsaved: bool,
     /// 存檔目標的檔名（basename；`None` 表示未命名，標題列用，#91）。
@@ -88,6 +93,13 @@ pub struct RenderState<'a> {
     pub cheat_sheet_lines: &'a [String],
     /// 當機還原 modal（`Some` 時置中覆蓋在一般畫面上；#154）。
     pub recovery: Option<RecoveryView>,
+}
+
+impl RenderState<'_> {
+    /// 該格是否為已提交查詢的命中（#162；`hits` 已排序，只查可見格）。
+    pub fn is_hit(&self, row: usize, col: usize) -> bool {
+        self.hits.binary_search(&(row, col)).is_ok()
+    }
 }
 
 /// 當機還原 modal 的顯示內容（`app` 組，`ui` 只排版；#154）。
@@ -370,6 +382,9 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
             } else if selected {
                 style = style.bg(Color::Yellow).fg(Color::Black);
+            } else if state.is_hit(r, c) {
+                // #162：只加背景（沿用游標的底色語言），游標與選取仍優先。
+                style = style.bg(Color::Green);
             }
             // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
             if is_cursor
