@@ -33,7 +33,7 @@ Status: accepted（設計定案；實作見 #112）
   與清除逐已用格、離屏溢出掃描以使用範圍為界（列掃描下界是使用範圍左緣：
   使用範圍從 A 欄起時，該列仍從原點掃起；上界由內容推導，不是位址空間寬度）。
 - **讀檔限制誠實揭露（已由 ADR-0025 取代）**：calamine 依非空格的 bounding
-  box 配置 dense range（`Range::from_sparse`，`calamine-0.36.1/src/lib.rs:942-976`），
+  box 配置 dense range（`Range::from_sparse`，`calamine-57011cf6/src/lib.rs:1032-1066`），
   舊上限從未保護過開檔記憶體。本 ADR 當時不加開檔防護；存檔成功後，若任一工作表
   的使用範圍 bounding box 超過 2,000 萬格，狀態列警告重新開啟可能耗盡記憶體。
   ADR-0025 已把 xlsx 讀取改成串流 reader，記憶體改與已用格數成正比，本段限制與

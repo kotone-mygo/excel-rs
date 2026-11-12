@@ -200,4 +200,5 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
   仍不是 `Value::Error`。
 
 原決策保留為歷史記錄；副檔名分派、唯讀邊界、非 xlsx 的 parse 守門與 xlsx 的
-不解析例外都不變。
+不解析例外都不變。fixtures、公式回歸測試與 `CARGO_HOME` fallback 的實作見
+#160。
