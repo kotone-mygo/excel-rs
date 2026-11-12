@@ -260,6 +260,11 @@ pub(crate) fn cell_bg(h: &Harness, column: u16, row: u16) -> ratatui::style::Col
     h.terminal.backend().buffer()[(column, row)].bg
 }
 
+/// 畫面某格的前景色（#162 命中高亮可讀性斷言）。
+pub(crate) fn cell_fg(h: &Harness, column: u16, row: u16) -> ratatui::style::Color {
+    h.terminal.backend().buffer()[(column, row)].fg
+}
+
 // ---- 輸入與鋪排輔助 ----
 
 pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {

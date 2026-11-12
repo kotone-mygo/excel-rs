@@ -36,6 +36,11 @@ pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
 /// 硬換行佔位字形：作用格的 paint 與範圍編輯的單列預覽共用（顯示寬 1）。
 const BREAK_GLYPH: &str = "⏎";
 
+/// 搜尋命中格底色（#162）：深綠，避免亮綠底把終端預設前景洗淡。
+const SEARCH_HIT_BG: Color = Color::Rgb(0, 95, 0);
+/// 搜尋命中格前景（#162）：固定白色，淺色主題下也不依賴終端預設前景。
+const SEARCH_HIT_FG: Color = Color::White;
+
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
 pub struct RenderState<'a> {
     /// 活頁簿。
@@ -383,8 +388,8 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             } else if selected {
                 style = style.bg(Color::Yellow).fg(Color::Black);
             } else if state.is_hit(r, c) {
-                // #162：只加背景（沿用游標的底色語言），游標與選取仍優先。
-                style = style.bg(Color::Green);
+                // #162：深綠底＋白字，游標與選取仍優先。
+                style = style.bg(SEARCH_HIT_BG).fg(SEARCH_HIT_FG);
             }
             // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
             if is_cursor

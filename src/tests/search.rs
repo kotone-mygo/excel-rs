@@ -432,10 +432,20 @@ fn help_overlay_lists_alt_c_and_fits_120x90() {
 
 // ---- 命中高亮（#162） ----
 
+/// #162 命中格配色：深綠底、白字（測試端釘住使用者可見的可讀性）。
+const HIT_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0, 95, 0);
+const HIT_FG: ratatui::style::Color = ratatui::style::Color::White;
+
 /// 以欄名 + 列號取畫面格背景色（`cell_bg` 收螢幕座標；本區測試都用 A1 記法）。
 fn hit_bg(h: &Harness, column: &str, row: &str) -> ratatui::style::Color {
     let (x, y) = screen_cell(h, column, row);
     cell_bg(h, x, y)
+}
+
+/// 以欄名 + 列號取畫面格前景色。
+fn hit_fg(h: &Harness, column: &str, row: &str) -> ratatui::style::Color {
+    let (x, y) = screen_cell(h, column, row);
+    cell_fg(h, x, y)
 }
 
 /// 寬字元右側尾格的背景色（ratatui 以 reset 表示；#162 尾格不得殘留）。
@@ -462,8 +472,14 @@ fn search_highlights_visible_hits_without_changing_cursor_or_stats() {
     );
     assert_eq!(
         hit_bg(&h, "A", "2"),
-        ratatui::style::Color::Green,
+        HIT_BG,
         "the other hit must be highlighted:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        hit_fg(&h, "A", "2"),
+        HIT_FG,
+        "hit text must stay readable on the dark background:\n{}",
         h.buffer_text()
     );
     assert_eq!(
@@ -471,12 +487,17 @@ fn search_highlights_visible_hits_without_changing_cursor_or_stats() {
         ratatui::style::Color::Reset,
         "a miss must stay unstyled"
     );
+    assert_eq!(
+        hit_fg(&h, "B", "1"),
+        ratatui::style::Color::Reset,
+        "a miss must keep the terminal default foreground"
+    );
     // n 只移動游標；命中集合不變，底色跟著游標的優先順序換格。
     h.press(KeyCode::Char('n'));
     assert_eq!(h.state.cursor(), (1, 0));
     assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 2/2"));
     h.render();
-    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "1"), HIT_BG);
     assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Blue);
 }
 
@@ -494,7 +515,7 @@ fn search_highlight_keeps_cjk_and_spill_geometry_intact() {
     );
     assert_eq!(
         hit_bg(&h, "A", "2"),
-        ratatui::style::Color::Green,
+        HIT_BG,
         "CJK + spilling hit must be highlighted"
     );
     assert_eq!(
@@ -574,7 +595,7 @@ fn edit_and_history_invalidate_stale_hits() {
     put_cell(&mut h, 2, 0, "apple");
     type_search(&mut h, "apple");
     h.render();
-    assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "3"), HIT_BG);
     // 把 A3 改成 pear：提交世代一變，舊命中立刻失效。
     h.place_cursor(2, 0);
     h.press(KeyCode::Char('a'));
@@ -592,18 +613,14 @@ fn edit_and_history_invalidate_stale_hits() {
     );
     assert_eq!(
         hit_bg(&h, "A", "1"),
-        ratatui::style::Color::Green,
+        HIT_BG,
         "untouched hit must stay highlighted"
     );
     // undo 還原內容 → 命中回來；redo 再改回 → 命中再次消失。
     h.press(KeyCode::Char('u'));
     h.place_cursor(0, 1); // 離開 A3，才能看見 A3 的命中底色。
     h.render();
-    assert_eq!(
-        hit_bg(&h, "A", "3"),
-        ratatui::style::Color::Green,
-        "undo must restore the hit"
-    );
+    assert_eq!(hit_bg(&h, "A", "3"), HIT_BG, "undo must restore the hit");
     h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
     h.render();
     assert_eq!(
@@ -639,7 +656,7 @@ fn sheet_switch_recomputes_hits_for_the_active_sheet() {
     );
     assert_eq!(
         hit_bg(&h, "B", "2"),
-        ratatui::style::Color::Green,
+        HIT_BG,
         "Data's own hit must be highlighted"
     );
     // 切回 Sheet1：命中由作用中工作表重算，而不是沿用或清空。
@@ -647,7 +664,7 @@ fn sheet_switch_recomputes_hits_for_the_active_sheet() {
     h.press(KeyCode::Char('T'));
     h.place_cursor(0, 1);
     h.render();
-    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "1"), HIT_BG);
 }
 
 #[test]
@@ -657,8 +674,8 @@ fn case_toggle_refreshes_highlights_but_keeps_hit_messages_verbatim() {
     type_search(&mut h, "apple");
     h.render();
     assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Blue);
-    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Green);
-    assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG);
+    assert_eq!(hit_bg(&h, "A", "3"), HIT_BG);
     // Normal `Alt+C`：行為逐字不變（重算、跳 A3、訊息 (Aa) 1/1），畫面只剩 A3。
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
     assert_eq!(h.state.cursor(), (2, 0));
@@ -672,8 +689,8 @@ fn case_toggle_refreshes_highlights_but_keeps_hit_messages_verbatim() {
     assert_eq!(h.state.cursor(), (2, 0));
     assert_eq!(h.state.status(), Some("大小寫敏感：關"));
     h.render();
-    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Green);
-    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "1"), HIT_BG);
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG);
     assert_eq!(hit_bg(&h, "A", "3"), ratatui::style::Color::Blue);
 }
 
@@ -684,7 +701,7 @@ fn search_highlight_survives_overlay_round_trip_without_residue() {
     put_cell(&mut h, 1, 0, "筆記本");
     type_search(&mut h, "筆記");
     h.render();
-    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Green);
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG);
     // 覆蓋層沿用既有清除策略；關閉後命中底色與寬字元文字都要回來。
     h.press(KeyCode::Char('?'));
     h.render();
@@ -692,7 +709,7 @@ fn search_highlight_survives_overlay_round_trip_without_residue() {
     h.render();
     assert_eq!(
         hit_bg(&h, "A", "2"),
-        ratatui::style::Color::Green,
+        HIT_BG,
         "highlight must return after the overlay closes"
     );
     assert_eq!(

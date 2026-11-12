@@ -221,8 +221,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   staging. Width/height-only commits and no-op commits must not bump it.
 - `RenderState::hits` is the sorted hit slice and `RenderState::is_hit` is the
   visible-cell query. Hit background applies only to visible cells; cursor and
-  selection styles keep precedence. The highlight changes no text, width,
-  wrap, spill or in-cell scroll behaviour.
+  selection styles keep precedence. The hit style is a dark green background
+  with white text so the terminal's default foreground cannot wash it out.
+  The highlight changes no text, width, wrap, spill or in-cell scroll
+  behaviour.
 
 ## Test surface（測試面）
 
