@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use ratatui::layout::Rect;
 
 use crate::editor::EditRow;
-use crate::model::{MAX_COLS, MAX_ROWS, Worksheet};
+use crate::model::{MAX_COLS, MAX_ROWS, MergeRect, Worksheet};
 use crate::text::split_at_display_width;
 
 use super::{GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices};
@@ -409,12 +409,7 @@ fn measure_row(
         };
     }
     let end = painted_end(left, cols);
-    let per_col: Vec<Vec<String>> = (left..end)
-        .map(|c| match edit {
-            Some(edit) if edit.col == c => edit.lines.clone(),
-            _ => wrap_cell_text(&cell_text(&sheet.get(row, c)), sheet.col_width(c) as usize),
-        })
-        .collect();
+    let per_col = wrapped_columns(sheet, row, left, end, edit);
     let height = if !wrap_enabled {
         if let Some(edit) = edit {
             // ADR-0009：W 關的編輯列只看緩衝硬行數，鄰格折行不參與。
@@ -432,6 +427,105 @@ fn measure_row(
         content_driven: true,
         wrapped: Some(per_col),
     }
+}
+
+/// 一列上會顯示內容的合併區域（只有錨點列有內容；覆蓋列空白，ADR-0038 §6）。
+fn content_merges(sheet: &Worksheet, row: usize) -> Vec<MergeRect> {
+    sheet
+        .merges_in_row(row)
+        .filter(|merge| merge.top == row)
+        .collect()
+}
+
+/// 合併區域的可用文字寬：各欄寬之和（欄距是表格間隔，不放文字）。
+fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
+    (merge.left..=merge.right)
+        .map(|col| sheet.col_width(col) as usize)
+        .sum()
+}
+
+/// 合併錨點文字依合併寬度折行（`W` 或格內硬換行；D4）。
+fn merge_wrapped_lines(sheet: &Worksheet, merge: &MergeRect) -> Vec<String> {
+    wrap_cell_text(
+        &cell_text(&sheet.get(merge.top, merge.left)),
+        merge_usable_width(sheet, merge),
+    )
+}
+
+/// 折行後第 `offset` 格之後、寬 `width` 的切片（寬字不切半）。
+fn line_slice_at(line: &str, offset: usize, width: usize) -> String {
+    let (_, rest) = split_at_display_width(line, offset);
+    split_at_display_width(&rest, width).0
+}
+
+/// 內容驅動列的逐欄折行文字：合併錨點以合併寬度折行後分散到可見欄，覆蓋欄
+/// 承接同一行的切片；其餘欄各依欄寬折行（ADR-0004、ADR-0038 §6）。
+fn wrapped_columns(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    end: usize,
+    edit: Option<&EditRow>,
+) -> Vec<Vec<String>> {
+    let merges = content_merges(sheet, row);
+    if merges.is_empty() {
+        return (left..end)
+            .map(|col| match edit {
+                Some(edit) if edit.col == col => edit.lines.clone(),
+                _ => wrap_cell_text(
+                    &cell_text(&sheet.get(row, col)),
+                    sheet.col_width(col) as usize,
+                ),
+            })
+            .collect();
+    }
+    let mut per_col = Vec::with_capacity(end.saturating_sub(left));
+    let mut col = left;
+    while col < end {
+        let Some(merge) = merges
+            .iter()
+            .find(|merge| col >= merge.left && col <= merge.right)
+        else {
+            per_col.push(match edit {
+                Some(edit) if edit.col == col => edit.lines.clone(),
+                _ => wrap_cell_text(
+                    &cell_text(&sheet.get(row, col)),
+                    sheet.col_width(col) as usize,
+                ),
+            });
+            col += 1;
+            continue;
+        };
+        let last = merge.right.min(end - 1);
+        if let Some(edit) = edit
+            && edit.col == merge.left
+            && merge.left == col
+        {
+            // 編輯中的錨點與一般編輯格同語意：逐硬行、不折行；覆蓋欄空白。
+            for c in col..=last {
+                per_col.push(if c == merge.left {
+                    edit.lines.clone()
+                } else {
+                    vec![String::new(); edit.lines.len()]
+                });
+            }
+        } else {
+            let lines = merge_wrapped_lines(sheet, merge);
+            let mut offset: usize = (merge.left..col).map(|c| sheet.col_width(c) as usize).sum();
+            for c in col..=last {
+                let width = sheet.col_width(c) as usize;
+                per_col.push(
+                    lines
+                        .iter()
+                        .map(|line| line_slice_at(line, offset, width))
+                        .collect(),
+                );
+                offset += width;
+            }
+        }
+        col = last + 1;
+    }
+    per_col
 }
 
 /// 視窗量測預算：欄原點夾回最大欄號（[`MAX_COLS`] - 1），可見欄與可見行各

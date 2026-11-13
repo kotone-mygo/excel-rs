@@ -96,7 +96,12 @@ impl Source for XlsbSource {
         let worksheet = self
             .read_sheet_two_pass(name, &mut summary)
             .ok_or(LoadError::Sheet)?;
-        Ok(SheetLoad { worksheet, summary })
+        Ok(SheetLoad {
+            worksheet,
+            summary,
+            // xlsb 沒有合併 API（ADR-0038 §2）：維持不讀。
+            merges: Vec::new(),
+        })
     }
 }
 

@@ -19,10 +19,10 @@
 use std::io::BufReader;
 use std::path::Path;
 
-use calamine::{Reader, Xlsx, XlsxError};
+use calamine::{Dimensions, Reader, Xlsx, XlsxError};
 
 use crate::load::{LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, open_reader};
-use crate::model::{Cell, Formula, Value, Worksheet};
+use crate::model::{Cell, Formula, MergeRect, Value, Worksheet};
 
 /// `.xlsx` 家族的來源：已開啟的串流 cells reader。
 pub(crate) struct XlsxSource {
@@ -49,42 +49,73 @@ impl Source for XlsxSource {
         // 舊 dense 路徑對任何單表讀取錯誤都 `unwrap_or_default()`；這裡回
         // `Err`，`assemble` 留空表，不讓一張表讀不動就讓整個檔案開不起來。
         // 非 worksheet（chartsheet／dialogsheet）沒有 sheetData，也走同一個
-        // 分支。
-        let mut reader = match self.xl.worksheet_cells_reader(name) {
-            Ok(reader) => reader,
-            Err(_) => return Err(LoadError::Sheet),
-        };
-        loop {
-            let cell = match reader.next_cell_with_formula() {
-                Ok(Some(cell)) => cell,
-                Ok(None) => break,
-                // 讀到一半失敗：整張表留空，不保留半套資料。
+        // 分支。reader 借 `self.xl`，所以在讀合併前先收掉。
+        {
+            let mut reader = match self.xl.worksheet_cells_reader(name) {
+                Ok(reader) => reader,
                 Err(_) => return Err(LoadError::Sheet),
             };
-            let (row, col) = (cell.pos.0 as usize, cell.pos.1 as usize);
-            let value = data_ref_to_value(&cell.value);
-            let cell = match cell.formula.as_deref() {
-                Some(formula) if !formula.is_empty() => Cell {
-                    formula: Some(Formula::new(if formula.starts_with('=') {
-                        formula.to_string()
-                    } else {
-                        format!("={formula}")
-                    })),
-                    value,
-                },
-                // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
-                _ if value == Value::Empty => continue,
-                _ => Cell {
-                    formula: None,
-                    value,
-                },
-            };
-            let _ = ws.set(row, col, cell);
+            loop {
+                let cell = match reader.next_cell_with_formula() {
+                    Ok(Some(cell)) => cell,
+                    Ok(None) => break,
+                    // 讀到一半失敗：整張表留空，不保留半套資料。
+                    Err(_) => return Err(LoadError::Sheet),
+                };
+                let (row, col) = (cell.pos.0 as usize, cell.pos.1 as usize);
+                let value = data_ref_to_value(&cell.value);
+                let cell = match cell.formula.as_deref() {
+                    Some(formula) if !formula.is_empty() => Cell {
+                        formula: Some(Formula::new(if formula.starts_with('=') {
+                            formula.to_string()
+                        } else {
+                            format!("={formula}")
+                        })),
+                        value,
+                    },
+                    // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
+                    _ if value == Value::Empty => continue,
+                    _ => Cell {
+                        formula: None,
+                        value,
+                    },
+                };
+                let _ = ws.set(row, col, cell);
+            }
         }
+        // 格先讀、合併後讀：套用由 `assemble` 負責（ADR-0029）。合併讀不到
+        // 或壞掉不讓這張表失敗，值照常回傳。
+        let merges = collect_merges(|| self.xl.merge_cells_by_sheet_name(name));
         Ok(SheetLoad {
             worksheet: ws,
             summary: LoadSummary::default(),
+            merges,
         })
+    }
+}
+
+/// 呼叫 calamine 的合併讀取並轉成模型矩形；任何錯誤或 panic 都當成「這張表
+/// 沒有可用的合併」，值已經載入、不讓單表失敗（#168、D2）。
+///
+/// `catch_unwind` 是為了這個 pin：`calamine` 的 xlsx `get_dimension`
+/// （`57011cf6`，見 `Cargo.toml`）對反向的 `ref="B2:A1"` 會做 `u32` 相減，
+/// debug 建置直接 panic、release 建置繞回巨大值；panic 發生在應用層有機會
+/// 驗證之前。因此把 panic 與 `XlsxError` 一併視為「合併不可用」，值仍照常
+/// 載入，該表的合併全部不套用（#174 會計數揭露；這裡只降級）。
+fn collect_merges(read: impl FnOnce() -> Result<Vec<Dimensions>, XlsxError>) -> Vec<MergeRect> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+        Ok(Ok(dimensions)) => dimensions
+            .into_iter()
+            .map(|dimension| {
+                MergeRect::new(
+                    dimension.start.0 as usize,
+                    dimension.start.1 as usize,
+                    dimension.end.0 as usize,
+                    dimension.end.1 as usize,
+                )
+            })
+            .collect(),
+        Ok(Err(_)) | Err(_) => Vec::new(),
     }
 }
 
@@ -101,6 +132,66 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("excel-rs-xlsx-{nanos}-{name}"))
+    }
+
+    #[test]
+    fn merge_read_maps_dimensions_and_treats_panics_as_no_merges() {
+        // 正常維度：calamine 0-based inclusive → MergeRect。
+        let dimensions = Dimensions {
+            start: (0, 0),
+            end: (1, 2),
+        };
+        assert_eq!(
+            collect_merges(|| Ok(vec![dimensions])),
+            vec![MergeRect::new(0, 0, 1, 2)]
+        );
+        // XML 錯誤：這張表沒有可用的合併。
+        assert!(collect_merges(|| Err(XlsxError::XmlEof("mergeCells"))).is_empty());
+        // D2：反向 ref 在 calamine 內 panic（u32 下溢）；不得讓開檔失敗。
+        assert!(collect_merges(|| panic!("reversed merge ref underflows")).is_empty());
+    }
+
+    #[test]
+    fn xlsx_source_reads_merges_after_cells_and_clears_covered_values() {
+        // #168：用 rust_xlsxwriter 生成真實 xlsx（不提交二進位 fixture），走
+        // 真路徑 `XlsxSource` + `assemble`。
+        let path = temp_path("merges.xlsx");
+        {
+            let mut wb = rust_xlsxwriter::Workbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name("Sheet1").expect("sheet name");
+            ws.merge_range(0, 0, 0, 2, "title", &rust_xlsxwriter::Format::new())
+                .expect("1xN merge");
+            ws.merge_range(2, 0, 3, 1, "tall", &rust_xlsxwriter::Format::new())
+                .expect("NxM merge");
+            // 覆蓋格有值（罕見的壞檔）：套用合併後要清掉，錨點留著。
+            ws.write_string(0, 1, "covered").expect("covered cell");
+            ws.write_string(3, 1, "covered").expect("covered cell");
+            wb.save(&path).expect("save xlsx fixture");
+        }
+        let mut source = XlsxSource::open(&path).expect("open xlsx source");
+        let loaded = assemble(&mut source).expect("assemble");
+        let _ = std::fs::remove_file(&path);
+
+        let sheet = &loaded.workbook.sheets[0];
+        assert_eq!(
+            sheet.merges(),
+            &[MergeRect::new(0, 0, 0, 2), MergeRect::new(2, 0, 3, 1)],
+            "both merges are applied in file order"
+        );
+        assert_eq!(
+            sheet.get(0, 0).value,
+            Value::Text("title".to_string()),
+            "the anchor keeps its value"
+        );
+        assert_eq!(sheet.get(0, 1), Cell::default(), "covered value cleared");
+        assert_eq!(sheet.get(3, 1), Cell::default(), "covered value cleared");
+        assert_eq!(
+            sheet.get(2, 0).value,
+            Value::Text("tall".to_string()),
+            "the NxM anchor keeps its value"
+        );
+        assert_eq!(sheet.used_range(), Some((0, 0, 3, 2)));
     }
 
     #[test]

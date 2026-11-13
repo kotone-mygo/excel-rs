@@ -551,6 +551,8 @@ impl Source for CsvSource {
                 truncation: self.truncation,
                 dropped_formulas: 0,
             },
+            // CSV 不承載合併（ADR-0038 §4）。
+            merges: Vec::new(),
         })
     }
 }
