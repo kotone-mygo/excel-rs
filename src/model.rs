@@ -2311,6 +2311,9 @@ mod tests {
     fn insert_row_through_a_vertical_merge_is_refused_and_names_the_region() {
         let mut ws = Worksheet::new("Sheet1");
         ws.set(0, 0, Cell::from_input("title")).unwrap();
+        ws.set(5, 0, Cell::from_input("=A1")).unwrap();
+        ws.set_col_width(0, 30).unwrap();
+        ws.set_row_height(0, 7).unwrap();
         ws.apply_load_merges([MergeRect::new(0, 0, 2, 0)]);
         let before = ws.clone();
 

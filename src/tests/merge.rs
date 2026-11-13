@@ -563,6 +563,8 @@ fn structural_keys_refuse_merge_cuts_and_leave_the_workbook_unchanged() {
         let mut h = open_fixture(&path);
         let _ = std::fs::remove_file(&path);
 
+        // 尺寸也屬必須原封不動的部分。
+        h.stage_col_width(0, 30);
         h.place_cursor(case.cursor.0, case.cursor.1);
         let before = h.state.workbook_snapshot();
         let depth = h.state.undo_depth();
