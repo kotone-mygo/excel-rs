@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
 use rust_xlsxwriter::{Format, Workbook as XlsxWorkbook};
 
 use crate::model::DEFAULT_COL_WIDTH;
@@ -51,19 +51,24 @@ fn open_fixture(path: &std::path::Path) -> Harness {
 // ---- 使用範圍與自動適寬（#168） ----
 
 #[test]
-fn g_and_dollar_reach_the_bottom_right_of_an_empty_anchor_merge() {
+fn g_and_dollar_snap_to_the_anchor_when_the_used_range_target_is_covered() {
     // 空錨點的 A1:C3 合併：沒有儲存格，使用範圍仍涵蓋整個矩形（ADR-0038 §1）。
+    // 游標只能停在錨點：G 的落點列與 $ 的落點欄都在覆蓋格，因此吸附回 A1（#171）。
     let path = write_merge_fixture("bottom_right.xlsx", &[(0, 0, 2, 2, "")], &[]);
     let mut h = open_fixture(&path);
     let _ = std::fs::remove_file(&path);
 
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.cursor(), (2, 0), "G reaches the merge's last row");
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "G targets the merge's last row but must land on the anchor"
+    );
     h.press(KeyCode::Char('$'));
     assert_eq!(
         h.state.cursor(),
-        (2, 2),
-        "$ reaches the merge's last column"
+        (0, 0),
+        "$ targets the merge's last column but must land on the anchor"
     );
 }
 
@@ -479,5 +484,186 @@ fn insert_cursor_and_content_stay_at_the_anchor() {
         cell_symbol(&h, "C", "1"),
         " ",
         "the editor text is not repeated"
+    );
+}
+
+// ---- 導覽：游標只停錨點，相對移動跳過整區（#171） ----
+
+#[test]
+fn hjkl_and_arrows_snap_to_the_anchor_and_skip_the_whole_region() {
+    // A2:C3 合併（2 列 × 3 欄）：從上方 j 進入覆蓋列要吸附錨點 A2；從錨點
+    // 往右／下要整區算一步；從右側／下方回來要落到錨點（ADR-0038 §5）。
+    let path = write_merge_fixture("nav_snap.xlsx", &[(1, 0, 2, 2, "M")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('j'));
+    assert_eq!(
+        h.state.cursor(),
+        (1, 0),
+        "j into a covered row must land on the anchor"
+    );
+    h.press(KeyCode::Char('l'));
+    assert_eq!(
+        h.state.cursor(),
+        (1, 3),
+        "l out of the anchor must skip the whole region"
+    );
+    h.press(KeyCode::Char('h'));
+    assert_eq!(
+        h.state.cursor(),
+        (1, 0),
+        "h from the far side must land on the anchor"
+    );
+
+    // 方向鍵走同一條相對移動路徑。
+    h.press(KeyCode::Right);
+    assert_eq!(h.state.cursor(), (1, 3), "Right skips the region");
+    h.press(KeyCode::Left);
+    assert_eq!(h.state.cursor(), (1, 0), "Left lands on the anchor");
+    h.press(KeyCode::Down);
+    assert_eq!(
+        h.state.cursor(),
+        (3, 0),
+        "Down out of the anchor skips the region rows"
+    );
+    h.press(KeyCode::Up);
+    assert_eq!(
+        h.state.cursor(),
+        (1, 0),
+        "Up from below lands on the anchor"
+    );
+}
+
+#[test]
+fn counts_take_region_aware_steps_and_never_end_on_a_covered_cell() {
+    // A1:C2 合併。一步＝一個區域感知的位置：整區算一步、不落覆蓋格。
+    let path = write_merge_fixture("nav_count.xlsx", &[(0, 0, 1, 2, "M")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    // 3l：第一步跳出整區到 D1，之後逐步 E1、F1（不是 A1+3=D1）。
+    press_digits(&mut h, "3");
+    h.press(KeyCode::Char('l'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 5),
+        "each counted step is one region-aware step"
+    );
+    // 3h：F1→E1→D1，第三步踩到覆蓋的 C1 時吸附錨點 A1。
+    press_digits(&mut h, "3");
+    h.press(KeyCode::Char('h'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "a counted left step onto a covered cell snaps to the anchor"
+    );
+    // 3j：A1→A3（跳過整區）→A4→A5。
+    press_digits(&mut h, "3");
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor(), (4, 0), "3j skips the region then steps");
+    // 4k：A5→A4→A3→覆蓋的 A2 吸附 A1；第四步在頂端夾取。
+    press_digits(&mut h, "4");
+    h.press(KeyCode::Char('k'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "a count never ends on a covered cell"
+    );
+}
+
+#[test]
+fn half_page_targets_snap_to_the_anchor() {
+    // 步長取可見行的半頁；把合併放在 Ctrl-D／Ctrl-U 的落點列上。
+    let mut probe = Harness::new(80, 20);
+    probe.render();
+    let half = (probe.state.viewport().lines / 2).max(1);
+    assert!(half >= 2, "the 80×20 harness pins a usable half page");
+    let merge_top = half - 1;
+    let merge_bottom = half + 1;
+    let content_row = 2 * half + 1;
+    let path = write_merge_fixture(
+        "half_page.xlsx",
+        &[(merge_top as u32, 0, merge_bottom as u32, 1, "")],
+        &[(content_row as u32, 0, "end")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert_eq!(
+        h.state.cursor(),
+        (merge_top, 0),
+        "Ctrl-D target row is covered, so it lands on the anchor"
+    );
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor(), (content_row, 0), "G reaches the content");
+    h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    assert_eq!(
+        h.state.cursor(),
+        (merge_top, 0),
+        "Ctrl-U target row is covered, so it lands on the anchor"
+    );
+}
+
+#[test]
+fn big_g_gg_and_dollar_snap_to_the_anchor_when_the_jump_target_is_covered() {
+    // 兩個橫向合併；B5 的內容讓游標能停在 B 欄再 gg 回覆蓋的 B1。
+    let path = write_merge_fixture(
+        "jump_snap.xlsx",
+        &[(0, 0, 0, 2, "Title"), (2, 0, 2, 2, "Lower")],
+        &[(4, 1, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor(), (4, 0), "G reaches the last used row");
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (4, 1), "B5 has real content");
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('g'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "gg targets covered B1 and snaps to the region anchor"
+    );
+
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(
+        h.state.cursor(),
+        (2, 0),
+        "two steps reach the lower region's anchor"
+    );
+    h.press(KeyCode::Char('$'));
+    assert_eq!(
+        h.state.cursor(),
+        (2, 0),
+        "$ targets covered C3 and snaps to the region anchor"
+    );
+    h.press(KeyCode::Char('0'));
+    assert_eq!(h.state.cursor(), (2, 0), "0 keeps the anchor");
+}
+
+#[test]
+fn word_motion_targets_snap_to_the_anchor() {
+    // B1:D1 是空錨點合併：`w` 找不到下一個詞時落點是最後使用欄 D1（覆蓋格）。
+    let path = write_merge_fixture("word_snap.xlsx", &[(0, 1, 0, 3, "")], &[(0, 0, "start")]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('w'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 1),
+        "w must snap a covered fallback target to the region anchor"
+    );
+    h.press(KeyCode::Char('b'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "b still returns to the word start"
     );
 }
