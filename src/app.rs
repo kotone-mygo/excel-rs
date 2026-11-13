@@ -570,6 +570,15 @@ fn axis_blocks(region: usize, clip: usize) -> Option<usize> {
     }
 }
 
+/// 剪貼簿狀態列尾註（#172）：剪貼簿只搬值，合併結構不跟著走。
+fn merge_clip_note(intersects_merge: bool) -> &'static str {
+    if intersects_merge {
+        "（不含合併）"
+    } else {
+        ""
+    }
+}
+
 /// 換文件是否為強制變體（`:e!`／`:new!`，#155）。
 ///
 /// 強制換文件等於明示丟棄：成功後才清被換掉那份文件的暫存檔；一般
@@ -1911,29 +1920,58 @@ impl AppState {
         );
     }
 
+    /// 依選取範圍取剪貼簿（#172）：選取正好是一個合併區域時只帶錨點 1×1，
+    /// 讓之後的 Normal 貼上只放標題，而不是標題加一整排空白；其餘照選取
+    /// 矩形複製，覆蓋格在模型不變量下本來就是空的。
+    ///
+    /// 回傳剪貼簿與「選取碰到合併」旗標；後者只供狀態列的「不含合併」尾註
+    /// （剪貼簿本身不含任何合併資料）。
+    fn copy_bounds(
+        &self,
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+    ) -> (Clipboard, bool) {
+        let sheet = &self.workbook.sheets[self.sheet];
+        let bounds = MergeRect::new(top, left, bottom, right);
+        let intersects = sheet.merges().iter().any(|merge| merge.intersects(&bounds));
+        let (top, left, bottom, right) = match sheet.merges().iter().find(|merge| **merge == bounds)
+        {
+            Some(merge) => (merge.top, merge.left, merge.top, merge.left),
+            None => (top, left, bottom, right),
+        };
+        (sheet.copy_range(top, left, bottom, right), intersects)
+    }
+
     /// `y` 複製：範圍（Visual）或單格（Normal）進內部剪貼簿，後復位為 Normal。
+    ///
+    /// 合併區域只複製錨點值（ADR-0038 §5）：選取正好是一個區域時剪貼簿是
+    /// 錨點 1×1，其餘是完整矩形、覆蓋格為空；狀態列註明不含合併結構（#172）。
     pub fn yank(&mut self) {
         let (t, l, b, r) = self.selected_bounds();
-        let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
         self.clipboard = Some(clip);
-        self.set_status(format!("已複製 {rows}x{cols}"));
+        self.set_status(format!(
+            "已複製 {rows}x{cols}{}",
+            merge_clip_note(intersects_merge)
+        ));
         // 複製後復位（錨點/模式無殘留，游標停留作用格）。
         self.exit_visual();
         self.mode = Mode::Normal;
     }
 
     /// `d` 剪下：複製後清空來源，後復位；成功才更新重複暫存器。
+    ///
+    /// 合併區域的錨點被清空、區域本身保留（ADR-0038 §5）；剪貼簿幾何與
+    /// [`AppState::yank`] 相同，重播也以同一組尺寸清同一塊（#172）。
     pub fn cut(&mut self) -> Commit {
         let (t, l, b, r) = self.selected_bounds();
-        let committed = self.cut_range(t, l, b, r);
-        self.remember(
-            Repeat::Cut {
-                rows: b - t + 1,
-                cols: r - l + 1,
-            },
-            committed,
-        );
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
+        let (rows, cols) = (clip.rows, clip.cols);
+        let committed = self.cut_with(t, l, b, r, clip, intersects_merge);
+        self.remember(Repeat::Cut { rows, cols }, committed);
         committed
     }
 
@@ -1942,12 +1980,28 @@ impl AppState {
     /// 重播剪下（[`AppState::repeat_cut`]）也走這裡：範圍由當前格與上次
     /// 選取尺寸算出，游標停在左上，不經 Visual 錨點。
     fn cut_range(&mut self, t: usize, l: usize, b: usize, r: usize) -> Commit {
-        let (rows, cols) = (b - t + 1, r - l + 1);
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
+        self.cut_with(t, l, b, r, clip, intersects_merge)
+    }
+
+    /// 剪下的提交本體：清空矩形（合併只清錨點、區域保留），成功才換剪貼簿。
+    fn cut_with(
+        &mut self,
+        t: usize,
+        l: usize,
+        b: usize,
+        r: usize,
+        clip: Clipboard,
+        intersects_merge: bool,
+    ) -> Commit {
+        let (rows, cols) = (clip.rows, clip.cols);
         let sheet = self.sheet;
-        let clip = self.workbook.sheets[sheet].copy_range(t, l, b, r);
         let committed = self.commit(format!("剪下 {rows}x{cols}"), move |state| {
             state.workbook.sheets[sheet].clear_range(t, l, b, r);
-            state.set_status(format!("已剪下 {rows}x{cols}"));
+            state.set_status(format!(
+                "已剪下 {rows}x{cols}{}",
+                merge_clip_note(intersects_merge)
+            ));
             state.exit_visual();
             state.mode = Mode::Normal;
             Ok(())
@@ -2003,6 +2057,29 @@ impl AppState {
             ));
             return None;
         };
+        let covered_target = {
+            let sheet = &self.workbook.sheets[self.sheet];
+            // 實際貼上矩形是「塊數 × 剪貼簿尺寸」，不是選取本身：選取較小
+            // 時沿該軸擴張到整塊（ADR-0021），擴張後才可能碰到覆蓋格。
+            let target_rows = blocks_down.saturating_mul(clip.rows);
+            let target_cols = blocks_across.saturating_mul(clip.cols);
+            // 夾到 grid：覆蓋格必在界內，超界部分不可能含覆蓋格。
+            let bottom = top
+                .saturating_add(target_rows.saturating_sub(1))
+                .min(MAX_ROWS - 1);
+            let right = left
+                .saturating_add(target_cols.saturating_sub(1))
+                .min(MAX_COLS - 1);
+            sheet
+                .first_covered_cell_in(top, left, bottom, right)
+                .is_some()
+        };
+        if covered_target {
+            // 覆蓋格永不寫入：整次貼上在提交接縫之前拒絕，不寫入、不入歷史、
+            // 不動剪貼簿；目標正好是錨點格（矩形只有它）時不會走到這裡（#172）。
+            self.report_error("目標含合併區域；先取消合併".to_string());
+            return None;
+        }
         Some((
             PasteRegion {
                 top,
@@ -2963,6 +3040,9 @@ impl AppState {
     /// 單格選取（`v` 後沒移動）先退選取再走一般 Insert（Q6 退化）；多格則以
     /// 作用格的可編輯文字建立帶錨定區間的編輯器，記下矩形。選取錨點保留，
     /// 矩形在 Insert 期間仍由既有選取樣式高亮；方向由編輯器擁有。
+    ///
+    /// 矩形不保證每格都可寫：合併的覆蓋格由 [`AppState::range_edit_changes`]
+    /// 跳過，進入編輯只讀作用格（錨點）的文字（#172）。
     fn enter_range_insert(&mut self, at_end: bool) {
         let (top, left, bottom, right) = self.selected_bounds();
         if top == bottom && left == right {
@@ -3090,6 +3170,9 @@ impl AppState {
     /// 或結尾，再交給 [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套
     /// 規則；渲染層的預覽共用同一個合成函式。同值與同公式原文都是 no-op
     /// （快取值由接縫保證最新，比照 [`AppState::commit_cell`]）。
+    ///
+    /// 合併的覆蓋格跳過（#172）：內容只存在錨點，選取矩形含整區時只對錨點
+    /// 插入，預覽與確認因此看到同一組可寫格。
     fn range_edit_changes(
         &self,
         block: RangeBlock,
@@ -3098,9 +3181,13 @@ impl AppState {
     ) -> (Vec<(usize, usize, ModelCell)>, usize) {
         let mut changes = Vec::new();
         let mut precision = 0usize;
+        let sheet = &self.workbook.sheets[self.sheet];
         for row in block.top..=block.bottom {
             for col in block.left..=block.right {
-                let old = self.workbook.sheets[self.sheet].get(row, col);
+                if sheet.is_covered(row, col) {
+                    continue;
+                }
+                let old = sheet.get(row, col);
                 let base = old.editable_text();
                 let composed = compose(&base, inserted, insert_before);
                 let cell = ModelCell::from_input(&composed);
