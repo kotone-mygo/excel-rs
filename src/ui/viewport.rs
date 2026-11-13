@@ -437,7 +437,10 @@ fn content_merges(sheet: &Worksheet, row: usize) -> Vec<MergeRect> {
         .collect()
 }
 
-/// 合併區域的可用文字寬：各欄寬之和（欄距是表格間隔，不放文字）。
+/// 合併區域的可用文字寬：各欄寬之和。
+///
+/// `COLUMN_SPACING` 是表格欄與欄之間的間隔，不承載字形，因此不計入可用
+/// 寬度；區域右緣的裁切仍由逐欄切片保證（ADR-0038 §6）。
 fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
     (merge.left..=merge.right)
         .map(|col| sheet.col_width(col) as usize)
