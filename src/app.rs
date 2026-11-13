@@ -22,7 +22,7 @@ use crate::formula;
 use crate::model::Selection;
 use crate::model::{
     Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS,
-    MAX_ROWS, MIN_COL_WIDTH, MergeRect, Value, Workbook, col_name,
+    MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
@@ -475,6 +475,10 @@ enum Repeat {
         region_rows: usize,
         region_cols: usize,
     },
+    /// 合併；`rows`/`cols` 為上次選取尺寸，重播以當前格為左上（越界夾取）。
+    Merge { rows: usize, cols: usize },
+    /// 取消合併；重播以當前格為左上的同一尺寸（Normal 單格即 1x1）。
+    Unmerge { rows: usize, cols: usize },
     /// 加寬游標欄。
     WidenCol,
     /// 收窄游標欄。
@@ -554,6 +558,25 @@ impl RangeBlock {
     fn cols(&self) -> usize {
         self.right - self.left + 1
     }
+}
+
+/// 合併成功的狀態文字（#170）：只有真的清除內容才附加格數。
+fn merge_status(applied: MergeApplied) -> String {
+    if applied.cleared == 0 {
+        format!("合併 {}", applied.rect.to_a1())
+    } else {
+        format!(
+            "合併 {}；清除 {} 格內容",
+            applied.rect.to_a1(),
+            applied.cleared
+        )
+    }
+}
+
+/// 取消合併的狀態文字（#170）：多個區域以 `、` 串接。
+fn unmerge_status(removed: &[MergeRect]) -> String {
+    let ranges: Vec<String> = removed.iter().map(|merge| merge.to_a1()).collect();
+    format!("取消合併 {}", ranges.join("、"))
 }
 
 /// 單軸塊數：區域 >= 剪貼簿時須整除，較小時只貼一塊、擴張到剪貼簿尺寸。
@@ -861,6 +884,9 @@ pub struct AppState {
     prefix: NumericPrefix,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     anchor: Option<(usize, usize)>,
+    /// 進命令列前若在 Visual：已擴張的選取矩形（`:merge`／`:unmerge` 用；
+    /// 進命令列仍照既有契約退出 Visual，#170）。
+    cmdline_bounds: Option<MergeRect>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     clipboard: Option<Clipboard>,
     /// 重複暫存器（`.` 重播上次變更；只記命令與重播上下文，ADR-0017）。
@@ -960,6 +986,7 @@ impl AppState {
             redo_stack: Vec::new(),
             prefix: NumericPrefix::default(),
             anchor: None,
+            cmdline_bounds: None,
             clipboard: None,
             repeat: None,
             editor: None,
@@ -2013,6 +2040,91 @@ impl AppState {
         committed
     }
 
+    /// 合併選取（Visual `M`／`:merge` 共用；#170）。
+    ///
+    /// 選取矩形先由 model 擴張吸收所有相交區域，再驗證單格／同一區（no-op）、
+    /// 全簿面積上限，通過才清覆蓋格並加入。成功時游標落在新錨點、退出
+    /// Visual，狀態列揭露範圍與清除格數；失敗（含超過上限）由提交接縫還原
+    /// 並報錯，不寫入、不入歷史（ADR-0038 §3）。
+    fn merge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
+        let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
+        self.commit("合併", move |state| {
+            match state.workbook.merge_selection(state.sheet, rect) {
+                Ok(Some(applied)) => {
+                    (state.cursor_row, state.cursor_col) = applied.rect.anchor();
+                    state.exit_visual();
+                    state.set_status(merge_status(applied));
+                    Ok(())
+                }
+                // 單格或已是同一區域：no-op，不寫狀態、不推歷史。
+                Ok(None) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    }
+
+    /// 取消合併（Normal `M`／`:unmerge` 與 Visual `:unmerge` 共用；#170）。
+    ///
+    /// 單格用所在區域、矩形用所有相交區域；只移除區域，錨點內容保留。成功
+    /// 時游標落在第一個被移除區域的錨點並退出 Visual。沒有區域時不寫入、
+    /// 不入歷史，只揭露沒有合併。
+    fn unmerge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
+        let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
+        self.commit("取消合併", move |state| {
+            let removed = match state.workbook.sheets.get_mut(state.sheet) {
+                Some(worksheet) if rect.top == rect.bottom && rect.left == rect.right => worksheet
+                    .unmerge_at(rect.top, rect.left)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                Some(worksheet) => worksheet.unmerge_intersecting(rect),
+                None => Vec::new(),
+            };
+            if removed.is_empty() {
+                let message = if rect.top == rect.bottom && rect.left == rect.right {
+                    "此格沒有合併"
+                } else {
+                    "此範圍沒有合併"
+                };
+                state.set_status(message.to_string());
+                return Ok(());
+            }
+            (state.cursor_row, state.cursor_col) = removed[0].anchor();
+            state.exit_visual();
+            state.set_status(unmerge_status(&removed));
+            Ok(())
+        })
+    }
+
+    /// 命令列 `:merge`：Visual（命令輸入前的選取）才合併；Normal 拒絕（#170）。
+    fn exec_merge(&mut self, bounds: Option<MergeRect>) {
+        let Some(bounds) = bounds else {
+            self.report_error("選取單格不能合併".to_string());
+            return;
+        };
+        let (rows, cols) = (
+            bounds.bottom - bounds.top + 1,
+            bounds.right - bounds.left + 1,
+        );
+        let commit = self.merge_bounds((bounds.top, bounds.left, bounds.bottom, bounds.right));
+        self.remember(Repeat::Merge { rows, cols }, commit);
+    }
+
+    /// 命令列 `:unmerge`：Visual 移除所有相交區域，Normal 移除所在區域（#170）。
+    fn exec_unmerge(&mut self, bounds: Option<MergeRect>) {
+        let (top, left, bottom, right) = bounds.map_or(
+            (
+                self.cursor_row,
+                self.cursor_col,
+                self.cursor_row,
+                self.cursor_col,
+            ),
+            |bounds| (bounds.top, bounds.left, bounds.bottom, bounds.right),
+        );
+        let (rows, cols) = (bottom - top + 1, right - left + 1);
+        let commit = self.unmerge_bounds((top, left, bottom, right));
+        self.remember(Repeat::Unmerge { rows, cols }, commit);
+    }
+
     /// 規劃一次貼上（`p`／`P` 與 `.` 共用；ADR-0021）：取一次剪貼簿、依
     /// 逐軸尺寸規則算出目標區域。
     ///
@@ -2745,6 +2857,8 @@ impl AppState {
                 region_rows,
                 region_cols,
             } => self.repeat_paste(region_rows, region_cols),
+            Repeat::Merge { rows, cols } => self.repeat_merge(rows, cols),
+            Repeat::Unmerge { rows, cols } => self.repeat_unmerge(rows, cols),
             Repeat::WidenCol => {
                 self.widen_col();
             }
@@ -2798,15 +2912,38 @@ impl AppState {
         self.insert_col_at(at)
     }
 
-    /// 重播剪下：以當前格為左上套用上次選取尺寸（越界夾取）。
-    fn repeat_cut(&mut self, rows: usize, cols: usize) {
+    /// 以當前格為左上、上次選取尺寸的重播矩形（越界夾取；ADR-0017）。
+    fn repeat_block_bounds(&self, rows: usize, cols: usize) -> (usize, usize, usize, usize) {
         let top = self.cursor_row;
         let left = self.cursor_col;
-        let bottom = top.saturating_add(rows.saturating_sub(1)).min(MAX_ROWS - 1);
-        let right = left
-            .saturating_add(cols.saturating_sub(1))
-            .min(MAX_COLS - 1);
+        (
+            top,
+            left,
+            top.saturating_add(rows.saturating_sub(1)).min(MAX_ROWS - 1),
+            left.saturating_add(cols.saturating_sub(1))
+                .min(MAX_COLS - 1),
+        )
+    }
+
+    /// 重播剪下：以當前格為左上套用上次選取尺寸（越界夾取）。
+    fn repeat_cut(&mut self, rows: usize, cols: usize) {
+        let (top, left, bottom, right) = self.repeat_block_bounds(rows, cols);
         self.cut_range(top, left, bottom, right);
+    }
+
+    /// 重播合併：以當前格為左上重新求值（吸收、面積、清除都重算；#170）。
+    ///
+    /// 已是同一區域或單格時與命令本身一樣是 no-op：不推歷史、暫存器不更新
+    /// （[`AppState::repeat_last`] 不重新記錄）。
+    fn repeat_merge(&mut self, rows: usize, cols: usize) {
+        let bounds = self.repeat_block_bounds(rows, cols);
+        let _ = self.merge_bounds(bounds);
+    }
+
+    /// 重播取消合併：以當前格為左上、同一尺寸重新求值（#170）。
+    fn repeat_unmerge(&mut self, rows: usize, cols: usize) {
+        let bounds = self.repeat_block_bounds(rows, cols);
+        let _ = self.unmerge_bounds(bounds);
     }
 
     /// 重播貼上：以當前格為左上、記錄的區域尺寸（`region_rows`／
@@ -3411,6 +3548,12 @@ impl AppState {
     /// 進入命令列 / 搜尋輸入（Visual 先退選取；緩衝清空）。
     fn enter_cmd_input(&mut self, mode: Mode) {
         debug_assert!(mode.is_cmd_input());
+        // `:` 從 Visual 進入時記下已擴張的選取（`:merge`／`:unmerge` 需要）；
+        // 輸入本身仍照既有契約退出 Visual（#170）。
+        self.cmdline_bounds = (mode == Mode::CommandLine && self.mode == Mode::Visual).then(|| {
+            let (top, left, bottom, right) = self.selected_bounds();
+            MergeRect::new(top, left, bottom, right)
+        });
         if self.mode == Mode::Visual {
             self.exit_visual();
         }
@@ -3649,6 +3792,7 @@ impl AppState {
     fn cancel_cmdline(&mut self) {
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
+        self.cmdline_bounds = None;
         self.mode = Mode::Normal;
     }
 
@@ -3866,6 +4010,7 @@ impl AppState {
         self.editor = None;
         self.range_edit = None;
         self.anchor = None;
+        self.cmdline_bounds = None;
         self.repeat = None;
         self.paste_unconfirmed = false;
         self.viewport = crate::ui::viewport::Viewport::default();
@@ -4113,6 +4258,7 @@ impl AppState {
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
+        let cmdline_bounds = self.cmdline_bounds.take();
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
@@ -4200,6 +4346,18 @@ impl AppState {
                     }
                 }
             }
+            "merge" | "unmerge" => {
+                if rest.is_empty() {
+                    if head == "merge" {
+                        self.exec_merge(cmdline_bounds);
+                    } else {
+                        self.exec_unmerge(cmdline_bounds);
+                    }
+                } else {
+                    self.report_error(format!("用法：:{head}（無參數）"));
+                }
+                false
+            }
             "q" => {
                 if self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
@@ -4227,6 +4385,7 @@ impl AppState {
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :g= 使用範圍自動適寬 | \
+                     :merge 合併選取、:unmerge 取消合併 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
                      Ctrl-Alt-O 切換 | :help 說明 | \
@@ -4378,6 +4537,27 @@ impl AppState {
             Some(NormalAction::Paste) => {
                 // `paste` 自己記錄貼上區域尺寸（命令本身知道；重播不再記錄）。
                 self.paste();
+            }
+            Some(NormalAction::MergeSelection) => {
+                let (top, left, bottom, right) = self.selected_bounds();
+                let commit = self.merge_bounds((top, left, bottom, right));
+                self.remember(
+                    Repeat::Merge {
+                        rows: bottom - top + 1,
+                        cols: right - left + 1,
+                    },
+                    commit,
+                );
+            }
+            Some(NormalAction::UnmergeAtCursor) => {
+                let bounds = (
+                    self.cursor_row,
+                    self.cursor_col,
+                    self.cursor_row,
+                    self.cursor_col,
+                );
+                let commit = self.unmerge_bounds(bounds);
+                self.remember(Repeat::Unmerge { rows: 1, cols: 1 }, commit);
             }
             Some(NormalAction::FirstR) => self.prefix.arm(PendingKey::R),
             Some(NormalAction::FirstC) => self.prefix.arm(PendingKey::C),

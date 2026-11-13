@@ -372,7 +372,7 @@ pub(crate) struct SheetLoad {
     /// 這張表貢獻的摘要；`assemble` 只在讀取成功時合併。
     pub(crate) summary: LoadSummary,
     /// 來源回報的原始合併矩形（未驗證、未套用；ADR-0029）。`assemble` 是唯一
-    /// 的驗證與套用點（[`Worksheet::apply_load_merges`]），格式模組不得自己
+    /// 的驗證與套用點（[`Worksheet::apply_load_merges_within`]），格式模組不得自己
     /// 套用或清除覆蓋格。xlsb／ods 沒有合併 API，永遠回空清單。
     pub(crate) merges: Vec<MergeRect>,
 }
