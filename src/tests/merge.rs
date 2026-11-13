@@ -1442,3 +1442,99 @@ fn editing_the_anchor_empty_keeps_the_merge() {
         status_text(&h)
     );
 }
+
+#[test]
+fn paste_over_a_covered_target_is_refused_before_the_commit() {
+    let path = write_merge_fixture(
+        "172_paste_refused.xlsx",
+        &[(0, 0, 0, 2, "Title"), (0, 4, 0, 6, "")],
+        &[(2, 0, "a"), (2, 1, "b")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    // 1x2 剪貼簿（A3:B3，沒有合併）貼到合併錨點 A1：目標 B1 是覆蓋格。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x2"));
+    h.place_cursor(0, 0);
+    let before = h.state.workbook_snapshot();
+    let before_clip = h.state.clipboard().cloned();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("目標含合併區域；先取消合併"));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "a refusal must not move the cursor"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "a refusal adds no undo entry");
+    assert_eq!(h.state.last_undo_label(), None);
+    assert!(!h.state.is_dirty(), "a refusal writes nothing");
+    assert_eq!(h.state.workbook_snapshot(), before, "nothing was written");
+    assert_eq!(
+        h.state.clipboard(),
+        before_clip.as_ref(),
+        "a refusal must not consume or rewrite the clipboard"
+    );
+
+    // 1x1 剪貼簿貼到另一個合併的錨點格（目標正好是錨點）：允許。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x1（不含合併）"));
+    h.place_cursor(0, 4);
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("已貼上 1 格"));
+    assert_eq!(h.state.cell_text(0, 4), "Title");
+    assert_eq!(h.state.cell_text(0, 5), "", "the covered cell stays empty");
+    assert_eq!(h.state.cell_text(0, 6), "", "the covered cell stays empty");
+    assert_eq!(h.state.undo_depth(), 1);
+    h.render();
+    assert!(
+        compact(&status_text(&h)).contains(&compact("已貼上 1 格")),
+        "the successful anchor paste is on the status line:\n{}",
+        status_text(&h)
+    );
+}
+
+#[test]
+fn visual_paste_onto_a_merged_selection_is_refused_and_keeps_visual() {
+    let path = write_merge_fixture(
+        "172_paste_visual_refused.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(2, 0, "a")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x1"));
+    // Visual 選取碰到合併會擴張成 A1:C2；1x1 剪貼簿的目標矩形含覆蓋格。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    let before = h.state.workbook_snapshot();
+    let before_clip = h.state.clipboard().cloned();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("目標含合併區域；先取消合併"));
+    assert_eq!(
+        h.state.mode(),
+        crate::vim::Mode::Visual,
+        "a fixable refusal keeps the selection"
+    );
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.clipboard(), before_clip.as_ref());
+}

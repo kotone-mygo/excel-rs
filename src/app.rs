@@ -2036,6 +2036,23 @@ impl AppState {
             ));
             return None;
         };
+        let covered_target = {
+            let sheet = &self.workbook.sheets[self.sheet];
+            // 目標矩形夾到 grid：覆蓋格必在界內，超界部分不可能含覆蓋格。
+            let bottom = top.saturating_add(rows.saturating_sub(1)).min(MAX_ROWS - 1);
+            let right = left
+                .saturating_add(cols.saturating_sub(1))
+                .min(MAX_COLS - 1);
+            sheet
+                .first_covered_cell_in(top, left, bottom, right)
+                .is_some()
+        };
+        if covered_target {
+            // 覆蓋格永不寫入：整次貼上在提交接縫之前拒絕，不寫入、不入歷史、
+            // 不動剪貼簿；目標正好是錨點格（矩形只有它）時不會走到這裡（#172）。
+            self.report_error("目標含合併區域；先取消合併".to_string());
+            return None;
+        }
         Some((
             PasteRegion {
                 top,
