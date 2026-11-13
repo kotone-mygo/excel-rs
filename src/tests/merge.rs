@@ -1,5 +1,5 @@
-//! 合併區域（#168）：xlsx 讀取後的可見行為——裁剪、阻擋溢出、折行、整區著色、
-//! 狀態列範圍、使用範圍與自動適寬。
+//! 合併區域（#168、#173）：xlsx 讀取後的可見行為——裁剪、阻擋溢出、折行、整區著色、
+//! 狀態列範圍、使用範圍與自動適寬；以及列／欄結構調整的拒絕與平移。
 //!
 //! 主要接縫是 `Harness` + 真實暫存 xlsx（`:e <path>`，ADR-0015）；fixture 由
 //! `rust_xlsxwriter` 現場產生，不提交二進位檔。
@@ -16,17 +16,23 @@ use crate::test_support::*;
 // ---- fixture（#168）：rust_xlsxwriter 現場產生含合併的 xlsx ----
 
 /// fixture 的單一合併：`(top, left, bottom, right, 錨點文字)`。
-type FixtureMerge<'a> = (u32, u16, u32, u16, &'a str);
+type MergeSpec<'a> = (u32, u16, u32, u16, &'a str);
+
+/// 一組合併 fixture 描述（#173 起沿用的名字）。
+type MergeList<'a> = &'a [MergeSpec<'a>];
 
 /// fixture 的單一儲存格：`(row, col, 文字)`。
-type FixtureCell<'a> = (u32, u16, &'a str);
+type CellSpec<'a> = (u32, u16, &'a str);
+
+/// 一組儲存格 fixture 描述。
+type CellList<'a> = &'a [CellSpec<'a>];
 
 /// fixture 的一張表：`(表名, merges, cells)`。
-type FixtureSheet<'a> = (&'a str, &'a [FixtureMerge<'a>], &'a [FixtureCell<'a>]);
+type SheetSpec<'a> = (&'a str, MergeList<'a>, CellList<'a>);
 
 /// 產生多表 xlsx：每張表是 `(表名, merges, cells)`，寫入順序在合併之後
-/// （可造出覆蓋格有值的壞檔）。
-fn write_merge_workbook(name: &str, sheets: &[FixtureSheet<'_>]) -> PathBuf {
+/// （可造出覆蓋格有值的壞檔；多表供換表吸附與生命週期測試）。
+fn write_merge_workbook(name: &str, sheets: &[SheetSpec<'_>]) -> PathBuf {
     let path = tmp_path(name);
     let mut wb = XlsxWorkbook::new();
     for &(sheet_name, merges, cells) in sheets {
@@ -45,11 +51,7 @@ fn write_merge_workbook(name: &str, sheets: &[FixtureSheet<'_>]) -> PathBuf {
 }
 
 /// 單表版本的 [`write_merge_workbook`]（#168 起的既有 fixture）。
-fn write_merge_fixture(
-    name: &str,
-    merges: &[FixtureMerge<'_>],
-    cells: &[FixtureCell<'_>],
-) -> PathBuf {
+fn write_merge_fixture(name: &str, merges: MergeList<'_>, cells: CellList<'_>) -> PathBuf {
     write_merge_workbook(name, &[("Sheet1", merges, cells)])
 }
 
@@ -881,5 +883,399 @@ fn switching_sheets_snaps_a_covered_cursor_to_the_anchor() {
     assert!(
         status.contains("Sheet2!A1:C1"),
         "status shows the full range on the new sheet:\n{status}"
+    );
+}
+
+// ---- 結構調整切過合併就拒絕（#173） ----
+
+/// 一次「切過合併」的結構命令案例。
+struct CutCase<'a> {
+    /// 案例名稱（fixture 檔名與失敗訊息用）。
+    name: &'a str,
+    /// 合併 fixture 描述。
+    merges: MergeList<'a>,
+    /// 放置游標的格。
+    cursor: (usize, usize),
+    /// 送出的兩鍵。
+    keys: [KeyCode; 2],
+    /// 狀態列應指出的區域。
+    range: &'a str,
+}
+
+#[test]
+fn structural_keys_refuse_merge_cuts_and_leave_the_workbook_unchanged() {
+    // 六個結構鍵：插入在區域內、刪到錨點列／欄、刪到區域內，一律拒絕。
+    let vertical = [(0u32, 0u16, 2u32, 0u16, "V")]; // A1:A3
+    let tall = [(0u32, 0u16, 3u32, 0u16, "V")]; // A1:A4
+    let horizontal = [(0u32, 0u16, 0u32, 2u16, "H")]; // A1:C1
+    let wide = [(0u32, 0u16, 0u32, 3u16, "H")]; // A1:D1
+    let cases = [
+        CutCase {
+            name: "ri",
+            merges: &vertical,
+            cursor: (1, 0),
+            keys: [KeyCode::Char('r'), KeyCode::Char('i')],
+            range: "A1:A3",
+        },
+        CutCase {
+            name: "ro",
+            merges: &tall,
+            cursor: (0, 0),
+            keys: [KeyCode::Char('r'), KeyCode::Char('o')],
+            range: "A1:A4",
+        },
+        CutCase {
+            name: "rd_anchor",
+            merges: &vertical,
+            cursor: (0, 0),
+            keys: [KeyCode::Char('r'), KeyCode::Char('d')],
+            range: "A1:A3",
+        },
+        CutCase {
+            name: "rd_inside",
+            merges: &vertical,
+            cursor: (1, 0),
+            keys: [KeyCode::Char('r'), KeyCode::Char('d')],
+            range: "A1:A3",
+        },
+        CutCase {
+            name: "ci",
+            merges: &horizontal,
+            cursor: (0, 1),
+            keys: [KeyCode::Char('c'), KeyCode::Char('i')],
+            range: "A1:C1",
+        },
+        CutCase {
+            name: "co",
+            merges: &wide,
+            cursor: (0, 0),
+            keys: [KeyCode::Char('c'), KeyCode::Char('o')],
+            range: "A1:D1",
+        },
+        CutCase {
+            name: "cd_anchor",
+            merges: &horizontal,
+            cursor: (0, 0),
+            keys: [KeyCode::Char('c'), KeyCode::Char('d')],
+            range: "A1:C1",
+        },
+    ];
+    for case in cases {
+        let path = write_merge_fixture(&format!("173_refuse_{}.xlsx", case.name), case.merges, &[]);
+        let mut h = open_fixture(&path);
+        let _ = std::fs::remove_file(&path);
+
+        // 尺寸也屬必須原封不動的部分。
+        h.stage_col_width(0, 30);
+        h.place_cursor(case.cursor.0, case.cursor.1);
+        let before = h.state.workbook_snapshot();
+        let depth = h.state.undo_depth();
+        let dirty = h.state.is_dirty();
+        for key in case.keys {
+            h.press(key);
+        }
+        let expected = format!("合併區域 {} 會被切過；先取消合併", case.range);
+        assert_eq!(h.state.status(), Some(expected.as_str()), "{}", case.name);
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            before,
+            "{}: no cell, size, merge or formula may move",
+            case.name
+        );
+        assert_eq!(h.state.undo_depth(), depth, "{}: no undo entry", case.name);
+        assert_eq!(
+            h.state.last_undo_label(),
+            None,
+            "{}: no undo entry",
+            case.name
+        );
+        assert_eq!(
+            h.state.is_dirty(),
+            dirty,
+            "{}: dirty state unchanged",
+            case.name
+        );
+        // #171：游標只能停錨點；以 `place_cursor` 鋪排的覆蓋格落點在失敗
+        // 還原後吸附到錨點（這些 fixture 的錨點都是 A1）。結構拒絕本身不變。
+        assert_eq!(
+            h.state.cursor(),
+            (0, 0),
+            "{}: a restored covered cursor snaps to the anchor",
+            case.name
+        );
+        assert_eq!(
+            h.state.selection().anchor,
+            None,
+            "{}: Normal mode",
+            case.name
+        );
+        h.render();
+        assert!(
+            compact(&status_text(&h)).contains(&compact(&expected)),
+            "{}: the status line must print the refusal:\n{}",
+            case.name,
+            status_text(&h)
+        );
+    }
+}
+
+// ---- 結構調整在合併區域外：整區平移或不受影響（#173） ----
+
+#[test]
+fn row_changes_outside_a_merge_shift_or_leave_the_region() {
+    // `ri` 在區域上方：整區下移，undo 還原座標與內容。
+    let path = write_merge_fixture("173_row_insert_before.xlsx", &[(1, 0, 2, 0, "V")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let before = h.state.workbook_snapshot();
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('r'));
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.status(), Some("已插入一列"));
+    assert_eq!(
+        h.state.cell_text(2, 0),
+        "V",
+        "the anchor moved with the region"
+    );
+    assert_eq!(h.state.cell_text(1, 0), "");
+    h.place_cursor(2, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A3:A4"),
+        "the whole region shifted, never split or resized:\n{status}"
+    );
+    h.press(KeyCode::Char('u'));
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "undo restores the merge"
+    );
+
+    // `rd` 在區域上方：整區上移。
+    let path = write_merge_fixture(
+        "173_row_delete_before.xlsx",
+        &[(2, 0, 3, 0, "V")],
+        &[(0, 0, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('r'));
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已刪除一列"));
+    assert_eq!(h.state.cell_text(1, 0), "V", "the anchor moved up");
+    h.place_cursor(1, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A2:A3"),
+        "deleting above shifts the whole region:\n{status}"
+    );
+
+    // `ro` 在區域下方：合併不動，下方資料照常下移。
+    let path = write_merge_fixture(
+        "173_row_insert_after.xlsx",
+        &[(0, 0, 1, 0, "V")],
+        &[(3, 0, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('r'));
+    h.press(KeyCode::Char('o'));
+    assert_eq!(h.state.status(), Some("已插入一列"));
+    assert_eq!(h.state.cell_text(4, 0), "x", "content below still shifts");
+    h.place_cursor(0, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:A2"),
+        "inserting below leaves the region:\n{status}"
+    );
+
+    // `rd` 在區域下方：合併不動。
+    let path = write_merge_fixture(
+        "173_row_delete_after.xlsx",
+        &[(0, 0, 1, 0, "V")],
+        &[(3, 0, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(3, 0);
+    h.press(KeyCode::Char('r'));
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已刪除一列"));
+    assert_eq!(h.state.cell_text(3, 0), "", "the row below was deleted");
+    h.place_cursor(0, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:A2"),
+        "deleting below leaves the region:\n{status}"
+    );
+}
+
+#[test]
+fn col_changes_outside_a_merge_shift_or_leave_the_region() {
+    // `ci` 在區域左方：整區右移，undo 還原。
+    let path = write_merge_fixture("173_col_insert_before.xlsx", &[(0, 1, 0, 2, "H")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let before = h.state.workbook_snapshot();
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('c'));
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.status(), Some("已插入一欄"));
+    assert_eq!(
+        h.state.cell_text(0, 2),
+        "H",
+        "the anchor moved with the region"
+    );
+    h.place_cursor(0, 2);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!C1:D1"),
+        "the whole region shifted right:\n{status}"
+    );
+    h.press(KeyCode::Char('u'));
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "undo restores the merge"
+    );
+
+    // `cd` 在區域左方：整區左移。
+    let path = write_merge_fixture(
+        "173_col_delete_before.xlsx",
+        &[(0, 2, 0, 3, "H")],
+        &[(0, 0, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('c'));
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已刪除一欄"));
+    assert_eq!(h.state.cell_text(0, 1), "H", "the anchor moved left");
+    h.place_cursor(0, 1);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!B1:C1"),
+        "deleting on the left shifts the whole region:\n{status}"
+    );
+
+    // `co` 在區域右方：合併不動，右方資料照常右移。
+    let path = write_merge_fixture(
+        "173_col_insert_after.xlsx",
+        &[(0, 0, 0, 1, "H")],
+        &[(0, 3, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 2);
+    h.press(KeyCode::Char('c'));
+    h.press(KeyCode::Char('o'));
+    assert_eq!(h.state.status(), Some("已插入一欄"));
+    assert_eq!(
+        h.state.cell_text(0, 4),
+        "x",
+        "content right of the merge shifts"
+    );
+    h.place_cursor(0, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:B1"),
+        "inserting right of the region leaves it:\n{status}"
+    );
+
+    // `cd` 在區域右方：合併不動。
+    let path = write_merge_fixture(
+        "173_col_delete_after.xlsx",
+        &[(0, 0, 0, 1, "H")],
+        &[(0, 3, "x")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 3);
+    h.press(KeyCode::Char('c'));
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已刪除一欄"));
+    assert_eq!(
+        h.state.cell_text(0, 3),
+        "",
+        "the column right of the merge was deleted"
+    );
+    h.place_cursor(0, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:B1"),
+        "deleting right of the region leaves it:\n{status}"
+    );
+}
+
+// ---- 工作表生命週期與合併（#173） ----
+
+/// 產生兩張表的 xlsx，各帶自己的合併區域（工作表生命週期斷言用）。
+fn write_two_sheet_merge_fixture(
+    name: &str,
+    first: (&str, MergeList<'_>),
+    second: (&str, MergeList<'_>),
+) -> PathBuf {
+    write_merge_workbook(name, &[(first.0, first.1, &[]), (second.0, second.1, &[])])
+}
+
+#[test]
+fn sheet_rename_and_move_keep_merges_and_delete_drops_them_with_undo() {
+    let path = write_two_sheet_merge_fixture(
+        "173_sheet_lifecycle.xlsx",
+        ("Sheet1", &[(0, 0, 0, 1, "M")]), // A1:B1
+        ("Data", &[(1, 1, 2, 2, "D")]),   // B2:C3
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    // 改名與移動都不碰合併：切到被搬過的表仍看到完整範圍。
+    assert!(!type_cmd(&mut h, "sheetrename 2 Nums"));
+    assert!(!type_cmd(&mut h, "sheetmove 2 1"));
+    assert_eq!(h.state.sheet_name(0), Some("Nums"));
+    assert_eq!(h.state.sheet_name(1), Some("Sheet1"));
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    assert_eq!(h.state.active_sheet(), 0);
+    h.place_cursor(1, 1);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Nums!B2:C3"),
+        "rename and move must not touch the merged region:\n{status}"
+    );
+
+    // 刪表把合併一起帶走；另一張表的合併不動。
+    assert!(!type_cmd(&mut h, "sheetdelete 1"));
+    assert_eq!(h.state.sheet_count(), 1);
+    assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
+    h.place_cursor(0, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:B1"),
+        "the surviving sheet keeps its merge:\n{status}"
+    );
+
+    // undo 把整張表（含合併）帶回來。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.sheet_count(), 2);
+    assert_eq!(h.state.sheet_name(0), Some("Nums"));
+    h.place_cursor(1, 1);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Nums!B2:C3"),
+        "undo restores the deleted sheet's merge:\n{status}"
     );
 }
