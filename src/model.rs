@@ -14,7 +14,6 @@ pub const MAX_COLS: usize = 16_384;
 pub const MAX_SHEETS: usize = 32;
 /// 全簿合併區域的面積上限（格數，#168／ADR-0038）：建立超過拒絕，載入超過
 /// 不套用；存檔替每個覆蓋格寫 blank，所以上限同時是 writer 的記憶體護欄。
-#[allow(dead_code)] // #169 的 writer 與 #170 的建立上限接著使用。
 pub const MAX_MERGED_AREA: usize = 100_000;
 /// 預設欄寬（字元數）。
 pub const DEFAULT_COL_WIDTH: u16 = 12;
