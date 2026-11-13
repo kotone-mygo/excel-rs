@@ -1758,3 +1758,406 @@ fn dot_replay_absorbs_a_touched_region_at_the_current_cell() {
         &[MergeRect::new(0, 1, 1, 2)]
     );
 }
+// ---- 剪貼簿只搬值（#172） ----
+
+#[test]
+fn yank_on_a_merged_region_copies_only_the_anchor_and_notes_no_merge() {
+    let path = write_merge_fixture("172_yank_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x1（不含合併）"));
+    let clip = h.state.clipboard().expect("clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (1, 1),
+        "the region copies as one cell"
+    );
+    assert_eq!(
+        (clip.src_row, clip.src_col),
+        (0, 0),
+        "the anchor is the source"
+    );
+
+    h.place_cursor(4, 4);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.cell_text(4, 4), "Title");
+    assert_eq!(h.state.cell_text(4, 5), "", "no blank tail from the region");
+    assert_eq!(h.state.status(), Some("已貼上 1 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[crate::model::MergeRect::new(0, 0, 0, 2)],
+        "the clipboard carries values only; pasting creates no merge"
+    );
+}
+
+#[test]
+fn visual_yank_over_a_merged_region_copies_the_rectangle_without_cover_values() {
+    // A1:C1 是合併標題；把選取拉到 A2:B2（展開成 A1:C2）後 `y`：
+    // 剪貼簿是完整 2x3 矩形，覆蓋格（B1/C1）本來就是空的。
+    let path = write_merge_fixture(
+        "172_yank_visual.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(1, 0, "body")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    h.press(KeyCode::Char('y'));
+
+    assert_eq!(h.state.status(), Some("已複製 2x3（不含合併）"));
+    let clip = h.state.clipboard().expect("clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (2, 3),
+        "the whole selection is copied"
+    );
+
+    h.place_cursor(4, 4);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.cell_text(4, 4), "Title");
+    assert_eq!(h.state.cell_text(5, 4), "body");
+    for (row, col) in [(4, 5), (4, 6), (5, 5), (5, 6)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "",
+            "covered cells copy as blanks, never as content ({row},{col})"
+        );
+    }
+    assert_eq!(h.state.status(), Some("已貼上 6 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[crate::model::MergeRect::new(0, 0, 0, 2)],
+        "pasting a larger copy still carries values only"
+    );
+}
+
+#[test]
+fn cut_clears_the_merged_anchor_but_keeps_the_region_and_saves_it() {
+    let path = write_merge_fixture("172_cut_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已剪下 1x1（不含合併）"));
+    assert_eq!(h.state.cell_text(0, 0), "", "the anchor value is cleared");
+    assert_eq!(h.state.cell_text(0, 1), "", "covered cells stay empty");
+    assert_eq!(h.state.undo_depth(), 1);
+    let region = crate::model::MergeRect::new(0, 0, 0, 2);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "cutting the anchor keeps the merge"
+    );
+    assert_eq!(
+        h.state.clipboard().map(|clip| (clip.rows, clip.cols)),
+        Some((1, 1)),
+        "the clipboard carries the anchor value only"
+    );
+
+    // 存檔：空錨點是真正的空白格，`<mergeCells>` 保留；重開仍是同一區。
+    let out = tmp_path("172_cut_merge_out.xlsx");
+    h.stage_file_path(out.clone());
+    h.state.save().expect("save the cut workbook");
+    let xml = sheet_xml(&out);
+    assert!(
+        xml.contains("<mergeCell ref=\"A1:C1\"/>"),
+        "the writer keeps the merge after the anchor was cut:\n{xml}"
+    );
+
+    let mut reopened = open_fixture(&out);
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(
+        reopened.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "save/reopen keeps the merge"
+    );
+    assert_eq!(
+        reopened.state.cell(0, 0),
+        crate::model::Cell::default(),
+        "the empty anchor reloads as a genuinely empty cell"
+    );
+    assert_eq!(reopened.state.cell_text(0, 1), "");
+    reopened.render();
+    assert!(
+        status_text(&reopened).contains("Sheet1!A1:C1"),
+        "the reopened merge still owns the whole range:\n{}",
+        status_text(&reopened)
+    );
+
+    // 一次 undo 把錨點值還原，區域不受影響。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "Title");
+    assert_eq!(h.state.workbook_snapshot().sheets[0].merges(), &[region]);
+}
+
+#[test]
+fn editing_the_anchor_empty_keeps_the_merge() {
+    let path = write_merge_fixture("172_edit_empty.xlsx", &[(0, 0, 1, 1, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let region = crate::model::MergeRect::new(0, 0, 1, 1);
+
+    edit_commit(&mut h, 0, 0, "");
+    assert_eq!(h.state.cell_text(0, 0), "", "the anchor text is cleared");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "clearing the anchor value must not clear the merge"
+    );
+    h.render();
+    assert!(
+        status_text(&h).contains("Sheet1!A1:B2"),
+        "the cleared region still owns the whole range:\n{}",
+        status_text(&h)
+    );
+}
+
+#[test]
+fn paste_over_a_covered_target_is_refused_before_the_commit() {
+    let path = write_merge_fixture(
+        "172_paste_refused.xlsx",
+        &[(0, 0, 0, 2, "Title"), (0, 4, 0, 6, "")],
+        &[(2, 0, "a"), (2, 1, "b")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    // 1x2 剪貼簿（A3:B3，沒有合併）貼到合併錨點 A1：目標 B1 是覆蓋格。
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x2"));
+    h.place_cursor(0, 0);
+    let before = h.state.workbook_snapshot();
+    let before_clip = h.state.clipboard().cloned();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("目標含合併區域；先取消合併"));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "a refusal must not move the cursor"
+    );
+    assert_eq!(h.state.undo_depth(), 0, "a refusal adds no undo entry");
+    assert_eq!(h.state.last_undo_label(), None);
+    assert!(!h.state.is_dirty(), "a refusal writes nothing");
+    assert_eq!(h.state.workbook_snapshot(), before, "nothing was written");
+    assert_eq!(
+        h.state.clipboard(),
+        before_clip.as_ref(),
+        "a refusal must not consume or rewrite the clipboard"
+    );
+
+    // 1x1 剪貼簿貼到另一個合併的錨點格（目標正好是錨點）：允許。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x1（不含合併）"));
+    h.place_cursor(0, 4);
+    h.press(KeyCode::Char('P'));
+
+    assert_eq!(h.state.status(), Some("已貼上 1 格"));
+    assert_eq!(h.state.cell_text(0, 4), "Title");
+    assert_eq!(h.state.cell_text(0, 5), "", "the covered cell stays empty");
+    assert_eq!(h.state.cell_text(0, 6), "", "the covered cell stays empty");
+    assert_eq!(h.state.undo_depth(), 1);
+    h.render();
+    assert!(
+        compact(&status_text(&h)).contains(&compact("已貼上 1 格")),
+        "the successful anchor paste is on the status line:\n{}",
+        status_text(&h)
+    );
+}
+
+#[test]
+fn visual_paste_onto_a_merged_selection_is_refused_and_keeps_visual() {
+    let path = write_merge_fixture(
+        "172_paste_visual_refused.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(2, 0, "a")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(2, 0);
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x1"));
+    // Visual 選取碰到合併會擴張成 A1:C2；1x1 剪貼簿的目標矩形含覆蓋格。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    let before = h.state.workbook_snapshot();
+    let before_clip = h.state.clipboard().cloned();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("目標含合併區域；先取消合併"));
+    assert_eq!(
+        h.state.mode(),
+        crate::vim::Mode::Visual,
+        "a fixable refusal keeps the selection"
+    );
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.clipboard(), before_clip.as_ref());
+}
+
+#[test]
+fn range_edit_previews_and_applies_only_to_merged_anchors() {
+    // 合併 A1:C1 + A2/B2 內容；Visual A1:B2 會擴張成 A1:C2。
+    let path = write_merge_fixture(
+        "172_range_edit.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(1, 0, "alpha"), (1, 1, "beta")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
+    type_str(&mut h, "x");
+    h.render();
+
+    // 預覽只出現在錨點與一般格：覆蓋格 B1/C1 不得出現插入段。
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("xTitle"),
+        "the anchor preview shows the composed text:\n{row1}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "B", "1"),
+        " ",
+        "a covered cell must never preview a write"
+    );
+    assert_eq!(
+        cell_symbol(&h, "C", "1"),
+        " ",
+        "a covered cell must never preview a write"
+    );
+    assert_eq!(cell_symbol(&h, "A", "2"), "x", "A2 is an anchor");
+    assert_eq!(cell_symbol(&h, "B", "2"), "x", "B2 is a normal cell");
+    assert_eq!(cell_symbol(&h, "C", "2"), "x", "C2 is a normal cell");
+
+    h.press(KeyCode::Enter);
+
+    // 只套用到 4 個可寫格；覆蓋格跳過，合併保留。
+    assert_eq!(h.state.cell_text(0, 0), "xTitle");
+    assert_eq!(h.state.cell_text(1, 0), "xalpha");
+    assert_eq!(h.state.cell_text(1, 1), "xbeta");
+    assert_eq!(h.state.cell_text(1, 2), "x");
+    assert_eq!(h.state.cell_text(0, 1), "");
+    assert_eq!(h.state.cell_text(0, 2), "");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[crate::model::MergeRect::new(0, 0, 0, 2)],
+        "range editing keeps the merge"
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x3"));
+    assert_eq!(h.state.status(), Some("已套用 4 格"));
+
+    // 一次 undo 還原整區（覆蓋格本來就沒有變更）。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "Title");
+    assert_eq!(h.state.cell_text(1, 0), "alpha");
+    assert_eq!(h.state.cell_text(1, 1), "beta");
+    assert_eq!(h.state.cell_text(1, 2), "");
+}
+
+#[test]
+fn cutting_a_larger_selection_with_a_merge_never_writes_covered_cells() {
+    let path = write_merge_fixture(
+        "172_cut_visual.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(1, 0, "alpha"), (1, 1, "beta"), (1, 2, "gamma")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let region = crate::model::MergeRect::new(0, 0, 0, 2);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    h.press(KeyCode::Char('d'));
+
+    assert_eq!(h.state.status(), Some("已剪下 2x3（不含合併）"));
+    for (row, col) in [(1, 0), (1, 1), (1, 2)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "",
+            "the cut clears the ordinary anchor ({row},{col})"
+        );
+    }
+    assert_eq!(h.state.cell_text(0, 0), "", "the merged anchor is cleared");
+    assert_eq!(h.state.cell_text(0, 1), "", "covered cells stay empty");
+    assert_eq!(h.state.cell_text(0, 2), "", "covered cells stay empty");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "the merge survives a larger cut"
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("剪下 2x3"));
+    assert_eq!(
+        h.state.clipboard().map(|clip| (clip.rows, clip.cols)),
+        Some((2, 3)),
+        "a larger selection still copies its whole rectangle"
+    );
+}
+
+#[test]
+fn visual_paste_expansion_that_reaches_covered_cells_is_refused() {
+    // 1x3 剪貼簿貼進 1x1 選取 A1：沿兩軸擴張後目標是 A1:C1，其中 C1 是
+    // 合併 B1:C1 的覆蓋格——即使選取本身只有一格，也必須整次拒絕。
+    let path = write_merge_fixture(
+        "172_paste_expansion.xlsx",
+        &[(0, 1, 0, 2, "Merged")],
+        &[(4, 0, "p"), (4, 1, "q"), (4, 2, "r")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(4, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x3"));
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+    let before = h.state.workbook_snapshot();
+    let before_clip = h.state.clipboard().cloned();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("目標含合併區域；先取消合併"));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.clipboard(), before_clip.as_ref());
+    assert_eq!(h.state.cell_text(0, 0), "", "nothing may land");
+}

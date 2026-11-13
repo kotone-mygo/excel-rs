@@ -415,8 +415,10 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 continue;
             }
             // 範圍編輯預覽（#110）：矩形內非作用格改顯示確認後會寫進去的原始
-            // 文字，截斷到欄寬並保留選取底色。預覽不參與版面（ADR-0023）。
+            // 文字，截斷到欄寬並保留選取底色。預覽不參與版面（ADR-0023）；
+            // 合併覆蓋格永不寫入，因此也不預覽（#172）。
             if !is_cursor
+                && !sheet.is_covered(r, c)
                 && let Some(preview) = &range_preview
                 && preview.covers(r, c)
             {
