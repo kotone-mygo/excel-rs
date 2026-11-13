@@ -220,8 +220,9 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
         Value::Error(CellError::Div0),
         "the fixture's B4 must be a non-formula error cell"
     );
-    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    // #165、#169：從 xls 載入的文件第一次 `:w` 只提示重建（來源合併不保留
+    // 版），第二次才寫。
+    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert!(out.exists(), "the second :w must write the target");
@@ -249,6 +250,19 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
 
 // ---- 存檔重建警告（#165） ----
 
+/// 寫一份含合併（A1:C1）與錨點值的 xlsx，供重建警告的來源能力測試開檔。
+fn write_merged_xlsx(dir: &TempDir, name: &str) -> std::path::PathBuf {
+    use crate::model::MergeRect;
+    let mut workbook = crate::model::Workbook::new();
+    workbook.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+    workbook.sheets[0]
+        .set(0, 0, ModelCell::from_input("title"))
+        .expect("in-bounds cell");
+    let path = dir.join(name);
+    crate::io::save_workbook(&workbook, &path).expect("write merged xlsx fixture");
+    path
+}
+
 /// 寫一份可開啟的 xlsx（A1 = `original`），供重建警告測試開檔。
 fn write_open_xlsx(dir: &TempDir, name: &str) -> std::path::PathBuf {
     let mut workbook = crate::model::Workbook::new();
@@ -275,7 +289,7 @@ fn first_colon_w_warns_and_second_w_writes_after_file_open() {
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(
         h.state.status(),
-        Some("存檔只保留值與公式；樣式、合併、圖表、隱藏工作表不保留。再 :w 確認")
+        Some("存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認")
     );
     assert_eq!(
         std::fs::read(&path).expect("reread fixture"),
@@ -289,7 +303,7 @@ fn first_colon_w_warns_and_second_w_writes_after_file_open() {
     assert_eq!(h.state.file_path(), Some(path.as_path()));
     h.render();
     assert!(
-        compact(&h.status_rows()[0]).contains("存檔只保留值與公式"),
+        compact(&h.status_rows()[0]).contains("存檔保留值、公式與合併"),
         "the warning must reach the status row: {}",
         h.status_rows()[0]
     );
@@ -432,6 +446,66 @@ fn blank_new_documents_and_csv_do_not_warn_on_save() {
     );
     assert!(out.exists());
     cleanup_csv_fixture(&csv);
+}
+
+#[test]
+fn save_rebuild_warning_wording_follows_the_source_capability() {
+    // #169：重建警告依來源能力分版，不依存檔目標。xlsx 家族（含未知副檔名
+    // 照 OOXML 讀）讀得到合併，說值、公式與合併保留；xls／xlsb／ods 目前
+    // 讀不到合併，說來源的合併不保留（xls 的文案在 #174 翻轉）。
+    const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
+    const DROP: &str = "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
+    let dir = TempDir::new("rebuild-wording");
+    let cases: [(&str, std::path::PathBuf, &str); 4] = [
+        ("xlsx", write_merged_xlsx(&dir, "merged.xlsx"), KEEP),
+        ("xls", committed_fixture("xls/date_1904.xls"), DROP),
+        ("xlsb", committed_fixture("xlsb/sparse.xlsb"), DROP),
+        ("ods", committed_fixture("ods/date.ods"), DROP),
+    ];
+    for (label, source, warning) in cases {
+        let mut h = Harness::new(240, 20);
+        assert!(
+            !type_cmd(&mut h, &format!("e {}", source.display())),
+            "{label}: the source must open"
+        );
+        let out = dir.join(&format!("{label}-out.xlsx"));
+        assert!(
+            !type_cmd(&mut h, &format!("w {}", out.display())),
+            "{label}"
+        );
+        assert_eq!(h.state.status(), Some(warning), "{label} source wording");
+        assert!(!out.exists(), "{label}: the warning must not write");
+    }
+}
+
+#[test]
+fn save_as_keeps_the_source_capability_warning_variant() {
+    // #169：版本在載入時定案；`:w <新路徑>` 不重新從目標推導。xls 來源先
+    // 存 CSV（不消耗重建警告）再存 `.xlsx`，仍是「來源合併不保留」版。
+    const DROP: &str = "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
+    let dir = TempDir::new("rebuild-source-variant");
+    let source = committed_fixture("xls/date_1904.xls");
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
+    let csv = dir.join("first.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", csv.display()).as_str()),
+        "a lossless CSV save must not warn"
+    );
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a CSV save must not consume the xlsx rebuild warning"
+    );
+    let out = dir.join("second.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(DROP),
+        "the wording must follow the source, not the new .xlsx target"
+    );
+    assert!(!out.exists(), "the warning must not write");
 }
 
 #[test]

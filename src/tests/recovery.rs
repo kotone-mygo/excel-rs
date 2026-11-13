@@ -297,6 +297,31 @@ fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
 }
 
 #[test]
+fn recovered_document_warns_with_the_keep_merges_wording() {
+    // #169 / D6：復原讀的是 xlsx autosave（合併一定在），即使主檔是讀不到
+    // 合併的 xls，重建警告仍說合併保留。
+    const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
+    let dir = TempDir::new("recovery-keep-merges");
+    let main = dir.join("legacy.xls");
+    std::fs::copy(committed_fixture("xls/date_1904.xls"), &main).expect("copy xls fixture");
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("當機還原"),
+        "the autosave must offer recovery"
+    );
+    assert!(!h.press(KeyCode::Char('r')));
+    let out = dir.join("recovered.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(KEEP));
+    assert!(!out.exists(), "the warning must not write");
+}
+
+#[test]
 fn recover_restarts_the_autosave_timer_from_the_resolution() {
     let dir = TempDir::new("recovery-timer-restart");
     let (main, auto) = crashed_pair(&dir, "saved", "recovered");

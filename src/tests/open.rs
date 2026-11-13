@@ -234,7 +234,7 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
     );
 
     // #165：第一次寫真正的 `.xlsx` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -383,7 +383,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
 
     let out = tmp_path("from-xlsb.xlsx");
     // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -3272,7 +3272,7 @@ fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
 
     let out_xlsx = dir.join("out.xlsx");
     // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out_xlsx.display()));
+    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out_xlsx.display()));
     assert!(!out_xlsx.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
     assert_eq!(
