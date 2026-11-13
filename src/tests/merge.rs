@@ -1487,7 +1487,7 @@ fn paste_over_a_covered_target_is_refused_before_the_commit() {
     h.press(KeyCode::Char('y'));
     assert_eq!(h.state.status(), Some("已複製 1x1（不含合併）"));
     h.place_cursor(0, 4);
-    h.press(KeyCode::Char('p'));
+    h.press(KeyCode::Char('P'));
 
     assert_eq!(h.state.status(), Some("已貼上 1 格"));
     assert_eq!(h.state.cell_text(0, 4), "Title");
@@ -1605,4 +1605,47 @@ fn range_edit_previews_and_applies_only_to_merged_anchors() {
     assert_eq!(h.state.cell_text(1, 0), "alpha");
     assert_eq!(h.state.cell_text(1, 1), "beta");
     assert_eq!(h.state.cell_text(1, 2), "");
+}
+
+#[test]
+fn cutting_a_larger_selection_with_a_merge_never_writes_covered_cells() {
+    let path = write_merge_fixture(
+        "172_cut_visual.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(1, 0, "alpha"), (1, 1, "beta"), (1, 2, "gamma")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let region = crate::model::MergeRect::new(0, 0, 0, 2);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    h.press(KeyCode::Char('d'));
+
+    assert_eq!(h.state.status(), Some("已剪下 2x3（不含合併）"));
+    for (row, col) in [(1, 0), (1, 1), (1, 2)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "",
+            "the cut clears the ordinary anchor ({row},{col})"
+        );
+    }
+    assert_eq!(h.state.cell_text(0, 0), "", "the merged anchor is cleared");
+    assert_eq!(h.state.cell_text(0, 1), "", "covered cells stay empty");
+    assert_eq!(h.state.cell_text(0, 2), "", "covered cells stay empty");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "the merge survives a larger cut"
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("剪下 2x3"));
+    assert_eq!(
+        h.state.clipboard().map(|clip| (clip.rows, clip.cols)),
+        Some((2, 3)),
+        "a larger selection still copies its whole rectangle"
+    );
 }
