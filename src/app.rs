@@ -3013,6 +3013,9 @@ impl AppState {
     /// 單格選取（`v` 後沒移動）先退選取再走一般 Insert（Q6 退化）；多格則以
     /// 作用格的可編輯文字建立帶錨定區間的編輯器，記下矩形。選取錨點保留，
     /// 矩形在 Insert 期間仍由既有選取樣式高亮；方向由編輯器擁有。
+    ///
+    /// 矩形不保證每格都可寫：合併的覆蓋格由 [`AppState::range_edit_changes`]
+    /// 跳過，進入編輯只讀作用格（錨點）的文字（#172）。
     fn enter_range_insert(&mut self, at_end: bool) {
         let (top, left, bottom, right) = self.selected_bounds();
         if top == bottom && left == right {
@@ -3140,6 +3143,9 @@ impl AppState {
     /// 或結尾，再交給 [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套
     /// 規則；渲染層的預覽共用同一個合成函式。同值與同公式原文都是 no-op
     /// （快取值由接縫保證最新，比照 [`AppState::commit_cell`]）。
+    ///
+    /// 合併的覆蓋格跳過（#172）：內容只存在錨點，選取矩形含整區時只對錨點
+    /// 插入，預覽與確認因此看到同一組可寫格。
     fn range_edit_changes(
         &self,
         block: RangeBlock,
@@ -3148,9 +3154,13 @@ impl AppState {
     ) -> (Vec<(usize, usize, ModelCell)>, usize) {
         let mut changes = Vec::new();
         let mut precision = 0usize;
+        let sheet = &self.workbook.sheets[self.sheet];
         for row in block.top..=block.bottom {
             for col in block.left..=block.right {
-                let old = self.workbook.sheets[self.sheet].get(row, col);
+                if sheet.is_covered(row, col) {
+                    continue;
+                }
+                let old = sheet.get(row, col);
                 let base = old.editable_text();
                 let composed = compose(&base, inserted, insert_before);
                 let cell = ModelCell::from_input(&composed);

@@ -1538,3 +1538,71 @@ fn visual_paste_onto_a_merged_selection_is_refused_and_keeps_visual() {
     assert_eq!(h.state.workbook_snapshot(), before);
     assert_eq!(h.state.clipboard(), before_clip.as_ref());
 }
+
+#[test]
+fn range_edit_previews_and_applies_only_to_merged_anchors() {
+    // 合併 A1:C1 + A2/B2 內容；Visual A1:B2 會擴張成 A1:C2。
+    let path = write_merge_fixture(
+        "172_range_edit.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(1, 0, "alpha"), (1, 1, "beta")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
+    type_str(&mut h, "x");
+    h.render();
+
+    // 預覽只出現在錨點與一般格：覆蓋格 B1/C1 不得出現插入段。
+    let row1 = screen_row(&h, screen_cell(&h, "A", "1").1);
+    assert!(
+        row1.contains("xTitle"),
+        "the anchor preview shows the composed text:\n{row1}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "B", "1"),
+        " ",
+        "a covered cell must never preview a write"
+    );
+    assert_eq!(
+        cell_symbol(&h, "C", "1"),
+        " ",
+        "a covered cell must never preview a write"
+    );
+    assert_eq!(cell_symbol(&h, "A", "2"), "x", "A2 is an anchor");
+    assert_eq!(cell_symbol(&h, "B", "2"), "x", "B2 is a normal cell");
+    assert_eq!(cell_symbol(&h, "C", "2"), "x", "C2 is a normal cell");
+
+    h.press(KeyCode::Enter);
+
+    // 只套用到 4 個可寫格；覆蓋格跳過，合併保留。
+    assert_eq!(h.state.cell_text(0, 0), "xTitle");
+    assert_eq!(h.state.cell_text(1, 0), "xalpha");
+    assert_eq!(h.state.cell_text(1, 1), "xbeta");
+    assert_eq!(h.state.cell_text(1, 2), "x");
+    assert_eq!(h.state.cell_text(0, 1), "");
+    assert_eq!(h.state.cell_text(0, 2), "");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[crate::model::MergeRect::new(0, 0, 0, 2)],
+        "range editing keeps the merge"
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.last_undo_label(), Some("範圍編輯 2x3"));
+    assert_eq!(h.state.status(), Some("已套用 4 格"));
+
+    // 一次 undo 還原整區（覆蓋格本來就沒有變更）。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "Title");
+    assert_eq!(h.state.cell_text(1, 0), "alpha");
+    assert_eq!(h.state.cell_text(1, 1), "beta");
+    assert_eq!(h.state.cell_text(1, 2), "");
+}
