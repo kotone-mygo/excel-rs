@@ -1649,3 +1649,37 @@ fn cutting_a_larger_selection_with_a_merge_never_writes_covered_cells() {
         "a larger selection still copies its whole rectangle"
     );
 }
+
+#[test]
+fn visual_paste_expansion_that_reaches_covered_cells_is_refused() {
+    // 1x3 剪貼簿貼進 1x1 選取 A1：沿兩軸擴張後目標是 A1:C1，其中 C1 是
+    // 合併 B1:C1 的覆蓋格——即使選取本身只有一格，也必須整次拒絕。
+    let path = write_merge_fixture(
+        "172_paste_expansion.xlsx",
+        &[(0, 1, 0, 2, "Merged")],
+        &[(4, 0, "p"), (4, 1, "q"), (4, 2, "r")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(4, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x3"));
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+    let before = h.state.workbook_snapshot();
+    let before_clip = h.state.clipboard().cloned();
+
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.status(), Some("目標含合併區域；先取消合併"));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.workbook_snapshot(), before);
+    assert_eq!(h.state.clipboard(), before_clip.as_ref());
+    assert_eq!(h.state.cell_text(0, 0), "", "nothing may land");
+}

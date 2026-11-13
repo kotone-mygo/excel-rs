@@ -2038,10 +2038,16 @@ impl AppState {
         };
         let covered_target = {
             let sheet = &self.workbook.sheets[self.sheet];
-            // 目標矩形夾到 grid：覆蓋格必在界內，超界部分不可能含覆蓋格。
-            let bottom = top.saturating_add(rows.saturating_sub(1)).min(MAX_ROWS - 1);
+            // 實際貼上矩形是「塊數 × 剪貼簿尺寸」，不是選取本身：選取較小
+            // 時沿該軸擴張到整塊（ADR-0021），擴張後才可能碰到覆蓋格。
+            let target_rows = blocks_down.saturating_mul(clip.rows);
+            let target_cols = blocks_across.saturating_mul(clip.cols);
+            // 夾到 grid：覆蓋格必在界內，超界部分不可能含覆蓋格。
+            let bottom = top
+                .saturating_add(target_rows.saturating_sub(1))
+                .min(MAX_ROWS - 1);
             let right = left
-                .saturating_add(cols.saturating_sub(1))
+                .saturating_add(target_cols.saturating_sub(1))
                 .min(MAX_COLS - 1);
             sheet
                 .first_covered_cell_in(top, left, bottom, right)
