@@ -41,23 +41,69 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 存檔重建警告（#165）：從檔案載入的文件第一次 `:w`／`:wq` 只顯示這句，
-/// 不寫檔、不離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
+/// 存檔重建警告（#165、#169）：從支援合併讀取的來源（xlsx 家族與未知
+/// 副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開；第二次
+/// 才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_REBUILD_WARNING: &str =
-    "存檔只保留值與公式；樣式、合併、圖表、隱藏工作表不保留。再 :w 確認";
+    "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 
-/// 這份從檔案載入的文件，第一次存檔要不要提示重建（#165）。
-///
-/// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
-/// 提示，因為重建會丟掉讀取器沒帶進來的東西。
-fn needs_save_rebuild_warning(path: &Path) -> bool {
-    !crate::format::Format::is_csv(path)
+/// 從不讀合併的來源（目前 xls／xlsb／ods）載入時的重建警告（#169）：
+/// 來源的合併不會被保留，其餘重建損失照列。xls 的文案在 #174 翻轉。
+pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
+    "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
+
+/// 一次性重建警告的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
+/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildWarning {
+    /// 來源支援合併讀取：值、公式與合併都保留。
+    KeepMerges,
+    /// 來源不讀合併：來源的合併不保留。
+    DropSourceMerges,
 }
 
-/// CSV 存檔警告（#166）：這次寫出真的會丟東西時回傳要顯示的一句。
+impl RebuildWarning {
+    /// 顯示在狀態列的一句話（100 欄內）。
+    fn message(self) -> &'static str {
+        match self {
+            Self::KeepMerges => SAVE_REBUILD_WARNING,
+            Self::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
+        }
+    }
+}
+
+/// 這次從檔案載入的文件，第一次存檔要不要提示重建、提示哪一版（#165、
+/// #169）。
 ///
-/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存。兩者都沒有時
-/// 回 `None`（無損存檔不警告）。
+/// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
+/// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本只看來源 reader 的合併
+/// 能力（[`crate::format::Format::reads_merges`]）。
+fn rebuild_warning_for(path: &Path) -> Option<RebuildWarning> {
+    if crate::format::Format::is_csv(path) {
+        return None;
+    }
+    Some(if crate::format::Format::from_path(path).reads_merges() {
+        RebuildWarning::KeepMerges
+    } else {
+        RebuildWarning::DropSourceMerges
+    })
+}
+
+/// 當機復原的重建警告（#154、#169）：取回的內容存回主檔同樣會重建；復原
+/// 讀的是 xlsx autosave，合併一定讀得到，所以固定用「保留合併」版，即使
+/// 主檔格式原本不讀合併。CSV 沒有樣式可丟，不提示。
+fn recovery_rebuild_warning(path: &Path) -> Option<RebuildWarning> {
+    (!crate::format::Format::is_csv(path)).then_some(RebuildWarning::KeepMerges)
+}
+
+/// CSV 存檔警告（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
+///
+/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
+/// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
+/// 存檔不警告）。
+///
+/// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
+/// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
 fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> {
     let sheet = workbook.sheets.get(active_sheet);
     let formulas = sheet.map_or(0, |sheet| {
@@ -67,14 +113,23 @@ fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> 
             .count()
     });
     let other_sheets = workbook.sheets.len().saturating_sub(1);
-    match (formulas > 0, other_sheets > 0) {
-        (false, false) => None,
-        (true, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
-        (false, true) => Some(format!(
+    let merged = sheet.is_some_and(|sheet| !sheet.merges().is_empty());
+    match (formulas > 0, other_sheets > 0, merged) {
+        (false, false, false) => None,
+        (true, false, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
+        (false, true, false) => Some(format!(
             "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存。再 :w 確認"
         )),
-        (true, true) => Some(format!(
+        (true, true, false) => Some(format!(
             "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；只寫值，公式會變成值。再 :w 確認"
+        )),
+        (false, false, true) => Some("CSV 不保留合併。再 :w 確認".to_string()),
+        (true, false, true) => Some("CSV 只寫值，公式會變成值；不保留合併。再 :w 確認".to_string()),
+        (false, true, true) => Some(format!(
+            "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；不保留合併。再 :w 確認"
+        )),
+        (true, true, true) => Some(format!(
+            "CSV 只寫作用中工作表的值；其餘 {other_sheets} 張、公式與合併不存。再 :w 確認"
         )),
     }
 }
@@ -789,9 +844,9 @@ pub struct AppState {
     paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     file_path: Option<PathBuf>,
-    /// 存檔重建警告待顯示（#165）：從檔案載入的文件為 `true`；第一次
-    /// `:w`／`:wq` 顯示警告後清除，換文件時重設。
-    save_rebuild_warning_pending: bool,
+    /// 一次性存檔重建警告（#165、#169）：載入時記下版本；第一次 `:w`／
+    /// `:wq` 顯示後清除，換文件時重設。版本不從存檔目標推導。
+    save_rebuild_warning: Option<RebuildWarning>,
     /// CSV 寫出警告待確認（#166）：這次寫出會丟公式或多表時設；下一次
     /// `:w` 直接寫出，成功後清除。
     csv_save_warning_pending: bool,
@@ -881,7 +936,7 @@ impl AppState {
             range_edit: None,
             paste_unconfirmed: false,
             file_path: None,
-            save_rebuild_warning_pending: false,
+            save_rebuild_warning: None,
             csv_save_warning_pending: false,
             write_convention: WriteConvention::default(),
             saved_content,
@@ -1106,10 +1161,10 @@ impl AppState {
         self.file_path.as_deref()
     }
 
-    /// 存檔重建警告是否待顯示（測試查詢；#165）。
+    /// 存檔重建警告是否待顯示（測試查詢；#165、#169）。
     #[cfg(test)]
     pub fn save_rebuild_warning_pending(&self) -> bool {
-        self.save_rebuild_warning_pending
+        self.save_rebuild_warning.is_some()
     }
 
     /// Vim 開關（測試查詢）。
@@ -3566,12 +3621,14 @@ impl AppState {
         if is_csv {
             self.write_convention = convention;
         }
-        // #165、#166：CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出
-        // 成功才代表這份文件的重建提示已用過。
-        if !is_csv {
-            self.save_rebuild_warning_pending = false;
+        // #165、#166、#169：兩條警告路徑只在各自的目標寫成功後消耗，互不
+        // 污染。CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出成功才
+        // 代表這份文件的重建提示已用過，也不動 CSV 的確認旗標。
+        if is_csv {
+            self.csv_save_warning_pending = false;
+        } else {
+            self.save_rebuild_warning = None;
         }
-        self.csv_save_warning_pending = false;
         self.refresh_unsaved();
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
@@ -3680,9 +3737,9 @@ impl AppState {
         // #166：寫出慣例屬於文件；CSV 來源由載入端傳入，其餘預設。
         self.write_convention = convention;
         self.csv_save_warning_pending = false;
-        // #165：換文件是新的重建警告生命週期；載入端（含復原）在成功後
-        // 重新設定，空白簿維持不提示。
-        self.save_rebuild_warning_pending = false;
+        // #165、#169：換文件是新的重建警告生命週期；載入端（含復原）在
+        // 成功後重新設定版本，空白簿維持不提示。
+        self.save_rebuild_warning = None;
         // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
         self.mark_content_changed();
         self.refresh_unsaved();
@@ -3779,11 +3836,11 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
-                let warns = needs_save_rebuild_warning(&path);
+                let warning = rebuild_warning_for(&path);
                 let convention = loaded.write_convention.unwrap_or_default();
                 self.replace_document(loaded.workbook, Some(path), convention);
-                // #165：載入成功才設；CSV 沒有樣式可丟，不提示。
-                self.save_rebuild_warning_pending = warns;
+                // #165、#169：載入成功才設；版本依來源能力定案。
+                self.save_rebuild_warning = warning;
                 self.set_status(status);
             }
             Admitted::New(path) => {
@@ -3922,12 +3979,14 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// 這次 `:w` 要不要先顯示警告（#165、#166）：回 `Some` 表示已顯示、
-    /// 這次不寫。
+    /// 這次 `:w` 要不要先顯示警告（#165、#166、#169）：回 `Some` 表示已
+    /// 顯示、這次不寫。
     ///
     /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
-    /// 修掉的消耗順序）。`.xlsx` 目標用 #165 的一次性重建警告；`.csv` 目標
-    /// 只在這次寫出會丟公式或多表時警告，確認旗標留到成功存檔才清。
+    /// 修掉的消耗順序）。兩條路徑互不污染：`.xlsx` 目標用載入時定案的
+    /// 一次性重建警告（[`RebuildWarning`]）；`.csv` 目標只在這次寫出會丟
+    /// 公式、多表或作用中工作表的合併時警告，確認旗標留到該目標成功存檔
+    /// 才清。
     fn take_save_warning(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
             if self.csv_save_warning_pending {
@@ -3936,11 +3995,10 @@ impl AppState {
             let warning = csv_save_warning(&self.workbook, self.sheet)?;
             self.csv_save_warning_pending = true;
             Some(warning)
-        } else if self.save_rebuild_warning_pending {
-            self.save_rebuild_warning_pending = false;
-            Some(SAVE_REBUILD_WARNING.to_string())
         } else {
-            None
+            self.save_rebuild_warning
+                .take()
+                .map(|warning| warning.message().to_string())
         }
     }
 
@@ -4044,8 +4102,9 @@ impl AppState {
                 }
             }
             "q!" => {
-                // #165、#166：明示丟棄文件，兩種存檔警告的生命週期隨文件結束。
-                self.save_rebuild_warning_pending = false;
+                // #165、#166、#169：明示丟棄文件，兩種存檔警告的生命週期
+                // 隨文件結束。
+                self.save_rebuild_warning = None;
                 self.csv_save_warning_pending = false;
                 self.clear_current_autosave();
                 true
@@ -4536,9 +4595,9 @@ impl AppState {
                     baseline,
                     convention,
                 );
-                // #165：取回的內容存回主檔同樣會重建（主檔的樣式等會丟），
-                // 主檔格式需要提示時照樣警告一次；CSV 沒有樣式可丟。
-                self.save_rebuild_warning_pending = needs_save_rebuild_warning(&original);
+                // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
+                // xlsx autosave，合併一定在，所以固定用「保留合併」版。
+                self.save_rebuild_warning = recovery_rebuild_warning(&original);
                 // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
                 self.set_status(recovered_status(&original));

@@ -298,16 +298,24 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
     h.press(KeyCode::Enter)
 }
 
-/// 從檔案載入的文件的第一次存檔（#165）：不離開、只顯示共用警告文案。
+/// 從 xlsx 家族載入的文件的第一次存檔（#165、#169）：不離開、只顯示
+/// 「保留合併」版重建警告。
 ///
 /// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與警告文字。
 pub(crate) fn type_cmd_warns_rebuild(h: &mut Harness, s: &str) {
+    type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING);
+}
+
+/// 從不讀合併的來源（xls／xlsb／ods）載入的文件的第一次存檔（#169）：
+/// 顯示「來源的合併不保留」版（xls 的文案在 #174 翻轉）。
+pub(crate) fn type_cmd_warns_rebuild_without_merges(h: &mut Harness, s: &str) {
+    type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING_NO_SOURCE_MERGES);
+}
+
+/// 第一次存檔只顯示給定的重建警告：不離開、不寫檔。
+fn type_cmd_warns_rebuild_with(h: &mut Harness, s: &str, warning: &str) {
     assert!(!type_cmd(h, s), "the first save must not quit: {s}");
-    assert_eq!(
-        h.state.status(),
-        Some(crate::app::SAVE_REBUILD_WARNING),
-        "{s}"
-    );
+    assert_eq!(h.state.status(), Some(warning), "{s}");
 }
 
 pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
