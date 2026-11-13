@@ -122,3 +122,152 @@ fn autofit_used_range_skips_merged_anchor_text() {
         "the empty covered column keeps the default width"
     );
 }
+
+// ---- 顯示：裁剪、阻擋溢出、多列（#168） ----
+
+/// 畫面某格（欄名、列號）左緣的字元（空白格回 `" "`）。
+fn cell_symbol(h: &Harness, column_name: &str, row_label: &str) -> String {
+    let (x, y) = screen_cell(h, column_name, row_label);
+    h.terminal.backend().buffer()[(x, y)].symbol().to_string()
+}
+
+#[test]
+fn one_by_n_merge_shows_the_anchor_once_and_covered_cells_blank() {
+    let path = write_merge_fixture("one_by_n.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let screen = h.buffer_text();
+    assert_eq!(
+        screen.matches("Title").count(),
+        1,
+        "the anchor value appears exactly once:\n{screen}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "1"),
+        "T",
+        "the anchor carries the value"
+    );
+    assert_eq!(cell_symbol(&h, "B", "1"), " ", "a covered cell stays blank");
+    assert_eq!(cell_symbol(&h, "C", "1"), " ", "a covered cell stays blank");
+}
+
+#[test]
+fn anchor_text_is_clipped_at_the_region_right_edge() {
+    // 40 字 > A1:C1 的 36 格可用寬：前 36 字分散在三欄，尾端裁剪、不出區域。
+    let text = "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJ";
+    let path = write_merge_fixture("clipped.xlsx", &[(0, 0, 0, 2, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let screen = h.buffer_text();
+    assert!(
+        screen.contains("AAAABBBBCCCC"),
+        "the anchor head renders:\n{screen}"
+    );
+    assert!(
+        screen.contains("DDDDEEEEFFFF"),
+        "the anchor's own text may fill its covered cells:\n{screen}"
+    );
+    assert!(
+        screen.contains("GGGGHHHHIIII"),
+        "the last region column carries the third slice:\n{screen}"
+    );
+    assert!(
+        !screen.contains("JJJJ"),
+        "text past the region is clipped, not spilled:\n{screen}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "D", "1"),
+        " ",
+        "no glyph outside the region:\n{screen}"
+    );
+}
+
+#[test]
+fn any_merge_blocks_foreign_spill_from_the_left_even_when_empty() {
+    // A1 的長文字不得穿過空白錨點的 B1:D1 合併（結構格，不是空白格）。
+    let path = write_merge_fixture(
+        "blocked.xlsx",
+        &[(0, 1, 0, 3, "")],
+        &[(0, 0, "AAAABBBBCCCCDDDDEEEE")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let screen = h.buffer_text();
+    assert!(
+        screen.contains("AAAABBBBCCCC"),
+        "the foreign source renders up to its own width:\n{screen}"
+    );
+    assert!(
+        !screen.contains("DDDD"),
+        "the empty merge blocks the foreign continuation:\n{screen}"
+    );
+    assert_eq!(cell_symbol(&h, "B", "1"), " ", "the merge is a barrier");
+    assert_eq!(cell_symbol(&h, "C", "1"), " ", "the merge is a barrier");
+    assert_eq!(cell_symbol(&h, "D", "1"), " ", "the merge is a barrier");
+}
+
+#[test]
+fn multi_row_merge_shows_content_only_on_the_anchor_row() {
+    // A1:B3 的 3x2 合併：只有錨點列顯示內容，覆蓋列空白（v1 不做 row span）。
+    let path = write_merge_fixture("multi_row.xlsx", &[(0, 0, 2, 1, "tall")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "a 3-row merge must not grow the anchor row");
+    assert_eq!(y3, y1 + 2, "covered rows stay single-line");
+    assert!(
+        screen_row(&h, y1).contains("tall"),
+        "anchor row shows content"
+    );
+    assert!(
+        !screen_row(&h, y2).contains("tall"),
+        "the first covered row stays blank"
+    );
+    assert!(
+        !screen_row(&h, y3).contains("tall"),
+        "the second covered row stays blank"
+    );
+}
+
+#[test]
+fn partial_visibility_shows_the_anchor_text_slice() {
+    // 寬欄把 A1:C1 的錨點捲出左緣：B 要顯示錨點文字的續段切片，不是從頭。
+    let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let path = write_merge_fixture("partial.xlsx", &[(0, 0, 0, 2, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.stage_col_width(0, 40);
+    h.stage_col_width(1, 40);
+    h.place_cursor(0, 2);
+    h.render();
+    assert_eq!(
+        h.state.viewport().left,
+        1,
+        "the anchor column must scroll off-screen left"
+    );
+    let screen = h.buffer_text();
+    assert!(
+        screen.contains("opqrstuvwxyz"),
+        "the visible covered column shows the correct slice:\n{screen}"
+    );
+    assert!(
+        !screen.contains("ABCDEFGHIJ"),
+        "the head of the anchor text must stay off-screen:\n{screen}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "C", "1"),
+        " ",
+        "nothing spills past the region:\n{screen}"
+    );
+}
