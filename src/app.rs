@@ -358,20 +358,24 @@ fn opened_status(
     if merges.read_failures > 0 {
         notices.push(format!("合併讀取失敗 {} 張表", merges.read_failures));
     }
-    if merges.invalid > 0 {
-        notices.push(format!("無效合併 {} 筆", merges.invalid));
+    let applies = merges.applies;
+    if applies.invalid > 0 {
+        notices.push(format!("無效合併 {} 筆", applies.invalid));
     }
-    if merges.overlap > 0 {
-        notices.push(format!("重疊合併 {} 筆", merges.overlap));
+    if applies.overlap > 0 {
+        notices.push(format!("重疊合併 {} 筆", applies.overlap));
     }
-    if merges.oversized > 0 {
-        notices.push(format!("合併面積超過上限 {} 筆", merges.oversized));
+    if applies.oversized > 0 {
+        notices.push(format!("合併面積超過上限 {} 筆", applies.oversized));
     }
-    if merges.over_total > 0 {
-        notices.push(format!("合併總面積超過上限，略過 {} 筆", merges.over_total));
+    if applies.over_total > 0 {
+        notices.push(format!(
+            "合併總面積超過上限，略過 {} 筆",
+            applies.over_total
+        ));
     }
-    if merges.covered_values > 0 {
-        notices.push(format!("合併覆蓋格值丟棄 {} 格", merges.covered_values));
+    if applies.covered_values > 0 {
+        notices.push(format!("合併覆蓋格值丟棄 {} 格", applies.covered_values));
     }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())

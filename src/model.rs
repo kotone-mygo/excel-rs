@@ -514,7 +514,7 @@ impl MergeRect {
 
 /// 一次合併套用的分類計數（#174）：每一筆被跳過的原因，加上清掉的覆蓋值。
 ///
-/// 載入路徑把這個結構併進 [`crate::load::MergeSummary`]；格式模組與 `app`
+/// 載入路徑把這個結構嵌入 [`crate::load::MergeSummary`]；格式模組與 `app`
 /// 不各自重算分類。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MergeApplyCounts {
@@ -528,6 +528,17 @@ pub(crate) struct MergeApplyCounts {
     pub(crate) over_total: usize,
     /// 套用成功的區域所清掉的覆蓋格值數。
     pub(crate) covered_values: usize,
+}
+
+impl MergeApplyCounts {
+    /// 把另一批計數加進自己（`assemble` 的摘要彙總用）。
+    pub(crate) fn add(&mut self, other: Self) {
+        self.invalid += other.invalid;
+        self.overlap += other.overlap;
+        self.oversized += other.oversized;
+        self.over_total += other.over_total;
+        self.covered_values += other.covered_values;
+    }
 }
 
 /// 一次成功建立合併的結果（#170）。
