@@ -41,14 +41,14 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 存檔重建警告（#165、#169）：從支援合併讀取的來源（xlsx 家族與未知
-/// 副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開；第二次
-/// 才執行。文案要放進 100 欄狀態列（ADR-0036）。
+/// 存檔重建警告（#165、#169、#174）：從支援合併讀取的來源（xlsx／xls
+/// 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不
+/// 離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_REBUILD_WARNING: &str =
     "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 
-/// 從不讀合併的來源（目前 xls／xlsb／ods）載入時的重建警告（#169）：
-/// 來源的合併不會被保留，其餘重建損失照列。xls 的文案在 #174 翻轉。
+/// 從不讀合併的來源（xlsb／ods）載入時的重建警告（#169）：來源的合併不會
+/// 被保留，其餘重建損失照列。xls 在 #174 接上合併讀取後改用保留版。
 pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
     "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
 
@@ -351,6 +351,27 @@ fn opened_status(
     }
     if crate::format::Format::is_read_only(path) {
         notices.push(crate::format::READ_ONLY_SAVE_HINT.to_string());
+    }
+    // #174：合併降級只在真的發生時追加；沒有合併問題時既有提示與順序逐字
+    // 不變。讀取失敗依表、其餘依區域筆數，覆蓋值以格數計。
+    let merges = summary.merges;
+    if merges.read_failures > 0 {
+        notices.push(format!("合併讀取失敗 {} 張表", merges.read_failures));
+    }
+    if merges.invalid > 0 {
+        notices.push(format!("無效合併 {} 筆", merges.invalid));
+    }
+    if merges.overlap > 0 {
+        notices.push(format!("重疊合併 {} 筆", merges.overlap));
+    }
+    if merges.oversized > 0 {
+        notices.push(format!("合併面積超過上限 {} 筆", merges.oversized));
+    }
+    if merges.over_total > 0 {
+        notices.push(format!("合併總面積超過上限，略過 {} 筆", merges.over_total));
+    }
+    if merges.covered_values > 0 {
+        notices.push(format!("合併覆蓋格值丟棄 {} 格", merges.covered_values));
     }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())

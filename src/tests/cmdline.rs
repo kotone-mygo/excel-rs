@@ -220,9 +220,9 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
         Value::Error(CellError::Div0),
         "the fixture's B4 must be a non-formula error cell"
     );
-    // #165、#169：從 xls 載入的文件第一次 `:w` 只提示重建（來源合併不保留
-    // 版），第二次才寫。
-    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
+    // #165、#169、#174：從讀得到合併的 xls 載入的文件第一次 `:w` 只提示
+    // 重建（合併保留版），第二次才寫。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert!(out.exists(), "the second :w must write the target");
@@ -450,15 +450,15 @@ fn blank_new_documents_and_csv_do_not_warn_on_save() {
 
 #[test]
 fn save_rebuild_warning_wording_follows_the_source_capability() {
-    // #169：重建警告依來源能力分版，不依存檔目標。xlsx 家族（含未知副檔名
-    // 照 OOXML 讀）讀得到合併，說值、公式與合併保留；xls／xlsb／ods 目前
-    // 讀不到合併，說來源的合併不保留（xls 的文案在 #174 翻轉）。
+    // #169、#174：重建警告依來源能力分版，不依存檔目標。xlsx 家族（含未知
+    // 副檔名照 OOXML 讀）與 xls 家族讀得到合併，說值、公式與合併保留；
+    // xlsb／ods 沒有 merge API，說來源的合併不保留。
     const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
     const DROP: &str = "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
     let dir = TempDir::new("rebuild-wording");
     let cases: [(&str, std::path::PathBuf, &str); 4] = [
         ("xlsx", write_merged_xlsx(&dir, "merged.xlsx"), KEEP),
-        ("xls", committed_fixture("xls/date_1904.xls"), DROP),
+        ("xls", committed_fixture("xls/merge_cells.xls"), KEEP),
         ("xlsb", committed_fixture("xlsb/sparse.xlsb"), DROP),
         ("ods", committed_fixture("ods/date.ods"), DROP),
     ];
@@ -480,11 +480,12 @@ fn save_rebuild_warning_wording_follows_the_source_capability() {
 
 #[test]
 fn save_as_keeps_the_source_capability_warning_variant() {
-    // #169：版本在載入時定案；`:w <新路徑>` 不重新從目標推導。xls 來源先
-    // 存 CSV（不消耗重建警告）再存 `.xlsx`，仍是「來源合併不保留」版。
+    // #169、#174：版本在載入時定案；`:w <新路徑>` 不重新從目標推導。xlsb
+    // 來源先存 CSV（無損、不消耗重建警告）再存 `.xlsx`，仍是「來源合併不
+    // 保留」版——xls 在 #174 之後已是保留版，不再適用這個案例。
     const DROP: &str = "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
     let dir = TempDir::new("rebuild-source-variant");
-    let source = committed_fixture("xls/date_1904.xls");
+    let source = committed_fixture("xlsb/sparse.xlsb");
     let mut h = Harness::new(240, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
     let csv = dir.join("first.csv");

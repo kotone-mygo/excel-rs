@@ -12,7 +12,10 @@ use calamine::{CellErrorType, Data, DataRef};
 use thiserror::Error;
 
 use crate::encoding::{EncodingOutcome, WriteConvention};
-use crate::model::{Cell, CellError, Formula, MAX_SHEETS, MergeRect, Value, Workbook, Worksheet};
+use crate::model::{
+    Cell, CellError, Formula, MAX_MERGED_AREA, MAX_SHEETS, MergeApplyCounts, MergeRect, Value,
+    Workbook, Worksheet,
+};
 
 /// 讀取領域錯誤（#91、#124–#128）。
 ///
@@ -209,6 +212,68 @@ fn error_value(e: &CellErrorType) -> Value {
     })
 }
 
+/// calamine 的合併矩形（0-based inclusive）→ 模型矩形（#168、#174）。
+///
+/// xlsx 與 xls 的 merge API 都回 `Dimensions`；換算只有這一份，格式模組不
+/// 各自複製座標轉換。
+pub(crate) fn dimensions_to_merges(
+    dimensions: impl IntoIterator<Item = calamine::Dimensions>,
+) -> Vec<MergeRect> {
+    dimensions
+        .into_iter()
+        .map(|dimension| {
+            MergeRect::new(
+                dimension.start.0 as usize,
+                dimension.start.1 as usize,
+                dimension.end.0 as usize,
+                dimension.end.1 as usize,
+            )
+        })
+        .collect()
+}
+
+/// 合併載入摘要（#174）：讀不到與降級套用的分類計數。
+///
+/// 這些計數從不讓單表或整檔失敗：來源讀不到的合併整表丟棄、套用時無效／
+/// 重疊／超限的區域逐筆跳過，值都照常載入。`app` 只用這裡的總和組狀態列。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MergeSummary {
+    /// calamine 的合併讀取失敗（XML 錯誤或 panic）而整表沒有合併的次數；
+    /// 每張表最多一次。
+    pub(crate) read_failures: usize,
+    /// 不在 grid 內、方向反向或面積不大於 1 而跳過的區域。
+    pub(crate) invalid: usize,
+    /// 與已套用區域重疊而保留先出現者、跳過的區域。
+    pub(crate) overlap: usize,
+    /// 幾何合法但單筆面積超過 [`MAX_MERGED_AREA`] 而跳過的區域。
+    pub(crate) oversized: usize,
+    /// 超過全簿剩餘面積預算而跳過的區域。
+    pub(crate) over_total: usize,
+    /// 套用成功的合併區域所清掉的覆蓋格值數。
+    pub(crate) covered_values: usize,
+}
+
+impl MergeSummary {
+    /// 把一張表的合併摘要併進整份活頁簿的摘要。
+    fn merge(&mut self, other: Self) {
+        self.read_failures += other.read_failures;
+        self.invalid += other.invalid;
+        self.overlap += other.overlap;
+        self.oversized += other.oversized;
+        self.over_total += other.over_total;
+        self.covered_values += other.covered_values;
+    }
+
+    /// 把一次套用的分類計數加進摘要（`assemble` 是唯一呼叫端）。
+    fn absorb(&mut self, counts: MergeApplyCounts) {
+        self.invalid += counts.invalid;
+        self.overlap += counts.overlap;
+        self.oversized += counts.oversized;
+        self.over_total += counts.over_total;
+        self.covered_values += counts.covered_values;
+    }
+}
+
 /// CSV 載入的截斷旗標（#97）：超過載入上限時為 true。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CsvTruncation {
@@ -228,6 +293,8 @@ pub(crate) struct LoadSummary {
     pub(crate) truncation: CsvTruncation,
     /// 空字串、無法正規化或解析失敗，因而沒進模型的公式格數。
     pub(crate) dropped_formulas: usize,
+    /// 合併讀取與降級套用的分類計數（#174）。
+    pub(crate) merges: MergeSummary,
 }
 
 /// 由原始公式文字建公式格：非 xlsx reader 的唯一公式驗證點，也是
@@ -293,6 +360,7 @@ impl LoadSummary {
         self.truncation.rows |= other.truncation.rows;
         self.truncation.cols |= other.truncation.cols;
         self.dropped_formulas += other.dropped_formulas;
+        self.merges.merge(other.merges);
     }
 }
 
@@ -304,7 +372,7 @@ pub(crate) struct SheetLoad {
     /// 這張表貢獻的摘要；`assemble` 只在讀取成功時合併。
     pub(crate) summary: LoadSummary,
     /// 來源回報的原始合併矩形（未驗證、未套用；ADR-0029）。`assemble` 是唯一
-    /// 的驗證與套用點（[`Worksheet::apply_load_merges`]），格式模組不得自己
+    /// 的驗證與套用點（[`Worksheet::apply_load_merges_within`]），格式模組不得自己
     /// 套用或清除覆蓋格。xlsb／ods 沒有合併 API，永遠回空清單。
     pub(crate) merges: Vec<MergeRect>,
 }
@@ -367,23 +435,28 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
         return Err(too_many_sheets_error());
     }
     let mut summary = LoadSummary::default();
-    let mut sheets = Vec::with_capacity(names.len());
+    let mut workbook = Workbook {
+        sheets: Vec::with_capacity(names.len()),
+    };
     for name in names {
         match source.read_sheet(&name) {
             Ok(loaded) => {
                 let mut worksheet = loaded.worksheet;
                 summary.merge(loaded.summary);
-                // 格先載入、合併後套用（套用會清掉覆蓋格；D5）。
-                worksheet.apply_load_merges(loaded.merges);
-                sheets.push(worksheet);
+                // 格先載入、合併後套用（套用會清掉覆蓋格；D5）。全簿面積上限
+                // 只在這裡算一次：已套用的表加起來之後，這張表還能用多少。
+                let available = MAX_MERGED_AREA.saturating_sub(workbook.merged_area_total());
+                let counts = worksheet.apply_load_merges_within(loaded.merges, available);
+                summary.merges.absorb(counts);
+                workbook.sheets.push(worksheet);
             }
             // 與舊 loader 的容忍政策相同：單表讀不動留同名空表，開檔不失敗
             // （ADR-0025）。
-            Err(_) => sheets.push(Worksheet::new(name)),
+            Err(_) => workbook.sheets.push(Worksheet::new(name)),
         }
     }
     Ok(Loaded {
-        workbook: Workbook { sheets },
+        workbook,
         summary,
         encoding: source.encoding(),
         write_convention: source.write_convention(),
@@ -505,6 +578,7 @@ mod tests {
                 cols: false,
             },
             dropped_formulas: 2,
+            ..LoadSummary::default()
         };
         source.summaries[1] = LoadSummary {
             truncation: CsvTruncation {
@@ -512,6 +586,7 @@ mod tests {
                 cols: true,
             },
             dropped_formulas: 5,
+            ..LoadSummary::default()
         };
         source.fail[1] = true;
         let loaded = assemble(&mut source).expect("open");
@@ -534,6 +609,7 @@ mod tests {
                 cols: false,
             },
             dropped_formulas: 1,
+            ..LoadSummary::default()
         };
         source.summaries[1] = LoadSummary {
             truncation: CsvTruncation {
@@ -541,6 +617,7 @@ mod tests {
                 cols: true,
             },
             dropped_formulas: 2,
+            ..LoadSummary::default()
         };
         let loaded = assemble(&mut source).expect("open");
         assert_eq!(loaded.summary.dropped_formulas, 3);
@@ -580,6 +657,10 @@ mod tests {
         );
         assert_eq!(sheet.get(0, 1), Cell::default(), "covered value is cleared");
         assert_eq!(sheet.get(0, 2), Cell::default(), "covered value is cleared");
+        assert_eq!(
+            loaded.summary.merges.covered_values, 2,
+            "the discarded covered values are disclosed in the summary"
+        );
     }
 
     #[test]
@@ -603,6 +684,89 @@ mod tests {
             sheet.get(0, 3).value,
             Value::Text("kept".to_string()),
             "a dropped region must not clear its cells"
+        );
+        assert_eq!(loaded.summary.merges.invalid, 2, "single-cell and reversed");
+        assert_eq!(loaded.summary.merges.overlap, 1, "the later overlap");
+    }
+
+    #[test]
+    fn assemble_sums_merge_summaries_and_apply_counts_across_sheets() {
+        // #174：每張表的讀取失敗與套用分類都併進整簿摘要；成功表才計入。
+        let mut source = FakeSource::from_names(vec![
+            "first".to_string(),
+            "second".to_string(),
+            "broken".to_string(),
+        ]);
+        source.summaries[0].merges.read_failures = 1;
+        source.summaries[1].merges.read_failures = 2;
+        source.summaries[2].merges.read_failures = 5;
+        source.fail[2] = true;
+        source.merges[0] = vec![MergeRect::new(0, 0, 0, 0)];
+        source.merges[1] = vec![
+            MergeRect::new(0, 0, 0, 1),
+            MergeRect::new(0, 1, 0, 2),
+            MergeRect::new(1, 0, 1, 2),
+        ];
+        source.cells[1] = vec![((1, 1), Cell::from_input("covered"))];
+        let loaded = assemble(&mut source).expect("open");
+        assert_eq!(
+            loaded.summary.merges,
+            MergeSummary {
+                read_failures: 3,
+                invalid: 1,
+                overlap: 1,
+                oversized: 0,
+                over_total: 0,
+                covered_values: 1,
+            },
+            "read failures and apply counts sum, failed sheets do not leak"
+        );
+    }
+
+    #[test]
+    fn assemble_shares_the_workbook_merge_cap_across_sheets() {
+        // #174／ADR-0038：100,000 格是全簿合計。第一張表用掉 90,000 格，
+        // 第二張表的 20,000 格不套用，但格子值照常載入。
+        let mut source = FakeSource::from_names(vec!["big".to_string(), "more".to_string()]);
+        source.merges[0] = vec![MergeRect::new(0, 0, 899, 99)]; // 90,000 cells
+        source.merges[1] = vec![MergeRect::new(0, 0, 199, 99)]; // 20,000 cells
+        source.cells[1] = vec![((10, 10), Cell::from_input("keep me"))];
+        let loaded = assemble(&mut source).expect("open");
+
+        assert_eq!(loaded.summary.merges.over_total, 1);
+        assert_eq!(
+            loaded.workbook.sheets[0].merges(),
+            &[MergeRect::new(0, 0, 899, 99)]
+        );
+        assert!(
+            loaded.workbook.sheets[1].merges().is_empty(),
+            "the excess region is skipped, not the whole sheet"
+        );
+        assert_eq!(
+            loaded.workbook.sheets[1].get(10, 10).value,
+            Value::Text("keep me".to_string()),
+            "a skipped merge must not drop the underlying cell values"
+        );
+        assert_eq!(
+            loaded.workbook.merged_area_total(),
+            90_000,
+            "the whole-workbook total stays within the shared cap"
+        );
+    }
+
+    #[test]
+    fn assemble_counts_an_oversized_region_without_dropping_its_values() {
+        let mut source = FakeSource::from_names(vec!["huge".to_string()]);
+        // 1000 × 101 = 101,000 格：幾何合法，但單筆超過全簿 100,000 上限。
+        source.merges[0] = vec![MergeRect::new(0, 0, 999, 100)];
+        source.cells[0] = vec![((500, 50), Cell::from_input("survives"))];
+        let loaded = assemble(&mut source).expect("open");
+        assert_eq!(loaded.summary.merges.oversized, 1);
+        assert!(loaded.workbook.sheets[0].merges().is_empty());
+        assert_eq!(
+            loaded.workbook.sheets[0].get(500, 50).value,
+            Value::Text("survives".to_string()),
+            "an oversized merge is not applied, so its cells are not cleared"
         );
     }
 

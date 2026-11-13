@@ -169,16 +169,25 @@ impl Format {
         Self::from_path(path) == Self::Csv
     }
 
-    /// 這個格式的 reader 會不會讀取合併區域（#169）。
+    /// 這個格式的 reader 會不會讀取合併區域（#169、#174）。
     ///
-    /// xlsx 家族與未知副檔名（照 OOXML 讀）走 `XlsxSource`，讀得到合併；
-    /// xls 家族目前不讀（#174 接上後翻轉）；xlsb／ods 沒有 merge API；CSV
-    /// 沒有合併概念。存檔重建警告的文案只依這個能力分版，不從存檔目標或
-    /// 檔名推導——`:w <新路徑>` 不能改變載入時定案的版本（ADR-0038 §4）。
+    /// xlsx 家族與未知副檔名（照 OOXML 讀）走 `XlsxSource`，讀得到合併；xls
+    /// 家族在 #174 接上 calamine 已解析的 BIFF 合併；xlsb／ods 沒有 merge
+    /// API；CSV 沒有合併概念。存檔重建警告的文案只依這個能力分版，不從存檔
+    /// 目標或檔名推導——`:w <新路徑>` 不能改變載入時定案的版本（ADR-0038
+    /// §4）。
     pub(crate) fn reads_merges(self) -> bool {
         match self {
-            Self::Xlsx | Self::Xlsm | Self::Xltx | Self::Xltm | Self::Xlam | Self::Unknown => true,
-            Self::Xls | Self::Xlt | Self::Xla | Self::Xlsb | Self::Ods | Self::Csv => false,
+            Self::Xlsx
+            | Self::Xlsm
+            | Self::Xltx
+            | Self::Xltm
+            | Self::Xlam
+            | Self::Xls
+            | Self::Xlt
+            | Self::Xla
+            | Self::Unknown => true,
+            Self::Xlsb | Self::Ods | Self::Csv => false,
         }
     }
 }
@@ -307,14 +316,15 @@ mod tests {
 
     #[test]
     fn merge_reading_follows_the_source_reader() {
-        // #169：xlsx 家族與未知副檔名（照 OOXML 讀）讀得到合併；xls 家族
-        // 目前不讀（#174 接上 xls 合併後翻轉）；xlsb／ods／csv 不讀。
+        // #169、#174：xlsx 家族、xls 家族與未知副檔名（照 OOXML 讀）讀得到
+        // 合併；xlsb／ods／csv 沒有 merge API。
         for path in [
-            "a.xlsx", "a.xlsm", "a.xltx", "a.xltm", "a.xlam", "a.dat", "a",
+            "a.xlsx", "a.xlsm", "a.xltx", "a.xltm", "a.xlam", "a.xls", "a.xlt", "a.xla", "a.dat",
+            "a",
         ] {
             assert!(format(path).reads_merges(), "{path}");
         }
-        for path in ["a.xls", "a.xlt", "a.xla", "a.xlsb", "a.ods", "a.csv"] {
+        for path in ["a.xlsb", "a.ods", "a.csv"] {
             assert!(!format(path).reads_merges(), "{path}");
         }
     }

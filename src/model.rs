@@ -472,7 +472,7 @@ impl MergeRect {
     /// 是否是模型可接受的合併區域：落在 grid 內、方向正確、面積大於 1。
     ///
     /// 重疊不在此檢查（需要既有的區域清單），由
-    /// [`Worksheet::apply_load_merges`] 與之後的建立路徑統一擋下。
+    /// [`Worksheet::apply_load_merges_within`] 與之後的建立路徑統一擋下。
     pub fn is_valid(&self) -> bool {
         self.top <= self.bottom
             && self.left <= self.right
@@ -489,6 +489,24 @@ impl MergeRect {
             Address::new(0, self.bottom, self.right).to_a1()
         )
     }
+}
+
+/// 一次合併套用的分類計數（#174）：每一筆被跳過的原因，加上清掉的覆蓋值。
+///
+/// 載入路徑把這個結構併進 [`crate::load::MergeSummary`]；格式模組與 `app`
+/// 不各自重算分類。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MergeApplyCounts {
+    /// 不在 grid 內、方向反向或面積不大於 1 的區域。
+    pub(crate) invalid: usize,
+    /// 與已套用區域重疊而保留先出現者的區域。
+    pub(crate) overlap: usize,
+    /// 幾何合法但單筆面積超過 [`MAX_MERGED_AREA`] 的區域。
+    pub(crate) oversized: usize,
+    /// 單筆合法但超過全簿剩餘面積預算的區域。
+    pub(crate) over_total: usize,
+    /// 套用成功的區域所清掉的覆蓋格值數。
+    pub(crate) covered_values: usize,
 }
 
 /// 一次成功建立合併的結果（#170）。
@@ -632,7 +650,7 @@ impl Worksheet {
 
     /// 合併區域清單，依 `(top, left, bottom, right)` 排序（穩定）。
     ///
-    /// 排序是儲存不變量：`apply_load_merges` 與 `merge_selection` 都在寫入後
+    /// 排序是儲存不變量：`apply_load_merges_within` 與 `merge_selection` 都在寫入後
     /// 排序，所以 `file_content` 的穩定排序與 undo 快照相等性可以直接沿用。
     pub fn merges(&self) -> &[MergeRect] {
         &self.merges
@@ -710,22 +728,60 @@ impl Worksheet {
     /// 依檔案順序逐個驗證「在 grid 內、`top <= bottom`、`left <= right`、面積
     /// 大於 1、不與已套用區域重疊」，通過才加入；重疊保留先出現者。加入時清
     /// 空該區域的覆蓋格——直接移除稀疏格，不經過 [`Worksheet::set`]（那條路
-    /// 徑會拒絕覆蓋格寫入）。回傳被丟棄的覆蓋格值數，供 #174 的摘要揭露使用。
+    /// 徑會拒絕覆蓋格寫入）。
     ///
-    /// 驗證與套用只存在這裡：來源只回原始矩形（ADR-0029），建立路徑（#170）
-    /// 重用同一組規則與 [`Worksheet::clear_covered_cells`]。
-    pub(crate) fn apply_load_merges(&mut self, raw: impl IntoIterator<Item = MergeRect>) -> usize {
-        let mut discarded = 0;
+    /// 這是「一次套用整張表、上限就是全簿上限」的便利入口（測試與之後的建
+    /// 立路徑）；讀取路徑用 [`Self::apply_load_merges_within`] 帶入全簿剩餘
+    /// 預算。分類計數供 #174 的載入摘要揭露使用。
+    #[cfg(test)]
+    pub(crate) fn apply_load_merges(
+        &mut self,
+        raw: impl IntoIterator<Item = MergeRect>,
+    ) -> MergeApplyCounts {
+        let remaining = MAX_MERGED_AREA.saturating_sub(self.merged_area());
+        self.apply_load_merges_within(raw, remaining)
+    }
+
+    /// 在指定的全簿剩餘面積預算內套用原始合併區域（#174）。
+    ///
+    /// `area_budget` 是整份活頁簿還能增加的格數（呼叫端以
+    /// [`Workbook::merged_area_total`] 與 [`MAX_MERGED_AREA`] 算出，不重算
+    /// 上限）。分類順序固定：無效 → 重疊 → 單筆超過上限 → 超過總預算；被
+    /// 跳過的區域不清任何格、不佔預算，後續較小的區域仍可套用。驗證與套用
+    /// 只存在這裡：來源只回原始矩形（ADR-0029），建立路徑（#170）重用同一
+    /// 組規則與 [`Worksheet::clear_covered_cells`]。
+    pub(crate) fn apply_load_merges_within(
+        &mut self,
+        raw: impl IntoIterator<Item = MergeRect>,
+        area_budget: usize,
+    ) -> MergeApplyCounts {
+        let mut counts = MergeApplyCounts::default();
+        let mut remaining = area_budget;
         for merge in raw {
-            if !merge.is_valid() || self.merges.iter().any(|applied| applied.intersects(&merge)) {
+            if !merge.is_valid() {
+                counts.invalid += 1;
                 continue;
             }
-            discarded += self.clear_covered_cells(merge);
+            if self.merges.iter().any(|applied| applied.intersects(&merge)) {
+                counts.overlap += 1;
+                continue;
+            }
+            let area = merge.area();
+            if area > MAX_MERGED_AREA {
+                counts.oversized += 1;
+                continue;
+            }
+            if area > remaining {
+                counts.over_total += 1;
+                continue;
+            }
+            counts.covered_values += self.clear_covered_cells(merge);
             self.merges.push(merge);
+            remaining -= area;
         }
         // 儲存不變量：`merges()` 永遠排序。
         self.merges.sort_unstable();
-        discarded
+        counts
     }
 
     /// 清空該區域的覆蓋格並回傳清掉的格數（錨點內容永遠保留）。
@@ -2350,8 +2406,8 @@ mod tests {
         ws.set(0, 2, Cell::from_input("c")).unwrap();
         ws.set(1, 1, Cell::from_input("outside")).unwrap();
 
-        let discarded = ws.apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
-        assert_eq!(discarded, 2, "two covered values are discarded");
+        let counts = ws.apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(counts.covered_values, 2, "two covered values are discarded");
         assert_eq!(
             ws.get(0, 0).value,
             Value::Text("anchor".to_string()),
@@ -2364,6 +2420,62 @@ mod tests {
             Value::Text("outside".to_string()),
             "cells outside the region are untouched"
         );
+    }
+
+    #[test]
+    fn apply_load_merges_counts_every_drop_reason() {
+        // #174：套用時逐筆分類，不讓任何一種降級靜默。90,000 格先套用，
+        // 剩 10,000 格預算；20,000 格區域因此總量超過，2,000 格區域仍可塞進
+        // 剩下的預算（跳過超量的一筆，不停止套用）。
+        let mut ws = Worksheet::new("S");
+        let first = MergeRect::new(0, 0, 899, 99); // 90,000 cells
+        let over_total = MergeRect::new(1000, 0, 1199, 99); // 20,000 cells
+        let oversized = MergeRect::new(2000, 0, 2999, 100); // 101,000 cells
+        let fits = MergeRect::new(1200, 0, 1219, 99); // 2,000 cells
+        ws.set(899, 50, Cell::from_input("covered")).unwrap();
+        ws.set(1100, 50, Cell::from_input("kept")).unwrap();
+
+        let counts = ws.apply_load_merges([
+            first,
+            MergeRect::new(0, 0, 0, 0),                   // single cell
+            MergeRect::new(1, 1, 0, 1),                   // reversed rows
+            MergeRect::new(0, MAX_COLS - 1, 0, MAX_COLS), // out of grid
+            MergeRect::new(0, 99, 0, 100),                // 與 first 在 col 99 重疊
+            oversized,
+            over_total,
+            fits,
+        ]);
+
+        assert_eq!(counts.invalid, 3, "single cell, reversed and out of grid");
+        assert_eq!(counts.overlap, 1, "the later overlapping region is dropped");
+        assert_eq!(counts.oversized, 1, "one region above the area cap");
+        assert_eq!(counts.over_total, 1, "one region over the remaining budget");
+        assert_eq!(counts.covered_values, 1, "one covered value is discarded");
+        assert_eq!(
+            ws.merges(),
+            &[first, fits],
+            "file order applies first and keeps trying later smaller regions"
+        );
+        assert_eq!(ws.merged_area(), 92_000);
+        assert_eq!(ws.get(899, 50), Cell::default(), "covered value cleared");
+        assert_eq!(
+            ws.get(1100, 50).value,
+            Value::Text("kept".to_string()),
+            "a dropped region must not clear its cells"
+        );
+    }
+
+    #[test]
+    fn apply_load_merges_within_shares_a_workbook_budget() {
+        // #174：`assemble` 把全簿剩餘面積當預算傳進來；這張表不能自己重算
+        // 上限。3 + 3 格、預算 5：第一筆套用，第二筆總量超過。
+        let mut ws = Worksheet::new("S");
+        let first = MergeRect::new(0, 0, 0, 2);
+        let counts = ws.apply_load_merges_within([first, MergeRect::new(1, 0, 1, 2)], 5);
+        assert_eq!(counts.over_total, 1);
+        assert_eq!(counts.covered_values, 0);
+        assert_eq!(ws.merges(), &[first]);
+        assert_eq!(ws.merged_area(), 3);
     }
 
     #[test]

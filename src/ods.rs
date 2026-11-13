@@ -220,10 +220,25 @@ fn sheet_prefix(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::Loaded;
+    use crate::load::{Loaded, MergeSummary};
     use crate::model::{MAX_SHEETS, Value};
     use crate::test_support::committed_fixture;
     use std::path::PathBuf;
+
+    #[test]
+    fn ods_reads_no_merges() {
+        // #174：ods 沒有 merge API，維持不讀；摘要也沒有任何合併計數。
+        let Loaded {
+            workbook: wb,
+            summary,
+            ..
+        } = load_ods(&committed_fixture("ods/date.ods")).expect("date.ods must load");
+        assert!(
+            wb.sheets.iter().all(|sheet| sheet.merges().is_empty()),
+            "ods must not invent merged regions"
+        );
+        assert_eq!(summary.merges, MergeSummary::default());
+    }
 
     /// 讀一張 ODS：走 `io` 的分派，保留既有測試作為接線契約。
     fn load_ods(path: &Path) -> Result<Loaded, LoadError> {
