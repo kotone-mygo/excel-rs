@@ -1773,10 +1773,15 @@ fn help_directory_and_colon_help_list_the_merge_actions() {
     assert_eq!(m[0].action, "合併／取消合併");
     assert!(m[0].needs_vim, "M needs Vim enabled");
     for key in [":merge", ":unmerge"] {
-        let entry: Vec<_> = entries.iter().filter(|entry| entry.key == key).collect();
-        assert_eq!(entry.len(), 1, "directory must have exactly one {key}");
-        assert_eq!(entry[0].group, "命令區");
-        assert!(!entry[0].needs_vim, "{key} works with Vim off");
+        assert!(
+            m[0].desc.contains(key),
+            "the combined M row must name {key}: {}",
+            m[0].desc
+        );
+        assert!(
+            entries.iter().all(|entry| entry.key != key),
+            "{key} must not keep a separate row (help budget)"
+        );
     }
 
     let mut h = Harness::new(120, 95);
