@@ -513,11 +513,13 @@ fn hjkl_and_arrows_snap_to_the_anchor_and_skip_the_whole_region() {
     let mut h = open_fixture(&path);
     let _ = std::fs::remove_file(&path);
 
+    // 先到 B1，再往下踩進覆蓋的 B2：吸附錨點 A2。
+    h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
     assert_eq!(
         h.state.cursor(),
         (1, 0),
-        "j into a covered row must land on the anchor"
+        "j into a covered cell must land on the anchor"
     );
     h.press(KeyCode::Char('l'));
     assert_eq!(

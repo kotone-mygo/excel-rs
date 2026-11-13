@@ -2467,7 +2467,6 @@ impl AppState {
         self.sheet = snap.sheet;
         self.cursor_row = snap.cursor_row;
         self.cursor_col = snap.cursor_col;
-        self.ensure_sheet_valid();
         self.snap_cursor_to_anchor();
     }
 
