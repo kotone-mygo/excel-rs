@@ -8,7 +8,7 @@
 //! - `navigation` — cursor motion, jumps, used range, word motions, half-page.
 //! - `mouse` — clicks, wheel, follow, drag selection.
 //! - `layout` — wrap, row height, autofit.
-//! - `merge` — merged regions: load, display clipping/spill/wrap, status, ranges.
+//! - `merge` — merged regions: load, display, navigation, authoring, status, ranges.
 //! - `input` — Insert, multiline, formula recalc, precision, quote prefix.
 //! - `open` — multi-format open, failures, `:e`/`:new`, CSV, ODS.
 //! - `autosave` — production autosave tick, cleanup moments, failure visibility.

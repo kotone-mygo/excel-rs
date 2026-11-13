@@ -491,6 +491,15 @@ impl MergeRect {
     }
 }
 
+/// 一次成功建立合併的結果（#170）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MergeApplied {
+    /// 建立後的合併區域（已擴張吸收；錨點是 `rect.anchor()`）。
+    pub(crate) rect: MergeRect,
+    /// 被清除的非錨點非空格數（狀態列揭露用）。
+    pub(crate) cleared: usize,
+}
+
 /// 合併區域的結構軸：`model` 不得依賴 `structural`，因此自成一組。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeAxis {
@@ -623,8 +632,8 @@ impl Worksheet {
 
     /// 合併區域清單，依 `(top, left, bottom, right)` 排序（穩定）。
     ///
-    /// 排序是儲存不變量：`apply_load_merges` 與之後的建立路徑都在寫入後排序，
-    /// 所以 `file_content` 的穩定排序與 undo 快照相等性可以直接沿用。
+    /// 排序是儲存不變量：`apply_load_merges` 與 `merge_selection` 都在寫入後
+    /// 排序，所以 `file_content` 的穩定排序與 undo 快照相等性可以直接沿用。
     pub fn merges(&self) -> &[MergeRect] {
         &self.merges
     }
@@ -670,29 +679,58 @@ impl Worksheet {
     /// 徑會拒絕覆蓋格寫入）。回傳被丟棄的覆蓋格值數，供 #174 的摘要揭露使用。
     ///
     /// 驗證與套用只存在這裡：來源只回原始矩形（ADR-0029），建立路徑（#170）
-    /// 重用同一組規則。
+    /// 重用同一組規則與 [`Worksheet::clear_covered_cells`]。
     pub(crate) fn apply_load_merges(&mut self, raw: impl IntoIterator<Item = MergeRect>) -> usize {
         let mut discarded = 0;
         for merge in raw {
             if !merge.is_valid() || self.merges.iter().any(|applied| applied.intersects(&merge)) {
                 continue;
             }
-            // 只走稀疏格，成本與覆蓋格中的已用格成正比，不隨面積展開（#119）。
-            let covered: Vec<(usize, usize)> = self
-                .cells
-                .keys()
-                .filter(|&&(row, col)| merge.contains(row, col) && (row, col) != merge.anchor())
-                .copied()
-                .collect();
-            discarded += covered.len();
-            for key in covered {
-                self.cells.remove(&key);
-            }
+            discarded += self.clear_covered_cells(merge);
             self.merges.push(merge);
         }
         // 儲存不變量：`merges()` 永遠排序。
         self.merges.sort_unstable();
         discarded
+    }
+
+    /// 清空該區域的覆蓋格並回傳清掉的格數（錨點內容永遠保留）。
+    ///
+    /// 直接移除稀疏格，不經過 [`Worksheet::set`]（那條路徑會拒絕覆蓋格寫入）；
+    /// 只走稀疏格，成本與覆蓋格中的已用格成正比，不隨面積展開（#119）。
+    fn clear_covered_cells(&mut self, merge: MergeRect) -> usize {
+        let covered: Vec<(usize, usize)> = self
+            .cells
+            .keys()
+            .filter(|&&(row, col)| merge.contains(row, col) && (row, col) != merge.anchor())
+            .copied()
+            .collect();
+        for key in &covered {
+            self.cells.remove(key);
+        }
+        covered.len()
+    }
+
+    /// 取消包含該格的合併區域，回傳被移除的區域（錨點內容保留；#170）。
+    pub(crate) fn unmerge_at(&mut self, row: usize, col: usize) -> Option<MergeRect> {
+        let index = self
+            .merges
+            .iter()
+            .position(|merge| merge.contains(row, col))?;
+        Some(self.merges.remove(index))
+    }
+
+    /// 取消所有與矩形相交的合併區域，回傳被移除的區域（排序、錨點內容保留；#170）。
+    pub(crate) fn unmerge_intersecting(&mut self, bounds: MergeRect) -> Vec<MergeRect> {
+        let mut removed = Vec::new();
+        self.merges.retain(|merge| {
+            let keep = !merge.intersects(&bounds);
+            if !keep {
+                removed.push(*merge);
+            }
+            keep
+        });
+        removed
     }
 
     /// 這張表第一個被結構調整切過的合併區域（#173）。
@@ -1235,6 +1273,86 @@ impl Workbook {
     pub(crate) fn merged_area_total(&self) -> usize {
         self.sheets.iter().map(Worksheet::merged_area).sum()
     }
+
+    /// 建立合併（#170）：驗證、擴張吸收、全簿面積上限、清除覆蓋格都在這裡。
+    ///
+    /// `bounds` 是已正規化的選取矩形；單格是 no-op（回 `Ok(None)`，不寫入也
+    /// 不入歷史），反向或超出 grid 是防禦性拒絕。新區域等於選取與所有相交區
+    /// 域的聯集 bounding box（反覆到不動點），保證不重疊；面積上限以「全簿總
+    /// 和 − 被吸收面積 + 新面積」判定，超過 [`MAX_MERGED_AREA`] 回
+    /// [`ModelError::MergeTooLarge`] 且完全不改動（ADR-0038 §3）。
+    ///
+    /// 成功時移除被吸收的區域、清空新矩形內所有非錨點的非空格（回傳清除格
+    /// 數），再加入新區域並維持排序。錨點保留原內容；覆蓋格清除走私有儲存，
+    /// 不經過會拒絕覆蓋格寫入的 [`Worksheet::set`]。
+    pub(crate) fn merge_selection(
+        &mut self,
+        sheet: usize,
+        bounds: MergeRect,
+    ) -> Result<Option<MergeApplied>, ModelError> {
+        if bounds.top > bounds.bottom
+            || bounds.left > bounds.right
+            || bounds.bottom >= MAX_ROWS
+            || bounds.right >= MAX_COLS
+        {
+            return Err(ModelError::InvalidMerge(bounds));
+        }
+        if bounds.top == bounds.bottom && bounds.left == bounds.right {
+            return Ok(None);
+        }
+        let Some(worksheet) = self.sheets.get(sheet) else {
+            return Err(ModelError::InvalidMerge(bounds));
+        };
+        // 擴張吸收：選取與所有相交區域的聯集，重複到不再擴張（固定點）。
+        let mut rect = bounds;
+        loop {
+            let mut expanded = rect;
+            for merge in worksheet.merges() {
+                if merge.intersects(&rect) {
+                    expanded.top = expanded.top.min(merge.top);
+                    expanded.left = expanded.left.min(merge.left);
+                    expanded.bottom = expanded.bottom.max(merge.bottom);
+                    expanded.right = expanded.right.max(merge.right);
+                }
+            }
+            if expanded == rect {
+                break;
+            }
+            rect = expanded;
+        }
+        let absorbed: Vec<MergeRect> = worksheet
+            .merges()
+            .iter()
+            .copied()
+            .filter(|merge| merge.intersects(&rect))
+            .collect();
+        // 選取恰好就是一個既有區域（含被完全包住而擴張成同一區）：no-op。
+        if absorbed.len() == 1 && absorbed[0] == rect {
+            return Ok(None);
+        }
+        let absorbed_area: usize = absorbed.iter().map(MergeRect::area).sum();
+        let total_after = self.merged_area_total() - absorbed_area + rect.area();
+        if total_after > MAX_MERGED_AREA {
+            return Err(ModelError::MergeTooLarge { area: total_after });
+        }
+        // 通過所有檢查才動狀態，拒絕路徑不留半套變更。
+        let worksheet = self
+            .sheets
+            .get_mut(sheet)
+            .expect("the sheet index was checked above");
+        worksheet.merges.retain(|merge| !absorbed.contains(merge));
+        let cleared = worksheet.clear_covered_cells(rect);
+        worksheet.merges.push(rect);
+        worksheet.merges.sort_unstable();
+        debug_assert!(
+            worksheet
+                .merges
+                .windows(2)
+                .all(|pair| !pair[0].intersects(&pair[1])),
+            "authored merges never overlap"
+        );
+        Ok(Some(MergeApplied { rect, cleared }))
+    }
 }
 
 /// 範圍：由對角兩格決定的矩形格集合。
@@ -1381,6 +1499,10 @@ pub enum ModelError {
     CoveredCell { row: usize, col: usize },
     /// 結構調整會切過合併區域：先取消合併（ADR-0038 §5、#173）。
     MergeCut(MergeRect),
+    /// 建立合併的矩形本身無效（反向或超出 grid；單格是 no-op 不是錯誤）。
+    InvalidMerge(MergeRect),
+    /// 建立合併後的全簿面積會超過 [`MAX_MERGED_AREA`]（#170）。
+    MergeTooLarge { area: usize },
 }
 
 impl fmt::Display for ModelError {
@@ -1397,6 +1519,10 @@ impl fmt::Display for ModelError {
             ),
             Self::MergeCut(merge) => {
                 write!(f, "合併區域 {} 會被切過；先取消合併", merge.to_a1())
+            }
+            Self::InvalidMerge(merge) => write!(f, "合併區域 {} 無效", merge.to_a1()),
+            Self::MergeTooLarge { area } => {
+                write!(f, "合併後總面積 {area} 格超過上限 {MAX_MERGED_AREA} 格")
             }
         }
     }
@@ -2280,6 +2406,188 @@ mod tests {
             MAX_MERGED_AREA, 100_000,
             "the cap is 100,000 cells per workbook"
         );
+    }
+
+    // ---- 合併建立與取消（#170） ----
+
+    #[test]
+    fn merge_selection_absorbs_touching_regions_and_clears_non_anchor_cells() {
+        let mut wb = Workbook::new();
+        // A1:B1 與 C2:D2 兩個既有區域；B1:C2 的選取把兩者吸收成 A1:D2。
+        wb.sheets[0].apply_load_merges([
+            MergeRect::new(0, 0, 0, 1),
+            MergeRect::new(1, 2, 1, 3),
+            MergeRect::new(3, 5, 3, 6),
+        ]);
+        wb.sheets[0].set(0, 0, Cell::from_input("title")).unwrap();
+        wb.sheets[0].set(0, 2, Cell::from_input("c1")).unwrap();
+        wb.sheets[0].set(1, 1, Cell::from_input("b2")).unwrap();
+        // (1,2) 是 C2:D2 的錨點，仍是可寫格。
+        wb.sheets[0]
+            .set(1, 2, Cell::from_input("absorbed anchor"))
+            .unwrap();
+
+        let applied = wb
+            .merge_selection(0, MergeRect::new(0, 1, 1, 2))
+            .unwrap()
+            .expect("a multi-cell selection merges");
+
+        assert_eq!(applied.rect, MergeRect::new(0, 0, 1, 3));
+        assert_eq!(
+            applied.cleared, 3,
+            "C1、B2 與被吸收區域的 C2 錨點內容都被清除"
+        );
+        assert_eq!(
+            wb.sheets[0].merges(),
+            &[MergeRect::new(0, 0, 1, 3), MergeRect::new(3, 5, 3, 6)],
+            "absorbed regions are replaced by one sorted region"
+        );
+        assert_eq!(
+            wb.sheets[0].get(0, 0).value,
+            Value::Text("title".to_string()),
+            "the new anchor keeps its content"
+        );
+        for (row, col) in [(0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)] {
+            assert_eq!(
+                wb.sheets[0].get(row, col),
+                Cell::default(),
+                "covered cell ({row},{col}) is empty"
+            );
+        }
+        assert_eq!(wb.merged_area_total(), 8 + 2);
+        for pair in wb.sheets[0].merges().windows(2) {
+            assert!(
+                !pair[0].intersects(&pair[1]),
+                "stored regions never overlap"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_selection_single_cell_and_identical_region_are_noops() {
+        let mut wb = Workbook::new();
+        wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        wb.sheets[0].set(0, 0, Cell::from_input("title")).unwrap();
+        let before = wb.clone();
+
+        assert_eq!(
+            wb.merge_selection(0, MergeRect::new(0, 0, 0, 0)),
+            Ok(None),
+            "a single-cell selection is a no-op, not an error"
+        );
+        assert_eq!(wb, before);
+        assert_eq!(
+            wb.merge_selection(0, MergeRect::new(0, 0, 0, 2)),
+            Ok(None),
+            "the identical region is a no-op"
+        );
+        assert_eq!(wb, before);
+        assert_eq!(
+            wb.merge_selection(0, MergeRect::new(0, 0, 0, 1)),
+            Ok(None),
+            "a selection inside the region expands to the identical region"
+        );
+        assert_eq!(wb, before);
+    }
+
+    #[test]
+    fn merge_selection_enforces_the_whole_workbook_cap_without_partial_change() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        // Sheet1 已有 89,000 格；Data 的 6,000 格被吸收後新增到 10,000 仍在限內。
+        wb.merge_selection(0, MergeRect::new(0, 0, 9, 8899))
+            .unwrap()
+            .expect("89,000 cells fit under the cap");
+        wb.sheets[1].apply_load_merges([MergeRect::new(0, 0, 0, 5999)]);
+        wb.merge_selection(1, MergeRect::new(0, 5999, 0, 9999))
+            .unwrap()
+            .expect("absorbed area is subtracted before the cap check");
+        assert_eq!(wb.merged_area_total(), 99_000, "89,000 + (10,000 - 6,000)");
+
+        // 剛好打滿 100,000 仍可建立。
+        wb.merge_selection(1, MergeRect::new(1, 0, 1, 999))
+            .unwrap()
+            .expect("the cap is inclusive");
+        assert_eq!(wb.merged_area_total(), MAX_MERGED_AREA);
+
+        // 再多 2 格超過：拒絕且整本簿完全不變。
+        let before = wb.clone();
+        assert_eq!(
+            wb.merge_selection(1, MergeRect::new(1, 1000, 1, 1001)),
+            Err(ModelError::MergeTooLarge { area: 100_002 })
+        );
+        assert_eq!(
+            wb, before,
+            "a rejected over-cap merge leaves no partial change"
+        );
+    }
+
+    #[test]
+    fn merge_selection_rejects_invalid_rectangles_without_change() {
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("x")).unwrap();
+        let before = wb.clone();
+        for bounds in [
+            MergeRect::new(1, 0, 0, 0),                   // reversed rows
+            MergeRect::new(0, 2, 0, 1),                   // reversed columns
+            MergeRect::new(0, MAX_COLS - 1, 0, MAX_COLS), // past XFD
+            MergeRect::new(MAX_ROWS - 1, 0, MAX_ROWS, 0), // past the last row
+        ] {
+            assert_eq!(
+                wb.merge_selection(0, bounds),
+                Err(ModelError::InvalidMerge(bounds)),
+                "{bounds:?}"
+            );
+            assert_eq!(wb, before, "an invalid rectangle changes nothing");
+        }
+    }
+
+    #[test]
+    fn unmerge_removes_only_the_region_and_keeps_anchor_content() {
+        let mut ws = Worksheet::new("S");
+        let first = MergeRect::new(0, 0, 0, 1);
+        let second = MergeRect::new(0, 3, 1, 4);
+        ws.apply_load_merges([first, second]);
+        ws.set(0, 0, Cell::from_input("first")).unwrap();
+        ws.set(0, 3, Cell::from_input("second")).unwrap();
+
+        assert_eq!(
+            ws.unmerge_at(0, 1),
+            Some(first),
+            "a covered cell resolves to its region"
+        );
+        assert_eq!(ws.merges(), &[second], "only that region is removed");
+        assert_eq!(
+            ws.get(0, 0).value,
+            Value::Text("first".to_string()),
+            "the anchor keeps its content"
+        );
+        assert_eq!(ws.unmerge_at(0, 1), None, "the region is gone");
+        assert_eq!(ws.merges(), &[second], "the other region stays");
+    }
+
+    #[test]
+    fn unmerge_intersecting_removes_every_touched_region_and_returns_them() {
+        let mut ws = Worksheet::new("S");
+        let a = MergeRect::new(0, 0, 0, 1);
+        let b = MergeRect::new(0, 3, 1, 4);
+        let c = MergeRect::new(2, 0, 2, 1);
+        ws.apply_load_merges([a, b, c]);
+        ws.set(0, 0, Cell::from_input("a")).unwrap();
+        ws.set(0, 3, Cell::from_input("b")).unwrap();
+        ws.set(2, 0, Cell::from_input("c")).unwrap();
+
+        let removed = ws.unmerge_intersecting(MergeRect::new(0, 1, 1, 3));
+        assert_eq!(removed, vec![a, b], "both touched regions, sorted");
+        assert_eq!(ws.merges(), &[c], "outside regions stay");
+        assert_eq!(ws.get(0, 0).value, Value::Text("a".to_string()));
+        assert_eq!(ws.get(0, 3).value, Value::Text("b".to_string()));
+        assert!(
+            ws.unmerge_intersecting(MergeRect::new(5, 5, 5, 6))
+                .is_empty(),
+            "a region-free rectangle removes nothing"
+        );
+        assert_eq!(ws.merges(), &[c]);
     }
 
     #[test]

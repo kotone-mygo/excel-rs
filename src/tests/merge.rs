@@ -1,5 +1,6 @@
-//! 合併區域（#168、#173）：xlsx 讀取後的可見行為——裁剪、阻擋溢出、折行、整區著色、
-//! 狀態列範圍、使用範圍與自動適寬；以及列／欄結構調整的拒絕與平移。
+//! 合併區域（#167）：xlsx 讀取後的可見行為——裁剪、阻擋溢出、折行、整區著色、
+//! 狀態列範圍、使用範圍與自動適寬；列／欄結構調整的拒絕與平移；以及 #170 的
+//! 建立／取消（`M`、`:merge`、`:unmerge`、`.`、undo 與存檔重開）。
 //!
 //! 主要接縫是 `Harness` + 真實暫存 xlsx（`:e <path>`，ADR-0015）；fixture 由
 //! `rust_xlsxwriter` 現場產生，不提交二進位檔。
@@ -9,9 +10,10 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyModifiers};
 use rust_xlsxwriter::{Format, Workbook as XlsxWorkbook};
 
-use crate::model::DEFAULT_COL_WIDTH;
+use crate::model::{DEFAULT_COL_WIDTH, MergeRect};
 
 use crate::test_support::*;
+use crate::vim::Mode;
 
 // ---- fixture（#168）：rust_xlsxwriter 現場產生含合併的 xlsx ----
 
@@ -1278,4 +1280,435 @@ fn sheet_rename_and_move_keep_merges_and_delete_drops_them_with_undo() {
         status.contains("Nums!B2:C3"),
         "undo restores the deleted sheet's merge:\n{status}"
     );
+}
+
+// ---- 建立與取消合併：:merge／:unmerge／M／.／存檔重開（#170） ----
+
+#[test]
+fn visual_m_merges_selection_clears_other_cells_and_undoes_as_one_step() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "title");
+    put_cell(&mut h, 0, 1, "b");
+    put_cell(&mut h, 0, 2, "c");
+
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+
+    assert_eq!(
+        h.state.status(),
+        Some("合併 A1:C1；清除 2 格內容"),
+        "the status discloses the range and how many cells were cleared"
+    );
+    assert_eq!(h.state.cursor(), (0, 0), "the cursor lands on the anchor");
+    assert_eq!(h.state.mode(), Mode::Normal, "merge exits Visual");
+    assert_eq!(h.state.selection().anchor, None);
+    assert_eq!(h.state.undo_depth(), 1, "one commit, one undo entry");
+    assert_eq!(h.state.last_undo_label(), Some("合併"));
+    assert!(h.state.is_dirty(), "a merge is file content");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 0, 2)]
+    );
+    assert_eq!(h.state.cell_text(0, 0), "title", "the anchor keeps content");
+    assert_eq!(h.state.cell_text(0, 1), "");
+    assert_eq!(h.state.cell_text(0, 2), "");
+
+    // 一筆 undo 還原全部清除的內容與區域。
+    h.press(KeyCode::Char('u'));
+    assert!(
+        h.state.workbook_snapshot().sheets[0].merges().is_empty(),
+        "undo removes the region"
+    );
+    assert_eq!(h.state.cell_text(0, 1), "b");
+    assert_eq!(h.state.cell_text(0, 2), "c");
+    assert_eq!(
+        h.state.cursor(),
+        (0, 2),
+        "undo restores the pre-merge cursor"
+    );
+
+    // 重做把合併與清除一起帶回來。
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 0, 2)]
+    );
+    assert_eq!(h.state.cell_text(0, 1), "");
+}
+
+#[test]
+fn single_cell_and_identical_region_merges_are_silent_noops() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "title");
+    put_cell(&mut h, 0, 1, "b");
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.undo_depth(), 1);
+    let merged = h.state.workbook_snapshot();
+    let status = h.state.status().map(str::to_string);
+
+    // Visual 單格（未合併的格）：no-op，不寫狀態、不推歷史。
+    h.place_cursor(5, 5);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.status().map(str::to_string), status);
+    assert_eq!(h.state.workbook_snapshot(), merged);
+    assert!(h.state.is_visual(), "a no-op keeps the selection");
+    h.press(KeyCode::Char('q'));
+
+    // 選取已合併的格：selected_bounds 擴張成同一區域，no-op。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.undo_depth(), 1, "identical region adds no history");
+    assert_eq!(h.state.status().map(str::to_string), status);
+    assert_eq!(h.state.workbook_snapshot(), merged);
+    assert!(h.state.is_visual());
+}
+
+#[test]
+fn visual_colon_merge_merges_and_normal_colon_merge_is_refused() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "title");
+    put_cell(&mut h, 0, 1, "b");
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    assert!(!type_cmd(&mut h, "merge"));
+    assert_eq!(
+        h.state.status(),
+        Some("合併 A1:B1；清除 1 格內容"),
+        "Visual :merge uses the selection captured at :"
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 0, 1)]
+    );
+
+    // Normal `:merge` 需要多格選取：拒絕、不寫入、不入歷史。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.cursor(), (0, 1), "undo restores the Visual cursor");
+    assert!(!type_cmd(&mut h, "merge"));
+    assert_eq!(h.state.status(), Some("選取單格不能合併"));
+    assert_eq!(h.state.undo_depth(), 0, "the refusal records no history");
+    assert!(
+        h.state.workbook_snapshot().sheets[0].merges().is_empty(),
+        "the refusal writes nothing"
+    );
+
+    // 參數不是這個命令的形狀。
+    assert!(!type_cmd(&mut h, "merge now"));
+    assert_eq!(h.state.status(), Some("用法：:merge（無參數）"));
+    assert_eq!(h.state.undo_depth(), 0);
+}
+
+#[test]
+fn normal_m_unmerges_and_visual_colon_unmerge_removes_intersecting_regions() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "A");
+    put_cell(&mut h, 0, 2, "C");
+    // A1:B1 與 C1:D1 兩個合併（皆由 Visual M 建立）。
+    for left in [0u16, 2] {
+        h.place_cursor(0, left.into());
+        h.press(KeyCode::Char('v'));
+        h.press(KeyCode::Char('l'));
+        h.press(KeyCode::Char('M'));
+    }
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 0, 1), MergeRect::new(0, 2, 0, 3)]
+    );
+
+    // Normal `M` 取消所在區域：只拆版面，錨點內容留著。
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.status(), Some("取消合併 A1:B1"));
+    assert_eq!(h.state.cursor(), (0, 0), "the cursor lands on the anchor");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 2, 0, 3)],
+        "only the cursor's region is removed"
+    );
+    assert_eq!(
+        h.state.cell_text(0, 0),
+        "A",
+        "unmerge keeps the anchor value"
+    );
+
+    // undo 把區域帶回來，內容本來就沒動。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 0, 1), MergeRect::new(0, 2, 0, 3)]
+    );
+    assert_eq!(h.state.cell_text(0, 0), "A");
+
+    // Visual `:unmerge` 移除選取內所有相交區域。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    for _ in 0..3 {
+        h.press(KeyCode::Char('l'));
+    }
+    assert!(!type_cmd(&mut h, "unmerge"));
+    assert_eq!(h.state.status(), Some("取消合併 A1:B1、C1:D1"));
+    assert!(
+        h.state.workbook_snapshot().sheets[0].merges().is_empty(),
+        "every intersecting region is removed"
+    );
+    assert_eq!(h.state.cell_text(0, 0), "A");
+    assert_eq!(h.state.cell_text(0, 2), "C");
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "the cursor lands on the first anchor"
+    );
+    assert_eq!(h.state.mode(), Mode::Normal);
+
+    // 沒有合併時只揭露，不寫入、不入歷史。
+    let depth = h.state.undo_depth();
+    h.place_cursor(5, 5);
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.status(), Some("此格沒有合併"));
+    assert_eq!(h.state.undo_depth(), depth);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    assert!(!type_cmd(&mut h, "unmerge"));
+    assert_eq!(h.state.status(), Some("此範圍沒有合併"));
+    assert_eq!(h.state.undo_depth(), depth);
+}
+
+#[test]
+fn m_requires_vim_and_count_prefix_is_ignored() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "A");
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    // Vim 關閉：`M` 不翻譯（合併保留）；`:unmerge` 命令不受影響。
+    assert!(!type_cmd(&mut h, "set vim off"));
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('M'));
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 0, 1)],
+        "M needs Vim on"
+    );
+    assert_eq!(h.state.undo_depth(), 1);
+    assert!(!type_cmd(&mut h, "unmerge"));
+    assert_eq!(h.state.status(), Some("取消合併 A1:B1"));
+    assert_eq!(h.state.undo_depth(), 2);
+
+    // count 前綴丟棄：`3M` 與 `M` 相同（一次取消、一筆歷史）。
+    assert!(!type_cmd(&mut h, "set vim on"));
+    h.state.undo();
+    assert_eq!(h.state.undo_depth(), 1);
+    h.place_cursor(0, 0);
+    press_digits(&mut h, "3");
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.status(), Some("取消合併 A1:B1"));
+    assert_eq!(h.state.undo_depth(), 2, "one unmerge, not three");
+}
+
+#[test]
+fn dot_replays_merge_and_unmerge_at_the_current_cell() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "a");
+    put_cell(&mut h, 0, 1, "b");
+    put_cell(&mut h, 1, 0, "a2");
+    put_cell(&mut h, 1, 1, "b2");
+
+    // 記住 1x2 的選取尺寸。
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.status(), Some("合併 A1:B1；清除 1 格內容"));
+
+    // `.` 在當前格重播同一尺寸，重新清除與計數。
+    h.place_cursor(1, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("合併 A2:B2；清除 1 格內容"));
+    assert_eq!(h.state.cursor(), (1, 0));
+    assert_eq!(h.state.cell_text(1, 0), "a2");
+    assert_eq!(h.state.cell_text(1, 1), "");
+    assert_eq!(h.state.undo_depth(), 2);
+
+    // 同一格再 `.`：與既有區域相同，no-op 不推歷史。
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.undo_depth(), 2, "an identical replay is a no-op");
+
+    // 再往下一列：空格，狀態不再帶清除句。
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("合併 A3:B3"));
+    assert_eq!(h.state.undo_depth(), 3);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[
+            MergeRect::new(0, 0, 0, 1),
+            MergeRect::new(1, 0, 1, 1),
+            MergeRect::new(2, 0, 2, 1),
+        ]
+    );
+
+    // 取消合併也可重播：先拆 A3:B3，再到 A1 用 `.` 拆同一尺寸的區域。
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.status(), Some("取消合併 A3:B3"));
+    assert_eq!(h.state.undo_depth(), 4);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("取消合併 A1:B1"));
+    assert_eq!(h.state.undo_depth(), 5);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(1, 0, 1, 1)],
+        "the replay removes the same-size region at the current cell"
+    );
+
+    // 區域空著的格重播取消合併：no-op，不推歷史。
+    h.place_cursor(5, 5);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("此格沒有合併"));
+    assert_eq!(h.state.undo_depth(), 5, "a region-free replay is a no-op");
+}
+
+#[test]
+fn authored_merge_survives_save_and_reopen_and_unmerge_leaves_merge_cells() {
+    let path = tmp_path("170_save_reopen.xlsx");
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "title");
+    put_cell(&mut h, 0, 1, "b");
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+    h.stage_file_path(path.clone());
+    assert!(
+        !type_cmd(&mut h, "w"),
+        "a new document saves without warning"
+    );
+    assert!(path.exists(), ":w must write the file");
+    assert!(!h.state.is_dirty());
+    let xml = sheet_xml(&path);
+    assert!(
+        xml.contains(r#"<mergeCell ref="A1:B1"/>"#),
+        "the saved xlsx carries the merge: {xml}"
+    );
+
+    // 重開：合併與錨點值都在，Normal 狀態列顯示完整範圍。
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        vec![MergeRect::new(0, 0, 0, 1)]
+    );
+    assert_eq!(h.state.cell_text(0, 0), "title");
+    h.place_cursor(0, 0);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:B1"),
+        "reopened Normal status shows the full range:\n{status}"
+    );
+
+    // 取消合併後再存：`<mergeCells>` 消失。
+    assert!(!type_cmd(&mut h, "unmerge"));
+    assert!(h.state.workbook_snapshot().sheets[0].merges().is_empty());
+    type_cmd_warns_rebuild(&mut h, "w");
+    assert!(!type_cmd(&mut h, "w"));
+    let xml = sheet_xml(&path);
+    assert!(
+        !xml.contains("<mergeCell"),
+        "the unmerged save has no mergeCells: {xml}"
+    );
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert!(
+        h.state.workbook_snapshot().sheets[0].merges().is_empty(),
+        "reopening the unmerged save has no region"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn over_cap_merge_is_refused_before_the_commit_and_writes_nothing() {
+    let mut h = Harness::new(80, 20);
+    // 10 列 × 10,000 欄 = 100,000 格，剛好打滿全簿上限。
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "9999");
+    h.press(KeyCode::Char('l'));
+    press_digits(&mut h, "9");
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.undo_depth(), 1, "the boundary merge is accepted");
+    let before = h.state.workbook_snapshot();
+
+    // 再選 1×1,001 格：總面積 101,001 超過上限，commit 之前拒絕。
+    h.place_cursor(10, 0);
+    h.press(KeyCode::Char('v'));
+    press_digits(&mut h, "1000");
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+
+    assert_eq!(
+        h.state.status(),
+        Some("合併後總面積 101001 格超過上限 100000 格"),
+        "the refusal discloses the reason"
+    );
+    assert_eq!(h.state.undo_depth(), 1, "no undo entry for a refused merge");
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        before,
+        "the refused merge leaves the workbook untouched"
+    );
+}
+
+#[test]
+fn help_directory_and_colon_help_list_the_merge_actions() {
+    // #170：`M`（Normal/Visual 共用一列）與 `:merge`／`:unmerge` 都在目錄，
+    // 命令列的兩條是 Vim 無關；`:help` 狀態列也提到。
+    let entries = crate::vim::help_entries();
+    let m: Vec<_> = entries.iter().filter(|entry| entry.key == "M").collect();
+    assert_eq!(m.len(), 1, "directory must have exactly one M entry");
+    assert_eq!(m[0].group, "Visual 與剪貼結構");
+    assert_eq!(m[0].action, "合併／取消合併");
+    assert!(m[0].needs_vim, "M needs Vim enabled");
+    for key in [":merge", ":unmerge"] {
+        let entry: Vec<_> = entries.iter().filter(|entry| entry.key == key).collect();
+        assert_eq!(entry.len(), 1, "directory must have exactly one {key}");
+        assert_eq!(entry[0].group, "命令區");
+        assert!(!entry[0].needs_vim, "{key} works with Vim off");
+    }
+
+    let mut h = Harness::new(120, 95);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    let text = h.buffer_text();
+    for want in [":merge", ":unmerge"] {
+        assert!(
+            text.contains(want),
+            "help overlay must list {want}:\n{text}"
+        );
+    }
+    // CJK 字寬讓 buffer 逐格含空白；去空白後比對整列文案。
+    let compact: String = text.chars().filter(|c| *c != ' ').collect();
+    for want in ["合併／取消合併", "Visual合併選取"] {
+        assert!(
+            compact.contains(want),
+            "help overlay must list {want}:\n{text}"
+        );
+    }
+    h.press(KeyCode::Char('q'));
+
+    assert!(!type_cmd(&mut h, "help"));
+    let msg = h.state.status().unwrap_or_default().to_string();
+    for want in [":merge", ":unmerge"] {
+        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    }
 }
