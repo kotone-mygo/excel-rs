@@ -1279,3 +1279,85 @@ fn sheet_rename_and_move_keep_merges_and_delete_drops_them_with_undo() {
         "undo restores the deleted sheet's merge:\n{status}"
     );
 }
+
+// ---- 剪貼簿只搬值（#172） ----
+
+#[test]
+fn yank_on_a_merged_region_copies_only_the_anchor_and_notes_no_merge() {
+    let path = write_merge_fixture("172_yank_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('y'));
+    assert_eq!(h.state.status(), Some("已複製 1x1（不含合併）"));
+    let clip = h.state.clipboard().expect("clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (1, 1),
+        "the region copies as one cell"
+    );
+    assert_eq!(
+        (clip.src_row, clip.src_col),
+        (0, 0),
+        "the anchor is the source"
+    );
+
+    h.place_cursor(4, 4);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.cell_text(4, 4), "Title");
+    assert_eq!(h.state.cell_text(4, 5), "", "no blank tail from the region");
+    assert_eq!(h.state.status(), Some("已貼上 1 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[crate::model::MergeRect::new(0, 0, 0, 2)],
+        "the clipboard carries values only; pasting creates no merge"
+    );
+}
+
+#[test]
+fn visual_yank_over_a_merged_region_copies_the_rectangle_without_cover_values() {
+    // A1:C1 是合併標題；把選取拉到 A2:B2（展開成 A1:C2）後 `y`：
+    // 剪貼簿是完整 2x3 矩形，覆蓋格（B1/C1）本來就是空的。
+    let path = write_merge_fixture(
+        "172_yank_visual.xlsx",
+        &[(0, 0, 0, 2, "Title")],
+        &[(1, 0, "body")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    h.press(KeyCode::Char('y'));
+
+    assert_eq!(h.state.status(), Some("已複製 2x3（不含合併）"));
+    let clip = h.state.clipboard().expect("clipboard");
+    assert_eq!(
+        (clip.rows, clip.cols),
+        (2, 3),
+        "the whole selection is copied"
+    );
+
+    h.place_cursor(4, 4);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(h.state.cell_text(4, 4), "Title");
+    assert_eq!(h.state.cell_text(5, 4), "body");
+    for (row, col) in [(4, 5), (4, 6), (5, 5), (5, 6)] {
+        assert_eq!(
+            h.state.cell_text(row, col),
+            "",
+            "covered cells copy as blanks, never as content ({row},{col})"
+        );
+    }
+    assert_eq!(h.state.status(), Some("已貼上 6 格"));
+    assert_eq!(h.state.undo_depth(), 1);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[crate::model::MergeRect::new(0, 0, 0, 2)],
+        "pasting a larger copy still carries values only"
+    );
+}

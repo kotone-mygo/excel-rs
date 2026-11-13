@@ -549,6 +549,15 @@ fn axis_blocks(region: usize, clip: usize) -> Option<usize> {
     }
 }
 
+/// 剪貼簿狀態列尾註（#172）：剪貼簿只搬值，合併結構不跟著走。
+fn merge_clip_note(intersects_merge: bool) -> &'static str {
+    if intersects_merge {
+        "（不含合併）"
+    } else {
+        ""
+    }
+}
+
 /// 換文件是否為強制變體（`:e!`／`:new!`，#155）。
 ///
 /// 強制換文件等於明示丟棄：成功後才清被換掉那份文件的暫存檔；一般
@@ -1890,29 +1899,58 @@ impl AppState {
         );
     }
 
+    /// 依選取範圍取剪貼簿（#172）：選取正好是一個合併區域時只帶錨點 1×1，
+    /// 讓之後的 Normal 貼上只放標題，而不是標題加一整排空白；其餘照選取
+    /// 矩形複製，覆蓋格在模型不變量下本來就是空的。
+    ///
+    /// 回傳剪貼簿與「選取碰到合併」旗標；後者只供狀態列的「不含合併」尾註
+    /// （剪貼簿本身不含任何合併資料）。
+    fn copy_bounds(
+        &self,
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+    ) -> (Clipboard, bool) {
+        let sheet = &self.workbook.sheets[self.sheet];
+        let bounds = MergeRect::new(top, left, bottom, right);
+        let intersects = sheet.merges().iter().any(|merge| merge.intersects(&bounds));
+        let (top, left, bottom, right) = match sheet.merges().iter().find(|merge| **merge == bounds)
+        {
+            Some(merge) => (merge.top, merge.left, merge.top, merge.left),
+            None => (top, left, bottom, right),
+        };
+        (sheet.copy_range(top, left, bottom, right), intersects)
+    }
+
     /// `y` 複製：範圍（Visual）或單格（Normal）進內部剪貼簿，後復位為 Normal。
+    ///
+    /// 合併區域只複製錨點值（ADR-0038 §5）：選取正好是一個區域時剪貼簿是
+    /// 錨點 1×1，其餘是完整矩形、覆蓋格為空；狀態列註明不含合併結構（#172）。
     pub fn yank(&mut self) {
         let (t, l, b, r) = self.selected_bounds();
-        let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
         self.clipboard = Some(clip);
-        self.set_status(format!("已複製 {rows}x{cols}"));
+        self.set_status(format!(
+            "已複製 {rows}x{cols}{}",
+            merge_clip_note(intersects_merge)
+        ));
         // 複製後復位（錨點/模式無殘留，游標停留作用格）。
         self.exit_visual();
         self.mode = Mode::Normal;
     }
 
     /// `d` 剪下：複製後清空來源，後復位；成功才更新重複暫存器。
+    ///
+    /// 合併區域的錨點被清空、區域本身保留（ADR-0038 §5）；剪貼簿幾何與
+    /// [`AppState::yank`] 相同，重播也以同一組尺寸清同一塊（#172）。
     pub fn cut(&mut self) -> Commit {
         let (t, l, b, r) = self.selected_bounds();
-        let committed = self.cut_range(t, l, b, r);
-        self.remember(
-            Repeat::Cut {
-                rows: b - t + 1,
-                cols: r - l + 1,
-            },
-            committed,
-        );
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
+        let (rows, cols) = (clip.rows, clip.cols);
+        let committed = self.cut_with(t, l, b, r, clip, intersects_merge);
+        self.remember(Repeat::Cut { rows, cols }, committed);
         committed
     }
 
@@ -1921,12 +1959,28 @@ impl AppState {
     /// 重播剪下（[`AppState::repeat_cut`]）也走這裡：範圍由當前格與上次
     /// 選取尺寸算出，游標停在左上，不經 Visual 錨點。
     fn cut_range(&mut self, t: usize, l: usize, b: usize, r: usize) -> Commit {
-        let (rows, cols) = (b - t + 1, r - l + 1);
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
+        self.cut_with(t, l, b, r, clip, intersects_merge)
+    }
+
+    /// 剪下的提交本體：清空矩形（合併只清錨點、區域保留），成功才換剪貼簿。
+    fn cut_with(
+        &mut self,
+        t: usize,
+        l: usize,
+        b: usize,
+        r: usize,
+        clip: Clipboard,
+        intersects_merge: bool,
+    ) -> Commit {
+        let (rows, cols) = (clip.rows, clip.cols);
         let sheet = self.sheet;
-        let clip = self.workbook.sheets[sheet].copy_range(t, l, b, r);
         let committed = self.commit(format!("剪下 {rows}x{cols}"), move |state| {
             state.workbook.sheets[sheet].clear_range(t, l, b, r);
-            state.set_status(format!("已剪下 {rows}x{cols}"));
+            state.set_status(format!(
+                "已剪下 {rows}x{cols}{}",
+                merge_clip_note(intersects_merge)
+            ));
             state.exit_visual();
             state.mode = Mode::Normal;
             Ok(())
