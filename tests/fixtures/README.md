@@ -48,7 +48,8 @@ JS
 `57011cf6b1430785d0c47e5ad6eb76081d7c0e22` (master, 2026-11-05;
 Copyright 2016–2026 Johann Tuffe, MIT). `date_1904.xls` and
 `password_protected.xls` keep their upstream names; `formulas.xls` is upstream
-`xls_formula.xls` renamed. Exact generation command:
+`xls_formula.xls` renamed. `merge_cells.xls` keeps its upstream name and was
+added by #174 for the BIFF merged-region read. Exact generation command:
 
 ```sh
 base=https://raw.githubusercontent.com/tafia/calamine/57011cf6b1430785d0c47e5ad6eb76081d7c0e22/tests
@@ -56,7 +57,14 @@ curl -fsSLO "$base/date_1904.xls"
 curl -fsSLO "$base/xls_formula.xls" && mv xls_formula.xls formulas.xls
 curl -fsSLO "$base/password_protected.xls"
 curl -fsSLO "$base/formula_references.xls"
+curl -fsSL "$base/merge_cells.xls" -o tests/fixtures/xls/merge_cells.xls
 ```
+
+What `merge_cells.xls` pins (#174): one sheet (`Sheet1`) with three BIFF
+merged regions — `A1:B1`, `A2:A4` and `B2:D4` — and anchor values `Row Merge`
+(A1), `Column Merge` (A2) and `Chunk Merged` (B2); `C1` (`Not Merged`) stays a
+normal cell. The expected rectangles are the upstream
+`test_xls_merge_cells_by_sheet_name` values, not reader output.
 
 **Source — calamine MIT test corpus**, tag `v0.38.0` (`a4dba3b5`; Copyright
 2016–2026 Johann Tuffe, MIT). `formula_columns_beyond_z.xls` and
@@ -85,7 +93,9 @@ curl -fsSL "$base/ptgexp-truncated-operand.xls" -o ptgexp_truncated_operand.xls
 `formula_columns_beyond_z.xls`
 `b17a4489da16b39b0e2c329d4448ee9e6d09efb61c385971bc63b0df9b4c3c71`,
 `ptgexp_truncated_operand.xls`
-`89596abe0c39d0bc4e5b79e9da72e9cd1ac5b55704a82515f50eb608a47fbb86`.
+`89596abe0c39d0bc4e5b79e9da72e9cd1ac5b55704a82515f50eb608a47fbb86`,
+`merge_cells.xls`
+`8900c1ed9184c3af774f56cc5d459377219603dd37cbfaa911fb6f759c780597`.
 
 SheetJS 0.18.5 cannot write BIFF formulas, date number formats, the 1904 flag
 or password protection (its xls writer drops all four), so the formula, 1904

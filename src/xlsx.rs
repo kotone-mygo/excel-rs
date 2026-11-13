@@ -21,7 +21,9 @@ use std::path::Path;
 
 use calamine::{Dimensions, Reader, Xlsx, XlsxError};
 
-use crate::load::{LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, open_reader};
+use crate::load::{
+    LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, dimensions_to_merges, open_reader,
+};
 use crate::model::{Cell, Formula, MergeRect, Value, Worksheet};
 
 /// `.xlsx` 家族的來源：已開啟的串流 cells reader。
@@ -84,38 +86,37 @@ impl Source for XlsxSource {
             }
         }
         // 格先讀、合併後讀：套用由 `assemble` 負責（ADR-0029）。合併讀不到
-        // 或壞掉不讓這張表失敗，值照常回傳。
-        let merges = collect_merges(|| self.xl.merge_cells_by_sheet_name(name));
+        // 或壞掉不讓這張表失敗，值照常回傳並在摘要計數（#174）。
+        let mut summary = LoadSummary::default();
+        let merges = match collect_merges(|| self.xl.merge_cells_by_sheet_name(name)) {
+            Ok(merges) => merges,
+            Err(()) => {
+                summary.merges.read_failures += 1;
+                Vec::new()
+            }
+        };
         Ok(SheetLoad {
             worksheet: ws,
-            summary: LoadSummary::default(),
+            summary,
             merges,
         })
     }
 }
 
-/// 呼叫 calamine 的合併讀取並轉成模型矩形；任何錯誤或 panic 都當成「這張表
-/// 沒有可用的合併」，值已經載入、不讓單表失敗（#168、D2）。
+/// 呼叫 calamine 的合併讀取並轉成模型矩形。`Err(())` 代表「這張表沒有可
+/// 用的合併」：值已經載入、不讓單表失敗，由呼叫端計入摘要（#168、#174、D2）。
 ///
 /// `catch_unwind` 是為了這個 pin：`calamine` 的 xlsx `get_dimension`
 /// （`57011cf6`，見 `Cargo.toml`）對反向的 `ref="B2:A1"` 會做 `u32` 相減，
 /// debug 建置直接 panic、release 建置繞回巨大值；panic 發生在應用層有機會
 /// 驗證之前。因此把 panic 與 `XlsxError` 一併視為「合併不可用」，值仍照常
-/// 載入，該表的合併全部不套用（#174 會計數揭露；這裡只降級）。
-fn collect_merges(read: impl FnOnce() -> Result<Vec<Dimensions>, XlsxError>) -> Vec<MergeRect> {
+/// 載入，該表的合併全部不套用並在載入摘要揭露（#174）。
+fn collect_merges(
+    read: impl FnOnce() -> Result<Vec<Dimensions>, XlsxError>,
+) -> Result<Vec<MergeRect>, ()> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
-        Ok(Ok(dimensions)) => dimensions
-            .into_iter()
-            .map(|dimension| {
-                MergeRect::new(
-                    dimension.start.0 as usize,
-                    dimension.start.1 as usize,
-                    dimension.end.0 as usize,
-                    dimension.end.1 as usize,
-                )
-            })
-            .collect(),
-        Ok(Err(_)) | Err(_) => Vec::new(),
+        Ok(Ok(dimensions)) => Ok(dimensions_to_merges(dimensions)),
+        Ok(Err(_)) | Err(_) => Err(()),
     }
 }
 
@@ -124,8 +125,7 @@ mod tests {
     use super::*;
     use crate::io::save_workbook;
     use crate::load::{LoadSummary, assemble};
-    use crate::model::Workbook;
-
+    use crate::model::{MergeRect, Workbook};
     fn temp_path(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -143,12 +143,18 @@ mod tests {
         };
         assert_eq!(
             collect_merges(|| Ok(vec![dimensions])),
-            vec![MergeRect::new(0, 0, 1, 2)]
+            Ok(vec![MergeRect::new(0, 0, 1, 2)])
         );
-        // XML 錯誤：這張表沒有可用的合併。
-        assert!(collect_merges(|| Err(XlsxError::XmlEof("mergeCells"))).is_empty());
+        // XML 錯誤：這張表沒有可用的合併，由呼叫端計數。
+        assert_eq!(
+            collect_merges(|| Err(XlsxError::XmlEof("mergeCells"))),
+            Err(())
+        );
         // D2：反向 ref 在 calamine 內 panic（u32 下溢）；不得讓開檔失敗。
-        assert!(collect_merges(|| panic!("reversed merge ref underflows")).is_empty());
+        assert_eq!(
+            collect_merges(|| panic!("reversed merge ref underflows")),
+            Err(())
+        );
     }
 
     #[test]

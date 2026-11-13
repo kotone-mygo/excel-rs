@@ -209,6 +209,44 @@ fn error_value(e: &CellErrorType) -> Value {
     })
 }
 
+/// calamine 的合併矩形（0-based inclusive）→ 模型矩形（#168、#174）。
+///
+/// xlsx 與 xls 的 merge API 都回 `Dimensions`；換算只有這一份，格式模組不
+/// 各自複製座標轉換。
+pub(crate) fn dimensions_to_merges(
+    dimensions: impl IntoIterator<Item = calamine::Dimensions>,
+) -> Vec<MergeRect> {
+    dimensions
+        .into_iter()
+        .map(|dimension| {
+            MergeRect::new(
+                dimension.start.0 as usize,
+                dimension.start.1 as usize,
+                dimension.end.0 as usize,
+                dimension.end.1 as usize,
+            )
+        })
+        .collect()
+}
+
+/// 合併載入摘要（#174）：讀不到與降級套用的分類計數。
+///
+/// 這些計數從不讓單表或整檔失敗：來源讀不到的合併整表丟棄、套用時無效／
+/// 重疊／超限的區域逐筆跳過，值都照常載入。`app` 只用這裡的總和組狀態列。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MergeSummary {
+    /// calamine 的合併讀取失敗（XML 錯誤或 panic）而整表沒有合併的次數；
+    /// 每張表最多一次。
+    pub(crate) read_failures: usize,
+}
+
+impl MergeSummary {
+    /// 把一張表的合併摘要併進整份活頁簿的摘要。
+    fn merge(&mut self, other: Self) {
+        self.read_failures += other.read_failures;
+    }
+}
+
 /// CSV 載入的截斷旗標（#97）：超過載入上限時為 true。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CsvTruncation {
@@ -228,6 +266,8 @@ pub(crate) struct LoadSummary {
     pub(crate) truncation: CsvTruncation,
     /// 空字串、無法正規化或解析失敗，因而沒進模型的公式格數。
     pub(crate) dropped_formulas: usize,
+    /// 合併讀取與降級套用的分類計數（#174）。
+    pub(crate) merges: MergeSummary,
 }
 
 /// 由原始公式文字建公式格：非 xlsx reader 的唯一公式驗證點，也是
@@ -293,6 +333,7 @@ impl LoadSummary {
         self.truncation.rows |= other.truncation.rows;
         self.truncation.cols |= other.truncation.cols;
         self.dropped_formulas += other.dropped_formulas;
+        self.merges.merge(other.merges);
     }
 }
 
@@ -505,6 +546,7 @@ mod tests {
                 cols: false,
             },
             dropped_formulas: 2,
+            ..LoadSummary::default()
         };
         source.summaries[1] = LoadSummary {
             truncation: CsvTruncation {
@@ -512,6 +554,7 @@ mod tests {
                 cols: true,
             },
             dropped_formulas: 5,
+            ..LoadSummary::default()
         };
         source.fail[1] = true;
         let loaded = assemble(&mut source).expect("open");
@@ -534,6 +577,7 @@ mod tests {
                 cols: false,
             },
             dropped_formulas: 1,
+            ..LoadSummary::default()
         };
         source.summaries[1] = LoadSummary {
             truncation: CsvTruncation {
@@ -541,6 +585,7 @@ mod tests {
                 cols: true,
             },
             dropped_formulas: 2,
+            ..LoadSummary::default()
         };
         let loaded = assemble(&mut source).expect("open");
         assert_eq!(loaded.summary.dropped_formulas, 3);

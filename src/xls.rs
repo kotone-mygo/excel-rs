@@ -19,7 +19,8 @@ use std::path::Path;
 use calamine::{Reader, Xls, XlsError};
 
 use crate::load::{
-    LoadError, LoadSummary, SheetLoad, Source, data_to_value, load_formula_cell, open_reader,
+    LoadError, LoadSummary, SheetLoad, Source, data_to_value, dimensions_to_merges,
+    load_formula_cell, open_reader,
 };
 use crate::model::{Cell, Value, Worksheet};
 
@@ -86,11 +87,20 @@ impl Source for XlsSource {
             let cell = load_formula_cell(Value::Empty, Some(raw), None, &mut summary);
             let _ = ws.set(row as usize, col as usize, cell);
         }
+        // 合併：calamine 在 `Xls::new` 就解析好，這裡只取回原始矩形；套用與
+        // 降級政策在 `assemble`（ADR-0029）。讀不到（例如表名對不上）不讓
+        // 這張表失敗，值照常回傳並在摘要計數（#174）。
+        let merges = match self.xl.merge_cells_by_sheet_name(name) {
+            Ok(dimensions) => dimensions_to_merges(dimensions),
+            Err(_) => {
+                summary.merges.read_failures += 1;
+                Vec::new()
+            }
+        };
         Ok(SheetLoad {
             worksheet: ws,
             summary,
-            // xls 的合併讀取在 #174 接線（calamine 已解析）；這票只定義欄位。
-            merges: Vec::new(),
+            merges,
         })
     }
 }
@@ -100,7 +110,7 @@ mod tests {
     use super::*;
     use crate::io::{load_workbook, load_workbook_with_summary};
     use crate::load::Loaded;
-    use crate::model::{CellError, Formula, Value, Workbook};
+    use crate::model::{CellError, Formula, MergeRect, Value, Workbook};
     use crate::test_support::{
         assert_formula_references, committed_fixture, corrupt_xls_formula_fixture, tmp_path,
     };
@@ -154,6 +164,54 @@ mod tests {
         assert_eq!(ws.get(0, 1).value, Value::Number(15.0));
         assert_eq!(ws.get(1, 0).value, Value::Date("2021-01-02".to_string()));
         assert_eq!(ws.get(1, 1).value, Value::Number(16.0));
+    }
+
+    #[test]
+    fn xls_merge_fixture_loads_regions_and_anchor_values() {
+        // #174：calamine MIT `merge_cells.xls` 的合併與錨點內容。期待值是
+        // fixture 的輸入（上游 `test_xls_merge_cells_by_sheet_name`），不是
+        // 從 reader 反推。
+        let Loaded {
+            workbook: wb,
+            summary,
+            ..
+        } = load_workbook_with_summary(&committed_fixture("xls/merge_cells.xls"))
+            .expect("merge_cells.xls must load");
+        assert_eq!(summary.merges.read_failures, 0);
+        assert_eq!(sheet_names(&wb), ["Sheet1"]);
+
+        let ws = &wb.sheets[0];
+        assert_eq!(
+            ws.merges(),
+            &[
+                MergeRect::new(0, 0, 0, 1),
+                MergeRect::new(1, 0, 3, 0),
+                MergeRect::new(1, 1, 3, 3),
+            ],
+            "xls merge rectangles are 0-based inclusive"
+        );
+        // 錨點內容是 fixture 的輸入；覆蓋格在套用後必須是空格。
+        for (row, col, text) in [
+            (0, 0, "Row Merge"),
+            (1, 0, "Column Merge"),
+            (1, 1, "Chunk Merged"),
+            (0, 2, "Not Merged"),
+        ] {
+            assert_eq!(
+                ws.get(row, col).value,
+                Value::Text(text.to_string()),
+                "{row},{col}"
+            );
+        }
+        for (row, col) in [(0, 1), (2, 0), (3, 0), (2, 1), (3, 3)] {
+            assert_eq!(
+                ws.get(row, col),
+                Cell::default(),
+                "covered cell {row},{col} must stay empty"
+            );
+        }
+        assert_eq!(ws.iter_cells().count(), 4);
+        assert_eq!(ws.used_range(), Some((0, 0, 3, 3)));
     }
 
     #[test]

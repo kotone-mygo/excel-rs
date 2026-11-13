@@ -199,6 +199,73 @@ fn colon_e_xls_unparseable_formula_reports_a_partial_load() {
     let _ = std::fs::remove_file(&path);
 }
 
+// ---- xls 合併（#174） ----
+
+#[test]
+fn colon_e_opens_xls_merges_and_saves_them_like_xlsx() {
+    // #174：BIFF 的合併（A1:B1、A2:A4、B2:D4）讀進模型後，顯示、游標吸附
+    // 與 `:w out.xlsx` 的存回都與 xlsx 相同。期待值是 fixture 的輸入
+    // （tests/fixtures/README.md 的 xls 段）。
+    let path = committed_fixture("xls/merge_cells.xls");
+    let mut h = Harness::new(120, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.status(), Some(read_only_status(&path).as_str()));
+
+    h.render();
+    let screen = h.buffer_text();
+    assert_eq!(
+        screen.matches("Row Merge").count(),
+        1,
+        "the A1:B1 anchor value appears once:\n{screen}"
+    );
+    assert!(
+        screen.contains("Not Merged"),
+        "C1 is not merged and keeps its value:\n{screen}"
+    );
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        h.terminal.backend().buffer()[(x, y)].symbol(),
+        " ",
+        "B1 is a covered cell"
+    );
+
+    // 游標只能停在錨點：`G` 落到使用範圍最後一列的 A4（A2:A4 的覆蓋格），
+    // 吸附回 A2 並顯示完整範圍。
+    h.press(KeyCode::Char('G'));
+    assert_eq!(h.state.cursor(), (1, 0));
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A2:A4"),
+        "Normal status must show the whole xls merged range:\n{status}"
+    );
+
+    let out = tmp_path("xls-merges-roundtrip.xlsx");
+    // #165／#169：xls 來源目前仍是「來源合併不保留」版（#174 翻轉）。
+    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
+    assert!(!out.exists(), "the warning must not write the target");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+
+    let xml = sheet_xml(&out);
+    for range in ["A1:B1", "A2:A4", "B2:D4"] {
+        assert!(
+            xml.contains(&format!(r#"<mergeCell ref="{range}"/>"#)),
+            "the saved xlsx must keep {range}:\n{xml}"
+        );
+    }
+    let reopened = crate::io::load_workbook(&out).expect("saved xlsx must reopen");
+    assert_eq!(
+        reopened,
+        h.state.workbook_snapshot(),
+        "the xls merges, anchor values and other cells must survive :w"
+    );
+    let _ = std::fs::remove_file(&out);
+}
+
 #[test]
 fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
     // #126 驗收：開 `.xls` 後 `:w out.xlsx` 成功、另存後再開值與可解析公式
