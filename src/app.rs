@@ -3886,12 +3886,14 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// 這次 `:w` 要不要先顯示警告（#165、#166）：回 `Some` 表示已顯示、
-    /// 這次不寫。
+    /// 這次 `:w` 要不要先顯示警告（#165、#166、#169）：回 `Some` 表示已
+    /// 顯示、這次不寫。
     ///
     /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
-    /// 修掉的消耗順序）。`.xlsx` 目標用 #165 的一次性重建警告；`.csv` 目標
-    /// 只在這次寫出會丟公式或多表時警告，確認旗標留到成功存檔才清。
+    /// 修掉的消耗順序）。兩條路徑互不污染：`.xlsx` 目標用載入時定案的
+    /// 一次性重建警告（[`RebuildWarning`]）；`.csv` 目標只在這次寫出會丟
+    /// 公式、多表或作用中工作表的合併時警告，確認旗標留到該目標成功存檔
+    /// 才清。
     fn take_save_warning(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
             if self.csv_save_warning_pending {
