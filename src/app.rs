@@ -4829,8 +4829,12 @@ impl AppState {
     }
 
     /// 左鍵拖曳（#105）：第一筆 Drag 以按下格（`Down` 已把游標移到那裡）為
-    /// 錨點進入 Visual，之後只移動；移動走相對路徑，數字前綴照既有規則丟棄、
-    /// 不進歷史。出界座標夾到最近的合法可見格（#105／US9）。
+    /// 錨點進入 Visual，之後只移動；數字前綴照既有規則丟棄、不進歷史。
+    /// 出界座標夾到最近的合法可見格（#105／US9）。
+    ///
+    /// 端點是指標所在的絕對格：拖到合併的覆蓋格時吸附錨點，選取再經
+    /// `selected_bounds` 擴張到整區（#171）。不能走相對移動——從錨點往右／
+    /// 下拖進自己的區域會觸發整區跳過，反而離開使用者指著的區域。
     fn mouse_drag(&mut self, column: u16, row: u16) {
         // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
         if self.mode == Mode::Insert {
@@ -4843,13 +4847,11 @@ impl AppState {
         };
         self.prefix.clear();
         if !self.is_visual() {
-            // 按下格已是游標位置，錨點即按下格；已在 Visual 則保留原錨點。
+            // 按下格已是游標位置（覆蓋格已吸附錨點），錨點即按下格；已在
+            // Visual 則保留原錨點。
             self.enter_visual();
         }
-        self.move_cursor(
-            row as isize - self.cursor_row as isize,
-            col as isize - self.cursor_col as isize,
-        );
+        self.move_cursor_to(row, col);
     }
 
     /// 左鍵放開（#105）：只有在資料格上放開，Visual 的正規化選取又只有一格

@@ -15,27 +15,42 @@ use crate::test_support::*;
 
 // ---- fixture（#168）：rust_xlsxwriter 現場產生含合併的 xlsx ----
 
-/// 產生一張表的 xlsx：`merges` 為 `(top, left, bottom, right, 錨點文字)`，
-/// `cells` 為 `(row, col, 文字)`，寫入順序在合併之後（可造出覆蓋格有值的
-/// 壞檔）。
-fn write_merge_fixture(
-    name: &str,
-    merges: &[(u32, u16, u32, u16, &str)],
-    cells: &[(u32, u16, &str)],
-) -> PathBuf {
+/// fixture 的單一合併：`(top, left, bottom, right, 錨點文字)`。
+type FixtureMerge<'a> = (u32, u16, u32, u16, &'a str);
+
+/// fixture 的單一儲存格：`(row, col, 文字)`。
+type FixtureCell<'a> = (u32, u16, &'a str);
+
+/// fixture 的一張表：`(表名, merges, cells)`。
+type FixtureSheet<'a> = (&'a str, &'a [FixtureMerge<'a>], &'a [FixtureCell<'a>]);
+
+/// 產生多表 xlsx：每張表是 `(表名, merges, cells)`，寫入順序在合併之後
+/// （可造出覆蓋格有值的壞檔）。
+fn write_merge_workbook(name: &str, sheets: &[FixtureSheet<'_>]) -> PathBuf {
     let path = tmp_path(name);
     let mut wb = XlsxWorkbook::new();
-    let ws = wb.add_worksheet();
-    ws.set_name("Sheet1").expect("sheet name");
-    for &(top, left, bottom, right, text) in merges {
-        ws.merge_range(top, left, bottom, right, text, &Format::new())
-            .expect("merge fixture range");
-    }
-    for &(row, col, text) in cells {
-        ws.write_string(row, col, text).expect("fixture cell");
+    for &(sheet_name, merges, cells) in sheets {
+        let ws = wb.add_worksheet();
+        ws.set_name(sheet_name).expect("sheet name");
+        for &(top, left, bottom, right, text) in merges {
+            ws.merge_range(top, left, bottom, right, text, &Format::new())
+                .expect("merge fixture range");
+        }
+        for &(row, col, text) in cells {
+            ws.write_string(row, col, text).expect("fixture cell");
+        }
     }
     wb.save(&path).expect("save merge fixture");
     path
+}
+
+/// 單表版本的 [`write_merge_workbook`]（#168 起的既有 fixture）。
+fn write_merge_fixture(
+    name: &str,
+    merges: &[FixtureMerge<'_>],
+    cells: &[FixtureCell<'_>],
+) -> PathBuf {
+    write_merge_workbook(name, &[("Sheet1", merges, cells)])
 }
 
 /// 開啟 fixture（`:e <path>`）後刪檔；回傳 harness。
@@ -709,5 +724,137 @@ fn visual_expansion_repeats_until_no_new_region_intersects() {
         h.state.selected_bounds(),
         (0, 0, 3, 2),
         "expansion must iterate to a stable union of every touched region"
+    );
+}
+
+// ---- 滑鼠、換表、undo／redo 的吸附（#171） ----
+
+#[test]
+fn mouse_click_on_a_covered_cell_selects_the_anchor() {
+    // A1:C2 合併：點覆蓋格 C2 等於點錨點 A1；點真正的鄰格仍命中該格。
+    let path = write_merge_fixture("mouse_click_snap.xlsx", &[(0, 0, 1, 2, "M")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let (x, y) = screen_cell(&h, "C", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "clicking a covered cell selects the anchor"
+    );
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    // 沒有 Drag 的點擊放開仍是 Normal（維持既有語意）。
+    left_up(&mut h, x, y);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:C2"),
+        "status keeps showing the whole merged range:\n{status}"
+    );
+
+    // 命中仍以指標所在欄為準：D2 不屬於合併。
+    let (x, y) = screen_cell(&h, "D", "2");
+    left_click(&mut h, x, y);
+    assert_eq!(h.state.cursor(), (1, 3), "hit testing stays cell-accurate");
+}
+
+#[test]
+fn mouse_drag_snaps_selection_to_whole_regions() {
+    // 從覆蓋格按下、在區域內拖曳：游標留在錨點，選取露出完整區域；
+    // 放開時區域不是「單格」，不得收合成單格選取。
+    let path = write_merge_fixture("mouse_drag_snap.xlsx", &[(0, 0, 1, 2, "M")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let (bx, by) = screen_cell(&h, "B", "1");
+    let (cx, cy) = screen_cell(&h, "C", "2");
+    left_click(&mut h, bx, by);
+    assert_eq!(h.state.cursor(), (0, 0), "press on B1 selects the anchor");
+    left_drag(&mut h, cx, cy);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
+    assert_eq!(h.state.cursor(), (0, 0), "drag inside the region keeps A1");
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
+    assert_eq!(
+        h.state.selected_bounds(),
+        (0, 0, 1, 2),
+        "the exposed selection is the whole merged region"
+    );
+    left_up(&mut h, cx, cy);
+    assert_eq!(
+        h.state.mode(),
+        crate::vim::Mode::Visual,
+        "a region-sized selection must not collapse to a single cell"
+    );
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+
+    // 再拖到區域外：端點落在指標格，矩形仍完整包含合併區域。
+    let (ex, ey) = screen_cell(&h, "E", "4");
+    left_drag(&mut h, ex, ey);
+    assert_eq!(h.state.cursor(), (3, 4));
+    assert_eq!(h.state.selected_bounds(), (0, 0, 3, 4));
+    left_up(&mut h, ex, ey);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
+}
+
+#[test]
+fn undo_and_redo_snap_a_covered_restored_cursor_to_the_anchor() {
+    // 快照可能帶著覆蓋格游標（合併建立／還原的交界）；undo／redo 還原後
+    // 必須落回錨點。用欄寬提交製造一筆快照，place_cursor 鋪排到 B1。
+    let path = write_merge_fixture("undo_snap.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let width = h.state.col_width(1);
+
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('>'));
+    assert!(h.state.col_width(1) > width, "the width commit landed");
+    assert_eq!(h.state.undo_depth(), 1);
+
+    h.press(KeyCode::Char('u'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "undo restores the file but snaps the cursor to the anchor"
+    );
+    assert_eq!(h.state.col_width(1), width);
+
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "redo snaps the restored cursor to the anchor too"
+    );
+    assert!(h.state.col_width(1) > width);
+}
+
+#[test]
+fn switching_sheets_snaps_a_covered_cursor_to_the_anchor() {
+    // Sheet1 的 B1 是普通格；Sheet2 的同一格被 A1:C1 合併覆蓋，換表要吸附。
+    let path = write_merge_workbook(
+        "switch_snap.xlsx",
+        &[("Sheet1", &[], &[]), ("Sheet2", &[(0, 0, 0, 2, "M")], &[])],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (0, 1), "Sheet1 B1 is a plain cell");
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('t'));
+    assert_eq!(h.state.active_sheet(), 1);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "switching to a sheet whose merge covers the cell snaps to its anchor"
+    );
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet2!A1:C1"),
+        "status shows the full range on the new sheet:\n{status}"
     );
 }
