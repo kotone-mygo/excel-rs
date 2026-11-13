@@ -645,6 +645,40 @@ impl Worksheet {
             .is_some_and(|merge| merge.anchor() != (row, col))
     }
 
+    /// 矩形內的第一個覆蓋格（四邊皆含；沒有回 `None`）。
+    ///
+    /// 只走合併清單，成本與區域數成正比，不隨矩形面積展開（#119 的同一
+    /// 原則）；呼叫端保證 `top <= bottom`、`left <= right`。交集只有一格且
+    /// 正好是錨點時不算覆蓋格，所以 1×1 貼到錨點可以成功（#172）。
+    pub fn first_covered_cell_in(
+        &self,
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+    ) -> Option<(usize, usize)> {
+        let bounds = MergeRect::new(top, left, bottom, right);
+        self.merges
+            .iter()
+            .take_while(|merge| merge.top <= bottom)
+            .find_map(|merge| {
+                if !merge.intersects(&bounds) {
+                    return None;
+                }
+                let (ir, ic) = (merge.top.max(top), merge.left.max(left));
+                let (ib, iright) = (merge.bottom.min(bottom), merge.right.min(right));
+                // 交集左上角不是錨點就是覆蓋格；恰為錨點且交集更大時，右方
+                // 或下方的相鄰交集格必是覆蓋格。
+                if (ir, ic) != merge.anchor() {
+                    return Some((ir, ic));
+                }
+                if iright > ic {
+                    return Some((ir, ic + 1));
+                }
+                (ib > ir).then_some((ir + 1, ic))
+            })
+    }
+
     /// 與該列相交的合併區域（`top <= row <= bottom`），依儲存順序。
     pub(crate) fn merges_in_row(&self, row: usize) -> impl Iterator<Item = MergeRect> + '_ {
         self.merges
@@ -1094,6 +1128,8 @@ impl Worksheet {
     /// 貼上剪貼簿（左上對齊 `dst`；公式原文由 `app` 先用 `formula` 位移；超界格跳過）。
     ///
     /// 只落格與公式格簿記（快取值清空），不讀寫公式文字；重算由提交接縫負責。
+    /// 目標矩形含任何覆蓋格時整次拒絕、不落任何格（#172 的模型兜底）——覆蓋格
+    /// 永不寫入，`app` 會先以友善訊息擋下，這裡保證沒有別的路徑能繞過。
     /// 回傳實際落格 `(row, col)` 供 `app` 定位。
     pub fn paste_clipboard(
         &mut self,
@@ -1109,6 +1145,12 @@ impl Worksheet {
         }
         if clip.is_empty() {
             return Ok(Vec::new());
+        }
+        // 落點矩形先夾到 grid；覆蓋格必在 grid 內，超界部分不含覆蓋格。
+        let bottom = dst_row.saturating_add(clip.rows - 1).min(MAX_ROWS - 1);
+        let right = dst_col.saturating_add(clip.cols - 1).min(MAX_COLS - 1);
+        if let Some((row, col)) = self.first_covered_cell_in(dst_row, dst_col, bottom, right) {
+            return Err(ModelError::CoveredCell { row, col });
         }
         let mut pasted: Vec<(usize, usize)> = Vec::new();
         for r in 0..clip.rows {
@@ -2301,6 +2343,47 @@ mod tests {
         assert_eq!(wb.sheet_count(), 1);
         assert_eq!(wb.remove_sheet(0), Err(ModelError::LastSheet));
         assert!(wb.remove_sheet(5).is_err());
+    }
+
+    // ---- 合併區域的剪貼簿（#172） ----
+
+    #[test]
+    fn paste_clipboard_refuses_a_target_with_a_covered_cell_and_writes_nothing() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        ws.set(5, 0, Cell::from_input("a")).unwrap();
+        ws.set(5, 1, Cell::from_input("b")).unwrap();
+        let two = ws.copy_range(5, 0, 5, 1);
+        let before = ws.clone();
+
+        assert_eq!(
+            ws.paste_clipboard(0, 0, &two),
+            Err(ModelError::CoveredCell { row: 0, col: 1 }),
+            "a rectangle over the anchor still contains the covered B1"
+        );
+        assert_eq!(ws, before, "the whole paste is rejected atomically");
+
+        assert_eq!(
+            ws.paste_clipboard(0, 1, &two),
+            Err(ModelError::CoveredCell { row: 0, col: 1 }),
+            "a target starting on a covered cell is refused too"
+        );
+        assert_eq!(ws, before, "no partial writes before the refusal");
+
+        let one = ws.copy_range(5, 0, 5, 0);
+        assert_eq!(
+            ws.paste_clipboard(0, 0, &one).unwrap(),
+            vec![(0, 0)],
+            "a 1x1 clipboard onto the anchor is allowed"
+        );
+        assert_eq!(ws.get(0, 0).value, Value::Text("a".to_string()));
+        assert_eq!(ws.get(0, 1), Cell::default(), "covered cells stay empty");
+        assert_eq!(
+            ws.merges(),
+            &[MergeRect::new(0, 0, 0, 2)],
+            "pasting values never changes the merge structure"
+        );
     }
 
     // ---- 合併區域的結構調整（#173） ----
