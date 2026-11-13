@@ -84,8 +84,10 @@ impl StructuralShift {
 /// 套用一次結構調整：搬格與尺寸、改寫全簿參照。
 ///
 /// 插入的最後一列／欄佔用預檢由 `model` primitive 先跑；被拒絕時
-/// [`ModelError::OutOfBounds`] 且活頁簿未留下任何改寫。陳舊推導與重算由
-/// 提交接縫在命令完成後執行（ADR-0013）。
+/// [`ModelError::OutOfBounds`] 且活頁簿未留下任何改寫。插入／刪除線切過合併
+/// 區域時 primitive 在搬任何格之前回 [`ModelError::MergeCut`]，區域完全在線外
+/// 才整區平移（ADR-0038 §5、#173）。陳舊推導與重算由提交接縫在命令完成後
+/// 執行（ADR-0013）。
 pub fn apply(
     workbook: &mut Workbook,
     change: StructuralChange,

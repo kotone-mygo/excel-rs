@@ -298,16 +298,24 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
     h.press(KeyCode::Enter)
 }
 
-/// 從檔案載入的文件的第一次存檔（#165）：不離開、只顯示共用警告文案。
+/// 從 xlsx 家族載入的文件的第一次存檔（#165、#169）：不離開、只顯示
+/// 「保留合併」版重建警告。
 ///
 /// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與警告文字。
 pub(crate) fn type_cmd_warns_rebuild(h: &mut Harness, s: &str) {
+    type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING);
+}
+
+/// 從不讀合併的來源（xlsb／ods）載入的文件的第一次存檔（#169）：
+/// 顯示「來源的合併不保留」版（xls 在 #174 接上合併讀取後改用保留版）。
+pub(crate) fn type_cmd_warns_rebuild_without_merges(h: &mut Harness, s: &str) {
+    type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING_NO_SOURCE_MERGES);
+}
+
+/// 第一次存檔只顯示給定的重建警告：不離開、不寫檔。
+fn type_cmd_warns_rebuild_with(h: &mut Harness, s: &str, warning: &str) {
     assert!(!type_cmd(h, s), "the first save must not quit: {s}");
-    assert_eq!(
-        h.state.status(),
-        Some(crate::app::SAVE_REBUILD_WARNING),
-        "{s}"
-    );
+    assert_eq!(h.state.status(), Some(warning), "{s}");
 }
 
 pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
@@ -581,6 +589,38 @@ pub(crate) fn xlsx_part(path: &std::path::Path, name: &str) -> String {
 /// `xl/worksheets/sheet1.xml` 的文字（zip 檢查用）。
 pub(crate) fn sheet_xml(path: &std::path::Path) -> String {
     xlsx_part(path, "xl/worksheets/sheet1.xml")
+}
+
+/// 把 xlsx 內的某個 part 換成指定內容（#174 的壞 merge XML fixture）。
+///
+/// 其餘 part 原樣複製；只給測試產生「生成後再破壞」的 fixture 用，呼叫端
+/// 負責之後刪檔。
+pub(crate) fn rewrite_xlsx_part(path: &std::path::Path, part: &str, content: &str) {
+    use std::io::{Read, Write};
+    let file = std::fs::File::open(path).expect("open xlsx");
+    let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).expect("zip entry");
+        let name = entry.name().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).expect("read zip entry");
+        entries.push((name, data));
+    }
+    drop(archive);
+    let file = std::fs::File::create(path).expect("rewrite xlsx");
+    let mut writer = zip::ZipWriter::new(file);
+    for (name, data) in entries {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(&name, options).expect("start zip entry");
+        if name == part {
+            writer.write_all(content.as_bytes()).expect("write part");
+        } else {
+            writer.write_all(&data).expect("copy zip entry");
+        }
+    }
+    writer.finish().expect("finish xlsx");
 }
 
 /// sheet1.xml 內某一格的完整 `<c ...>...</c>` 元素。

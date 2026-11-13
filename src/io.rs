@@ -8,9 +8,9 @@
 //!   各有一個 source，未知副檔名照舊當 OOXML 試。分派前讀檔首判容器只是
 //!   reader 失敗後的備援選擇器，不是硬閘門（#125）。
 //! - 寫：副檔名選 writer（#166、ADR-0037）。`.xlsx` 用 rust_xlsxwriter 全新
-//!   寫出（值 + 公式 + 基本樣式，Excel 可開，不原地存回）；公式結果帶自研
-//!   引擎快取值，Excel 開啟重算。`.csv` 寫作用中工作表的值，並沿用文件的
-//!   寫出慣例（編碼、BOM、換行）。
+//!   寫出（值 + 公式 + 合併 + 基本樣式，Excel 可開，不原地存回）；公式結果
+//!   帶自研引擎快取值，Excel 開啟重算。`.csv` 寫作用中工作表的值，並沿用
+//!   文件的寫出慣例（編碼、BOM、換行）。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
 //! - 當機還原：開啟時暫存檔不比主檔舊即三選（取回／丟棄／另存）。
 //! - umya 不引入（備選，ADR-0002）。
@@ -24,7 +24,9 @@ use crate::csv::CsvLimits;
 use crate::encoding::{EncodingChoice, WriteConvention};
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{LoadError, Loaded, assemble};
-use crate::model::{Address, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, Worksheet};
+use crate::model::{
+    Address, Formula, MAX_COLS, MAX_MERGED_AREA, MAX_ROWS, Value, Workbook, Worksheet,
+};
 use thiserror::Error;
 
 /// autosave 間隔（沿 spec：60 秒）。
@@ -357,14 +359,28 @@ fn encode_field(
 /// 全量寫出新 xlsx（含值 + 公式 + 基本樣式，Excel 可開，不原地存回）。
 ///
 /// - 公式：原文 + 引擎快取值（`set_result`），Excel 開啟重算覆蓋。
+/// - 合併（#169）：每張表先 `merge_range` 註冊（空字串＋預設格式＝真正的
+///   blank），再逐格覆寫錨點；覆蓋格防禦性跳過。全簿面積超過
+///   [`MAX_MERGED_AREA`] 直接拒絕，不嘗試註冊超量 blank。
 /// - 基本樣式：日期 `yyyy-mm-dd` 數值格式；其餘無額外樣式。
 /// - 空格跳過（稀疏）；非有限數字轉字串（Excel 無 NaN/Inf）。
 /// - 空簿（0 表）補一空表，保證 Excel 可開。
 fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
+    // #169 / US53：模型維持全簿 100,000 格上限；writer 再守一次，超過就
+    // 直接拒絕，不去註冊 10 萬＋個 blank（防禦性，正常路徑不會走到）。
+    let merged_area = workbook.merged_area_total();
+    if merged_area > MAX_MERGED_AREA {
+        return Err(IoError::Write(format!(
+            "合併面積 {merged_area} 格超過上限 {MAX_MERGED_AREA}"
+        )));
+    }
     let mut xw = XlsxWorkbook::new();
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
     // #49：含格內換行的文字格寫 wrap，Excel 開啟即多行顯示。
     let text_wrap_fmt = Format::new().set_text_wrap();
+    // #169：`merge_range` 的錨點與覆蓋格 blank 用預設格式；預設格式的
+    // blank 不進 XML，重開就是真正的空格（ADR-0038 §4）。
+    let blank_fmt = Format::new();
     let sheets: Vec<&crate::model::Worksheet> = if workbook.sheets.is_empty() {
         // 空簿兜底：呼叫端多為 `Workbook::default()`；此處不改入參，
         // 以臨時空表保證產出可開。
@@ -381,7 +397,26 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
             let ws = xw.add_worksheet();
             ws.set_name(&sh.name)
                 .map_err(|e| IoError::Write(e.to_string()))?;
+            // #169：先註冊合併再逐格覆寫錨點。模型保證不重疊／非單格／在
+            // grid 內；`merge_range` 仍會防禦性檢查，任何錯誤都映射成寫出
+            // 錯誤（`xw.save` 不會執行，磁碟上的檔案不變）。
+            for merge in sh.merges() {
+                ws.merge_range(
+                    merge.top as u32,
+                    merge.left as u16,
+                    merge.bottom as u32,
+                    merge.right as u16,
+                    "",
+                    &blank_fmt,
+                )
+                .map_err(|e| IoError::Write(e.to_string()))?;
+            }
             for ((row, col), cell) in sh.iter_cells() {
+                // 防禦性跳過：模型不變量保證覆蓋格恆空；若有殘留也不得覆寫
+                // `merge_range` 寫下的 blank。
+                if sh.is_covered(row, col) {
+                    continue;
+                }
                 let (r, c) = (row as u32, col as u16);
                 if let Some(f) = &cell.formula
                     && Formula::is_formula_str(f.as_str())
@@ -677,7 +712,7 @@ mod tests {
     use super::*;
     use crate::encoding::{FileEncoding, LineEnding};
     use crate::load::{LoadSummary, Loaded};
-    use crate::model::{Cell, CellError, Value};
+    use crate::model::{Cell, CellError, MAX_MERGED_AREA, MergeRect, Value};
     use crate::test_support::{
         TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, instant, set_mtime, sheet_xml,
         tmp_path, write_csv_fixture, xlsx_part,
@@ -1983,6 +2018,176 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // ---- 合併區域寫出（#169） ----
+
+    /// 單表活頁簿：合併走模型唯一的套用點（`apply_load_merges`）。
+    fn merged_workbook(merges: &[MergeRect]) -> Workbook {
+        let mut wb = Workbook::new();
+        wb.sheets[0].apply_load_merges(merges.iter().copied());
+        wb
+    }
+
+    #[test]
+    fn saved_merge_writes_merge_cells_and_the_anchor_value() {
+        // #169：`:w` 寫出的 xlsx 帶 `<mergeCells>`，重開後合併與錨點值都還在。
+        let mut wb = merged_workbook(&[MergeRect::new(0, 0, 0, 2)]);
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("title"))
+            .expect("anchor in bounds");
+        let path = tmp_path("merge-shape.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+
+        let xml = sheet_xml(&path);
+        assert!(
+            xml.contains(r#"<mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>"#),
+            "the saved sheet must carry the merged range: {xml}"
+        );
+        let back = load_workbook(&path).expect("the saved xlsx must reopen");
+        assert_eq!(back.sheets[0].merges(), &[MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("title".to_string())
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_merge_anchor_saves_as_a_blank_cell() {
+        // #169 / US47：空錨點寫成真正的空白格（預設格式的 blank 不進 XML），
+        // 重開是空值，不是空字串文字格。
+        let wb = merged_workbook(&[MergeRect::new(1, 1, 1, 3)]);
+        let path = tmp_path("merge-empty-anchor.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+
+        let xml = sheet_xml(&path);
+        assert!(
+            !xml.contains(r#"<c r="B2""#),
+            "an empty anchor must not become a cell: {xml}"
+        );
+        assert!(
+            xml.contains(r#"<mergeCell ref="B2:D2"/>"#),
+            "the merge itself must still be written: {xml}"
+        );
+        let back = load_workbook(&path).expect("the saved xlsx must reopen");
+        assert_eq!(back.sheets[0].merges(), &[MergeRect::new(1, 1, 1, 3)]);
+        assert_eq!(
+            back.sheets[0].get(1, 1).value,
+            Value::Empty,
+            "the empty anchor must reload empty, not as an empty string"
+        );
+        assert_eq!(back.sheets[0].get(1, 1).formula, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn merged_anchors_round_trip_every_anchor_type() {
+        // #169：文字（含格內換行＋wrap）、數字、布林、日期、帶快取結果的
+        // 公式與非公式錯誤轉文字，都能在合併錨點上往返。
+        use crate::model::Formula;
+        let mut wb = merged_workbook(&[
+            MergeRect::new(0, 0, 0, 1),
+            MergeRect::new(1, 0, 1, 1),
+            MergeRect::new(2, 0, 2, 1),
+            MergeRect::new(3, 0, 3, 1),
+            MergeRect::new(4, 0, 4, 1),
+            MergeRect::new(5, 0, 5, 1),
+            MergeRect::new(6, 0, 6, 1),
+        ]);
+        let cells = [
+            Cell::from_input("plain"),
+            Cell::from_input("line1\nline2"),
+            Cell::from_input("42.5"),
+            Cell::from_input("TRUE"),
+            Cell::from_input("2024-01-02"),
+            Cell {
+                formula: Some(Formula::new("=42+0.5")),
+                value: Value::Number(42.5),
+            },
+            Cell {
+                formula: None,
+                value: Value::Error(CellError::Div0),
+            },
+        ];
+        for (row, cell) in cells.into_iter().enumerate() {
+            wb.sheets[0]
+                .set(row, 0, cell)
+                .expect("the anchor must be writable");
+        }
+        let path = tmp_path("merge-anchor-types.xlsx");
+        save_workbook(&wb, &path).expect("save must succeed");
+
+        let styles = xlsx_part(&path, "xl/styles.xml");
+        assert!(
+            styles.contains("wrapText=\"1\""),
+            "the newline anchor must carry wrapText: {styles}"
+        );
+        let back = load_workbook(&path).expect("the saved xlsx must reopen");
+        assert_eq!(back.sheets[0].merges().len(), 7);
+        let expected = [
+            Value::Text("plain".to_string()),
+            Value::Text("line1\nline2".to_string()),
+            Value::Number(42.5),
+            Value::Bool(true),
+            Value::Date("2024-01-02".to_string()),
+            Value::Number(42.5),
+            Value::Text("#DIV/0!".to_string()),
+        ];
+        for (row, want) in expected.into_iter().enumerate() {
+            assert_eq!(
+                back.sheets[0].get(row, 0).value,
+                want,
+                "anchor type row {row} must round-trip"
+            );
+        }
+        assert_eq!(
+            back.sheets[0]
+                .get(5, 0)
+                .formula
+                .map(|formula| formula.to_string()),
+            Some("=42+0.5".to_string()),
+            "the formula text must survive"
+        );
+        assert_eq!(
+            back.sheets[0].get(6, 0).formula,
+            None,
+            "a non-formula error must reload as text"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn merged_area_cap_is_enforced_before_writing() {
+        // #169 / US53：全簿 100,000 格是模型上限；writer 防禦性再擋一次，
+        // 超過就不嘗試註冊 10 萬＋個 blank。100,000 = 10 列 × 10,000 欄；
+        // 超過的情境由兩張表合計（99,999 + 2）造出。
+        let at_cap = merged_workbook(&[MergeRect::new(0, 0, 9, 9_999)]);
+        assert_eq!(at_cap.merged_area_total(), MAX_MERGED_AREA);
+        let path = tmp_path("merge-at-cap.xlsx");
+        save_workbook(&at_cap, &path).expect("a workbook exactly at the cap must write");
+        let back = load_workbook(&path).expect("the at-cap file must reopen");
+        assert_eq!(back.sheets[0].merges(), at_cap.sheets[0].merges());
+        let _ = std::fs::remove_file(&path);
+
+        let over = {
+            // 兩張表各自在單表套用上限內，全簿合計超過：writer 的防禦性
+            // 全簿檢查仍要擋下（正式路徑由 `assemble` 的剩餘預算與 #170 的
+            // 建立上限保證到不了這裡）。
+            let mut wb = Workbook::new();
+            wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 8, 11_110)]); // 99,999
+            wb.add_sheet("Other").expect("second sheet");
+            wb.sheets[1].apply_load_merges([MergeRect::new(0, 0, 0, 1)]); // 2
+            wb
+        };
+        assert_eq!(over.merged_area_total(), MAX_MERGED_AREA + 1);
+        let path = tmp_path("merge-over-cap.xlsx");
+        let err = save_workbook(&over, &path).expect_err("an over-cap workbook must not write");
+        assert!(
+            matches!(err, IoError::Write(_)),
+            "an over-cap workbook must fail with IoError::Write, got {err:?}"
+        );
+        assert!(!path.exists(), "an over-cap write must not touch the disk");
+    }
+
     #[test]
     fn roundtrip_escaped_numeric_text_stays_text() {
         // #88：`'` 文字逃生口的長數字寫出後讀回仍是文字值，不被重新解讀成浮點數。
@@ -2098,6 +2303,30 @@ mod tests {
         assert_eq!(
             back.sheets[0].get(0, 0).value,
             Value::Text("new".to_string())
+        );
+    }
+
+    #[test]
+    fn autosave_keeps_merged_ranges_and_anchor_values() {
+        // #169 / US48：autosave 走同一條 `save_xlsx`，合併與錨點值一起保留。
+        let dir = TempDir::new("autosave-merges");
+        let orig = dir.join("report.xlsx");
+        let mut wb = merged_workbook(&[MergeRect::new(0, 0, 1, 2)]);
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("kept"))
+            .expect("anchor in bounds");
+        let auto = save_autosave(&wb, &orig).expect("autosave");
+
+        let xml = sheet_xml(&auto);
+        assert!(
+            xml.contains(r#"<mergeCell ref="A1:C2"/>"#),
+            "the autosave must carry the merged range: {xml}"
+        );
+        let back = load_workbook(&auto).expect("the autosave must reopen");
+        assert_eq!(back.sheets[0].merges(), &[MergeRect::new(0, 0, 1, 2)]);
+        assert_eq!(
+            back.sheets[0].get(0, 0).value,
+            Value::Text("kept".to_string())
         );
     }
 

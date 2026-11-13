@@ -22,7 +22,7 @@ use crate::formula;
 use crate::model::Selection;
 use crate::model::{
     Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS,
-    MAX_ROWS, MIN_COL_WIDTH, Value, Workbook, col_name,
+    MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
@@ -41,23 +41,69 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 存檔重建警告（#165）：從檔案載入的文件第一次 `:w`／`:wq` 只顯示這句，
-/// 不寫檔、不離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
+/// 存檔重建警告（#165、#169、#174）：從支援合併讀取的來源（xlsx／xls
+/// 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不
+/// 離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_REBUILD_WARNING: &str =
-    "存檔只保留值與公式；樣式、合併、圖表、隱藏工作表不保留。再 :w 確認";
+    "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 
-/// 這份從檔案載入的文件，第一次存檔要不要提示重建（#165）。
-///
-/// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
-/// 提示，因為重建會丟掉讀取器沒帶進來的東西。
-fn needs_save_rebuild_warning(path: &Path) -> bool {
-    !crate::format::Format::is_csv(path)
+/// 從不讀合併的來源（xlsb／ods）載入時的重建警告（#169）：來源的合併不會
+/// 被保留，其餘重建損失照列。xls 在 #174 接上合併讀取後改用保留版。
+pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
+    "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
+
+/// 一次性重建警告的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
+/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildWarning {
+    /// 來源支援合併讀取：值、公式與合併都保留。
+    KeepMerges,
+    /// 來源不讀合併：來源的合併不保留。
+    DropSourceMerges,
 }
 
-/// CSV 存檔警告（#166）：這次寫出真的會丟東西時回傳要顯示的一句。
+impl RebuildWarning {
+    /// 顯示在狀態列的一句話（100 欄內）。
+    fn message(self) -> &'static str {
+        match self {
+            Self::KeepMerges => SAVE_REBUILD_WARNING,
+            Self::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
+        }
+    }
+}
+
+/// 這次從檔案載入的文件，第一次存檔要不要提示重建、提示哪一版（#165、
+/// #169）。
 ///
-/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存。兩者都沒有時
-/// 回 `None`（無損存檔不警告）。
+/// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
+/// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本只看來源 reader 的合併
+/// 能力（[`crate::format::Format::reads_merges`]）。
+fn rebuild_warning_for(path: &Path) -> Option<RebuildWarning> {
+    if crate::format::Format::is_csv(path) {
+        return None;
+    }
+    Some(if crate::format::Format::from_path(path).reads_merges() {
+        RebuildWarning::KeepMerges
+    } else {
+        RebuildWarning::DropSourceMerges
+    })
+}
+
+/// 當機復原的重建警告（#154、#169）：取回的內容存回主檔同樣會重建；復原
+/// 讀的是 xlsx autosave，合併一定讀得到，所以固定用「保留合併」版，即使
+/// 主檔格式原本不讀合併。CSV 沒有樣式可丟，不提示。
+fn recovery_rebuild_warning(path: &Path) -> Option<RebuildWarning> {
+    (!crate::format::Format::is_csv(path)).then_some(RebuildWarning::KeepMerges)
+}
+
+/// CSV 存檔警告（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
+///
+/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
+/// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
+/// 存檔不警告）。
+///
+/// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
+/// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
 fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> {
     let sheet = workbook.sheets.get(active_sheet);
     let formulas = sheet.map_or(0, |sheet| {
@@ -67,14 +113,23 @@ fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> 
             .count()
     });
     let other_sheets = workbook.sheets.len().saturating_sub(1);
-    match (formulas > 0, other_sheets > 0) {
-        (false, false) => None,
-        (true, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
-        (false, true) => Some(format!(
+    let merged = sheet.is_some_and(|sheet| !sheet.merges().is_empty());
+    match (formulas > 0, other_sheets > 0, merged) {
+        (false, false, false) => None,
+        (true, false, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
+        (false, true, false) => Some(format!(
             "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存。再 :w 確認"
         )),
-        (true, true) => Some(format!(
+        (true, true, false) => Some(format!(
             "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；只寫值，公式會變成值。再 :w 確認"
+        )),
+        (false, false, true) => Some("CSV 不保留合併。再 :w 確認".to_string()),
+        (true, false, true) => Some("CSV 只寫值，公式會變成值；不保留合併。再 :w 確認".to_string()),
+        (false, true, true) => Some(format!(
+            "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；不保留合併。再 :w 確認"
+        )),
+        (true, true, true) => Some(format!(
+            "CSV 只寫作用中工作表的值；其餘 {other_sheets} 張、公式與合併不存。再 :w 確認"
         )),
     }
 }
@@ -297,6 +352,31 @@ fn opened_status(
     if crate::format::Format::is_read_only(path) {
         notices.push(crate::format::READ_ONLY_SAVE_HINT.to_string());
     }
+    // #174：合併降級只在真的發生時追加；沒有合併問題時既有提示與順序逐字
+    // 不變。讀取失敗依表、其餘依區域筆數，覆蓋值以格數計。
+    let merges = summary.merges;
+    if merges.read_failures > 0 {
+        notices.push(format!("合併讀取失敗 {} 張表", merges.read_failures));
+    }
+    let applies = merges.applies;
+    if applies.invalid > 0 {
+        notices.push(format!("無效合併 {} 筆", applies.invalid));
+    }
+    if applies.overlap > 0 {
+        notices.push(format!("重疊合併 {} 筆", applies.overlap));
+    }
+    if applies.oversized > 0 {
+        notices.push(format!("合併面積超過上限 {} 筆", applies.oversized));
+    }
+    if applies.over_total > 0 {
+        notices.push(format!(
+            "合併總面積超過上限，略過 {} 筆",
+            applies.over_total
+        ));
+    }
+    if applies.covered_values > 0 {
+        notices.push(format!("合併覆蓋格值丟棄 {} 格", applies.covered_values));
+    }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())
     } else {
@@ -399,6 +479,10 @@ enum Repeat {
         region_rows: usize,
         region_cols: usize,
     },
+    /// 合併；`rows`/`cols` 為上次選取尺寸，重播以當前格為左上（越界夾取）。
+    Merge { rows: usize, cols: usize },
+    /// 取消合併；重播以當前格為左上的同一尺寸（Normal 單格即 1x1）。
+    Unmerge { rows: usize, cols: usize },
     /// 加寬游標欄。
     WidenCol,
     /// 收窄游標欄。
@@ -480,6 +564,25 @@ impl RangeBlock {
     }
 }
 
+/// 合併成功的狀態文字（#170）：只有真的清除內容才附加格數。
+fn merge_status(applied: MergeApplied) -> String {
+    if applied.cleared == 0 {
+        format!("合併 {}", applied.rect.to_a1())
+    } else {
+        format!(
+            "合併 {}；清除 {} 格內容",
+            applied.rect.to_a1(),
+            applied.cleared
+        )
+    }
+}
+
+/// 取消合併的狀態文字（#170）：多個區域以 `、` 串接。
+fn unmerge_status(removed: &[MergeRect]) -> String {
+    let ranges: Vec<String> = removed.iter().map(|merge| merge.to_a1()).collect();
+    format!("取消合併 {}", ranges.join("、"))
+}
+
 /// 單軸塊數：區域 >= 剪貼簿時須整除，較小時只貼一塊、擴張到剪貼簿尺寸。
 ///
 /// 零長剪貼簿不可貼（呼叫端已擋掉空剪貼簿），回 `None` 避免除以零。
@@ -491,6 +594,15 @@ fn axis_blocks(region: usize, clip: usize) -> Option<usize> {
         region.is_multiple_of(clip).then_some(region / clip)
     } else {
         Some(1)
+    }
+}
+
+/// 剪貼簿狀態列尾註（#172）：剪貼簿只搬值，合併結構不跟著走。
+fn merge_clip_note(intersects_merge: bool) -> &'static str {
+    if intersects_merge {
+        "（不含合併）"
+    } else {
+        ""
     }
 }
 
@@ -776,6 +888,9 @@ pub struct AppState {
     prefix: NumericPrefix,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     anchor: Option<(usize, usize)>,
+    /// 進命令列前若在 Visual：已擴張的選取矩形（`:merge`／`:unmerge` 用；
+    /// 進命令列仍照既有契約退出 Visual，#170）。
+    cmdline_bounds: Option<MergeRect>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     clipboard: Option<Clipboard>,
     /// 重複暫存器（`.` 重播上次變更；只記命令與重播上下文，ADR-0017）。
@@ -789,9 +904,9 @@ pub struct AppState {
     paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     file_path: Option<PathBuf>,
-    /// 存檔重建警告待顯示（#165）：從檔案載入的文件為 `true`；第一次
-    /// `:w`／`:wq` 顯示警告後清除，換文件時重設。
-    save_rebuild_warning_pending: bool,
+    /// 一次性存檔重建警告（#165、#169）：載入時記下版本；第一次 `:w`／
+    /// `:wq` 顯示後清除，換文件時重設。版本不從存檔目標推導。
+    save_rebuild_warning: Option<RebuildWarning>,
     /// CSV 寫出警告待確認（#166）：這次寫出會丟公式或多表時設；下一次
     /// `:w` 直接寫出，成功後清除。
     csv_save_warning_pending: bool,
@@ -875,13 +990,14 @@ impl AppState {
             redo_stack: Vec::new(),
             prefix: NumericPrefix::default(),
             anchor: None,
+            cmdline_bounds: None,
             clipboard: None,
             repeat: None,
             editor: None,
             range_edit: None,
             paste_unconfirmed: false,
             file_path: None,
-            save_rebuild_warning_pending: false,
+            save_rebuild_warning: None,
             csv_save_warning_pending: false,
             write_convention: WriteConvention::default(),
             saved_content,
@@ -1106,10 +1222,10 @@ impl AppState {
         self.file_path.as_deref()
     }
 
-    /// 存檔重建警告是否待顯示（測試查詢；#165）。
+    /// 存檔重建警告是否待顯示（測試查詢；#165、#169）。
     #[cfg(test)]
     pub fn save_rebuild_warning_pending(&self) -> bool {
-        self.save_rebuild_warning_pending
+        self.save_rebuild_warning.is_some()
     }
 
     /// Vim 開關（測試查詢）。
@@ -1273,42 +1389,90 @@ impl AppState {
             .map_or(0, |(_, _, _, right)| right)
     }
 
-    /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
-    /// [`AppState::move_cursor_to`]，夾取只有一份實作（前綴由輸入接縫清，#134）。
+    /// 游標所在的合併區域（沒有回 `None`；查詢只認錨點語意）。
+    fn merge_at_cursor(&self) -> Option<MergeRect> {
+        self.workbook
+            .sheets
+            .get(self.sheet)?
+            .merge_at(self.cursor_row, self.cursor_col)
+    }
+
+    /// 合併吸附：覆蓋格回所在區域的錨點，其餘原值（ADR-0038 §5）。
+    ///
+    /// 游標只能停在錨點；呼叫端不必各自查合併，絕對落點一律經
+    /// [`AppState::move_cursor_to`]。
+    fn snap_position(&self, row: usize, col: usize) -> (usize, usize) {
+        match self
+            .workbook
+            .sheets
+            .get(self.sheet)
+            .and_then(|sheet| sheet.merge_at(row, col))
+        {
+            Some(merge) => merge.anchor(),
+            None => (row, col),
+        }
+    }
+
+    /// 把目前的格游標吸附到所在區域的錨點（覆蓋格才動；錨點不動）。
+    fn snap_cursor_to_anchor(&mut self) {
+        (self.cursor_row, self.cursor_col) = self.snap_position(self.cursor_row, self.cursor_col);
+    }
+
+    /// 移動游標（含夾取；視窗由下一幀推導跟隨）。
+    ///
+    /// 一步是「一個區域感知的位置」（ADR-0038 §5）：從合併錨點往右／下時整區
+    /// 算一步、直接跳出區域；其餘落點交給 [`AppState::move_cursor_to`] 吸附，
+    /// 從區域右／下側往左／上會落到錨點。方向只由 delta 決定，數字前綴在
+    /// [`AppState::move_cursor_repeat`] 逐步呼叫本函式。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
-        let rows = self.row_count() as isize;
-        let cols = self.col_count() as isize;
-        let r = (self.cursor_row as isize + drow).clamp(0, rows - 1) as usize;
-        let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
+        let (rows, cols) = (self.row_count(), self.col_count());
+        let mut r = (self.cursor_row as isize + drow).clamp(0, rows as isize - 1) as usize;
+        let mut c = (self.cursor_col as isize + dcol).clamp(0, cols as isize - 1) as usize;
+        // 只有「從錨點出發且仍落在本區內」才需要跳過；其他落點由吸附處理。
+        let anchor_merge = self
+            .merge_at_cursor()
+            .filter(|merge| merge.anchor() == (self.cursor_row, self.cursor_col));
+        if let Some(merge) = anchor_merge {
+            if dcol > 0 && c > self.cursor_col && c <= merge.right {
+                c = (merge.right + 1).min(cols - 1);
+            }
+            if drow > 0 && r > self.cursor_row && r <= merge.bottom {
+                r = (merge.bottom + 1).min(rows - 1);
+            }
+        }
         self.move_cursor_to(r, c);
     }
 
-    /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限；前綴由輸入接縫清（#134）。
+    /// 絕對移動格游標（點擊、跳躍等生產路徑的收斂點）：夾取於列／欄上限後
+    /// 吸附到合併錨點；前綴由輸入接縫清（#134）。
     ///
     /// 與相對移動同語意（丟棄數字前綴、不進歷史）；視窗由下一幀推導跟隨。
+    /// `selected_bounds` 仍看得到完整區域，游標本身只停錨點。
     pub fn move_cursor_to(&mut self, row: usize, col: usize) {
-        self.cursor_row = row.min(self.row_count().saturating_sub(1));
-        self.cursor_col = col.min(self.col_count().saturating_sub(1));
+        let row = row.min(self.row_count().saturating_sub(1));
+        let col = col.min(self.col_count().saturating_sub(1));
+        (self.cursor_row, self.cursor_col) = self.snap_position(row, col);
     }
 
-    /// `gg` 到頂（保持欄不變）。
+    /// `gg` 到頂（保持欄不變；落點是覆蓋格時吸附錨點）。
     pub fn go_top(&mut self) {
-        self.cursor_row = 0;
+        self.move_cursor_to(0, self.cursor_col);
     }
 
-    /// `G` 到底（保持欄不變；目標是最後使用列，空表回第 1 列，#114）。
+    /// `G` 到底（保持欄不變；目標是最後使用列，空表回第 1 列，#114；
+    /// 落點是覆蓋格時吸附錨點）。
     pub fn go_bottom(&mut self) {
-        self.cursor_row = self.last_used_row();
+        self.move_cursor_to(self.last_used_row(), self.cursor_col);
     }
 
-    /// `0` 行首。
+    /// `0` 行首（落點是覆蓋格時吸附錨點）。
     pub fn row_start(&mut self) {
-        self.cursor_col = 0;
+        self.move_cursor_to(self.cursor_row, 0);
     }
 
-    /// `$` 行末（目標是最後使用欄，空表回 A 欄，#114）。
+    /// `$` 行末（目標是最後使用欄，空表回 A 欄，#114；落點是覆蓋格時吸附錨點）。
     pub fn row_end(&mut self) {
-        self.cursor_col = self.last_used_col();
+        self.move_cursor_to(self.cursor_row, self.last_used_col());
     }
 
     /// `w` 下個詞首：同列向右找下個非空連段起點；無則夾到最後使用欄。
@@ -1335,7 +1499,7 @@ impl AppState {
                 break;
             }
         }
-        self.cursor_col = target;
+        self.move_cursor_to(row, target);
     }
 
     /// `b` 上個詞首：同列向左找上個非空連段起點；無則行首夾取。
@@ -1368,7 +1532,7 @@ impl AppState {
         if !found {
             target = 0;
         }
-        self.cursor_col = target;
+        self.move_cursor_to(row, target);
     }
 
     /// 詞跳重複共用迴圈（`N+w`/`N+b` 同形：夾取步數、撞邊即停）。
@@ -1413,17 +1577,19 @@ impl AppState {
     }
 
     /// `Ctrl-D` 下半頁（步長為已存視窗 `lines/2` 個邏輯列，至少 1 格）。
+    ///
+    /// 半頁是列跳躍而非逐步移動：落點是覆蓋格時吸附錨點（#171）。
     pub fn half_page_down(&mut self) {
         let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = ((self.cursor_row as isize + step).min(self.row_count() as isize - 1)) as usize;
-        self.cursor_row = r;
+        self.move_cursor_to(r, self.cursor_col);
     }
 
-    /// `Ctrl-U` 上半頁（步長同 `Ctrl-D`）。
+    /// `Ctrl-U` 上半頁（步長同 `Ctrl-D`；落點是覆蓋格時吸附錨點）。
     pub fn half_page_up(&mut self) {
         let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = (self.cursor_row as isize - step).max(0) as usize;
-        self.cursor_row = r;
+        self.move_cursor_to(r, self.cursor_col);
     }
 
     /// 記下可重播的變更（`.`；ADR-0017）。
@@ -1454,13 +1620,20 @@ impl AppState {
         }
     }
 
-    /// 相對移動重複走 N 個儲存格（數字前綴消費；越界夾取，錨點不動）。
+    /// 相對移動重複走 N 步（數字前綴消費；越界夾取，錨點不動）。
     ///
-    /// 步數先夾於列欄上限再乘方向，永不溢位不 panic；底層 `move_cursor`
-    /// 夾取邊界，Visual 下錨點保留即擴展選取。
+    /// 每一步都走 [`AppState::move_cursor`] 的區域感知語意：整區算一步，所以
+    /// `3l` 從錨點是 D→E→F（不是 A1+3）；步數先夾於列欄上限，撞邊即停，
+    /// 永不溢位不 panic。Visual 下錨點保留即擴展選取。
     fn move_cursor_repeat(&mut self, drow: isize, dcol: isize, n: usize) {
-        let steps = n.min(self.row_count().max(self.col_count())) as isize;
-        self.move_cursor(drow.saturating_mul(steps), dcol.saturating_mul(steps));
+        let steps = n.min(self.row_count().max(self.col_count()));
+        for _ in 0..steps {
+            let before = (self.cursor_row, self.cursor_col);
+            self.move_cursor(drow, dcol);
+            if (self.cursor_row, self.cursor_col) == before {
+                break;
+            }
+        }
     }
 
     /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 絕對跳轉）。
@@ -1469,7 +1642,7 @@ impl AppState {
     /// Visual 下錨點不動即擴展選取。
     fn go_to_row_1based(&mut self, n: usize) {
         let row = n.saturating_sub(1).min(self.row_count().saturating_sub(1));
-        self.cursor_row = row;
+        self.move_cursor_to(row, self.cursor_col);
     }
 
     /// 當前選取（Visual 有錨點，否則單格；測試斷言用）。
@@ -1484,20 +1657,31 @@ impl AppState {
     }
 
     /// 正規化選取範圍 `(top, left, bottom, right)`。
+    ///
+    /// 原始範圍先正規化，再反覆併入所有與它相交的合併區域，直到不再擴張
+    /// （ADR-0038 §5）：游標與錨點都只停錨點，但矩形仍可能切過區域——例如
+    /// 選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到下一個區域。
+    /// 因此露出的選取永遠是完整區域，不會是半個合併區域（#171）。
     pub fn selected_bounds(&self) -> (usize, usize, usize, usize) {
-        match self.anchor {
-            Some((ar, ac)) => {
-                let (t, b) = (ar.min(self.cursor_row), ar.max(self.cursor_row));
-                let (l, r) = (ac.min(self.cursor_col), ac.max(self.cursor_col));
-                (t, l, b, r)
-            }
-            None => (
+        let bounds = match self.anchor {
+            Some((ar, ac)) => MergeRect::new(
+                ar.min(self.cursor_row),
+                ac.min(self.cursor_col),
+                ar.max(self.cursor_row),
+                ac.max(self.cursor_col),
+            ),
+            None => MergeRect::new(
                 self.cursor_row,
                 self.cursor_col,
                 self.cursor_row,
                 self.cursor_col,
             ),
-        }
+        };
+        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+            return (bounds.top, bounds.left, bounds.bottom, bounds.right);
+        };
+        let expanded = sheet.expand_to_merges(bounds);
+        (expanded.top, expanded.left, expanded.bottom, expanded.right)
     }
 
     /// 進入 Visual（錨點為當前格）。
@@ -1751,29 +1935,58 @@ impl AppState {
         );
     }
 
+    /// 依選取範圍取剪貼簿（#172）：選取正好是一個合併區域時只帶錨點 1×1，
+    /// 讓之後的 Normal 貼上只放標題，而不是標題加一整排空白；其餘照選取
+    /// 矩形複製，覆蓋格在模型不變量下本來就是空的。
+    ///
+    /// 回傳剪貼簿與「選取碰到合併」旗標；後者只供狀態列的「不含合併」尾註
+    /// （剪貼簿本身不含任何合併資料）。
+    fn copy_bounds(
+        &self,
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+    ) -> (Clipboard, bool) {
+        let sheet = &self.workbook.sheets[self.sheet];
+        let bounds = MergeRect::new(top, left, bottom, right);
+        let intersects = sheet.merges().iter().any(|merge| merge.intersects(&bounds));
+        let (top, left, bottom, right) = match sheet.merges().iter().find(|merge| **merge == bounds)
+        {
+            Some(merge) => (merge.top, merge.left, merge.top, merge.left),
+            None => (top, left, bottom, right),
+        };
+        (sheet.copy_range(top, left, bottom, right), intersects)
+    }
+
     /// `y` 複製：範圍（Visual）或單格（Normal）進內部剪貼簿，後復位為 Normal。
+    ///
+    /// 合併區域只複製錨點值（ADR-0038 §5）：選取正好是一個區域時剪貼簿是
+    /// 錨點 1×1，其餘是完整矩形、覆蓋格為空；狀態列註明不含合併結構（#172）。
     pub fn yank(&mut self) {
         let (t, l, b, r) = self.selected_bounds();
-        let clip = self.workbook.sheets[self.sheet].copy_range(t, l, b, r);
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
         self.clipboard = Some(clip);
-        self.set_status(format!("已複製 {rows}x{cols}"));
+        self.set_status(format!(
+            "已複製 {rows}x{cols}{}",
+            merge_clip_note(intersects_merge)
+        ));
         // 複製後復位（錨點/模式無殘留，游標停留作用格）。
         self.exit_visual();
         self.mode = Mode::Normal;
     }
 
     /// `d` 剪下：複製後清空來源，後復位；成功才更新重複暫存器。
+    ///
+    /// 合併區域的錨點被清空、區域本身保留（ADR-0038 §5）；剪貼簿幾何與
+    /// [`AppState::yank`] 相同，重播也以同一組尺寸清同一塊（#172）。
     pub fn cut(&mut self) -> Commit {
         let (t, l, b, r) = self.selected_bounds();
-        let committed = self.cut_range(t, l, b, r);
-        self.remember(
-            Repeat::Cut {
-                rows: b - t + 1,
-                cols: r - l + 1,
-            },
-            committed,
-        );
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
+        let (rows, cols) = (clip.rows, clip.cols);
+        let committed = self.cut_with(t, l, b, r, clip, intersects_merge);
+        self.remember(Repeat::Cut { rows, cols }, committed);
         committed
     }
 
@@ -1782,12 +1995,28 @@ impl AppState {
     /// 重播剪下（[`AppState::repeat_cut`]）也走這裡：範圍由當前格與上次
     /// 選取尺寸算出，游標停在左上，不經 Visual 錨點。
     fn cut_range(&mut self, t: usize, l: usize, b: usize, r: usize) -> Commit {
-        let (rows, cols) = (b - t + 1, r - l + 1);
+        let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
+        self.cut_with(t, l, b, r, clip, intersects_merge)
+    }
+
+    /// 剪下的提交本體：清空矩形（合併只清錨點、區域保留），成功才換剪貼簿。
+    fn cut_with(
+        &mut self,
+        t: usize,
+        l: usize,
+        b: usize,
+        r: usize,
+        clip: Clipboard,
+        intersects_merge: bool,
+    ) -> Commit {
+        let (rows, cols) = (clip.rows, clip.cols);
         let sheet = self.sheet;
-        let clip = self.workbook.sheets[sheet].copy_range(t, l, b, r);
         let committed = self.commit(format!("剪下 {rows}x{cols}"), move |state| {
             state.workbook.sheets[sheet].clear_range(t, l, b, r);
-            state.set_status(format!("已剪下 {rows}x{cols}"));
+            state.set_status(format!(
+                "已剪下 {rows}x{cols}{}",
+                merge_clip_note(intersects_merge)
+            ));
             state.exit_visual();
             state.mode = Mode::Normal;
             Ok(())
@@ -1797,6 +2026,91 @@ impl AppState {
             self.clipboard = Some(clip);
         }
         committed
+    }
+
+    /// 合併選取（Visual `M`／`:merge` 共用；#170）。
+    ///
+    /// 選取矩形先由 model 擴張吸收所有相交區域，再驗證單格／同一區（no-op）、
+    /// 全簿面積上限，通過才清覆蓋格並加入。成功時游標落在新錨點、退出
+    /// Visual，狀態列揭露範圍與清除格數；失敗（含超過上限）由提交接縫還原
+    /// 並報錯，不寫入、不入歷史（ADR-0038 §3）。
+    fn merge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
+        let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
+        self.commit("合併", move |state| {
+            match state.workbook.merge_selection(state.sheet, rect) {
+                Ok(Some(applied)) => {
+                    (state.cursor_row, state.cursor_col) = applied.rect.anchor();
+                    state.exit_visual();
+                    state.set_status(merge_status(applied));
+                    Ok(())
+                }
+                // 單格或已是同一區域：no-op，不寫狀態、不推歷史。
+                Ok(None) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    }
+
+    /// 取消合併（Normal `M`／`:unmerge` 與 Visual `:unmerge` 共用；#170）。
+    ///
+    /// 單格用所在區域、矩形用所有相交區域；只移除區域，錨點內容保留。成功
+    /// 時游標落在第一個被移除區域的錨點並退出 Visual。沒有區域時不寫入、
+    /// 不入歷史，只揭露沒有合併。
+    fn unmerge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
+        let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
+        self.commit("取消合併", move |state| {
+            let removed = match state.workbook.sheets.get_mut(state.sheet) {
+                Some(worksheet) if rect.top == rect.bottom && rect.left == rect.right => worksheet
+                    .unmerge_at(rect.top, rect.left)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                Some(worksheet) => worksheet.unmerge_intersecting(rect),
+                None => Vec::new(),
+            };
+            if removed.is_empty() {
+                let message = if rect.top == rect.bottom && rect.left == rect.right {
+                    "此格沒有合併"
+                } else {
+                    "此範圍沒有合併"
+                };
+                state.set_status(message.to_string());
+                return Ok(());
+            }
+            (state.cursor_row, state.cursor_col) = removed[0].anchor();
+            state.exit_visual();
+            state.set_status(unmerge_status(&removed));
+            Ok(())
+        })
+    }
+
+    /// 命令列 `:merge`：Visual（命令輸入前的選取）才合併；Normal 拒絕（#170）。
+    fn exec_merge(&mut self, bounds: Option<MergeRect>) {
+        let Some(bounds) = bounds else {
+            self.report_error("選取單格不能合併".to_string());
+            return;
+        };
+        let (rows, cols) = (
+            bounds.bottom - bounds.top + 1,
+            bounds.right - bounds.left + 1,
+        );
+        let commit = self.merge_bounds((bounds.top, bounds.left, bounds.bottom, bounds.right));
+        self.remember(Repeat::Merge { rows, cols }, commit);
+    }
+
+    /// 命令列 `:unmerge`：Visual 移除所有相交區域，Normal 移除所在區域（#170）。
+    fn exec_unmerge(&mut self, bounds: Option<MergeRect>) {
+        let (top, left, bottom, right) = bounds.map_or(
+            (
+                self.cursor_row,
+                self.cursor_col,
+                self.cursor_row,
+                self.cursor_col,
+            ),
+            |bounds| (bounds.top, bounds.left, bounds.bottom, bounds.right),
+        );
+        let (rows, cols) = (bottom - top + 1, right - left + 1);
+        let commit = self.unmerge_bounds((top, left, bottom, right));
+        self.remember(Repeat::Unmerge { rows, cols }, commit);
     }
 
     /// 規劃一次貼上（`p`／`P` 與 `.` 共用；ADR-0021）：取一次剪貼簿、依
@@ -1843,6 +2157,29 @@ impl AppState {
             ));
             return None;
         };
+        let covered_target = {
+            let sheet = &self.workbook.sheets[self.sheet];
+            // 實際貼上矩形是「塊數 × 剪貼簿尺寸」，不是選取本身：選取較小
+            // 時沿該軸擴張到整塊（ADR-0021），擴張後才可能碰到覆蓋格。
+            let target_rows = blocks_down.saturating_mul(clip.rows);
+            let target_cols = blocks_across.saturating_mul(clip.cols);
+            // 夾到 grid：覆蓋格必在界內，超界部分不可能含覆蓋格。
+            let bottom = top
+                .saturating_add(target_rows.saturating_sub(1))
+                .min(MAX_ROWS - 1);
+            let right = left
+                .saturating_add(target_cols.saturating_sub(1))
+                .min(MAX_COLS - 1);
+            sheet
+                .first_covered_cell_in(top, left, bottom, right)
+                .is_some()
+        };
+        if covered_target {
+            // 覆蓋格永不寫入：整次貼上在提交接縫之前拒絕，不寫入、不入歷史、
+            // 不動剪貼簿；目標正好是錨點格（矩形只有它）時不會走到這裡（#172）。
+            self.report_error("目標含合併區域；先取消合併".to_string());
+            return None;
+        }
         Some((
             PasteRegion {
                 top,
@@ -1958,6 +2295,8 @@ impl AppState {
                 shift.map_col(col).unwrap_or(col).min(MAX_COLS - 1),
             ));
         }
+        // 結構平移後落點若被既有合併覆蓋，游標仍需停在錨點（#171）。
+        self.snap_cursor_to_anchor();
     }
 
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
@@ -2082,12 +2421,19 @@ impl AppState {
     }
 
     /// 對指定欄自動適寬（`g=` 與重播共用；所有變更合併一筆 undo）。
+    ///
+    /// 合併錨點的文字不參與量測：合併寬度不屬於單一欄，否則標題欄會被撐爆
+    /// （ADR-0038 §1）。
     fn autofit_columns(&mut self, targets: Vec<usize>) -> Commit {
         let mut changed: Vec<(usize, u16)> = Vec::new();
+        let sheet = &self.workbook.sheets[self.sheet];
+        let merges = sheet.merges();
         for col in targets {
-            let max_display_width = self.workbook.sheets[self.sheet]
+            let max_display_width = sheet
                 .iter_cells()
-                .filter(|((_, c), _)| *c == col)
+                .filter(|((row, c), _)| {
+                    *c == col && merges.iter().all(|merge| !merge.contains(*row, *c))
+                })
                 .map(|(_, cell)| crate::ui::autofit_width(&crate::ui::cell_text(cell)))
                 .max()
                 .unwrap_or(0);
@@ -2124,7 +2470,12 @@ impl AppState {
         };
         // 使用範圍是已用格的涵蓋矩形：範圍內每一欄都要有 slot（含中間空欄）。
         let mut max_display_widths = vec![0usize; right - left + 1];
-        for ((_, col), cell) in self.workbook.sheets[sheet].cells_in(top, left, bottom, right) {
+        let worksheet = &self.workbook.sheets[sheet];
+        // 合併錨點跳過（覆蓋格依不變量本來就空）：合併寬度不屬於單一欄。
+        for ((row, col), cell) in worksheet.cells_in(top, left, bottom, right) {
+            if worksheet.merge_at(row, col).is_some() {
+                continue;
+            }
             let width = crate::ui::autofit_width(&crate::ui::cell_text(cell));
             let slot = &mut max_display_widths[col - left];
             *slot = (*slot).max(width);
@@ -2369,6 +2720,7 @@ impl AppState {
         self.sheet = snap.sheet;
         self.cursor_row = snap.cursor_row;
         self.cursor_col = snap.cursor_col;
+        self.snap_cursor_to_anchor();
     }
 
     /// 還原活頁簿／工作表／游標（undo／redo 與命令失敗共用；模式與前綴由
@@ -2383,6 +2735,8 @@ impl AppState {
         // 存檔基準可能在條目記錄後才移動，還原後要重新比對。
         self.refresh_unsaved();
         self.ensure_sheet_valid();
+        // 快照可能是在合併變更前後取得的：還原後仍只停錨點（#171）。
+        self.snap_cursor_to_anchor();
     }
 
     /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
@@ -2491,6 +2845,8 @@ impl AppState {
                 region_rows,
                 region_cols,
             } => self.repeat_paste(region_rows, region_cols),
+            Repeat::Merge { rows, cols } => self.repeat_merge(rows, cols),
+            Repeat::Unmerge { rows, cols } => self.repeat_unmerge(rows, cols),
             Repeat::WidenCol => {
                 self.widen_col();
             }
@@ -2544,15 +2900,38 @@ impl AppState {
         self.insert_col_at(at)
     }
 
-    /// 重播剪下：以當前格為左上套用上次選取尺寸（越界夾取）。
-    fn repeat_cut(&mut self, rows: usize, cols: usize) {
+    /// 以當前格為左上、上次選取尺寸的重播矩形（越界夾取；ADR-0017）。
+    fn repeat_block_bounds(&self, rows: usize, cols: usize) -> (usize, usize, usize, usize) {
         let top = self.cursor_row;
         let left = self.cursor_col;
-        let bottom = top.saturating_add(rows.saturating_sub(1)).min(MAX_ROWS - 1);
-        let right = left
-            .saturating_add(cols.saturating_sub(1))
-            .min(MAX_COLS - 1);
+        (
+            top,
+            left,
+            top.saturating_add(rows.saturating_sub(1)).min(MAX_ROWS - 1),
+            left.saturating_add(cols.saturating_sub(1))
+                .min(MAX_COLS - 1),
+        )
+    }
+
+    /// 重播剪下：以當前格為左上套用上次選取尺寸（越界夾取）。
+    fn repeat_cut(&mut self, rows: usize, cols: usize) {
+        let (top, left, bottom, right) = self.repeat_block_bounds(rows, cols);
         self.cut_range(top, left, bottom, right);
+    }
+
+    /// 重播合併：以當前格為左上重新求值（吸收、面積、清除都重算；#170）。
+    ///
+    /// 已是同一區域或單格時與命令本身一樣是 no-op：不推歷史、暫存器不更新
+    /// （[`AppState::repeat_last`] 不重新記錄）。
+    fn repeat_merge(&mut self, rows: usize, cols: usize) {
+        let bounds = self.repeat_block_bounds(rows, cols);
+        let _ = self.merge_bounds(bounds);
+    }
+
+    /// 重播取消合併：以當前格為左上、同一尺寸重新求值（#170）。
+    fn repeat_unmerge(&mut self, rows: usize, cols: usize) {
+        let bounds = self.repeat_block_bounds(rows, cols);
+        let _ = self.unmerge_bounds(bounds);
     }
 
     /// 重播貼上：以當前格為左上、記錄的區域尺寸（`region_rows`／
@@ -2649,6 +3028,8 @@ impl AppState {
             self.exit_visual();
         }
         self.mode = Mode::Normal;
+        // 換表後同一列欄可能落在新表的合併區域內（#171）。
+        self.snap_cursor_to_anchor();
         let name = self.workbook.sheets[self.sheet].name.clone();
         self.set_status(format!("工作表 {name}"));
     }
@@ -2686,6 +3067,7 @@ impl AppState {
             };
             state.sheet = idx;
             state.exit_visual();
+            state.snap_cursor_to_anchor();
             state.set_status(status);
             Ok(())
         })
@@ -2722,6 +3104,7 @@ impl AppState {
                 state.sheet -= 1;
             }
             state.ensure_sheet_valid();
+            state.snap_cursor_to_anchor();
             state.exit_visual();
             let name = state
                 .workbook
@@ -2752,6 +3135,7 @@ impl AppState {
                     }
                 }
                 state.ensure_sheet_valid();
+                state.snap_cursor_to_anchor();
                 state.set_status(format!("工作表 {}->{}", from + 1, to + 1));
                 Ok(())
             },
@@ -2781,6 +3165,9 @@ impl AppState {
     /// 單格選取（`v` 後沒移動）先退選取再走一般 Insert（Q6 退化）；多格則以
     /// 作用格的可編輯文字建立帶錨定區間的編輯器，記下矩形。選取錨點保留，
     /// 矩形在 Insert 期間仍由既有選取樣式高亮；方向由編輯器擁有。
+    ///
+    /// 矩形不保證每格都可寫：合併的覆蓋格由 [`AppState::range_edit_changes`]
+    /// 跳過，進入編輯只讀作用格（錨點）的文字（#172）。
     fn enter_range_insert(&mut self, at_end: bool) {
         let (top, left, bottom, right) = self.selected_bounds();
         if top == bottom && left == right {
@@ -2908,6 +3295,9 @@ impl AppState {
     /// 或結尾，再交給 [`ModelCell::from_input`] 重新分類，與單格 Insert 同一套
     /// 規則；渲染層的預覽共用同一個合成函式。同值與同公式原文都是 no-op
     /// （快取值由接縫保證最新，比照 [`AppState::commit_cell`]）。
+    ///
+    /// 合併的覆蓋格跳過（#172）：內容只存在錨點，選取矩形含整區時只對錨點
+    /// 插入，預覽與確認因此看到同一組可寫格。
     fn range_edit_changes(
         &self,
         block: RangeBlock,
@@ -2916,9 +3306,13 @@ impl AppState {
     ) -> (Vec<(usize, usize, ModelCell)>, usize) {
         let mut changes = Vec::new();
         let mut precision = 0usize;
+        let sheet = &self.workbook.sheets[self.sheet];
         for row in block.top..=block.bottom {
             for col in block.left..=block.right {
-                let old = self.workbook.sheets[self.sheet].get(row, col);
+                if sheet.is_covered(row, col) {
+                    continue;
+                }
+                let old = sheet.get(row, col);
                 let base = old.editable_text();
                 let composed = compose(&base, inserted, insert_before);
                 let cell = ModelCell::from_input(&composed);
@@ -3142,6 +3536,12 @@ impl AppState {
     /// 進入命令列 / 搜尋輸入（Visual 先退選取；緩衝清空）。
     fn enter_cmd_input(&mut self, mode: Mode) {
         debug_assert!(mode.is_cmd_input());
+        // `:` 從 Visual 進入時記下已擴張的選取（`:merge`／`:unmerge` 需要）；
+        // 輸入本身仍照既有契約退出 Visual（#170）。
+        self.cmdline_bounds = (mode == Mode::CommandLine && self.mode == Mode::Visual).then(|| {
+            let (top, left, bottom, right) = self.selected_bounds();
+            MergeRect::new(top, left, bottom, right)
+        });
         if self.mode == Mode::Visual {
             self.exit_visual();
         }
@@ -3279,8 +3679,7 @@ impl AppState {
             self.set_status(format!("無命中：{q}"));
             return;
         };
-        self.cursor_row = nr;
-        self.cursor_col = nc;
+        self.move_cursor_to(nr, nc);
         let status = self.hit_status(q, pos, len);
         self.set_status(status);
     }
@@ -3367,8 +3766,7 @@ impl AppState {
             self.set_status(format!("無命中：{q}"));
             return;
         };
-        self.cursor_row = nr;
-        self.cursor_col = nc;
+        self.move_cursor_to(nr, nc);
         let status = self.hit_status(&q, next, len);
         self.set_status(status);
     }
@@ -3382,6 +3780,7 @@ impl AppState {
     fn cancel_cmdline(&mut self) {
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
+        self.cmdline_bounds = None;
         self.mode = Mode::Normal;
     }
 
@@ -3462,12 +3861,14 @@ impl AppState {
         if is_csv {
             self.write_convention = convention;
         }
-        // #165、#166：CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出
-        // 成功才代表這份文件的重建提示已用過。
-        if !is_csv {
-            self.save_rebuild_warning_pending = false;
+        // #165、#166、#169：兩條警告路徑只在各自的目標寫成功後消耗，互不
+        // 污染。CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出成功才
+        // 代表這份文件的重建提示已用過，也不動 CSV 的確認旗標。
+        if is_csv {
+            self.csv_save_warning_pending = false;
+        } else {
+            self.save_rebuild_warning = None;
         }
-        self.csv_save_warning_pending = false;
         self.refresh_unsaved();
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
@@ -3576,16 +3977,17 @@ impl AppState {
         // #166：寫出慣例屬於文件；CSV 來源由載入端傳入，其餘預設。
         self.write_convention = convention;
         self.csv_save_warning_pending = false;
-        // #165：換文件是新的重建警告生命週期；載入端（含復原）在成功後
-        // 重新設定，空白簿維持不提示。
-        self.save_rebuild_warning_pending = false;
+        // #165、#169：換文件是新的重建警告生命週期；載入端（含復原）在
+        // 成功後重新設定版本，空白簿維持不提示。
+        self.save_rebuild_warning = None;
         // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
         self.mark_content_changed();
         self.refresh_unsaved();
         self.file_path = path;
         self.sheet = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
+        // 載入一律從 A1 起；A1 不可能被覆蓋（覆蓋格之上必有左上錨點），
+        // 仍走吸附入口，讓「游標只停錨點」只有一個落點實作（#171）。
+        self.move_cursor_to(0, 0);
         self.mode = Mode::Normal;
         // 自動暫存從換文件起算；失敗與未命名提示屬於舊文件，一併重設（#153）。
         self.last_autosave_tick = SystemTime::now();
@@ -3596,6 +3998,7 @@ impl AppState {
         self.editor = None;
         self.range_edit = None;
         self.anchor = None;
+        self.cmdline_bounds = None;
         self.repeat = None;
         self.paste_unconfirmed = false;
         self.viewport = crate::ui::viewport::Viewport::default();
@@ -3674,11 +4077,11 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
-                let warns = needs_save_rebuild_warning(&path);
+                let warning = rebuild_warning_for(&path);
                 let convention = loaded.write_convention.unwrap_or_default();
                 self.replace_document(loaded.workbook, Some(path), convention);
-                // #165：載入成功才設；CSV 沒有樣式可丟，不提示。
-                self.save_rebuild_warning_pending = warns;
+                // #165、#169：載入成功才設；版本依來源能力定案。
+                self.save_rebuild_warning = warning;
                 self.set_status(status);
             }
             Admitted::New(path) => {
@@ -3817,12 +4220,14 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// 這次 `:w` 要不要先顯示警告（#165、#166）：回 `Some` 表示已顯示、
-    /// 這次不寫。
+    /// 這次 `:w` 要不要先顯示警告（#165、#166、#169）：回 `Some` 表示已
+    /// 顯示、這次不寫。
     ///
     /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
-    /// 修掉的消耗順序）。`.xlsx` 目標用 #165 的一次性重建警告；`.csv` 目標
-    /// 只在這次寫出會丟公式或多表時警告，確認旗標留到成功存檔才清。
+    /// 修掉的消耗順序）。兩條路徑互不污染：`.xlsx` 目標用載入時定案的
+    /// 一次性重建警告（[`RebuildWarning`]）；`.csv` 目標只在這次寫出會丟
+    /// 公式、多表或作用中工作表的合併時警告，確認旗標留到該目標成功存檔
+    /// 才清。
     fn take_save_warning(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
             if self.csv_save_warning_pending {
@@ -3831,17 +4236,17 @@ impl AppState {
             let warning = csv_save_warning(&self.workbook, self.sheet)?;
             self.csv_save_warning_pending = true;
             Some(warning)
-        } else if self.save_rebuild_warning_pending {
-            self.save_rebuild_warning_pending = false;
-            Some(SAVE_REBUILD_WARNING.to_string())
         } else {
-            None
+            self.save_rebuild_warning
+                .take()
+                .map(|warning| warning.message().to_string())
         }
     }
 
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
+        let cmdline_bounds = self.cmdline_bounds.take();
         self.cmd_buffer.clear();
         self.cmd_cursor = 0;
         self.mode = Mode::Normal;
@@ -3929,6 +4334,18 @@ impl AppState {
                     }
                 }
             }
+            "merge" | "unmerge" => {
+                if rest.is_empty() {
+                    if head == "merge" {
+                        self.exec_merge(cmdline_bounds);
+                    } else {
+                        self.exec_unmerge(cmdline_bounds);
+                    }
+                } else {
+                    self.report_error(format!("用法：:{head}（無參數）"));
+                }
+                false
+            }
             "q" => {
                 if self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
@@ -3939,8 +4356,9 @@ impl AppState {
                 }
             }
             "q!" => {
-                // #165、#166：明示丟棄文件，兩種存檔警告的生命週期隨文件結束。
-                self.save_rebuild_warning_pending = false;
+                // #165、#166、#169：明示丟棄文件，兩種存檔警告的生命週期
+                // 隨文件結束。
+                self.save_rebuild_warning = None;
                 self.csv_save_warning_pending = false;
                 self.clear_current_autosave();
                 true
@@ -3955,6 +4373,7 @@ impl AppState {
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :g= 使用範圍自動適寬 | \
+                     :merge 合併選取、:unmerge 取消合併 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
                      Ctrl-Alt-O 切換 | :help 說明 | \
@@ -4106,6 +4525,27 @@ impl AppState {
             Some(NormalAction::Paste) => {
                 // `paste` 自己記錄貼上區域尺寸（命令本身知道；重播不再記錄）。
                 self.paste();
+            }
+            Some(NormalAction::MergeSelection) => {
+                let (top, left, bottom, right) = self.selected_bounds();
+                let commit = self.merge_bounds((top, left, bottom, right));
+                self.remember(
+                    Repeat::Merge {
+                        rows: bottom - top + 1,
+                        cols: right - left + 1,
+                    },
+                    commit,
+                );
+            }
+            Some(NormalAction::UnmergeAtCursor) => {
+                let bounds = (
+                    self.cursor_row,
+                    self.cursor_col,
+                    self.cursor_row,
+                    self.cursor_col,
+                );
+                let commit = self.unmerge_bounds(bounds);
+                self.remember(Repeat::Unmerge { rows: 1, cols: 1 }, commit);
             }
             Some(NormalAction::FirstR) => self.prefix.arm(PendingKey::R),
             Some(NormalAction::FirstC) => self.prefix.arm(PendingKey::C),
@@ -4431,9 +4871,9 @@ impl AppState {
                     baseline,
                     convention,
                 );
-                // #165：取回的內容存回主檔同樣會重建（主檔的樣式等會丟），
-                // 主檔格式需要提示時照樣警告一次；CSV 沒有樣式可丟。
-                self.save_rebuild_warning_pending = needs_save_rebuild_warning(&original);
+                // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
+                // xlsx autosave，合併一定在，所以固定用「保留合併」版。
+                self.save_rebuild_warning = recovery_rebuild_warning(&original);
                 // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
                 self.set_status(recovered_status(&original));
@@ -4723,8 +5163,12 @@ impl AppState {
     }
 
     /// 左鍵拖曳（#105）：第一筆 Drag 以按下格（`Down` 已把游標移到那裡）為
-    /// 錨點進入 Visual，之後只移動；移動走相對路徑，數字前綴照既有規則丟棄、
-    /// 不進歷史。出界座標夾到最近的合法可見格（#105／US9）。
+    /// 錨點進入 Visual，之後只移動；數字前綴照既有規則丟棄、不進歷史。
+    /// 出界座標夾到最近的合法可見格（#105／US9）。
+    ///
+    /// 端點是指標所在的絕對格：拖到合併的覆蓋格時吸附錨點，選取再經
+    /// `selected_bounds` 擴張到整區（#171）。不能走相對移動——從錨點往右／
+    /// 下拖進自己的區域會觸發整區跳過，反而離開使用者指著的區域。
     fn mouse_drag(&mut self, column: u16, row: u16) {
         // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
         if self.mode == Mode::Insert {
@@ -4737,13 +5181,11 @@ impl AppState {
         };
         self.prefix.clear();
         if !self.is_visual() {
-            // 按下格已是游標位置，錨點即按下格；已在 Visual 則保留原錨點。
+            // 按下格已是游標位置（覆蓋格已吸附錨點），錨點即按下格；已在
+            // Visual 則保留原錨點。
             self.enter_visual();
         }
-        self.move_cursor(
-            row as isize - self.cursor_row as isize,
-            col as isize - self.cursor_col as isize,
-        );
+        self.move_cursor_to(row, col);
     }
 
     /// 左鍵放開（#105）：只有在資料格上放開，Visual 的正規化選取又只有一格

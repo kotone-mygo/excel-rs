@@ -1,6 +1,7 @@
 # 發佈門檻：已知限制可首發，靜默破壞性存檔不行
 
-Status: accepted（決策 #150；實作見 #165）
+Status: accepted（決策 #150；實作見 #165）。ADR-0038 修訂「合併往返」的非範圍
+與存檔警告敘述；其餘不變。
 
 #148 決定通路（private、Linux-only、draft Release），#149 決定 B 級延後清單；
 #150 要回答的是「v0.1.0 什麼時候可以 publish、哪些缺口必須先修、哪些可以
@@ -10,9 +11,13 @@ checksum 與 PTY smoke 都驗過；剩下的問題不是「有沒有已知限制
 
 結論：**已知限制可以首發，靜默的破壞性行為不行。** 0.1.0 的 gate 不是零
 known issues，而是「已知的破壞性行為在使用的當下與文件中都被揭露」。目前
-唯一沒達到這條的是存檔：`save_workbook` 全新寫出，樣式、合併儲存格、隱藏
-狀態、圖表等都不會寫回，`:w` 卻直接覆寫原檔。這個洞由 #165 的第一次 `:w`
-警告補上；補上之前 0.1.0 不 publish。
+唯一沒達到這條的是存檔：`save_workbook` 全新寫出，樣式、隱藏狀態、圖表等
+都不會寫回，`:w` 卻直接覆寫原檔。這個洞由 #165 的第一次 `:w` 警告補上；
+補上之前 0.1.0 不 publish。
+
+（2026-11-13 修訂：合併儲存格已由 ADR-0038 承接為檔案內容——xlsx／xls
+來源的合併會保留並寫回，xlsb／ods 來源則在警告中明示不保留；本 ADR 的
+gate 四條與「已知限制可首發、靜默破壞不行」的結論不變。）
 
 ## Decisions
 
@@ -63,8 +68,9 @@ known issues，而是「已知的破壞性行為在使用的當下與文件中�
   「defect」混在一起會無限期延後，而且不會讓使用者更安全。
 - **只改 README、不做存檔警告。** 拒絕。`:w` 是破壞性動作，README 一行字
   在使用者按下去之前看不到；破壞性行為要在動作當下揭露。
-- **先做 style round-trip。** 拒絕。樣式／合併／圖表往返是另一個 effort，
-  與 0.1.0 的「存檔只承諾值與公式」衝突；0.1.0 只要求不靜默。
+- **先做 style round-trip。** 拒絕。樣式／圖表往返是另一個 effort（合併已由
+  ADR-0038 承接），與 0.1.0 的「存檔只承諾值與公式」衝突；0.1.0 只要求不
+  靜默。
 - **等 calamine 0.39.0 再發。** 拒絕。ADR-0034 已把 pin master 當成可接受的
   建置成本，#161 是發佈後的退出條件；0.39.0 沒有 ETA。
 - **首發 1.0.0。** 拒絕。還有一堆 out-of-scope 的 Excel 功能，1.0.0 會過度
@@ -79,7 +85,8 @@ known issues，而是「已知的破壞性行為在使用的當下與文件中�
 - README 多一個 blockquote 與五條已知限制；使用者第一次 `:w` 會看到警告。
 - 存檔警告的 rendered-screen 驗收：`scripts/pty_cases/save_rebuild_warning.py`
   （`./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_rebuild_warning.py`），
-  以有樣式／合併的 xlsx 驗第一次警告、第二次寫出與重開。
+  以有樣式／合併的 xlsx 驗第一次警告、第二次寫出與重開（ADR-0038 後：重開
+  要確認合併保留；警告文案不再說合併不保留）。
 - `docs/release.md` 成為唯一 runbook；`AGENTS.md` 與 README 各有一條連結。
 - #150 關閉後，發佈節奏與 known limitation 政策有單一決策點；#164／#144
   的邊界不變。
@@ -90,12 +97,15 @@ known issues，而是「已知的破壞性行為在使用的當下與文件中�
 
 ## 非範圍
 
-樣式／合併／隱藏狀態／圖表／定義名稱的往返保留；`save_workbook` 格式改寫；
-autosave 行為；`:w!` 強制命令；crates.io 上架；Windows／macOS 產物；
-`CHANGELOG.md`；新 triage label、issue 模板與自動化 triage。
+樣式／圖表／隱藏狀態／定義名稱的往返保留（合併往返由 ADR-0038 承接）；
+`save_workbook` 格式改寫；autosave 行為；`:w!` 強制命令；crates.io 上架；
+Windows／macOS 產物；`CHANGELOG.md`；新 triage label、issue 模板與自動化
+triage。
 
 ## 後續
 
 - #165 存檔重建警告：實作＋README；落地後重打 `v0.1.0`。
 - #161 calamine 0.39.0：移除 master pin。
+- ADR-0038 合併儲存格：合併納入檔案內容與 xlsx 存檔保留；本 ADR 的非範圍與
+  警告敘述由它修訂，gate 的四條與結論不變。
 - #164 延後清單；#144 map 收尾。

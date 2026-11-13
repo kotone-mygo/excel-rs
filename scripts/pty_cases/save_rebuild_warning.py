@@ -1,10 +1,11 @@
 """Rendered-screen acceptance for the save-rebuild warning (#165).
 
 The app seam tests pin the state machine; this pins what a real terminal draws
-for a styled, merged workbook: the first `:w` shows the warning on the status
-line and leaves the file untouched, the second `:w` saves, and the rebuilt file
-reopens with the values and formulas but without the merge. The fixture is
-generated in `startup_arguments()` so no binary file is committed.
+for a styled, merged workbook: the first `:w` shows the source-capability
+warning on the status line and leaves the file untouched, the second `:w`
+saves, and the rebuilt file keeps the merge, its anchor text, the value and the
+formula (#169). The fixture is generated in `startup_arguments()` so no binary
+file is committed.
 
     ./scripts/cargo.sh build
     ./scripts/pty_accept.py scripts/pty_cases/save_rebuild_warning.py --size 100x24
@@ -19,7 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autosave_support as support
 
 BOOK = ""
-WARNING = "存檔只保留值與公式；樣式、合併、圖表、隱藏工作表不保留。再 :w 確認"
+WARNING = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認"
+MERGE = '<mergeCell ref="A1:D1"/>'
 
 _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -87,7 +89,7 @@ def case(s, check):
     check("the second :w saves", "已存檔" in screen.status(), screen)
     check("the saved file is a readable xlsx", support.is_readable_xlsx(BOOK), screen)
     saved = _sheet_part(BOOK)
-    check("the rebuild drops the merged range", "mergeCell" not in saved, screen)
+    check("the rebuilt file keeps the merged range", MERGE in saved, screen)
     with zipfile.ZipFile(BOOK) as archive:
         shared = "\n".join(
             archive.read(name).decode("utf-8", "replace")
@@ -103,6 +105,7 @@ def case(s, check):
 
     screen = s.start()
     check("the rebuilt file reopens", "已開啟" in screen.status(), screen)
+    check("the reopened merge survives", MERGE in _sheet_part(BOOK), screen)
     check("the reopened title survives", screen.cell("A", 1) == "合併標題", screen)
     check("the reopened number survives", screen.cell("B", 2) == "42", screen)
     check("the reopened formula survives", screen.cell("C", 2) == "84", screen)

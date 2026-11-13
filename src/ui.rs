@@ -20,7 +20,7 @@ use ratatui::{
 };
 
 use crate::editor::{CursorCell, Editor, Paint, compose};
-use crate::model::{Cell as ModelCell, Workbook, col_name};
+use crate::model::{Cell as ModelCell, MergeRect, Workbook, col_name};
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
 
@@ -336,6 +336,8 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             None => false,
         }
     };
+    // 游標所在的合併區域：整區都畫游標樣式，內容與插入游標反白留在錨點。
+    let cursor_merge = sheet.merge_at(state.cursor_row, state.cursor_col);
     // 範圍編輯預覽（#110）：矩形、插入段與插入側每幀推導一次。編輯器缺席或
     // 插入側未知（非範圍編輯）時沒有預覽；預覽不求值、不參與版面（ADR-0023）。
     let range_preview = state.range_edit.and_then(|(top, left, bottom, right)| {
@@ -378,21 +380,31 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         let editing_row = state.editor.is_some() && r == state.cursor_row;
         // 顯示文字由 `ui::row` 每列推導（ADR-0030）；本層只做樣式與模式覆蓋。
         let texts = display.row(offset);
+        // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
+        let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (text, c) in texts.into_iter().zip(cols.clone()) {
-            let is_cursor = r == state.cursor_row && c == state.cursor_col;
-            let selected = in_sel(r, c);
+            let region = MergeRect::covering(&row_merges, r, c);
+            let at_cursor = r == state.cursor_row && c == state.cursor_col;
+            // 游標、Visual 選取與搜尋命中都塗滿整個合併矩形（ADR-0038 §6）。
+            let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));
+            let selected = in_sel(r, c)
+                || region.is_some_and(|merge| {
+                    sel.is_some_and(|(t, l, b, rr)| merge.intersects(&MergeRect::new(t, l, b, rr)))
+                });
+            let hit = state.is_hit(r, c)
+                || region.is_some_and(|merge| state.is_hit(merge.top, merge.left));
             let mut style = Style::default();
             if is_cursor {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
             } else if selected {
                 style = style.bg(Color::Yellow).fg(Color::Black);
-            } else if state.is_hit(r, c) {
+            } else if hit {
                 // #162：深綠底＋白字，游標與選取仍優先。
                 style = style.bg(SEARCH_HIT_BG).fg(SEARCH_HIT_FG);
             }
             // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
-            if is_cursor
+            if at_cursor
                 && editing_row
                 && let Some(paint) = paint.as_ref()
             {
@@ -400,8 +412,10 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 continue;
             }
             // 範圍編輯預覽（#110）：矩形內非作用格改顯示確認後會寫進去的原始
-            // 文字，截斷到欄寬並保留選取底色。預覽不參與版面（ADR-0023）。
+            // 文字，截斷到欄寬並保留選取底色。預覽不參與版面（ADR-0023）；
+            // 合併覆蓋格永不寫入，因此也不預覽（#172）。
             if !is_cursor
+                && !sheet.is_covered(r, c)
                 && let Some(preview) = &range_preview
                 && preview.covers(r, c)
             {
@@ -458,10 +472,14 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             let nb = Address::new(si, bb, rr).to_a1();
             format!("{sheet_name}!{nt}:{nb}")
         }
-        None => {
-            let a1 = Address::new(si, state.cursor_row, state.cursor_col).to_a1();
-            format!("{sheet_name}!{a1}")
-        }
+        None => match sheet.merge_at(state.cursor_row, state.cursor_col) {
+            // 合併是一格：位址顯示完整範圍（`A1:C1`，ADR-0038 §6）。
+            Some(merge) => format!("{sheet_name}!{}", merge.to_a1()),
+            None => {
+                let a1 = Address::new(si, state.cursor_row, state.cursor_col).to_a1();
+                format!("{sheet_name}!{a1}")
+            }
+        },
     };
     let status = format!(
         "[{}][vim:{}] {} [{}/{}]  {}{}{}",

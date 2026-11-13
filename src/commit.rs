@@ -3,7 +3,7 @@
 //! 本模組只依賴 `model`：投影、比對與差分不需要終端、渲染或輸入層，因此
 //! 可以在沒有 UI 的情況下單元測試。`AppState` 是唯一呼叫者（ADR-0013）。
 
-use crate::model::{Address, Cell, Workbook, Worksheet};
+use crate::model::{Address, Cell, MergeRect, Workbook, Worksheet};
 
 /// 一次提交的可觀測統計。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,10 +16,12 @@ pub struct Commit {
     pub pushed: bool,
 }
 
-/// 檔案內容投影：工作表名、工作表順序、每格的公式原文與值。
+/// 檔案內容投影：工作表名、工作表順序、每格的公式原文與值、每張表的合併
+/// 區域。
 ///
-/// 欄寬、列高、模式、游標與檢視狀態都不在投影裡；兩份投影相等就代表
-/// 「檔案內容相同」（ADR-0013）。
+/// 欄寬、列高、模式、游標與檢視狀態都不在投影裡；合併區域是檔案內容
+/// （ADR-0038），所以未存檔比對與 undo／redo 快照都看得到它。兩份投影相等
+/// 就代表「檔案內容相同」（ADR-0013）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileContent {
     /// 依檔案中的表序排列。
@@ -33,6 +35,8 @@ struct SheetContent {
     name: String,
     /// 依 `(row, col)` 排序的格投影；[`Cell`] 只帶公式原文與值。
     cells: Vec<((usize, usize), Cell)>,
+    /// 這張表的合併區域（儲存本身即排序，投影沿用同一順序）。
+    merges: Vec<MergeRect>,
 }
 
 /// 取活頁簿目前的檔案內容投影。
@@ -53,6 +57,7 @@ pub fn file_content(workbook: &Workbook) -> FileContent {
                 SheetContent {
                     name: worksheet.name.clone(),
                     cells,
+                    merges: worksheet.merges().to_vec(),
                 }
             })
             .collect(),
@@ -147,7 +152,7 @@ fn cell_positions(before: &Worksheet, after: &Worksheet) -> Vec<(usize, usize)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Formula, Value};
+    use crate::model::{Formula, MergeRect, Value};
 
     #[test]
     fn file_content_ignores_view_state() {
@@ -325,6 +330,59 @@ mod tests {
                 "整簿陳舊以旗標表達，不列個別位址"
             );
         }
+    }
+
+    #[test]
+    fn file_content_sees_merge_changes() {
+        // #168：合併區域是檔案內容，投影與 undo 快照比對都看得到。
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("title"))
+            .expect("in-bounds");
+        wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        let baseline = file_content(&wb);
+
+        let mut added = wb.clone();
+        added.sheets[0].apply_load_merges([MergeRect::new(2, 0, 2, 1)]);
+        assert_ne!(file_content(&added), baseline, "新增合併必須看見");
+
+        // 反方向：有合併 → 沒有合併。
+        assert_ne!(file_content(&wb), file_content(&added), "移除合併必須看見");
+
+        // 套用順序不影響投影：儲存排序是穩定比較的基礎。
+        let mut forward = Workbook::new();
+        forward.sheets[0]
+            .apply_load_merges([MergeRect::new(0, 0, 0, 1), MergeRect::new(2, 0, 2, 1)]);
+        let mut backward = Workbook::new();
+        backward.sheets[0]
+            .apply_load_merges([MergeRect::new(2, 0, 2, 1), MergeRect::new(0, 0, 0, 1)]);
+        assert_eq!(
+            file_content(&forward),
+            file_content(&backward),
+            "同一組合併的投影必須逐位元組相同"
+        );
+    }
+
+    #[test]
+    fn diff_ignores_merge_only_changes() {
+        // #168／ADR-0038：合併不進 stale_diff，只改版面不重算。
+        let mut before = Workbook::new();
+        before.sheets[0]
+            .set(0, 0, Cell::from_input("x"))
+            .expect("in-bounds");
+
+        let mut merged = before.clone();
+        merged.sheets[0].apply_load_merges([MergeRect::new(0, 0, 1, 0)]);
+        let diff = stale_diff(&before, &merged);
+        assert!(diff.is_empty(), "合併不得造成陳舊");
+        assert!(diff.seed(&merged).is_empty(), "合併不得產生重算種子");
+        assert!(stale_diff(&merged, &before).is_empty(), "取消合併亦然");
+
+        assert_ne!(merged, before, "合併仍是活頁簿差異（undo 快照可比）");
+        assert!(
+            diff.is_empty() && file_content(&merged) != file_content(&before),
+            "空差分＋檔案內容不同＝提交接縫的「只改版面」分支"
+        );
     }
 
     #[test]

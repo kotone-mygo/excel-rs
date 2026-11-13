@@ -96,16 +96,37 @@ impl Source for XlsbSource {
         let worksheet = self
             .read_sheet_two_pass(name, &mut summary)
             .ok_or(LoadError::Sheet)?;
-        Ok(SheetLoad { worksheet, summary })
+        Ok(SheetLoad {
+            worksheet,
+            summary,
+            // xlsb 沒有合併 API（ADR-0038 §2）：維持不讀。
+            merges: Vec::new(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::Loaded;
+    use crate::load::{Loaded, MergeSummary};
     use crate::model::Value;
     use crate::test_support::{assert_formula_references, committed_fixture};
+
+    #[test]
+    fn xlsb_reads_no_merges() {
+        // #174：xlsb 沒有 merge API，維持不讀；摘要也沒有任何合併計數。
+        let Loaded {
+            workbook: wb,
+            summary,
+            ..
+        } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
+            .expect("sparse.xlsb must load");
+        assert!(
+            wb.sheets.iter().all(|sheet| sheet.merges().is_empty()),
+            "xlsb must not invent merged regions"
+        );
+        assert_eq!(summary.merges, MergeSummary::default());
+    }
 
     #[test]
     fn xlsb_loads_values_dates_formulas_and_sheet_order() {

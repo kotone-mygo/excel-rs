@@ -549,8 +549,10 @@ impl Source for CsvSource {
             worksheet,
             summary: LoadSummary {
                 truncation: self.truncation,
-                dropped_formulas: 0,
+                ..LoadSummary::default()
             },
+            // CSV 不承載合併（ADR-0038 §4）。
+            merges: Vec::new(),
         })
     }
 }

@@ -168,6 +168,28 @@ impl Format {
     pub(crate) fn is_csv(path: &Path) -> bool {
         Self::from_path(path) == Self::Csv
     }
+
+    /// 這個格式的 reader 會不會讀取合併區域（#169、#174）。
+    ///
+    /// xlsx 家族與未知副檔名（照 OOXML 讀）走 `XlsxSource`，讀得到合併；xls
+    /// 家族在 #174 接上 calamine 已解析的 BIFF 合併；xlsb／ods 沒有 merge
+    /// API；CSV 沒有合併概念。存檔重建警告的文案只依這個能力分版，不從存檔
+    /// 目標或檔名推導——`:w <新路徑>` 不能改變載入時定案的版本（ADR-0038
+    /// §4）。
+    pub(crate) fn reads_merges(self) -> bool {
+        match self {
+            Self::Xlsx
+            | Self::Xlsm
+            | Self::Xltx
+            | Self::Xltm
+            | Self::Xlam
+            | Self::Xls
+            | Self::Xlt
+            | Self::Xla
+            | Self::Unknown => true,
+            Self::Xlsb | Self::Ods | Self::Csv => false,
+        }
+    }
 }
 
 /// 不是存檔格式的路徑不能當存檔目標的使用者原因（#124、#166）。
@@ -289,6 +311,21 @@ mod tests {
         }
         for path in ["a.xlsx", "A.XLSX", "a.csv", "A.CSV"] {
             assert!(!Format::is_read_only(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn merge_reading_follows_the_source_reader() {
+        // #169、#174：xlsx 家族、xls 家族與未知副檔名（照 OOXML 讀）讀得到
+        // 合併；xlsb／ods／csv 沒有 merge API。
+        for path in [
+            "a.xlsx", "a.xlsm", "a.xltx", "a.xltm", "a.xlam", "a.xls", "a.xlt", "a.xla", "a.dat",
+            "a",
+        ] {
+            assert!(format(path).reads_merges(), "{path}");
+        }
+        for path in ["a.xlsb", "a.ods", "a.csv"] {
+            assert!(!format(path).reads_merges(), "{path}");
         }
     }
 

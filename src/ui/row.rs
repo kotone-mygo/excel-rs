@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use crate::editor::Paint;
-use crate::model::{DEFAULT_COL_WIDTH, MAX_COLS, Worksheet};
+use crate::model::{DEFAULT_COL_WIDTH, MAX_COLS, MergeRect, Worksheet};
 use crate::text::{display_width, split_at_display_width};
 
 use super::cell_text;
@@ -103,7 +103,8 @@ impl<'a> RowDisplay<'a> {
                 .collect();
         }
 
-        let prefix = self.prefix(row);
+        let merges: Vec<MergeRect> = self.sheet.merges_in_row(row).collect();
+        let prefix = self.prefix(row, &merges);
         let prefix_len = prefix.len();
         let mut texts = Vec::with_capacity(prefix_len + self.cols.len());
         let mut widths = Vec::with_capacity(prefix_len + self.cols.len());
@@ -125,11 +126,17 @@ impl<'a> RowDisplay<'a> {
             widths.push(self.sheet.col_width(col));
             actives.push(self.is_active(row, col));
         }
-        // 三份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
+        // 前綴 + 可見欄的合併歸屬（錨點欄；一般格為 None），供溢出阻擋。
+        let first_col = self.slice.viewport.left - prefix_len;
+        let members: Vec<Option<usize>> = (first_col..self.cols.end)
+            .map(|col| MergeRect::covering(&merges, row, col).map(|merge| merge.left))
+            .collect();
+        // 四份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
         debug_assert_eq!(texts.len(), widths.len(), "text/width arrays must align");
         debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
+        debug_assert_eq!(texts.len(), members.len(), "text/region arrays must align");
         // 前綴只是溢出輸入的前置段，不屬於可見欄輸出。
-        spill_row_display(&texts, &widths, &actives).split_off(prefix_len)
+        spill_row_display(&texts, &widths, &actives, &members).split_off(prefix_len)
     }
 
     /// 本列某格的顯示來源：編輯中游標格取 paint 截斷頭，其餘取模型顯示文字。
@@ -150,7 +157,7 @@ impl<'a> RowDisplay<'a> {
     /// 從左緣往左找最近的非空顯示格（或作用中格）：非空格成為候選、空且非
     /// 作用中的欄併入前綴，空的作用中格則阻擋溢出。離屏硬換行（`\n`）不借
     /// 欄：本列不因離屏內容進入折行，前綴整個丟棄。回傳順序為左到右。
-    fn prefix(&self, row: usize) -> Vec<(String, u16, bool)> {
+    fn prefix(&self, row: usize, merges: &[MergeRect]) -> Vec<(String, u16, bool)> {
         let left = self.slice.viewport.left;
         if left == 0 {
             return Vec::new();
@@ -163,6 +170,20 @@ impl<'a> RowDisplay<'a> {
         for col in (scan_start..left.min(MAX_COLS)).rev() {
             let text = self.display_text(row, col);
             let active = self.is_active(row, col);
+            // 合併區域：錨點可能是來源；覆蓋格只是同一區域的前綴段；空錨點
+            // 是結構格，即使沒有文字也阻擋外來溢出（D3）。
+            if let Some(merge) = MergeRect::covering(merges, row, col) {
+                if merge.left == col {
+                    if text.is_empty() || text.contains('\n') {
+                        break;
+                    }
+                    prefix.push((text, self.sheet.col_width(col), active));
+                    found = true;
+                    break;
+                }
+                prefix.push((text, self.sheet.col_width(col), active));
+                continue;
+            }
             if !text.is_empty() {
                 if text.contains('\n') {
                     // 離屏硬換行不借欄；本列不進入折行（僅可見欄判定）。
@@ -218,31 +239,51 @@ impl<'a> RowDisplay<'a> {
     }
 }
 
-/// 溢出顯示列計算（ADR-0003）。
+/// 溢出顯示列計算（ADR-0003、ADR-0038 §6）。
 ///
 /// - `texts` 為本列可視欄的顯示文字，`widths` 為對應欄寬，
-///   `active` 為該格是否覆蓋溢出（游標／選取／編輯中）；三者等長。
-/// - 右空（顯示空且非 `active`）則借欄延續，遇阻擋格或視窗右緣硬截斷；CJK 不切半.
-fn spill_row_display(texts: &[String], widths: &[u16], active: &[bool]) -> Vec<String> {
+///   `active` 為該格是否覆蓋溢出（游標／選取／編輯中），`region` 為該欄
+///   所屬合併區域的錨點欄（一般格為 `None`）；四者等長。
+/// - 右空（顯示空且非 `active`）則借欄延續，遇阻擋格或視窗右緣硬截斷；CJK
+///   不切半。合併錨點的溢出目標若在同一區域，`active` 不阻擋：整個區域是
+///   一個繪製單位（`ui::draw` 的整區著色），選取／游標樣式不能把錨點文字
+///   提前裁在區域左欄。
+/// - 合併區域是結構邊界：一般格的溢出一律不得進入（左緣阻擋），錨點自己的
+///   文字只能流進同一區域的覆蓋格，並在區域右緣裁剪（D3）。
+fn spill_row_display(
+    texts: &[String],
+    widths: &[u16],
+    active: &[bool],
+    region: &[Option<usize>],
+) -> Vec<String> {
     let n = texts.len();
     let mut out = vec![String::new(); n];
     let mut spill: String = String::new();
     let mut spilling = false;
-    for (i, slot) in out.iter_mut().enumerate().take(n) {
+    // 目前溢出內容的來源：一般格 `None`，合併錨點 `Some(錨點欄)`。
+    let mut owner: Option<usize> = None;
+    for (i, slot) in out.iter_mut().enumerate() {
         let w = widths.get(i).copied().unwrap_or(DEFAULT_COL_WIDTH) as usize;
         let is_active = active.get(i).copied().unwrap_or(false);
         let own_empty = texts.get(i).map(|s| s.is_empty()).unwrap_or(true);
         if spilling {
-            // 承接上游溢出：空且非 active 才借欄。
-            if !own_empty || is_active {
+            // 承接上游溢出：空，而且目標與來源同屬一個合併歸屬（一般格只能
+            // 進一般格，錨點只能進自己的覆蓋格）。一般格維持 active 阻擋；
+            // 錨點自己的覆蓋格不因 active 阻擋（見函式文件）。
+            let target_region = region.get(i).copied().flatten();
+            let same_region = owner == target_region;
+            let region_owns_target = same_merged_region(owner, target_region);
+            if !own_empty || !same_region || (is_active && !region_owns_target) {
                 spilling = false;
                 spill.clear();
+                owner = None;
             } else {
                 let (head, tail) = split_at_display_width(&spill, w);
                 *slot = head;
                 spill = tail;
                 if spill.is_empty() {
                     spilling = false;
+                    owner = None;
                 }
                 continue;
             }
@@ -250,23 +291,35 @@ fn spill_row_display(texts: &[String], widths: &[u16], active: &[bool]) -> Vec<S
         let own = texts.get(i).cloned().unwrap_or_default();
         if display_width(&own) <= w {
             *slot = own;
-        } else {
-            // 超寬：下一欄可借才溢出，否則硬截斷。
-            let next_spillable = i + 1 < n
-                && texts.get(i + 1).map(|s| s.is_empty()).unwrap_or(false)
-                && !active.get(i + 1).copied().unwrap_or(false);
-            if next_spillable {
-                let (head, tail) = split_at_display_width(&own, w);
-                *slot = head;
-                spill = tail;
-                spilling = !spill.is_empty();
-            } else {
-                let (head, _) = split_at_display_width(&own, w);
-                *slot = head;
-            }
+            continue;
+        }
+        // 超寬：下一欄可承接才溢出，否則硬截斷。錨點自己的覆蓋格即使
+        // active 仍可承接；一般格的承接格維持 active 阻擋。
+        let own_region = region.get(i).copied().flatten();
+        let next_region = region.get(i + 1).copied().flatten();
+        let region_owns_next = same_merged_region(own_region, next_region);
+        let same_region = own_region == next_region;
+        let next_spillable = i + 1 < n
+            && texts.get(i + 1).map(|s| s.is_empty()).unwrap_or(false)
+            && same_region
+            && (region_owns_next || !active.get(i + 1).copied().unwrap_or(false));
+        let (head, tail) = split_at_display_width(&own, w);
+        *slot = head;
+        if next_spillable && !tail.is_empty() {
+            spill = tail;
+            spilling = true;
+            owner = own_region;
         }
     }
     out
+}
+
+/// 目標欄是否屬來源的同一合併區域（兩者都是 `Some` 且錨點欄相同）。
+///
+/// 同區的覆蓋格是區域的一部分，`active` 只影響樣式、不影響錨點文字能否
+/// 流入；一般格（`None`）與跨區組合都不算。
+fn same_merged_region(owner: Option<usize>, target: Option<usize>) -> bool {
+    matches!((owner, target), (Some(anchor), Some(member)) if anchor == member)
 }
 
 /// 離屏溢出前綴掃描的左下界（含）：`left` 左側仍可能需要檢視的最左欄。
@@ -555,6 +608,83 @@ mod tests {
         assert_eq!(display.cols(), (MAX_COLS - 2)..MAX_COLS);
     }
 
+    /// 無合併的區域欄位（等長 `None`）：既有溢出測試沿用。
+    fn no_regions(n: usize) -> Vec<Option<usize>> {
+        vec![None; n]
+    }
+
+    #[test]
+    fn spill_merges_own_text_into_covered_cells_and_blocks_foreign_spill() {
+        // A1:C1：錨點 A 的長文字流進 B、C，並在區域右緣裁剪；D 一般格。
+        let texts = vec![
+            "0123456789AB".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let widths = vec![12u16; 4];
+        let active = vec![false; 4];
+        let region = vec![Some(0), Some(0), Some(0), None];
+        let out = spill_row_display(&texts, &widths, &active, &region);
+        assert_eq!(out[0], "0123456789AB", "the anchor keeps its own slice");
+        // 其餘文字已無（剛好 12 格），B/C 空白且不外溢。
+        assert_eq!(out[1], "");
+        assert_eq!(out[2], "");
+        assert_eq!(out[3], "");
+
+        // 更長的錨點文字：B、C 承接同一區域，D 不得承接。
+        let texts = vec![
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let out = spill_row_display(&texts, &widths, &active, &region);
+        assert_eq!(out[0], "0123456789AB");
+        assert_eq!(
+            out[1], "CDEFGHIJKLMN",
+            "covered cell carries the anchor text"
+        );
+        assert_eq!(out[2], "OPQRSTUVWXYZ", "the last region column is the edge");
+        assert_eq!(out[3], "", "nothing spills past the region");
+
+        // 一般格的溢出一律不得進入合併區域（即使區域空白）。
+        let texts = vec![
+            "0123456789ABCDEFGHIJ".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let region = vec![None, Some(1), Some(1), None];
+        let out = spill_row_display(&texts, &widths, &active, &region);
+        assert_eq!(out[0], "0123456789AB");
+        assert_eq!(out[1], "", "the region's left edge blocks foreign spill");
+        assert_eq!(out[2], "");
+    }
+
+    #[test]
+    fn active_covered_cells_do_not_block_the_anchors_own_spill() {
+        // 選取／游標塗滿合併矩形時，覆蓋格是 active；錨點自己的文字仍要
+        // 流過整個區域，只在區域右緣停止（#167 review）。
+        let texts = vec![
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let widths = vec![12u16; 4];
+        let active = vec![false, true, true, true];
+        let region = vec![Some(0), Some(0), Some(0), None];
+        let out = spill_row_display(&texts, &widths, &active, &region);
+        assert_eq!(out[0], "0123456789AB");
+        assert_eq!(
+            out[1], "CDEFGHIJKLMN",
+            "an active covered cell still receives the anchor's own spill"
+        );
+        assert_eq!(out[2], "OPQRSTUVWXYZ");
+        assert_eq!(out[3], "", "active outside the region stays a barrier");
+    }
+
     #[test]
     fn spill_empty_right_continues_and_blocked_truncates() {
         // 右空則溢出：A 超寬 12，B/C 空，D 有值 → A 借 B/C，D 前停。
@@ -566,7 +696,7 @@ mod tests {
         ];
         let widths = vec![12u16, 12, 12, 12];
         let active = vec![false; 4];
-        let out = spill_row_display(&texts, &widths, &active);
+        let out = spill_row_display(&texts, &widths, &active, &no_regions(4));
         assert_eq!(out.len(), 4);
         // A 取前 12 格。
         assert_eq!(out[0], "hello world ");
@@ -581,17 +711,17 @@ mod tests {
     fn spill_blocked_by_value_and_active_and_cjk_no_split() {
         // 右有值則硬截斷。
         let texts = vec!["abcdefghijklmno".to_string(), "X".to_string()];
-        let out = spill_row_display(&texts, &[12, 12], &[false, false]);
+        let out = spill_row_display(&texts, &[12, 12], &[false, false], &no_regions(2));
         assert_eq!(out[0], "abcdefghijkl");
         assert_eq!(out[1], "X");
         // active 空格亦阻擋（Q10）。
         let texts2 = vec!["abcdefghijklmno".to_string(), "".to_string()];
-        let out2 = spill_row_display(&texts2, &[12, 12], &[false, true]);
+        let out2 = spill_row_display(&texts2, &[12, 12], &[false, true], &no_regions(2));
         assert_eq!(out2[0], "abcdefghijkl");
         assert_eq!(out2[1], "");
         // CJK 不切半：欄寬 5，"中文AB" 佔 2+2+1=5 剛好，下一字不擠入。
         let texts3 = vec!["中文ABC".to_string(), "X".to_string()];
-        let out3 = spill_row_display(&texts3, &[5, 12], &[false, false]);
+        let out3 = spill_row_display(&texts3, &[5, 12], &[false, false], &no_regions(2));
         assert_eq!(out3[0], "中文A");
     }
 
