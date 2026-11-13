@@ -18,9 +18,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   stale set comes from its before/after diff, never from an address set the
   command reports.
 - A failing command must leave the workbook unchanged.
-- File content is sheet names, sheet order and every cell's formula text and
-  value. Column width, row height, wrap and viewport are view state and never
-  reach the file (ADR-0013).
+- File content is sheet names, sheet order, every cell's formula text and value,
+  and the merged-region list. Column width, row height, wrap and viewport are
+  view state and never reach the file (ADR-0013, ADR-0038).
 
 ## Numeric prefix (`src/prefix.rs`)
 
