@@ -1764,8 +1764,10 @@ fn over_cap_merge_is_refused_before_the_commit_and_writes_nothing() {
 
 #[test]
 fn help_directory_and_colon_help_list_the_merge_actions() {
-    // #170：`M`（Normal/Visual 共用一列）與 `:merge`／`:unmerge` 都在目錄，
-    // 命令列的兩條是 Vim 無關；`:help` 狀態列也提到。
+    // #170：`M`（Normal/Visual 共用）與 `:merge`／`:unmerge` 都在目錄。
+    // #167 review：為了 120×90 的一覽預算，三列併成一列——`M` 的說明帶出
+    // 兩個命令（ADR-0027 的後續記錄新預算 80 條／88 行），命令列仍不受
+    // Vim 開關影響；`:help` 狀態列也提到。
     let entries = crate::vim::help_entries();
     let m: Vec<_> = entries.iter().filter(|entry| entry.key == "M").collect();
     assert_eq!(m.len(), 1, "directory must have exactly one M entry");
