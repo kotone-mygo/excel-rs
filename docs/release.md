@@ -56,8 +56,9 @@
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/autosave_crash_recovery.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_rebuild_warning.py
 
-- [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到重建警告，第二次
-      存檔，重開確認值與公式；另存 `.xlsx`。
+- [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到重建警告（文案不再說
+      合併不保留），第二次存檔，重開確認值、公式與合併都在；樣式不保留。
+      另存 `.xlsx`。
 - [ ] 把結果貼在 release issue 或 draft 的 comment。
 
 ## 5. Publish
