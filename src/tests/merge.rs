@@ -1361,3 +1361,84 @@ fn visual_yank_over_a_merged_region_copies_the_rectangle_without_cover_values() 
         "pasting a larger copy still carries values only"
     );
 }
+
+#[test]
+fn cut_clears_the_merged_anchor_but_keeps_the_region_and_saves_it() {
+    let path = write_merge_fixture("172_cut_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('d'));
+    assert_eq!(h.state.status(), Some("已剪下 1x1（不含合併）"));
+    assert_eq!(h.state.cell_text(0, 0), "", "the anchor value is cleared");
+    assert_eq!(h.state.cell_text(0, 1), "", "covered cells stay empty");
+    assert_eq!(h.state.undo_depth(), 1);
+    let region = crate::model::MergeRect::new(0, 0, 0, 2);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "cutting the anchor keeps the merge"
+    );
+    assert_eq!(
+        h.state.clipboard().map(|clip| (clip.rows, clip.cols)),
+        Some((1, 1)),
+        "the clipboard carries the anchor value only"
+    );
+
+    // 存檔：空錨點是真正的空白格，`<mergeCells>` 保留；重開仍是同一區。
+    let out = tmp_path("172_cut_merge_out.xlsx");
+    h.stage_file_path(out.clone());
+    h.state.save().expect("save the cut workbook");
+    let xml = sheet_xml(&out);
+    assert!(
+        xml.contains("<mergeCell ref=\"A1:C1\"/>"),
+        "the writer keeps the merge after the anchor was cut:\n{xml}"
+    );
+
+    let mut reopened = open_fixture(&out);
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(
+        reopened.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "save/reopen keeps the merge"
+    );
+    assert_eq!(
+        reopened.state.cell(0, 0),
+        crate::model::Cell::default(),
+        "the empty anchor reloads as a genuinely empty cell"
+    );
+    assert_eq!(reopened.state.cell_text(0, 1), "");
+    reopened.render();
+    assert!(
+        status_text(&reopened).contains("Sheet1!A1:C1"),
+        "the reopened merge still owns the whole range:\n{}",
+        status_text(&reopened)
+    );
+
+    // 一次 undo 把錨點值還原，區域不受影響。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "Title");
+    assert_eq!(h.state.workbook_snapshot().sheets[0].merges(), &[region]);
+}
+
+#[test]
+fn editing_the_anchor_empty_keeps_the_merge() {
+    let path = write_merge_fixture("172_edit_empty.xlsx", &[(0, 0, 1, 1, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    let region = crate::model::MergeRect::new(0, 0, 1, 1);
+
+    edit_commit(&mut h, 0, 0, "");
+    assert_eq!(h.state.cell_text(0, 0), "", "the anchor text is cleared");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "clearing the anchor value must not clear the merge"
+    );
+    h.render();
+    assert!(
+        status_text(&h).contains("Sheet1!A1:B2"),
+        "the cleared region still owns the whole range:\n{}",
+        status_text(&h)
+    );
+}
