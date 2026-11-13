@@ -22,7 +22,7 @@ use crate::formula;
 use crate::model::Selection;
 use crate::model::{
     Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS,
-    MAX_ROWS, MIN_COL_WIDTH, Value, Workbook, col_name,
+    MAX_ROWS, MIN_COL_WIDTH, MergeRect, Value, Workbook, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
@@ -1328,42 +1328,90 @@ impl AppState {
             .map_or(0, |(_, _, _, right)| right)
     }
 
-    /// 移動游標（含夾取；視窗由下一幀推導跟隨）：算出絕對目標後交給
-    /// [`AppState::move_cursor_to`]，夾取只有一份實作（前綴由輸入接縫清，#134）。
+    /// 游標所在的合併區域（沒有回 `None`；查詢只認錨點語意）。
+    fn merge_at_cursor(&self) -> Option<MergeRect> {
+        self.workbook
+            .sheets
+            .get(self.sheet)?
+            .merge_at(self.cursor_row, self.cursor_col)
+    }
+
+    /// 合併吸附：覆蓋格回所在區域的錨點，其餘原值（ADR-0038 §5）。
+    ///
+    /// 游標只能停在錨點；呼叫端不必各自查合併，絕對落點一律經
+    /// [`AppState::move_cursor_to`]。
+    fn snap_position(&self, row: usize, col: usize) -> (usize, usize) {
+        match self
+            .workbook
+            .sheets
+            .get(self.sheet)
+            .and_then(|sheet| sheet.merge_at(row, col))
+        {
+            Some(merge) => merge.anchor(),
+            None => (row, col),
+        }
+    }
+
+    /// 把目前的格游標吸附到所在區域的錨點（覆蓋格才動；錨點不動）。
+    fn snap_cursor_to_anchor(&mut self) {
+        (self.cursor_row, self.cursor_col) = self.snap_position(self.cursor_row, self.cursor_col);
+    }
+
+    /// 移動游標（含夾取；視窗由下一幀推導跟隨）。
+    ///
+    /// 一步是「一個區域感知的位置」（ADR-0038 §5）：從合併錨點往右／下時整區
+    /// 算一步、直接跳出區域；其餘落點交給 [`AppState::move_cursor_to`] 吸附，
+    /// 從區域右／下側往左／上會落到錨點。方向只由 delta 決定，數字前綴在
+    /// [`AppState::move_cursor_repeat`] 逐步呼叫本函式。
     pub fn move_cursor(&mut self, drow: isize, dcol: isize) {
-        let rows = self.row_count() as isize;
-        let cols = self.col_count() as isize;
-        let r = (self.cursor_row as isize + drow).clamp(0, rows - 1) as usize;
-        let c = (self.cursor_col as isize + dcol).clamp(0, cols - 1) as usize;
+        let (rows, cols) = (self.row_count(), self.col_count());
+        let mut r = (self.cursor_row as isize + drow).clamp(0, rows as isize - 1) as usize;
+        let mut c = (self.cursor_col as isize + dcol).clamp(0, cols as isize - 1) as usize;
+        // 只有「從錨點出發且仍落在本區內」才需要跳過；其他落點由吸附處理。
+        let anchor_merge = self
+            .merge_at_cursor()
+            .filter(|merge| merge.anchor() == (self.cursor_row, self.cursor_col));
+        if let Some(merge) = anchor_merge {
+            if dcol > 0 && c > self.cursor_col && c <= merge.right {
+                c = (merge.right + 1).min(cols - 1);
+            }
+            if drow > 0 && r > self.cursor_row && r <= merge.bottom {
+                r = (merge.bottom + 1).min(rows - 1);
+            }
+        }
         self.move_cursor_to(r, c);
     }
 
-    /// 絕對移動格游標（點擊等生產路徑）：夾取於列／欄上限；前綴由輸入接縫清（#134）。
+    /// 絕對移動格游標（點擊、跳躍等生產路徑的收斂點）：夾取於列／欄上限後
+    /// 吸附到合併錨點；前綴由輸入接縫清（#134）。
     ///
     /// 與相對移動同語意（丟棄數字前綴、不進歷史）；視窗由下一幀推導跟隨。
+    /// `selected_bounds` 仍看得到完整區域，游標本身只停錨點。
     pub fn move_cursor_to(&mut self, row: usize, col: usize) {
-        self.cursor_row = row.min(self.row_count().saturating_sub(1));
-        self.cursor_col = col.min(self.col_count().saturating_sub(1));
+        let row = row.min(self.row_count().saturating_sub(1));
+        let col = col.min(self.col_count().saturating_sub(1));
+        (self.cursor_row, self.cursor_col) = self.snap_position(row, col);
     }
 
-    /// `gg` 到頂（保持欄不變）。
+    /// `gg` 到頂（保持欄不變；落點是覆蓋格時吸附錨點）。
     pub fn go_top(&mut self) {
-        self.cursor_row = 0;
+        self.move_cursor_to(0, self.cursor_col);
     }
 
-    /// `G` 到底（保持欄不變；目標是最後使用列，空表回第 1 列，#114）。
+    /// `G` 到底（保持欄不變；目標是最後使用列，空表回第 1 列，#114；
+    /// 落點是覆蓋格時吸附錨點）。
     pub fn go_bottom(&mut self) {
-        self.cursor_row = self.last_used_row();
+        self.move_cursor_to(self.last_used_row(), self.cursor_col);
     }
 
-    /// `0` 行首。
+    /// `0` 行首（落點是覆蓋格時吸附錨點）。
     pub fn row_start(&mut self) {
-        self.cursor_col = 0;
+        self.move_cursor_to(self.cursor_row, 0);
     }
 
-    /// `$` 行末（目標是最後使用欄，空表回 A 欄，#114）。
+    /// `$` 行末（目標是最後使用欄，空表回 A 欄，#114；落點是覆蓋格時吸附錨點）。
     pub fn row_end(&mut self) {
-        self.cursor_col = self.last_used_col();
+        self.move_cursor_to(self.cursor_row, self.last_used_col());
     }
 
     /// `w` 下個詞首：同列向右找下個非空連段起點；無則夾到最後使用欄。
@@ -1390,7 +1438,7 @@ impl AppState {
                 break;
             }
         }
-        self.cursor_col = target;
+        self.move_cursor_to(row, target);
     }
 
     /// `b` 上個詞首：同列向左找上個非空連段起點；無則行首夾取。
@@ -1423,7 +1471,7 @@ impl AppState {
         if !found {
             target = 0;
         }
-        self.cursor_col = target;
+        self.move_cursor_to(row, target);
     }
 
     /// 詞跳重複共用迴圈（`N+w`/`N+b` 同形：夾取步數、撞邊即停）。
@@ -1468,17 +1516,19 @@ impl AppState {
     }
 
     /// `Ctrl-D` 下半頁（步長為已存視窗 `lines/2` 個邏輯列，至少 1 格）。
+    ///
+    /// 半頁是列跳躍而非逐步移動：落點是覆蓋格時吸附錨點（#171）。
     pub fn half_page_down(&mut self) {
         let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = ((self.cursor_row as isize + step).min(self.row_count() as isize - 1)) as usize;
-        self.cursor_row = r;
+        self.move_cursor_to(r, self.cursor_col);
     }
 
-    /// `Ctrl-U` 上半頁（步長同 `Ctrl-D`）。
+    /// `Ctrl-U` 上半頁（步長同 `Ctrl-D`；落點是覆蓋格時吸附錨點）。
     pub fn half_page_up(&mut self) {
         let step = (self.viewport.lines.max(1) / 2).max(1) as isize;
         let r = (self.cursor_row as isize - step).max(0) as usize;
-        self.cursor_row = r;
+        self.move_cursor_to(r, self.cursor_col);
     }
 
     /// 記下可重播的變更（`.`；ADR-0017）。
@@ -1509,13 +1559,20 @@ impl AppState {
         }
     }
 
-    /// 相對移動重複走 N 個儲存格（數字前綴消費；越界夾取，錨點不動）。
+    /// 相對移動重複走 N 步（數字前綴消費；越界夾取，錨點不動）。
     ///
-    /// 步數先夾於列欄上限再乘方向，永不溢位不 panic；底層 `move_cursor`
-    /// 夾取邊界，Visual 下錨點保留即擴展選取。
+    /// 每一步都走 [`AppState::move_cursor`] 的區域感知語意：整區算一步，所以
+    /// `3l` 從錨點是 D→E→F（不是 A1+3）；步數先夾於列欄上限，撞邊即停，
+    /// 永不溢位不 panic。Visual 下錨點保留即擴展選取。
     fn move_cursor_repeat(&mut self, drow: isize, dcol: isize, n: usize) {
-        let steps = n.min(self.row_count().max(self.col_count())) as isize;
-        self.move_cursor(drow.saturating_mul(steps), dcol.saturating_mul(steps));
+        let steps = n.min(self.row_count().max(self.col_count()));
+        for _ in 0..steps {
+            let before = (self.cursor_row, self.cursor_col);
+            self.move_cursor(drow, dcol);
+            if (self.cursor_row, self.cursor_col) == before {
+                break;
+            }
+        }
     }
 
     /// 以 1-based 列號跳到指定列（保持欄不變，越界夾取；#30 絕對跳轉）。
@@ -1524,7 +1581,7 @@ impl AppState {
     /// Visual 下錨點不動即擴展選取。
     fn go_to_row_1based(&mut self, n: usize) {
         let row = n.saturating_sub(1).min(self.row_count().saturating_sub(1));
-        self.cursor_row = row;
+        self.move_cursor_to(row, self.cursor_col);
     }
 
     /// 當前選取（Visual 有錨點，否則單格；測試斷言用）。
@@ -1539,19 +1596,46 @@ impl AppState {
     }
 
     /// 正規化選取範圍 `(top, left, bottom, right)`。
+    ///
+    /// 原始範圍先正規化，再反覆併入所有與它相交的合併區域，直到不再擴張
+    /// （ADR-0038 §5）：游標與錨點都只停錨點，但矩形仍可能切過區域——例如
+    /// 選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到下一個區域。
+    /// 因此露出的選取永遠是完整區域，不會是半個合併格（#171）。
     pub fn selected_bounds(&self) -> (usize, usize, usize, usize) {
-        match self.anchor {
-            Some((ar, ac)) => {
-                let (t, b) = (ar.min(self.cursor_row), ar.max(self.cursor_row));
-                let (l, r) = (ac.min(self.cursor_col), ac.max(self.cursor_col));
-                (t, l, b, r)
-            }
+        let (mut top, mut left, mut bottom, mut right) = match self.anchor {
+            Some((ar, ac)) => (
+                ar.min(self.cursor_row),
+                ac.min(self.cursor_col),
+                ar.max(self.cursor_row),
+                ac.max(self.cursor_col),
+            ),
             None => (
                 self.cursor_row,
                 self.cursor_col,
                 self.cursor_row,
                 self.cursor_col,
             ),
+        };
+        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+            return (top, left, bottom, right);
+        };
+        loop {
+            let bounds = MergeRect::new(top, left, bottom, right);
+            let mut expanded = bounds;
+            for merge in sheet.merges() {
+                if !merge.intersects(&bounds) {
+                    continue;
+                }
+                expanded.top = expanded.top.min(merge.top);
+                expanded.left = expanded.left.min(merge.left);
+                expanded.bottom = expanded.bottom.max(merge.bottom);
+                expanded.right = expanded.right.max(merge.right);
+            }
+            if expanded == bounds {
+                return (top, left, bottom, right);
+            }
+            (top, left, bottom, right) =
+                (expanded.top, expanded.left, expanded.bottom, expanded.right);
         }
     }
 
@@ -2013,6 +2097,8 @@ impl AppState {
                 shift.map_col(col).unwrap_or(col).min(MAX_COLS - 1),
             ));
         }
+        // 結構平移後落點若被既有合併覆蓋，游標仍需停在錨點（#171）。
+        self.snap_cursor_to_anchor();
     }
 
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
@@ -2436,6 +2522,7 @@ impl AppState {
         self.sheet = snap.sheet;
         self.cursor_row = snap.cursor_row;
         self.cursor_col = snap.cursor_col;
+        self.snap_cursor_to_anchor();
     }
 
     /// 還原活頁簿／工作表／游標（undo／redo 與命令失敗共用；模式與前綴由
@@ -2450,6 +2537,8 @@ impl AppState {
         // 存檔基準可能在條目記錄後才移動，還原後要重新比對。
         self.refresh_unsaved();
         self.ensure_sheet_valid();
+        // 快照可能是在合併變更前後取得的：還原後仍只停錨點（#171）。
+        self.snap_cursor_to_anchor();
     }
 
     /// 推入一筆歷史（取操作後快照為 `after`；清空 redo；100 步環形丟棄最早）。
@@ -2716,6 +2805,8 @@ impl AppState {
             self.exit_visual();
         }
         self.mode = Mode::Normal;
+        // 換表後同一列欄可能落在新表的合併區域內（#171）。
+        self.snap_cursor_to_anchor();
         let name = self.workbook.sheets[self.sheet].name.clone();
         self.set_status(format!("工作表 {name}"));
     }
@@ -2753,6 +2844,7 @@ impl AppState {
             };
             state.sheet = idx;
             state.exit_visual();
+            state.snap_cursor_to_anchor();
             state.set_status(status);
             Ok(())
         })
@@ -2789,6 +2881,7 @@ impl AppState {
                 state.sheet -= 1;
             }
             state.ensure_sheet_valid();
+            state.snap_cursor_to_anchor();
             state.exit_visual();
             let name = state
                 .workbook
@@ -2819,6 +2912,7 @@ impl AppState {
                     }
                 }
                 state.ensure_sheet_valid();
+                state.snap_cursor_to_anchor();
                 state.set_status(format!("工作表 {}->{}", from + 1, to + 1));
                 Ok(())
             },
@@ -3346,8 +3440,7 @@ impl AppState {
             self.set_status(format!("無命中：{q}"));
             return;
         };
-        self.cursor_row = nr;
-        self.cursor_col = nc;
+        self.move_cursor_to(nr, nc);
         let status = self.hit_status(q, pos, len);
         self.set_status(status);
     }
@@ -3434,8 +3527,7 @@ impl AppState {
             self.set_status(format!("無命中：{q}"));
             return;
         };
-        self.cursor_row = nr;
-        self.cursor_col = nc;
+        self.move_cursor_to(nr, nc);
         let status = self.hit_status(&q, next, len);
         self.set_status(status);
     }
@@ -3653,8 +3745,9 @@ impl AppState {
         self.refresh_unsaved();
         self.file_path = path;
         self.sheet = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
+        // 載入一律從 A1 起；A1 不可能被覆蓋（覆蓋格之上必有左上錨點），
+        // 仍走吸附入口，讓「游標只停錨點」只有一個落點實作（#171）。
+        self.move_cursor_to(0, 0);
         self.mode = Mode::Normal;
         // 自動暫存從換文件起算；失敗與未命名提示屬於舊文件，一併重設（#153）。
         self.last_autosave_tick = SystemTime::now();
@@ -4794,8 +4887,12 @@ impl AppState {
     }
 
     /// 左鍵拖曳（#105）：第一筆 Drag 以按下格（`Down` 已把游標移到那裡）為
-    /// 錨點進入 Visual，之後只移動；移動走相對路徑，數字前綴照既有規則丟棄、
-    /// 不進歷史。出界座標夾到最近的合法可見格（#105／US9）。
+    /// 錨點進入 Visual，之後只移動；數字前綴照既有規則丟棄、不進歷史。
+    /// 出界座標夾到最近的合法可見格（#105／US9）。
+    ///
+    /// 端點是指標所在的絕對格：拖到合併的覆蓋格時吸附錨點，選取再經
+    /// `selected_bounds` 擴張到整區（#171）。不能走相對移動——從錨點往右／
+    /// 下拖進自己的區域會觸發整區跳過，反而離開使用者指著的區域。
     fn mouse_drag(&mut self, column: u16, row: u16) {
         // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
         if self.mode == Mode::Insert {
@@ -4808,13 +4905,11 @@ impl AppState {
         };
         self.prefix.clear();
         if !self.is_visual() {
-            // 按下格已是游標位置，錨點即按下格；已在 Visual 則保留原錨點。
+            // 按下格已是游標位置（覆蓋格已吸附錨點），錨點即按下格；已在
+            // Visual 則保留原錨點。
             self.enter_visual();
         }
-        self.move_cursor(
-            row as isize - self.cursor_row as isize,
-            col as isize - self.cursor_col as isize,
-        );
+        self.move_cursor_to(row, col);
     }
 
     /// 左鍵放開（#105）：只有在資料格上放開，Visual 的正規化選取又只有一格
