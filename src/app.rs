@@ -2082,12 +2082,19 @@ impl AppState {
     }
 
     /// 對指定欄自動適寬（`g=` 與重播共用；所有變更合併一筆 undo）。
+    ///
+    /// 合併錨點的文字不參與量測：合併寬度不屬於單一欄，否則標題欄會被撐爆
+    /// （ADR-0038 §1）。
     fn autofit_columns(&mut self, targets: Vec<usize>) -> Commit {
         let mut changed: Vec<(usize, u16)> = Vec::new();
+        let sheet = &self.workbook.sheets[self.sheet];
+        let merges = sheet.merges();
         for col in targets {
-            let max_display_width = self.workbook.sheets[self.sheet]
+            let max_display_width = sheet
                 .iter_cells()
-                .filter(|((_, c), _)| *c == col)
+                .filter(|((row, c), _)| {
+                    *c == col && merges.iter().all(|merge| !merge.contains(*row, *c))
+                })
                 .map(|(_, cell)| crate::ui::autofit_width(&crate::ui::cell_text(cell)))
                 .max()
                 .unwrap_or(0);
@@ -2124,7 +2131,12 @@ impl AppState {
         };
         // 使用範圍是已用格的涵蓋矩形：範圍內每一欄都要有 slot（含中間空欄）。
         let mut max_display_widths = vec![0usize; right - left + 1];
-        for ((_, col), cell) in self.workbook.sheets[sheet].cells_in(top, left, bottom, right) {
+        let worksheet = &self.workbook.sheets[sheet];
+        // 合併錨點跳過（覆蓋格依不變量本來就空）：合併寬度不屬於單一欄。
+        for ((row, col), cell) in worksheet.cells_in(top, left, bottom, right) {
+            if worksheet.merge_at(row, col).is_some() {
+                continue;
+            }
             let width = crate::ui::autofit_width(&crate::ui::cell_text(cell));
             let slot = &mut max_display_widths[col - left];
             *slot = (*slot).max(width);
