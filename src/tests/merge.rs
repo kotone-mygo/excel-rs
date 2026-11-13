@@ -271,3 +271,70 @@ fn partial_visibility_shows_the_anchor_text_slice() {
         "nothing spills past the region:\n{screen}"
     );
 }
+
+// ---- 顯示：W 以合併寬度折行（#168） ----
+
+#[test]
+fn wrap_uses_the_merged_width_and_spreads_lines_across_columns() {
+    // A1:C1 可用寬 36：40 字折成 36 + 4，兩行分散在 A/B/C 三欄。
+    let text = "0123456789ABCDEFGHIJ0123456789abcdefghij";
+    let path = write_merge_fixture("wrap.xlsx", &[(0, 0, 0, 2, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let first = screen_row(&h, y1);
+    let second = screen_row(&h, y1 + 1);
+    assert!(
+        first.contains("0123456789AB")
+            && first.contains("CDEFGHIJ0123")
+            && first.contains("456789abcdef"),
+        "the first wrapped line spreads across the region's columns:\n{first}"
+    );
+    assert!(
+        second.contains("ghij"),
+        "the wrapped tail starts the second display line:\n{second}"
+    );
+    assert_eq!(
+        screen_cell(&h, "A", "2").1,
+        y1 + 2,
+        "the anchor row is two display lines tall"
+    );
+    assert_eq!(
+        cell_symbol(&h, "D", "1"),
+        " ",
+        "nothing spills past the region"
+    );
+    assert_eq!(
+        h.terminal.backend().buffer()[(screen_cell(&h, "B", "1").0, y1 + 1)].symbol(),
+        " ",
+        "a covered column has no second-line text when the line ended"
+    );
+}
+
+#[test]
+fn wrap_does_not_span_covered_rows_of_a_multi_row_merge() {
+    // A1:B3 的合併：W 只在錨點列折行（列高 2），覆蓋列維持空白單列。
+    let text = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let path = write_merge_fixture("wrap_multirow.xlsx", &[(0, 0, 2, 1, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 2, "the anchor row carries both wrapped lines");
+    assert_eq!(y3, y2 + 1, "covered rows are not grown or repeated");
+    assert!(
+        !screen_row(&h, y2).contains("0123") && !screen_row(&h, y3).contains("0123"),
+        "the merge content must not repeat on covered rows"
+    );
+    assert!(
+        !screen_row(&h, y1).contains("0123456789ABCDEFGHIJKLMNOPQRSTUV"),
+        "the title must wrap, not fit on one line"
+    );
+}
