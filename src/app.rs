@@ -1657,16 +1657,16 @@ impl AppState {
     /// 原始範圍先正規化，再反覆併入所有與它相交的合併區域，直到不再擴張
     /// （ADR-0038 §5）：游標與錨點都只停錨點，但矩形仍可能切過區域——例如
     /// 選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到下一個區域。
-    /// 因此露出的選取永遠是完整區域，不會是半個合併格（#171）。
+    /// 因此露出的選取永遠是完整區域，不會是半個合併區域（#171）。
     pub fn selected_bounds(&self) -> (usize, usize, usize, usize) {
-        let (mut top, mut left, mut bottom, mut right) = match self.anchor {
-            Some((ar, ac)) => (
+        let bounds = match self.anchor {
+            Some((ar, ac)) => MergeRect::new(
                 ar.min(self.cursor_row),
                 ac.min(self.cursor_col),
                 ar.max(self.cursor_row),
                 ac.max(self.cursor_col),
             ),
-            None => (
+            None => MergeRect::new(
                 self.cursor_row,
                 self.cursor_col,
                 self.cursor_row,
@@ -1674,26 +1674,10 @@ impl AppState {
             ),
         };
         let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
-            return (top, left, bottom, right);
+            return (bounds.top, bounds.left, bounds.bottom, bounds.right);
         };
-        loop {
-            let bounds = MergeRect::new(top, left, bottom, right);
-            let mut expanded = bounds;
-            for merge in sheet.merges() {
-                if !merge.intersects(&bounds) {
-                    continue;
-                }
-                expanded.top = expanded.top.min(merge.top);
-                expanded.left = expanded.left.min(merge.left);
-                expanded.bottom = expanded.bottom.max(merge.bottom);
-                expanded.right = expanded.right.max(merge.right);
-            }
-            if expanded == bounds {
-                return (top, left, bottom, right);
-            }
-            (top, left, bottom, right) =
-                (expanded.top, expanded.left, expanded.bottom, expanded.right);
-        }
+        let expanded = sheet.expand_to_merges(bounds);
+        (expanded.top, expanded.left, expanded.bottom, expanded.right)
     }
 
     /// 進入 Visual（錨點為當前格）。

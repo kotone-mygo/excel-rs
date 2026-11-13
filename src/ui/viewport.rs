@@ -482,10 +482,7 @@ fn wrapped_columns(
     let mut per_col = Vec::with_capacity(end.saturating_sub(left));
     let mut col = left;
     while col < end {
-        let Some(merge) = merges
-            .iter()
-            .find(|merge| col >= merge.left && col <= merge.right)
-        else {
+        let Some(merge) = MergeRect::covering(&merges, row, col) else {
             per_col.push(match edit {
                 Some(edit) if edit.col == col => edit.lines.clone(),
                 _ => wrap_cell_text(
@@ -510,7 +507,7 @@ fn wrapped_columns(
                 });
             }
         } else {
-            let lines = merge_wrapped_lines(sheet, merge);
+            let lines = merge_wrapped_lines(sheet, &merge);
             let mut offset: usize = (merge.left..col).map(|c| sheet.col_width(c) as usize).sum();
             for c in col..=last {
                 let width = sheet.col_width(c) as usize;
