@@ -264,6 +264,88 @@ fn multi_row_merge_shows_content_only_on_the_anchor_row() {
 }
 
 #[test]
+fn visual_selection_does_not_clip_the_merged_anchor_text() {
+    // A1:C1 的長標題以 `v`+`l` 選取：游標移到 D1，選取涵蓋 B1/C1。覆蓋格
+    // 屬同一區域，選取樣式不得讓錨點文字提前在 A 欄截斷；文字照常填滿區域，
+    // 並在區域右緣裁剪，D1 不得出現任何字形。
+    let text = "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJ";
+    let path = write_merge_fixture("visual_spill.xlsx", &[(0, 0, 0, 2, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (0, 3), "l leaves the region for D1");
+    assert_eq!(
+        h.state.selected_bounds(),
+        (0, 0, 0, 3),
+        "the selection covers the whole region plus D1"
+    );
+    h.render();
+
+    let screen = h.buffer_text();
+    assert!(
+        screen.contains("AAAABBBBCCCC"),
+        "the anchor head renders:\n{screen}"
+    );
+    assert!(
+        screen.contains("DDDDEEEEFFFF"),
+        "the covered B1 still carries the anchor's own spill:\n{screen}"
+    );
+    assert!(
+        screen.contains("GGGGHHHHIIII"),
+        "the covered C1 carries the last slice:\n{screen}"
+    );
+    assert!(
+        !screen.contains("JJJJ"),
+        "text past the region is clipped, not spilled:\n{screen}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "D", "1"),
+        " ",
+        "no glyph escapes the region, even though D1 is selected:\n{screen}"
+    );
+}
+
+#[test]
+fn visual_selection_keeps_the_off_screen_merged_prefix_spilling() {
+    // 同一個選取，但 A/B 欄各 40 寬、原點捲到 B 欄：離屏前綴的覆蓋格同樣
+    // 不得阻擋錨點文字，B1 要顯示對應切片；文字仍在 C1 右緣結束。
+    let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let path = write_merge_fixture("visual_prefix.xlsx", &[(0, 0, 0, 2, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.stage_col_width(0, 40);
+    h.stage_col_width(1, 40);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.stage_viewport_anchor(0, 1);
+    h.render();
+    assert_eq!(
+        h.state.viewport().left,
+        1,
+        "the anchor column must scroll off-screen left"
+    );
+    let screen = h.buffer_text();
+    assert!(
+        screen.contains("opqrstuvwxyz"),
+        "the visible covered column shows the correct slice:\n{screen}"
+    );
+    assert!(
+        !screen.contains("ABCDEFGHIJ"),
+        "the head of the anchor text must stay off-screen:\n{screen}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "D", "1"),
+        " ",
+        "nothing spills past the region:\n{screen}"
+    );
+}
+
+#[test]
 fn partial_visibility_shows_the_anchor_text_slice() {
     // 寬欄把 A1:C1 的錨點捲出左緣：B 要顯示錨點文字的續段切片，不是從頭。
     let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

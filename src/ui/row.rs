@@ -129,7 +129,7 @@ impl<'a> RowDisplay<'a> {
         // 前綴 + 可見欄的合併歸屬（錨點欄；一般格為 None），供溢出阻擋。
         let first_col = self.slice.viewport.left - prefix_len;
         let members: Vec<Option<usize>> = (first_col..self.cols.end)
-            .map(|col| region_anchor_at(&merges, col))
+            .map(|col| MergeRect::covering(&merges, row, col).map(|merge| merge.left))
             .collect();
         // 四份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
         debug_assert_eq!(texts.len(), widths.len(), "text/width arrays must align");
@@ -172,7 +172,7 @@ impl<'a> RowDisplay<'a> {
             let active = self.is_active(row, col);
             // 合併區域：錨點可能是來源；覆蓋格只是同一區域的前綴段；空錨點
             // 是結構格，即使沒有文字也阻擋外來溢出（D3）。
-            if let Some(merge) = region_at(merges, col) {
+            if let Some(merge) = MergeRect::covering(merges, row, col) {
                 if merge.left == col {
                     if text.is_empty() || text.contains('\n') {
                         break;
@@ -245,7 +245,9 @@ impl<'a> RowDisplay<'a> {
 ///   `active` 為該格是否覆蓋溢出（游標／選取／編輯中），`region` 為該欄
 ///   所屬合併區域的錨點欄（一般格為 `None`）；四者等長。
 /// - 右空（顯示空且非 `active`）則借欄延續，遇阻擋格或視窗右緣硬截斷；CJK
-///   不切半。
+///   不切半。合併錨點的溢出目標若在同一區域，`active` 不阻擋：整個區域是
+///   一個繪製單位（`ui::draw` 的整區著色），選取／游標樣式不能把錨點文字
+///   提前裁在區域左欄。
 /// - 合併區域是結構邊界：一般格的溢出一律不得進入（左緣阻擋），錨點自己的
 ///   文字只能流進同一區域的覆蓋格，並在區域右緣裁剪（D3）。
 fn spill_row_display(
@@ -265,14 +267,13 @@ fn spill_row_display(
         let is_active = active.get(i).copied().unwrap_or(false);
         let own_empty = texts.get(i).map(|s| s.is_empty()).unwrap_or(true);
         if spilling {
-            // 承接上游溢出：空、非 active，而且目標與來源同屬一個合併歸屬
-            // （一般格只能進一般格，錨點只能進自己的覆蓋格）。
-            let same_region = match (owner, region.get(i).copied().flatten()) {
-                (None, None) => true,
-                (Some(anchor), Some(member)) => anchor == member,
-                _ => false,
-            };
-            if !own_empty || is_active || !same_region {
+            // 承接上游溢出：空，而且目標與來源同屬一個合併歸屬（一般格只能
+            // 進一般格，錨點只能進自己的覆蓋格）。一般格維持 active 阻擋；
+            // 錨點自己的覆蓋格不因 active 阻擋（見函式文件）。
+            let target_region = region.get(i).copied().flatten();
+            let same_region = owner == target_region;
+            let region_owns_target = same_merged_region(owner, target_region);
+            if !own_empty || !same_region || (is_active && !region_owns_target) {
                 spilling = false;
                 spill.clear();
                 owner = None;
@@ -292,15 +293,16 @@ fn spill_row_display(
             *slot = own;
             continue;
         }
-        // 超寬：下一欄可承接才溢出，否則硬截斷。
+        // 超寬：下一欄可承接才溢出，否則硬截斷。錨點自己的覆蓋格即使
+        // active 仍可承接；一般格的承接格維持 active 阻擋。
         let own_region = region.get(i).copied().flatten();
+        let next_region = region.get(i + 1).copied().flatten();
+        let region_owns_next = same_merged_region(own_region, next_region);
+        let same_region = own_region == next_region;
         let next_spillable = i + 1 < n
             && texts.get(i + 1).map(|s| s.is_empty()).unwrap_or(false)
-            && !active.get(i + 1).copied().unwrap_or(false)
-            && match own_region {
-                Some(anchor) => region.get(i + 1).copied().flatten() == Some(anchor),
-                None => region.get(i + 1).copied().flatten().is_none(),
-            };
+            && same_region
+            && (region_owns_next || !active.get(i + 1).copied().unwrap_or(false));
         let (head, tail) = split_at_display_width(&own, w);
         *slot = head;
         if next_spillable && !tail.is_empty() {
@@ -312,17 +314,12 @@ fn spill_row_display(
     out
 }
 
-/// 該欄所屬合併區域的錨點欄（`merges` 已限定與本列相交）。
-fn region_at(merges: &[MergeRect], col: usize) -> Option<MergeRect> {
-    merges
-        .iter()
-        .find(|merge| col >= merge.left && col <= merge.right)
-        .copied()
-}
-
-/// [`region_at`] 的錨點欄版本（溢出歸屬比較用）。
-fn region_anchor_at(merges: &[MergeRect], col: usize) -> Option<usize> {
-    region_at(merges, col).map(|merge| merge.left)
+/// 目標欄是否屬來源的同一合併區域（兩者都是 `Some` 且錨點欄相同）。
+///
+/// 同區的覆蓋格是區域的一部分，`active` 只影響樣式、不影響錨點文字能否
+/// 流入；一般格（`None`）與跨區組合都不算。
+fn same_merged_region(owner: Option<usize>, target: Option<usize>) -> bool {
+    matches!((owner, target), (Some(anchor), Some(member)) if anchor == member)
 }
 
 /// 離屏溢出前綴掃描的左下界（含）：`left` 左側仍可能需要檢視的最左欄。
@@ -663,6 +660,29 @@ mod tests {
         assert_eq!(out[0], "0123456789AB");
         assert_eq!(out[1], "", "the region's left edge blocks foreign spill");
         assert_eq!(out[2], "");
+    }
+
+    #[test]
+    fn active_covered_cells_do_not_block_the_anchors_own_spill() {
+        // 選取／游標塗滿合併矩形時，覆蓋格是 active；錨點自己的文字仍要
+        // 流過整個區域，只在區域右緣停止（#167 review）。
+        let texts = vec![
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let widths = vec![12u16; 4];
+        let active = vec![false, true, true, true];
+        let region = vec![Some(0), Some(0), Some(0), None];
+        let out = spill_row_display(&texts, &widths, &active, &region);
+        assert_eq!(out[0], "0123456789AB");
+        assert_eq!(
+            out[1], "CDEFGHIJKLMN",
+            "an active covered cell still receives the anchor's own spill"
+        );
+        assert_eq!(out[2], "OPQRSTUVWXYZ");
+        assert_eq!(out[3], "", "active outside the region stays a barrier");
     }
 
     #[test]

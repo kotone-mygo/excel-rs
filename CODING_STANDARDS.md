@@ -190,7 +190,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   per frame; `ui::row` must not depend on `app` or on `Editor`.
 - A borrowed continuation cell keeps its own (inactive) style. The source's
   cursor/selection style never bleeds into it; do not reintroduce a style
-  backtrace over the spill source.
+  backtrace over the spill source. A merged region is the exception: `draw`
+  paints the whole region (cursor/selection/hit) because the cells are one
+  structural unit, and active covered cells must still accept the anchor's own
+  spill (#167 review). The region style comes from membership, not from the
+  spill source, so the anchor's text style still never bleeds through.
 - Row text is display text, not value text: keep `super::cell_text` as the one
   mapper. The editing cursor cell is the one override: use `Paint::head` for it
   in both the visible and the off-screen prefix paths (#133), so model text
