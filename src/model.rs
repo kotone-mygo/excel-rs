@@ -491,6 +491,52 @@ impl MergeRect {
     }
 }
 
+/// 合併區域的結構軸：`model` 不得依賴 `structural`，因此自成一組。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeAxis {
+    /// 列軸（`top..=bottom`）。
+    Row,
+    /// 欄軸（`left..=right`）。
+    Col,
+}
+
+impl MergeAxis {
+    /// 區域在這個軸上的跨度（含兩端）。
+    fn span(self, merge: &MergeRect) -> (usize, usize) {
+        match self {
+            Self::Row => (merge.top, merge.bottom),
+            Self::Col => (merge.left, merge.right),
+        }
+    }
+
+    /// 這個軸的最後一個索引。
+    fn last_index(self) -> usize {
+        match self {
+            Self::Row => MAX_ROWS - 1,
+            Self::Col => MAX_COLS - 1,
+        }
+    }
+
+    /// 整區同向平移（呼叫端已保證結果留在 grid 內）。
+    fn shift(self, merge: &mut MergeRect, delta: isize) {
+        let shifted = |value: usize| {
+            value
+                .checked_add_signed(delta)
+                .expect("a pre-checked merge shift stays in the grid")
+        };
+        match self {
+            Self::Row => {
+                merge.top = shifted(merge.top);
+                merge.bottom = shifted(merge.bottom);
+            }
+            Self::Col => {
+                merge.left = shifted(merge.left);
+                merge.right = shifted(merge.right);
+            }
+        }
+    }
+}
+
 /// 工作表：一張 grid（稀疏存放）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Worksheet {
@@ -650,6 +696,60 @@ impl Worksheet {
         discarded
     }
 
+    /// 這張表第一個被結構調整切過的合併區域（#173）。
+    ///
+    /// 插入線 `at` 只在**嚴格位於**區域跨度內（`start < at <= end`）時切過；
+    /// 上緣（`at == start`）是整區平移。刪除線含兩端（`start <= at <= end`，
+    /// 因此刪到錨點列／欄也是切過）。插入與刪除都先問這裡，才搬任何格或尺寸。
+    fn merge_cut(&self, axis: MergeAxis, insert: bool, at: usize) -> Option<MergeRect> {
+        self.merges
+            .iter()
+            .find(|merge| {
+                let (start, end) = axis.span(merge);
+                if insert {
+                    start < at && at <= end
+                } else {
+                    start <= at && at <= end
+                }
+            })
+            .copied()
+    }
+
+    /// 插入會把某個合併區域推出 grid 時回 `true`。
+    ///
+    /// 區域已佔到最後一列／欄且插入線在它的上／左緣或更前面時，整區下／右移
+    /// 會越界；primitive 必須在搬格前拒絕，維持「區域都在 grid 內」的不變量。
+    fn merge_shift_would_leave_grid(&self, axis: MergeAxis, at: usize) -> bool {
+        let last = axis.last_index();
+        self.merges.iter().any(|merge| {
+            let (start, end) = axis.span(merge);
+            start >= at && end == last
+        })
+    }
+
+    /// 依結構調整平移合併區域（#173）：整區同向移動，不切開、不縮放。
+    ///
+    /// 插入時 `start >= at` 的區域 +1；刪除時 `start > at` 的區域 -1；其餘不
+    /// 動。切割已由 primitive 在搬格前拒絕，所以不會有跨在線上的區域；所有
+    /// 受影響區域同向平移，排序與不重疊不變量因此保持。
+    fn shift_merges(&mut self, axis: MergeAxis, insert: bool, at: usize) {
+        for merge in &mut self.merges {
+            let (start, _) = axis.span(merge);
+            let delta = match (insert, start >= at) {
+                (true, true) => Some(1),
+                (false, true) => (start > at).then_some(-1),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                axis.shift(merge, delta);
+            }
+        }
+        debug_assert!(
+            self.merges.windows(2).all(|pair| pair[0] <= pair[1]),
+            "structural shifts keep merges() sorted"
+        );
+    }
+
     /// 寫格（含邊界檢查，超限或覆蓋格回 `Err`）。
     pub fn set(&mut self, row: usize, col: usize, cell: Cell) -> Result<(), ModelError> {
         if row >= MAX_ROWS || col >= MAX_COLS {
@@ -746,15 +846,25 @@ impl Worksheet {
     /// 在 `at` 列前插入一列（`at` 上既有列下移；末列有格則拒絕防丟失）。
     ///
     /// 只搬格與列高；參照改寫由 `structural::apply` 負責，重算由提交接縫負責。
+    /// 插入線切過合併區域（`top < at <= bottom`）時拒絕，活頁簿不留下任何改動。
     pub fn insert_row(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_ROWS {
             return Err(ModelError::OutOfBounds { row: at, col: 0 });
+        }
+        if let Some(merge) = self.merge_cut(MergeAxis::Row, true, at) {
+            return Err(ModelError::MergeCut(merge));
         }
         if self
             .cells
             .keys()
             .any(|(r, _)| *r == MAX_ROWS - 1 && *r >= at)
         {
+            return Err(ModelError::OutOfBounds {
+                row: MAX_ROWS - 1,
+                col: 0,
+            });
+        }
+        if self.merge_shift_would_leave_grid(MergeAxis::Row, at) {
             return Err(ModelError::OutOfBounds {
                 row: MAX_ROWS - 1,
                 col: 0,
@@ -791,13 +901,20 @@ impl Worksheet {
                 }
             }
         }
+        self.shift_merges(MergeAxis::Row, true, at);
         Ok(())
     }
 
     /// 刪除 `at` 列（下方位址上移連貫；只搬格與列高）。
+    ///
+    /// 刪除線落在合併區域的列跨度內（`top <= at <= bottom`，含錨點列）時拒絕，
+    /// 活頁簿不留下任何改動。
     pub fn delete_row(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_ROWS {
             return Err(ModelError::OutOfBounds { row: at, col: 0 });
+        }
+        if let Some(merge) = self.merge_cut(MergeAxis::Row, false, at) {
+            return Err(ModelError::MergeCut(merge));
         }
         let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
         let mut to_remove: Vec<(usize, usize)> = Vec::new();
@@ -832,19 +949,31 @@ impl Worksheet {
                 self.row_heights.insert(r - 1, h);
             }
         }
+        self.shift_merges(MergeAxis::Row, false, at);
         Ok(())
     }
 
     /// 在 `at` 欄前插入一欄。
+    ///
+    /// 插入線切過合併區域（`left < at <= right`）時拒絕，活頁簿不留下任何改動。
     pub fn insert_col(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row: 0, col: at });
+        }
+        if let Some(merge) = self.merge_cut(MergeAxis::Col, true, at) {
+            return Err(ModelError::MergeCut(merge));
         }
         if self
             .cells
             .keys()
             .any(|(_, c)| *c == MAX_COLS - 1 && *c >= at)
         {
+            return Err(ModelError::OutOfBounds {
+                row: 0,
+                col: MAX_COLS - 1,
+            });
+        }
+        if self.merge_shift_would_leave_grid(MergeAxis::Col, at) {
             return Err(ModelError::OutOfBounds {
                 row: 0,
                 col: MAX_COLS - 1,
@@ -876,13 +1005,20 @@ impl Worksheet {
                 self.col_widths.insert(c + 1, w);
             }
         }
+        self.shift_merges(MergeAxis::Col, true, at);
         Ok(())
     }
 
     /// 刪除 `at` 欄。
+    ///
+    /// 刪除線落在合併區域的欄跨度內（`left <= at <= right`，含錨點欄）時拒絕，
+    /// 活頁簿不留下任何改動。
     pub fn delete_col(&mut self, at: usize) -> Result<(), ModelError> {
         if at >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row: 0, col: at });
+        }
+        if let Some(merge) = self.merge_cut(MergeAxis::Col, false, at) {
+            return Err(ModelError::MergeCut(merge));
         }
         let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
         let mut to_remove: Vec<(usize, usize)> = Vec::new();
@@ -917,6 +1053,7 @@ impl Worksheet {
                 self.col_widths.insert(c - 1, w);
             }
         }
+        self.shift_merges(MergeAxis::Col, false, at);
         Ok(())
     }
 
@@ -1244,6 +1381,8 @@ pub enum ModelError {
     LastSheet,
     /// 寫入合併區域的覆蓋格：內容只存在錨點（ADR-0038 §1、D5）。
     CoveredCell { row: usize, col: usize },
+    /// 結構調整會切過合併區域：先取消合併（ADR-0038 §5、#173）。
+    MergeCut(MergeRect),
 }
 
 impl fmt::Display for ModelError {
@@ -1258,6 +1397,9 @@ impl fmt::Display for ModelError {
                 "格 {} 屬於合併區域；內容只存在錨點格",
                 Address::new(0, *row, *col).to_a1()
             ),
+            Self::MergeCut(merge) => {
+                write!(f, "合併區域 {} 會被切過；先取消合併", merge.to_a1())
+            }
         }
     }
 }
@@ -2161,5 +2303,363 @@ mod tests {
         assert_eq!(wb.sheet_count(), 1);
         assert_eq!(wb.remove_sheet(0), Err(ModelError::LastSheet));
         assert!(wb.remove_sheet(5).is_err());
+    }
+
+    // ---- 合併區域的結構調整（#173） ----
+
+    #[test]
+    fn insert_row_through_a_vertical_merge_is_refused_and_names_the_region() {
+        let mut ws = Worksheet::new("Sheet1");
+        ws.set(0, 0, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 0, 2, 0)]);
+        let before = ws.clone();
+
+        let err = ws.insert_row(1).unwrap_err();
+        assert_eq!(err, ModelError::MergeCut(MergeRect::new(0, 0, 2, 0)));
+        assert_eq!(err.to_string(), "合併區域 A1:A3 會被切過；先取消合併");
+        assert_eq!(ws, before, "a refused insert changes nothing");
+    }
+
+    #[test]
+    fn delete_row_cuts_a_vertical_merge_including_the_anchor_row() {
+        let merge = MergeRect::new(0, 0, 2, 0); // A1:A3
+        for at in [0, 1, 2] {
+            let mut ws = Worksheet::new("S");
+            ws.set(0, 0, Cell::from_input("title")).unwrap();
+            ws.apply_load_merges([merge]);
+            let before = ws.clone();
+            let err = ws.delete_row(at).unwrap_err();
+            assert_eq!(err, ModelError::MergeCut(merge), "delete row {at}");
+            assert_eq!(err.to_string(), "合併區域 A1:A3 會被切過；先取消合併");
+            assert_eq!(ws, before, "a refused delete at {at} changes nothing");
+        }
+    }
+
+    #[test]
+    fn insert_col_through_a_horizontal_merge_is_refused() {
+        let merge = MergeRect::new(0, 0, 0, 2); // A1:C1
+        for at in [1, 2] {
+            let mut ws = Worksheet::new("S");
+            ws.set(0, 0, Cell::from_input("title")).unwrap();
+            ws.apply_load_merges([merge]);
+            let before = ws.clone();
+            let err = ws.insert_col(at).unwrap_err();
+            assert_eq!(err, ModelError::MergeCut(merge), "insert col {at}");
+            assert_eq!(ws, before, "a refused insert at {at} changes nothing");
+        }
+    }
+
+    #[test]
+    fn delete_col_cuts_a_horizontal_merge_including_the_anchor_column() {
+        let merge = MergeRect::new(0, 0, 0, 2); // A1:C1
+        for at in [0, 1, 2] {
+            let mut ws = Worksheet::new("S");
+            ws.set(0, 0, Cell::from_input("title")).unwrap();
+            ws.apply_load_merges([merge]);
+            let before = ws.clone();
+            let err = ws.delete_col(at).unwrap_err();
+            assert_eq!(err, ModelError::MergeCut(merge), "delete col {at}");
+            assert_eq!(ws, before, "a refused delete at {at} changes nothing");
+        }
+    }
+
+    #[test]
+    fn insert_refuses_only_lines_strictly_inside_a_merge_span() {
+        let merge = MergeRect::new(1, 1, 3, 3); // B2:D4
+        for at in [2, 3] {
+            let mut ws = Worksheet::new("S");
+            ws.apply_load_merges([merge]);
+            assert_eq!(
+                ws.insert_row(at),
+                Err(ModelError::MergeCut(merge)),
+                "row {at} is strictly inside B2:D4"
+            );
+        }
+        // 上緣（`at == top`）與下緣之後都不是切過：整區平移或不受影響。
+        for at in [0, 1, 4, 9] {
+            let mut ws = Worksheet::new("S");
+            ws.apply_load_merges([merge]);
+            assert!(
+                ws.insert_row(at).is_ok(),
+                "inserting a row at {at} is not a cut"
+            );
+        }
+        for at in [2, 3] {
+            let mut ws = Worksheet::new("S");
+            ws.apply_load_merges([merge]);
+            assert_eq!(
+                ws.insert_col(at),
+                Err(ModelError::MergeCut(merge)),
+                "column {at} is strictly inside B2:D4"
+            );
+        }
+        for at in [0, 1, 4, 9] {
+            let mut ws = Worksheet::new("S");
+            ws.apply_load_merges([merge]);
+            assert!(
+                ws.insert_col(at).is_ok(),
+                "inserting a column at {at} is not a cut"
+            );
+        }
+    }
+
+    #[test]
+    fn single_row_and_single_column_merges_follow_the_axis_rule() {
+        // 1×N（單列 A3:D3）：列插入永遠沒有「嚴格在內」的線，刪到該列才是切過。
+        let wide = MergeRect::new(2, 0, 2, 3);
+        for at in 0..=3 {
+            let mut ws = Worksheet::new("S");
+            ws.apply_load_merges([wide]);
+            assert!(
+                ws.insert_row(at).is_ok(),
+                "1×N row insert at {at} shifts or leaves the region"
+            );
+        }
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([wide]);
+        assert_eq!(ws.delete_row(2), Err(ModelError::MergeCut(wide)));
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([wide]);
+        assert!(ws.delete_row(1).is_ok(), "deleting above shifts it");
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([wide]);
+        assert!(ws.delete_row(3).is_ok(), "deleting below leaves it");
+
+        // N×1（單欄 A1:A4，第 C 欄）：欄插入永遠沒有「嚴格在內」的線，刪到該欄
+        // 才是切過。
+        let tall = MergeRect::new(0, 2, 3, 2);
+        for at in 0..=3 {
+            let mut ws = Worksheet::new("S");
+            ws.apply_load_merges([tall]);
+            assert!(
+                ws.insert_col(at).is_ok(),
+                "N×1 column insert at {at} shifts or leaves the region"
+            );
+        }
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([tall]);
+        assert_eq!(ws.delete_col(2), Err(ModelError::MergeCut(tall)));
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([tall]);
+        assert!(ws.delete_col(1).is_ok(), "deleting left shifts it");
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([tall]);
+        assert!(ws.delete_col(3).is_ok(), "deleting right leaves it");
+
+        // 另一軸仍會切過：1×N 的欄插入／刪除、N×1 的列插入／刪除。
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([wide]);
+        assert_eq!(ws.insert_col(2), Err(ModelError::MergeCut(wide)));
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([wide]);
+        assert_eq!(ws.delete_col(1), Err(ModelError::MergeCut(wide)));
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([tall]);
+        assert_eq!(ws.insert_row(2), Err(ModelError::MergeCut(tall)));
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([tall]);
+        assert_eq!(ws.delete_row(1), Err(ModelError::MergeCut(tall)));
+    }
+
+    #[test]
+    fn insert_row_above_a_merge_shifts_the_whole_region_down() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 0, 1, 2)]); // A1:C2
+        ws.insert_row(0).unwrap();
+        assert_eq!(
+            ws.merges(),
+            &[MergeRect::new(1, 0, 2, 2)],
+            "the whole region shifts; it is never split or resized"
+        );
+        assert_eq!(ws.get(1, 0).value, Value::Text("title".to_string()));
+        assert_eq!(ws.get(0, 0), Cell::default());
+        assert_eq!(ws.used_range(), Some((1, 0, 2, 2)));
+    }
+
+    #[test]
+    fn insert_row_at_the_region_bottom_edge_leaves_it() {
+        let merge = MergeRect::new(0, 0, 1, 2); // A1:C2
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([merge]);
+        ws.insert_row(2).unwrap();
+        assert_eq!(
+            ws.merges(),
+            &[merge],
+            "inserting below the region is a no-op"
+        );
+        assert_eq!(ws.get(0, 0).value, Value::Text("title".to_string()));
+        assert_eq!(ws.get(1, 0), Cell::default());
+    }
+
+    #[test]
+    fn delete_row_above_a_merge_shifts_the_whole_region_up() {
+        let mut ws = Worksheet::new("S");
+        ws.set(2, 0, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([MergeRect::new(2, 0, 3, 2)]); // A3:C4
+        ws.delete_row(0).unwrap();
+        assert_eq!(
+            ws.merges(),
+            &[MergeRect::new(1, 0, 2, 2)],
+            "deleting above shifts the whole region"
+        );
+        assert_eq!(ws.get(1, 0).value, Value::Text("title".to_string()));
+        assert_eq!(ws.get(2, 0), Cell::default());
+    }
+
+    #[test]
+    fn delete_row_below_a_merge_leaves_it() {
+        let merge = MergeRect::new(2, 0, 3, 2); // A3:C4
+        let mut ws = Worksheet::new("S");
+        ws.set(2, 0, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([merge]);
+        ws.delete_row(4).unwrap();
+        assert_eq!(ws.merges(), &[merge]);
+        assert_eq!(ws.get(2, 0).value, Value::Text("title".to_string()));
+    }
+
+    #[test]
+    fn insert_col_before_a_merge_shifts_the_whole_region_right() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 1, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 1, 2, 3)]); // B1:D3
+        ws.insert_col(0).unwrap();
+        assert_eq!(ws.merges(), &[MergeRect::new(0, 2, 2, 4)]);
+        assert_eq!(ws.get(0, 2).value, Value::Text("title".to_string()));
+        assert_eq!(ws.get(0, 1), Cell::default());
+    }
+
+    #[test]
+    fn insert_col_at_the_region_right_edge_leaves_it() {
+        let merge = MergeRect::new(0, 1, 2, 3); // B1:D3
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 1, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([merge]);
+        ws.insert_col(4).unwrap();
+        assert_eq!(ws.merges(), &[merge]);
+        assert_eq!(ws.get(0, 1).value, Value::Text("title".to_string()));
+    }
+
+    #[test]
+    fn delete_col_before_a_merge_shifts_the_whole_region_left() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 1, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 1, 2, 3)]); // B1:D3
+        ws.delete_col(0).unwrap();
+        assert_eq!(ws.merges(), &[MergeRect::new(0, 0, 2, 2)]);
+        assert_eq!(ws.get(0, 0).value, Value::Text("title".to_string()));
+    }
+
+    #[test]
+    fn delete_col_after_a_merge_leaves_it() {
+        let merge = MergeRect::new(0, 1, 2, 3); // B1:D3
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 1, Cell::from_input("title")).unwrap();
+        ws.apply_load_merges([merge]);
+        ws.delete_col(4).unwrap();
+        assert_eq!(ws.merges(), &[merge]);
+        assert_eq!(ws.get(0, 1).value, Value::Text("title".to_string()));
+    }
+
+    #[test]
+    fn shifting_keeps_the_merge_storage_sorted_and_disjoint() {
+        let mut ws = Worksheet::new("S");
+        let first = MergeRect::new(0, 0, 0, 1);
+        let second = MergeRect::new(3, 0, 4, 1);
+        let third = MergeRect::new(6, 2, 6, 3);
+        ws.apply_load_merges([third, first, second]);
+        ws.insert_row(2).unwrap();
+        assert_eq!(
+            ws.merges(),
+            &[
+                first,
+                MergeRect::new(4, 0, 5, 1),
+                MergeRect::new(7, 2, 7, 3)
+            ],
+            "regions above the line stay, regions below shift, order holds"
+        );
+        for pair in ws.merges().windows(2) {
+            assert!(!pair[0].intersects(&pair[1]), "regions stay disjoint");
+        }
+
+        ws.delete_row(2).unwrap();
+        assert_eq!(
+            ws.merges(),
+            &[first, second, third],
+            "the inverse shift restores the coordinates"
+        );
+    }
+
+    #[test]
+    fn single_row_merge_shifts_with_row_inserts_but_never_cuts() {
+        let merge = MergeRect::new(2, 0, 2, 3); // A3:D3
+        let mut ws = Worksheet::new("S");
+        ws.set(2, 0, Cell::from_input("wide")).unwrap();
+        ws.apply_load_merges([merge]);
+        ws.insert_row(0).unwrap();
+        assert_eq!(ws.merges(), &[MergeRect::new(3, 0, 3, 3)]);
+        ws.insert_row(4).unwrap(); // bottom edge + 1
+        assert_eq!(ws.merges(), &[MergeRect::new(3, 0, 3, 3)]);
+    }
+
+    #[test]
+    fn inserting_before_a_merge_in_the_last_row_would_overflow_and_is_refused() {
+        let merge = MergeRect::new(MAX_ROWS - 2, 0, MAX_ROWS - 1, 1);
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([merge]);
+        let before = ws.clone();
+        assert_eq!(
+            ws.insert_row(0),
+            Err(ModelError::OutOfBounds {
+                row: MAX_ROWS - 1,
+                col: 0
+            }),
+            "shifting the region down would leave the grid"
+        );
+        assert_eq!(ws, before, "the refusal changes nothing");
+
+        let merge = MergeRect::new(0, MAX_COLS - 2, 1, MAX_COLS - 1);
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([merge]);
+        let before = ws.clone();
+        assert_eq!(
+            ws.insert_col(0),
+            Err(ModelError::OutOfBounds {
+                row: 0,
+                col: MAX_COLS - 1
+            }),
+            "shifting the region right would leave the grid"
+        );
+        assert_eq!(ws, before, "the refusal changes nothing");
+    }
+
+    #[test]
+    fn sheet_lifecycle_keeps_or_drops_merges_with_their_worksheet() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        let on_main = MergeRect::new(0, 0, 1, 1);
+        let on_data = MergeRect::new(2, 2, 3, 3);
+        wb.sheets[0].apply_load_merges([on_main]);
+        wb.sheets[1].apply_load_merges([on_data]);
+
+        // 改名只設名，合併留在原表。
+        wb.rename_sheet(0, "Main").unwrap();
+        assert_eq!(wb.sheets[0].name, "Main");
+        assert_eq!(wb.sheets[0].merges(), &[on_main]);
+
+        // 重排搬整張表，合併跟著表走。
+        wb.move_sheet(0, 1).unwrap();
+        assert_eq!(wb.sheets[0].name, "Data");
+        assert_eq!(wb.sheets[0].merges(), &[on_data]);
+        assert_eq!(wb.sheets[1].name, "Main");
+        assert_eq!(wb.sheets[1].merges(), &[on_main]);
+
+        // 刪表把合併一起帶走，其他表的合併不動。
+        wb.remove_sheet(0).unwrap();
+        assert_eq!(wb.sheet_count(), 1);
+        assert_eq!(wb.sheets[0].name, "Main");
+        assert_eq!(wb.sheets[0].merges(), &[on_main]);
+        assert_eq!(wb.merged_area_total(), 4);
     }
 }
