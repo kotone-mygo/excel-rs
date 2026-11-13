@@ -41,9 +41,9 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 存檔重建警告（#165、#169）：從支援合併讀取的來源（xlsx 家族與未知
-/// 副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開；第二次
-/// 才執行。文案要放進 100 欄狀態列（ADR-0036）。
+/// 存檔重建警告（#165、#169、#174）：從支援合併讀取的來源（xlsx／xls
+/// 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不
+/// 離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_REBUILD_WARNING: &str =
     "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 

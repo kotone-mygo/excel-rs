@@ -11,6 +11,10 @@
 //!
 //! 公式：xls 的 calamine 原文不帶 `=`，一律走 [`load_formula_cell`] 這道
 //! 非 xlsx 的唯一守門。
+//!
+//! 合併：calamine 在 `Xls::new` 已解析 `MERGEDCELLS`，source 只取回原始矩形
+//! （[`SheetLoad::merges`]）並交給 `assemble` 驗證／降級／套用（ADR-0029、
+//! ADR-0038）；讀不到時值照常載入並計入摘要（#174）。
 
 use std::collections::HashMap;
 use std::io::BufReader;
