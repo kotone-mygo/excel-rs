@@ -81,6 +81,10 @@ pub enum NormalAction {
     Cut,
     /// `p` 貼上（#14；Normal 對齊游標、Visual 貼滿選取；公式逐塊偏移，#101）。
     Paste,
+    /// Visual 下 `M`：合併選取（#170；模式差異只在翻譯層）。
+    MergeSelection,
+    /// Normal 下 `M`：取消游標所在合併（#170）。
+    UnmergeAtCursor,
     /// 首個 `r`（等 `i`/`o`/`d` 成列插入/刪除，#14）。
     FirstR,
     /// 首個 `c`（等 `i`/`o`/`d` 成欄插入/刪除，#14）。
@@ -137,6 +141,8 @@ impl NormalAction {
             | Self::Yank
             | Self::Cut
             | Self::Paste
+            | Self::MergeSelection
+            | Self::UnmergeAtCursor
             | Self::WidenCol
             | Self::NarrowCol
             | Self::TallerRow
@@ -496,6 +502,12 @@ pub fn translate_normal(
         KeyCode::Char('y') | KeyCode::Char('Y') => Some(NormalAction::Yank),
         KeyCode::Char('d') | KeyCode::Char('D') => Some(NormalAction::Cut),
         KeyCode::Char('p') | KeyCode::Char('P') => Some(NormalAction::Paste),
+        // `M`：Visual 合併選取、Normal 取消所在合併（#170）；count 丟棄。
+        KeyCode::Char('M') => Some(if mode == Mode::Visual {
+            NormalAction::MergeSelection
+        } else {
+            NormalAction::UnmergeAtCursor
+        }),
         KeyCode::Char('r') => Some(NormalAction::FirstR),
         KeyCode::Char('c') => Some(NormalAction::FirstC),
         KeyCode::Char('>') => Some(NormalAction::WidenCol),
@@ -695,6 +707,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "p",
             action: "貼上",
             desc: "Visual 貼滿選取，Normal 對齊游標",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "M",
+            action: "合併／取消合併",
+            desc: "Visual 合併選取，Normal 取消所在合併",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1042,6 +1061,20 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "命令區",
+            key: ":merge",
+            action: "合併選取",
+            desc: "Visual 多格選取；單格不能合併",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":unmerge",
+            action: "取消合併",
+            desc: "Normal 所在區域，Visual 所有相交區域",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
             key: ":q",
             action: "離開",
             desc: "髒則擋",
@@ -1338,6 +1371,49 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn capital_m_merges_in_visual_and_unmerges_in_normal() {
+        // #170：`M` 依模式譯成合併（Visual）或取消合併（Normal）；需 Vim
+        // 開啟、不可帶 CONTROL/ALT，count 丟棄（命令本身不吃前置數字）。
+        use NormalAction as A;
+        let m = KeyModifiers::empty();
+        assert_eq!(
+            translate_normal(Mode::Normal, true, KeyCode::Char('M'), m),
+            Some(A::UnmergeAtCursor)
+        );
+        assert_eq!(
+            translate_normal(Mode::Visual, true, KeyCode::Char('M'), m),
+            Some(A::MergeSelection)
+        );
+        for mode in [Mode::Normal, Mode::Visual] {
+            for mods in [m, KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                if mods == m {
+                    continue;
+                }
+                assert_eq!(
+                    translate_normal(mode, true, KeyCode::Char('M'), mods),
+                    None,
+                    "{mode:?} M with {mods:?} must stay unmapped"
+                );
+            }
+            assert_eq!(
+                translate_normal(mode, false, KeyCode::Char('M'), m),
+                None,
+                "{mode:?} M with vim off must not map"
+            );
+        }
+        assert_eq!(
+            translate_normal(Mode::Insert, true, KeyCode::Char('M'), m),
+            None
+        );
+        for (action, label) in [
+            (A::MergeSelection, "Visual M"),
+            (A::UnmergeAtCursor, "Normal M"),
+        ] {
+            assert_eq!(action.count_use(), CountUse::Discard, "{label}");
+        }
     }
 
     #[test]
@@ -2015,6 +2091,7 @@ mod tests {
                 NormalAction::Yank => has("y"),
                 NormalAction::Cut => has("d"),
                 NormalAction::Paste => has("p"),
+                NormalAction::MergeSelection | NormalAction::UnmergeAtCursor => has("M"),
                 NormalAction::FirstR => has("ri") && has("ro") && has("rd"),
                 NormalAction::FirstC => has("ci") && has("co") && has("cd"),
                 NormalAction::WidenCol => has(">"),
@@ -2052,6 +2129,8 @@ mod tests {
             NormalAction::Yank,
             NormalAction::Cut,
             NormalAction::Paste,
+            NormalAction::MergeSelection,
+            NormalAction::UnmergeAtCursor,
             NormalAction::FirstR,
             NormalAction::FirstC,
             NormalAction::WidenCol,
