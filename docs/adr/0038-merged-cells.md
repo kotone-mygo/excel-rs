@@ -67,8 +67,9 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
 - xlsx writer 對每張表先註冊合併再寫格：`merge_range(..., "", &Format::new())`
   會寫錨點空字串與覆蓋格 blank；接著逐格覆寫，錨點用實際的
   `write_*_with_format`（公式含 `set_result`、日期、布林、換行文字、錯誤轉文字）。
-  錨點為空時用 `write_blank_with_format`，不要留下空字串格，讓重開仍是真正的
-  空格。
+  錨點為空時靠 `merge_range` 的 `write_blank`（或顯式
+  `write_blank(row, col, &Format)`），不要留下空字串格，讓重開仍是真正的
+  空格（D1 修正，見文末修訂）。
 - 模型保證不重疊、非單格、面積在上限內；writer 的 `MergeRangeOverlaps`／
   `MergeRangeSingleCell` 仍映射成寫出錯誤（不預期發生）。
 - autosave 走同一條 `save_xlsx`，合併一起保留；`.name.autosave.xlsx` 格式不變。
@@ -77,7 +78,8 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
 - 警告分兩條路徑，不互相污染：
   - **xlsx 目標**：每文件一次的重建警告，文案依來源能力分兩版：xlsx／xls
     來源說「保留值、公式、合併」；xlsb／ods 來源說「來源的合併不保留」。
-    樣式／圖表／隱藏狀態仍列為不保留。
+    樣式／圖表／隱藏狀態仍列為不保留。（#169 實作時 xls 仍在後者，#174
+    接上 xls 合併讀取後翻轉；見文末修訂。）
   - **CSV 目標**：ADR-0037 的逐次損失警告，類別是公式、多表、合併；不顯示
     xlsx 的重建警告。兩條路徑都只在真的要寫之前消耗。
 - README 的 blockquote 與〈已知限制〉、`docs/release.md` 的人工驗收、ADR-0036／
@@ -185,3 +187,22 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
   拒絕、`:w` 後重開的合併與值都在；xlsb／ods 來源確認警告說來源合併不保留。
 - README 的 blockquote 與〈已知限制〉、`docs/release.md` 的人工驗收、
   `save_rebuild_warning.py` 的斷言同步更新。
+
+## 修訂（#169，2026-11-13）
+
+- **D1 文件修正**：rust_xlsxwriter 0.99.1 **沒有** `write_blank_with_format`。
+  writer 實際用 `merge_range(..., "", &Format::new())`；預設格式的空字串會被
+  `store_string` 轉成 `write_blank(row, col, &Format)`，而預設格式的 blank 不
+  寫進 XML，所以空錨點重開就是真正的空格（不是空字串格）。需要顯式 blank 時
+  的 API 是 `write_blank(row, col, &Format)`。
+- **重建警告文案（#169）**：來源讀得到合併（xlsx 家族與未知副檔名）用
+  `存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認`；來源
+  讀不到合併（#169 的 xls／xlsb／ods，#174 之後只剩 xlsb／ods）用
+  `存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認`。復原
+  一律用前者（復原讀的是 xlsx autosave）。版本在載入時定案，`:w <新路徑>`
+  不改。
+- **CSV 合併類別（#169）**：只在作用中工作表有合併時追加，沒有合併時 #166
+  的四句逐字不變。三類別同時存在時用
+  `CSV 只寫作用中工作表的值；其餘 N 張、公式與合併不存。再 :w 確認` 以放進
+  100 欄；其餘組合在既有句子後追加「不保留合併」（只有合併時是
+  `CSV 不保留合併。再 :w 確認`）。兩條警告路徑只在各自目標寫出成功後消耗。
