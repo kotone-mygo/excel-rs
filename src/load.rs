@@ -11,7 +11,7 @@ use std::path::Path;
 use calamine::{CellErrorType, Data, DataRef};
 use thiserror::Error;
 
-use crate::encoding::EncodingOutcome;
+use crate::encoding::{EncodingOutcome, WriteConvention};
 use crate::model::{Cell, CellError, Formula, MAX_SHEETS, Value, Workbook, Worksheet};
 
 /// 讀取領域錯誤（#91、#124–#128）。
@@ -314,6 +314,8 @@ pub(crate) struct Loaded {
     pub(crate) summary: LoadSummary,
     /// CSV 這次用的檔案編碼與來源（#138）；非文字格式為 `None`。
     pub(crate) encoding: Option<EncodingOutcome>,
+    /// 來源檔的寫出慣例（#166；編碼、BOM、換行）；非 CSV 來源為 `None`。
+    pub(crate) write_convention: Option<WriteConvention>,
 }
 
 /// 格式來源：只提供表名與一次一張表的 Cells。
@@ -334,6 +336,11 @@ pub(crate) trait Source {
     fn encoding(&self) -> Option<EncodingOutcome> {
         None
     }
+
+    /// 來源檔的寫出慣例（#166）；容器自帶編碼的格式不適用，預設回 `None`。
+    fn write_convention(&self) -> Option<WriteConvention> {
+        None
+    }
 }
 
 /// 把來源組裝成 [`Loaded`]：空簿兜底、`MAX_SHEETS`、單表容忍與摘要合併的
@@ -349,6 +356,7 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
             workbook: Workbook::new(),
             summary: LoadSummary::default(),
             encoding: source.encoding(),
+            write_convention: source.write_convention(),
         });
     }
     if names.len() > MAX_SHEETS {
@@ -371,6 +379,7 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
         workbook: Workbook { sheets },
         summary,
         encoding: source.encoding(),
+        write_convention: source.write_convention(),
     })
 }
 

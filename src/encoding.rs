@@ -1,9 +1,11 @@
-//! CSV 檔案編碼（#138、ADR-0032）：支援的編碼、canonical 名稱、別名解析與
-//! `encoding_rs` 對照。
+//! CSV 檔案編碼（#138、ADR-0032、ADR-0037）：支援的編碼、canonical 名稱、
+//! 別名解析與 `encoding_rs` 對照，以及 CSV 寫回的[`WriteConvention`]。
 //!
-//! 編碼是**一次開啟的讀取參數**，不是文件狀態：不寫進檔案、不影響另存、
-//! 不隨文件保存。[`EncodingChoice`] 表示這次開啟是未指定（`Auto`）或由
-//! `:e ++enc=` 明確指定；[`FileEncoding`] 是實際用來把位元組讀成文字的編碼。
+//! 編碼是**一次開啟的讀取參數**；CSV 文件會記住這次開啟的編碼（連同 BOM 與
+//! 換行）當作寫出慣例，`:w` 沿用、`:w ++enc=` 可覆寫。不寫進檔案內容、
+//! 不影響 .xlsx 的存檔。[`EncodingChoice`] 表示這次開啟是未指定（`Auto`）或
+//! 由 `:e ++enc=` 明確指定；[`FileEncoding`] 是實際用來把位元組讀成文字的
+//! 編碼。[`WriteConvention`] 把編碼、BOM 與換行綁在一起給 writer 用。
 //!
 //! 本模組是純函式：不碰磁碟、不依賴 `csv`／`io`／`load`。編碼偵測（#141、[`detect`]）
 //! 也只存在這裡，CSV 剖析器不評分（ADR-0032）。
@@ -131,9 +133,62 @@ pub(crate) enum EncodingOrigin {
     Detected,
 }
 
+/// CSV 檔的換行慣例（#166）：寫回時沿用來源檔那一種；新檔用 LF。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LineEnding {
+    /// `\n`（新檔與非 CSV 來源的預設）。
+    #[default]
+    Lf,
+    /// `\r\n`。
+    CrLf,
+}
+
+impl LineEnding {
+    /// 寫出時的位元組。
+    pub(crate) fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Lf => b"\n",
+            Self::CrLf => b"\r\n",
+        }
+    }
+}
+
+/// CSV 的寫出慣例（#166、ADR-0037）：檔案編碼、有無 BOM、換行。
+///
+/// 開啟 CSV 時由 reader 判定並交給文件記住；新檔或非 CSV 來源用
+/// [`Default`]（UTF-8、無 BOM、LF）。`:w ++enc=` 只換 `encoding`，BOM 與
+/// 換行沿用來源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteConvention {
+    /// 把文字寫成位元組用的編碼。
+    pub(crate) encoding: FileEncoding,
+    /// 檔首是否帶 UTF-8 BOM（`EF BB BF`）。
+    pub(crate) bom: bool,
+    /// 列與列的換行。
+    pub(crate) eol: LineEnding,
+}
+
+impl Default for WriteConvention {
+    fn default() -> Self {
+        Self {
+            encoding: FileEncoding::Utf8,
+            bom: false,
+            eol: LineEnding::Lf,
+        }
+    }
+}
+
+impl WriteConvention {
+    /// 換成另一個編碼，BOM 與換行不動（`:w ++enc=`）。
+    pub(crate) fn with_encoding(self, encoding: FileEncoding) -> Self {
+        Self { encoding, ..self }
+    }
+}
+
 /// 一次開啟實際使用的編碼與它的來源。
 ///
-/// `Loaded` 只帶這個結果給狀態列；不是文件狀態，下一次開啟重新決定。
+/// `Loaded` 只帶這個結果給狀態列；同一次開啟的寫出慣例另由
+/// [`WriteConvention`] 帶給文件（#166）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EncodingOutcome {
     /// 這次把位元組讀成文字用的編碼。
@@ -410,4 +465,34 @@ fn is_pua(c: char) -> bool {
         c as u32,
         0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_write_convention_is_utf8_without_bom_and_lf() {
+        // #166：新檔與非 CSV 來源的寫出慣例。
+        let convention = WriteConvention::default();
+        assert_eq!(convention.encoding, FileEncoding::Utf8);
+        assert!(!convention.bom);
+        assert_eq!(convention.eol, LineEnding::Lf);
+        assert_eq!(LineEnding::Lf.as_bytes(), b"\n");
+        assert_eq!(LineEnding::CrLf.as_bytes(), b"\r\n");
+    }
+
+    #[test]
+    fn encoding_override_keeps_bom_and_eol() {
+        // #166：`:w ++enc=` 只改編碼。
+        let source = WriteConvention {
+            encoding: FileEncoding::Big5,
+            bom: true,
+            eol: LineEnding::CrLf,
+        };
+        let overridden = source.with_encoding(FileEncoding::Utf8);
+        assert_eq!(overridden.encoding, FileEncoding::Utf8);
+        assert!(overridden.bom);
+        assert_eq!(overridden.eol, LineEnding::CrLf);
+    }
 }

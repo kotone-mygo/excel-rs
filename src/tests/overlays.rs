@@ -615,7 +615,7 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     // #129：格式清單放在訊息開頭，80 欄的狀態列就看得到前段；
     // 完整命令清單、存檔規則與 `?` 指引已在 `state.status()` 斷言。
     assert!(
-        compact.contains("xlsx/xlsm/xltx"),
+        compact.contains("xlsx/…/csv"),
         "help must render the format list in the status bar:\n{text}"
     );
 

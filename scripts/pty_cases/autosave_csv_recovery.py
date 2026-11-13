@@ -55,8 +55,8 @@ def case(s, check):
         screen,
     )
     check(
-        "discard reports the explicit encoding and read-only format",
-        f"已開啟 {CSV}（big5；唯讀格式，存檔請用 :w <檔名>.xlsx）" in screen.status(),
+        "discard reports the explicit encoding without a read-only hint",
+        f"已開啟 {CSV}（big5）" in screen.status(),
         screen,
     )
     check("discard removes the startup CSV autosave", not os.path.exists(first_autosave))
@@ -73,9 +73,9 @@ def case(s, check):
     check("recover closes the CSV modal", "當機還原" not in str(screen), screen)
     check("recover shows the xlsx autosave content", screen.cell("A", 1) == "recovered", screen)
     check(
-        "recover shows the exact read-only save hint",
-        f"已取回（未存檔） {RECOVER_CSV}（來源唯讀，用 :w <新路徑>.xlsx 存檔）"
-        in screen.status(),
+        "recover shows the CSV save target without a read-only hint",
+        f"已取回（未存檔） {RECOVER_CSV}" in screen.status()
+        and "來源唯讀" not in screen.status(),
         screen,
     )
     check("the recovered CSV document is unsaved", "[+]" in screen.status(), screen)

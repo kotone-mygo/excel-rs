@@ -85,8 +85,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   re-order or re-run the checks. Startup and `:e`/`:new` apply the resulting
   `Admitted` plan exactly once.
 - `Intent::Open` never consults the extension: an existing file goes to the
-  reader. The xlsx-only save-target rule belongs to `Intent::New` and
-  `save_to`; `Format::is_save_target` stays its only owner (ADR-0028).
+  reader. The save-target rule (xlsx and csv, #166) belongs to `Intent::New`
+  and `save_to`; `Format::is_save_target` stays its only owner (ADR-0028,
+  ADR-0037).
 - Refusals are structured (`Refusal`) and never repeat the admitted path;
   `MissingParent` carries only the parent it names, because the reason does.
   The startup prefix and the status line add their own framing at the edge.
@@ -126,7 +127,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - The recovery check runs once, in `apply_admitted`, after path admission and
   before loading the main file; same-target `:e!` skips it. The pending keeps
   that open's encoding: discard loads the main file with it, recover loads the
-  xlsx autosave and uses the encoding only for the unsaved baseline. Startup
+  xlsx autosave and uses the encoding for the unsaved baseline; when the main
+  file still loads, its `WriteConvention` becomes the recovered document's
+  write convention (#166). Startup
   builds the pending before `TerminalModes::enter`, so the first frame already
   draws the modal; a missing or corrupt main plus a recoverable autosave is
   not a startup error. Without an autosave the admission/read/exit-1 boundary
@@ -145,10 +148,13 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - The encoding choice is a read parameter. `cli` and `:e` parse
   `--encoding`/`++enc=` into `EncodingChoice`, pass it through
   `io::load_workbook_with_encoding` to the CSV reader, and into
-  `Loaded`/`Source::encoding` only so the status line can report it. It never
-  enters `admission`: `Intent`, `Admitted` and `Refusal` stay path-only. It is
-  not document state either — no config default, no `:set encoding`, no title
-  bar, no remembering across opens, no effect on `:w <file>.xlsx`.
+  `Loaded`/`Source::encoding` so the status line can report it. It never
+  enters `admission`: `Intent`, `Admitted` and `Refusal` stay path-only.
+- The *result* of a CSV open is document state (ADR-0037): `Source` also
+  reports a `WriteConvention` (actual encoding, BOM, EOL), `AppState` remembers
+  it across `:w`, and `:w ++enc=` overrides only the encoding. It still has no
+  config default, `:set encoding` or title-bar display, and does not affect
+  `:w <file>.xlsx`.
 - The head sniff has one order and one owner: ZIP/OLE magic → UTF-16 BOM error
   → UTF-8 BOM → NUL → explicit choice → `Auto` UTF-8 check/detection. A UTF-8
   BOM is the file's declaration and wins over `++enc=` (strip it, decode

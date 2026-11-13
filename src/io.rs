@@ -7,8 +7,10 @@
 //! - 讀：依副檔名分派（#124、ADR-0028）；CSV、xls 家族、xlsb、ods 與 xlsx
 //!   各有一個 source，未知副檔名照舊當 OOXML 試。分派前讀檔首判容器只是
 //!   reader 失敗後的備援選擇器，不是硬閘門（#125）。
-//! - 寫：rust_xlsxwriter 全新寫出（值 + 公式 + 基本樣式，Excel 可開，
-//!   不原地存回）；公式結果帶自研引擎快取值，Excel 開啟重算。
+//! - 寫：副檔名選 writer（#166、ADR-0037）。`.xlsx` 用 rust_xlsxwriter 全新
+//!   寫出（值 + 公式 + 基本樣式，Excel 可開，不原地存回）；公式結果帶自研
+//!   引擎快取值，Excel 開啟重算。`.csv` 寫作用中工作表的值，並沿用文件的
+//!   寫出慣例（編碼、BOM、換行）。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
 //! - 當機還原：開啟時暫存檔不比主檔舊即三選（取回／丟棄／另存）。
 //! - umya 不引入（備選，ADR-0002）。
@@ -19,10 +21,10 @@ use std::time::SystemTime;
 use rust_xlsxwriter::{ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
 
 use crate::csv::CsvLimits;
-use crate::encoding::EncodingChoice;
+use crate::encoding::{EncodingChoice, WriteConvention};
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{LoadError, Loaded, assemble};
-use crate::model::{Formula, MAX_COLS, MAX_ROWS, Value, Workbook};
+use crate::model::{Address, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, Worksheet};
 use thiserror::Error;
 
 /// autosave 間隔（沿 spec：60 秒）。
@@ -40,6 +42,25 @@ pub enum IoError {
     /// 寫入失敗。
     #[error("寫入失敗：{0}")]
     Write(String),
+    /// CSV 寫出時來源編碼表示不了某格的字元（#166）：整次寫出拒絕，磁碟上
+    /// 的檔案不變。`address` 是 A1 位址，`encoding` 是 canonical 標籤。
+    #[error("{encoding} 無法表示 {address} 的字元")]
+    CsvUnencodable {
+        /// canonical 編碼標籤（`big5`）。
+        encoding: &'static str,
+        /// 第一個表示不了的儲存格（A1）。
+        address: String,
+    },
+}
+
+/// 存檔選項（#166）：CSV 寫作用中工作表並沿用文件的寫出慣例；xlsx 全部
+/// 工作表、忽略慣例。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SaveOptions {
+    /// 寫哪一張工作表（CSV 只寫作用中工作表；越界時退回第一張）。
+    pub(crate) active_sheet: usize,
+    /// CSV 的寫出慣例；xlsx 忽略。
+    pub(crate) convention: WriteConvention,
 }
 
 /// 還原三選的錯誤：讀檔走 [`crate::load::LoadError`]，寫檔／刪檔走
@@ -221,13 +242,125 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
     load_workbook_with_summary(path).map(|loaded| loaded.workbook)
 }
 
+/// 存檔（#166）：依副檔名選 writer；`.csv` 寫作用中工作表的值，其餘寫
+/// xlsx。選項省略時寫第一張工作表與預設寫出慣例（UTF-8、無 BOM、LF）。
+pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
+    save_workbook_with(workbook, path, SaveOptions::default())
+}
+
+/// 帶選項的存檔咽喉（#166、ADR-0037）：`:w`、autosave 之外的另存與測試
+/// 都經過這裡；xlsx 與 csv 的 writer 分派只有這一份。
+pub(crate) fn save_workbook_with(
+    workbook: &Workbook,
+    path: &Path,
+    options: SaveOptions,
+) -> Result<(), IoError> {
+    if FileFormat::is_csv(path) {
+        save_csv(workbook, path, options)
+    } else {
+        save_xlsx(workbook, path)
+    }
+}
+
+/// 寫出 CSV（#166）：作用中工作表的值，套用 `options.convention`。
+///
+/// 先在記憶體組好完整位元組再開檔：來源編碼表示不了某格時整次寫出失敗，
+/// 磁碟上的檔案原封不動。
+fn save_csv(workbook: &Workbook, path: &Path, options: SaveOptions) -> Result<(), IoError> {
+    let sheet = workbook
+        .sheets
+        .get(options.active_sheet)
+        .or_else(|| workbook.sheets.first());
+    let bytes = csv_bytes(sheet, options.convention)?;
+    std::fs::write(path, bytes).map_err(|e| IoError::Write(e.to_string()))
+}
+
+/// 把一張表的值序列化成 CSV 位元組（#166）。
+///
+/// - 範圍從 A1 到最後一個已用列／欄：CSV 沒有座標，開頭的空列與空欄必須
+///   寫出來，重開時位置才會一致。
+/// - 公式格寫當下算出的值；錯誤值寫顯示文字；日期 `YYYY-MM-DD`；布林
+///   `TRUE`／`FALSE`；數字用最短往返表示；不套顯示格式。
+/// - 欄位含逗號、雙引號或換行時依 RFC 4180 加引號、`""` 還原一個 `"`。
+/// - BOM 與換行照 [`WriteConvention`]。
+fn csv_bytes(sheet: Option<&Worksheet>, convention: WriteConvention) -> Result<Vec<u8>, IoError> {
+    let mut out: Vec<u8> = Vec::new();
+    if convention.bom {
+        out.extend_from_slice(b"\xEF\xBB\xBF");
+    }
+    let Some(sheet) = sheet else {
+        return Ok(out);
+    };
+    // 每列自己的最後一欄：稀疏表不必為右側空白付出全域欄數的代價。
+    let mut row_last_col: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    for ((row, col), _) in sheet.iter_cells() {
+        row_last_col
+            .entry(row)
+            .and_modify(|last| *last = (*last).max(col))
+            .or_insert(col);
+    }
+    let Some((&last_row, _)) = row_last_col.iter().next_back() else {
+        return Ok(out);
+    };
+    for row in 0..=last_row {
+        if let Some(last_col) = row_last_col.get(&row).copied() {
+            for col in 0..=last_col {
+                if col > 0 {
+                    out.push(b',');
+                }
+                let field = csv_field(&sheet.get(row, col).value.to_string());
+                encode_field(
+                    &mut out,
+                    &field,
+                    convention.encoding,
+                    Address::new(0, row, col),
+                )?;
+            }
+        }
+        out.extend_from_slice(convention.eol.as_bytes());
+    }
+    Ok(out)
+}
+
+/// RFC 4180 欄位：含逗號、雙引號或換行才加引號，內部的 `"` 寫成 `""`。
+fn csv_field(text: &str) -> String {
+    if text.chars().any(|ch| matches!(ch, ',' | '"' | '\r' | '\n')) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// 把一個欄位文字編碼進 `out`；編不進去就整次拒絕並指出格位址（#166）。
+fn encode_field(
+    out: &mut Vec<u8>,
+    field: &str,
+    encoding: crate::encoding::FileEncoding,
+    address: Address,
+) -> Result<(), IoError> {
+    if encoding == crate::encoding::FileEncoding::Utf8 {
+        out.extend_from_slice(field.as_bytes());
+        return Ok(());
+    }
+    let (bytes, _, had_unmappables) = encoding.encoding().encode(field);
+    if had_unmappables {
+        return Err(IoError::CsvUnencodable {
+            encoding: encoding.label(),
+            address: address.to_a1(),
+        });
+    }
+    out.extend_from_slice(&bytes);
+    Ok(())
+}
+
 /// 全量寫出新 xlsx（含值 + 公式 + 基本樣式，Excel 可開，不原地存回）。
 ///
 /// - 公式：原文 + 引擎快取值（`set_result`），Excel 開啟重算覆蓋。
 /// - 基本樣式：日期 `yyyy-mm-dd` 數值格式；其餘無額外樣式。
 /// - 空格跳過（稀疏）；非有限數字轉字串（Excel 無 NaN/Inf）。
 /// - 空簿（0 表）補一空表，保證 Excel 可開。
-pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
+fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
     let mut xw = XlsxWorkbook::new();
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
     // #49：含格內換行的文字格寫 wrap，Excel 開啟即多行顯示。
@@ -384,7 +517,8 @@ fn autosave_tmp_path(dst: &Path) -> PathBuf {
 pub fn save_autosave(workbook: &Workbook, original: &Path) -> Result<PathBuf, IoError> {
     let dst = autosave_path_for(original);
     let tmp = autosave_tmp_path(&dst);
-    if let Err(err) = save_workbook(workbook, &tmp) {
+    // autosave 永遠是 xlsx（#166）：來源是 CSV 也一樣，CSV 存不了公式。
+    if let Err(err) = save_xlsx(workbook, &tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -422,8 +556,9 @@ pub enum SaveOutcome {
 pub fn save_workbook_and_clear_autosave(
     workbook: &Workbook,
     path: &Path,
+    options: SaveOptions,
 ) -> Result<SaveOutcome, IoError> {
-    save_workbook(workbook, path)?;
+    save_workbook_with(workbook, path, options)?;
     match clear_autosave(path) {
         Ok(()) => Ok(SaveOutcome::Complete),
         Err(err) => Ok(SaveOutcome::AutosaveClearFailed(err)),
@@ -540,8 +675,9 @@ pub fn apply_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::{FileEncoding, LineEnding};
     use crate::load::{LoadSummary, Loaded};
-    use crate::model::{Cell, Value};
+    use crate::model::{Cell, CellError, Value};
     use crate::test_support::{
         TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, instant, set_mtime, sheet_xml,
         tmp_path, write_csv_fixture, xlsx_part,
@@ -958,6 +1094,212 @@ mod tests {
         assert_eq!(wb.sheets[0].name, "empty");
         assert_eq!(wb.sheets[0].iter_cells().count(), 0);
         cleanup_csv_fixture(&path);
+    }
+
+    #[test]
+    fn csv_write_quotes_rfc4180_fields_and_writes_values() {
+        // #166（Seam 2）：CSV writer 寫值不寫公式；逗號、雙引號與換行依
+        // RFC 4180 加引號；數字、布林、日期、錯誤各有顯示字。
+        let mut wb = Workbook::new();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell::from_input("plain")).unwrap();
+        sh.set(0, 1, Cell::from_input("has,comma")).unwrap();
+        sh.set(0, 2, Cell::from_input("has \"quote\"")).unwrap();
+        sh.set(
+            0,
+            3,
+            Cell {
+                formula: None,
+                value: Value::Text("line\nbreak".to_string()),
+            },
+        )
+        .unwrap();
+        sh.set(1, 0, Cell::from_input("42.5")).unwrap();
+        sh.set(1, 1, Cell::from_input("true")).unwrap();
+        sh.set(1, 2, Cell::from_input("2024-01-02")).unwrap();
+        sh.set(
+            1,
+            3,
+            Cell {
+                formula: None,
+                value: Value::Error(CellError::Div0),
+            },
+        )
+        .unwrap();
+        sh.set(
+            2,
+            0,
+            Cell {
+                formula: Some(Formula::new("=1+7")),
+                value: Value::Number(8.0),
+            },
+        )
+        .unwrap();
+
+        let out = tmp_path("writer-quotes.csv");
+        save_workbook(&wb, &out).expect("csv save must succeed");
+        let expected = concat!(
+            "plain,\"has,comma\",\"has \"\"quote\"\"\",\"line\nbreak\"\n",
+            "42.5,TRUE,2024-01-02,#DIV/0!\n",
+            "8\n"
+        );
+        assert_eq!(
+            String::from_utf8(std::fs::read(&out).unwrap()).expect("utf-8 output"),
+            expected
+        );
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn csv_write_follows_the_source_encoding_eol_and_bom() {
+        // #166（Seam 2）：寫出慣例沿用來源檔——Big5＋CRLF 寫回仍是 Big5、
+        // 仍是 CRLF；UTF-8 無 BOM 不會長出 BOM。
+        let big5 = encoding_rs::BIG5
+            .encode("姓名,備註\r\n小明,ok\r\n")
+            .0
+            .into_owned();
+        let big5_path = write_csv_fixture("source-big5.csv", &big5);
+        let loaded = load_workbook_with_summary(&big5_path).expect("big5 csv must load");
+        let convention = loaded
+            .write_convention
+            .expect("csv source has a convention");
+        assert_eq!(convention.encoding, FileEncoding::Big5);
+        assert!(!convention.bom);
+        assert_eq!(convention.eol, LineEnding::CrLf);
+        let out = tmp_path("writer-big5.csv");
+        save_workbook_with(
+            &loaded.workbook,
+            &out,
+            SaveOptions {
+                active_sheet: 0,
+                convention,
+            },
+        )
+        .expect("big5 csv save must succeed");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            big5,
+            "Big5 + CRLF must round-trip byte for byte"
+        );
+        let _ = std::fs::remove_file(&out);
+        cleanup_csv_fixture(&big5_path);
+
+        let utf8_path = write_csv_fixture("source-utf8.csv", b"a,b\n1,2\n");
+        let loaded = load_workbook_with_summary(&utf8_path).expect("utf-8 csv must load");
+        let convention = loaded
+            .write_convention
+            .expect("csv source has a convention");
+        assert!(!convention.bom, "a BOM-less source must stay BOM-less");
+        let out = tmp_path("writer-utf8.csv");
+        save_workbook_with(
+            &loaded.workbook,
+            &out,
+            SaveOptions {
+                active_sheet: 0,
+                convention,
+            },
+        )
+        .expect("utf-8 csv save must succeed");
+        assert_eq!(std::fs::read(&out).unwrap(), b"a,b\n1,2\n");
+        let _ = std::fs::remove_file(&out);
+        cleanup_csv_fixture(&utf8_path);
+    }
+
+    #[test]
+    fn csv_write_preserves_bom_and_eol_when_the_encoding_is_overridden() {
+        // #166（Seam 2）：`:w ++enc=` 只換編碼；BOM 與換行不動。
+        let source = write_csv_fixture(
+            "source-bom.csv",
+            "\u{FEFF}姓名,備註\r\n小明,ok\r\n".as_bytes(),
+        );
+        let loaded = load_workbook_with_summary(&source).expect("bom csv must load");
+        let convention = loaded
+            .write_convention
+            .expect("csv source has a convention");
+        assert!(convention.bom);
+        assert_eq!(convention.eol, LineEnding::CrLf);
+        let out = tmp_path("writer-bom-big5.csv");
+        save_workbook_with(
+            &loaded.workbook,
+            &out,
+            SaveOptions {
+                active_sheet: 0,
+                convention: convention.with_encoding(FileEncoding::Big5),
+            },
+        )
+        .expect("csv save with an encoding override must succeed");
+        let payload = encoding_rs::BIG5.encode("姓名,備註\r\n小明,ok\r\n").0;
+        let mut expected = b"\xEF\xBB\xBF".to_vec();
+        expected.extend_from_slice(&payload);
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            expected,
+            "the override must change the payload to Big5 and keep BOM + CRLF"
+        );
+        let _ = std::fs::remove_file(&out);
+        cleanup_csv_fixture(&source);
+    }
+
+    #[test]
+    fn csv_write_refuses_unrepresentable_text_without_touching_the_file() {
+        // #166（Seam 2）：來源編碼表示不了某字元時整次拒絕，狀態列用的
+        // Display 指出編碼與格位址；磁碟上的檔案不變。
+        let target = write_csv_fixture("existing.csv", b"old\n");
+        let mut wb = Workbook::new();
+        wb.sheets[0].set(0, 0, Cell::from_input("ok")).unwrap();
+        wb.sheets[0].set(0, 1, Cell::from_input("😀")).unwrap();
+        let convention = WriteConvention {
+            encoding: FileEncoding::Big5,
+            bom: false,
+            eol: LineEnding::CrLf,
+        };
+        let err = save_workbook_with(
+            &wb,
+            &target,
+            SaveOptions {
+                active_sheet: 0,
+                convention,
+            },
+        )
+        .expect_err("big5 cannot represent an emoji");
+        assert_eq!(err.to_string(), "big5 無法表示 B1 的字元");
+        match err {
+            IoError::CsvUnencodable { encoding, address } => {
+                assert_eq!(encoding, "big5");
+                assert_eq!(address, "B1");
+            }
+            other => panic!("expected an unencodable error, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old\n",
+            "a refused write must leave the file untouched"
+        );
+        cleanup_csv_fixture(&target);
+    }
+
+    #[test]
+    fn csv_write_serializes_only_the_active_sheet() {
+        // #166（Seam 2）：CSV 只有一張表；writer 寫 options 指的那一張。
+        let mut wb = Workbook::new();
+        wb.sheets[0].name = "first".to_string();
+        wb.sheets[0].set(0, 0, Cell::from_input("one")).unwrap();
+        let second = wb.add_sheet("second").expect("add a sheet");
+        let second = &mut wb.sheets[second];
+        second.set(0, 0, Cell::from_input("two")).unwrap();
+
+        let out = tmp_path("writer-active.csv");
+        save_workbook_with(
+            &wb,
+            &out,
+            SaveOptions {
+                active_sheet: 1,
+                convention: WriteConvention::default(),
+            },
+        )
+        .expect("csv save must succeed");
+        assert_eq!(std::fs::read(&out).unwrap(), b"two\n");
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
@@ -1842,8 +2184,8 @@ mod tests {
         assert_eq!(auto_p, autosave_path_for(&orig));
         assert!(auto_p.exists(), "autosave must exist");
         // 正常存檔後刪除。
-        let outcome =
-            save_workbook_and_clear_autosave(&wb, &orig).expect("normal save must succeed");
+        let outcome = save_workbook_and_clear_autosave(&wb, &orig, SaveOptions::default())
+            .expect("normal save must succeed");
         assert!(
             matches!(outcome, SaveOutcome::Complete),
             "a clean clear must report complete: {outcome:?}"
@@ -1865,8 +2207,8 @@ mod tests {
             .set(0, 0, Cell::from_input("saved"))
             .expect("in-bounds cell");
 
-        let outcome =
-            save_workbook_and_clear_autosave(&wb, &orig).expect("main write must succeed");
+        let outcome = save_workbook_and_clear_autosave(&wb, &orig, SaveOptions::default())
+            .expect("main write must succeed");
 
         assert!(
             matches!(outcome, SaveOutcome::AutosaveClearFailed(_)),
@@ -1895,7 +2237,7 @@ mod tests {
         // 主檔路徑被目錄占住：寫主檔必然失敗。
         std::fs::create_dir_all(&orig).expect("occupy main path");
 
-        let err = save_workbook_and_clear_autosave(&wb, &orig)
+        let err = save_workbook_and_clear_autosave(&wb, &orig, SaveOptions::default())
             .expect_err("main write must fail when the path is a directory");
 
         assert!(

@@ -202,3 +202,12 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
 原決策保留為歷史記錄；副檔名分派、唯讀邊界、非 xlsx 的 parse 守門與 xlsx 的
 不解析例外都不變。fixtures、公式回歸測試與 `CARGO_HOME` fallback 的實作見
 #160。
+
+## 後續（ADR-0037）
+
+2026-11-13：本 ADR 的「唯讀邊界只有一條」由 ADR-0037（CSV 寫回，實作 #166）
+修訂。存檔判定從「只有 `.xlsx`」改成「有 writer 的格式」（`.xlsx` 與 `.csv`）；
+`:w`／`:new`／啟動缺檔都依目標副檔名選 writer，`SAVE_TARGET_REASON` 改成
+`只有 .xlsx 與 .csv 能存`，CSV 的開啟提示不再出現唯讀提示。副檔名分派、
+非 xlsx 的 parse 守門、其餘九種格式仍唯讀這三件事不變；上文「只有 .xlsx 能存」
+與「CSV 因此也多一段唯讀提示」兩處已過期。原決策保留為歷史記錄。

@@ -30,28 +30,18 @@ def case(s, check):
     time.sleep(0.4)
     screen = s.screen()
     check(
-        "the first :w of an opened .xls warns about the rebuild",
-        "存檔只保留值與公式" in screen.status(),
-        screen,
-    )
-    check(
-        "the warning is not the save-target refusal yet",
-        "只有 .xlsx 能存" not in screen.status(),
-        screen,
-    )
-
-    s.type(f":w {FIXTURE}")
-    s.keys("Enter")
-    time.sleep(0.4)
-    screen = s.screen()
-    check(
-        "saving back to .xls is refused",
-        "只有 .xlsx 能存" in screen.status(),
+        "saving back to .xls is refused before the rebuild warning",
+        "只有 .xlsx 與 .csv 能存" in screen.status(),
         screen,
     )
     check(
         "the refusal does not claim a save",
         "已存檔" not in screen.status(),
+        screen,
+    )
+    check(
+        "the rejected target did not consume the rebuild warning",
+        "存檔只保留值與公式" not in screen.status(),
         screen,
     )
 

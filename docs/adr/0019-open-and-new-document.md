@@ -139,3 +139,11 @@ ADR-0020 加入 CSV 後，「不檢查副檔名」多了一條例外：副檔名
   （真實 60 秒 tick → SIGKILL → 重開第一幀 modal → `r` 逐格比對 → `:w` 清暫存檔）、
   `autosave_qbang_cleanup.py`、`autosave_csv_recovery.py`、
   `autosave_corrupt_main.py`。
+
+## 後續（ADR-0037）
+
+2026-11-13：本 ADR 的「缺檔視為新檔只收 `.xlsx`」由 ADR-0037（CSV 寫回，實作
+#166）修訂：`.csv` 現在也是存檔格式，啟動缺檔的 `.csv` 與 `:new data.csv` 放行。
+「開啟只讀、新檔只在記憶體、`:w` 仍是唯一寫檔、缺檔不對稱」與「仍不抽
+`Document`」不變；「編碼是那次開啟的讀取參數」多了寫出慣例的用途。原決策保留為
+歷史記錄。

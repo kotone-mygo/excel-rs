@@ -14,7 +14,9 @@ use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
-use crate::encoding::{EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding};
+use crate::encoding::{
+    EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
+};
 use crate::formula;
 #[cfg(test)]
 use crate::model::Selection;
@@ -50,6 +52,97 @@ pub(crate) const SAVE_REBUILD_WARNING: &str =
 /// 提示，因為重建會丟掉讀取器沒帶進來的東西。
 fn needs_save_rebuild_warning(path: &Path) -> bool {
     !crate::format::Format::is_csv(path)
+}
+
+/// CSV 存檔警告（#166）：這次寫出真的會丟東西時回傳要顯示的一句。
+///
+/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存。兩者都沒有時
+/// 回 `None`（無損存檔不警告）。
+fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> {
+    let sheet = workbook.sheets.get(active_sheet);
+    let formulas = sheet.map_or(0, |sheet| {
+        sheet
+            .iter_cells()
+            .filter(|(_, cell)| cell.is_formula())
+            .count()
+    });
+    let other_sheets = workbook.sheets.len().saturating_sub(1);
+    match (formulas > 0, other_sheets > 0) {
+        (false, false) => None,
+        (true, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
+        (false, true) => Some(format!(
+            "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存。再 :w 確認"
+        )),
+        (true, true) => Some(format!(
+            "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；只寫值，公式會變成值。再 :w 確認"
+        )),
+    }
+}
+
+/// `:w` 的用法列（#166）：`++enc=` 只作用於 CSV 寫出，路徑可省略。
+const WRITE_USAGE: &str = "用法：:w [++enc=<編碼>] [路徑]";
+
+/// 沒有存檔目標時 `:w` 的共用訊息（[`AppState::save`] 與命令列）。
+const NO_SAVE_TARGET: &str = "未指定檔名，用 :w <路徑> 存檔";
+
+/// `:w` 目標的靜態檢查（#166）：存檔格式與 `++enc` 是否適用。
+///
+/// 命令列在顯示警告前先跑一次（被拒的目標不得消耗警告），`save_to` 再守
+/// 一次；兩處共用同一份規則與訊息框（理由＋路徑）。
+fn save_target_error(path: &Path, encoding: Option<FileEncoding>) -> Option<String> {
+    if !crate::format::Format::is_save_target(path) {
+        return Some(format!(
+            "{}：{}",
+            crate::format::SAVE_TARGET_REASON,
+            path.display()
+        ));
+    }
+    if encoding.is_some() && !crate::format::Format::is_csv(path) {
+        return Some("編碼只適用於 CSV 檔".to_string());
+    }
+    None
+}
+
+/// `++enc=<名稱>` 選項前綴的共用解析（#138、#166）：沒有 `++` 時回
+/// `(None, 整段)`；否則回 `(Some(encoding), 選項後的路徑原文)`。
+///
+/// 路徑可以含空白（沿用既有行為），所以只有在 `++` 開頭時才把第一個空白前
+/// 的 token 當選項。缺名稱、`++` 開頭但不是 `++enc=`、重複的 `++` 選項都用
+/// 呼叫端的用法列；未知編碼有獨立的訊息。路徑必填與否、編碼是否適用，
+/// 留在各自的命令（`:e`／`:w`）判定。
+fn parse_enc_prefix<'a>(
+    rest: &'a str,
+    usage: &str,
+) -> Result<(Option<FileEncoding>, &'a str), String> {
+    if !rest.starts_with("++") {
+        return Ok((None, rest));
+    }
+    let (option, path) = match rest.split_once(char::is_whitespace) {
+        Some((option, path)) => (option, path.trim_start()),
+        None => (rest, ""),
+    };
+    let Some(name) = option.strip_prefix("++enc=") else {
+        return Err(usage.to_string());
+    };
+    if name.is_empty() {
+        return Err(usage.to_string());
+    }
+    let Some(encoding) = FileEncoding::parse(name) else {
+        return Err(format!("不支援的編碼：{name}"));
+    };
+    if path.starts_with("++") {
+        // 重複的 `++enc`（或第二個 `++` 選項）：一次命令只有一個編碼。
+        return Err(usage.to_string());
+    }
+    Ok((Some(encoding), path))
+}
+
+/// 解析 `:w`／`:wq` 的引數：`[++enc=<名稱>] [路徑]`（#166）；路徑可省略。
+///
+/// 編碼是否適用於目標（只限 CSV）由 [`save_target_error`] 判定。
+fn parse_write_args(rest: &str) -> Result<(Option<FileEncoding>, Option<&str>), String> {
+    let (encoding, path) = parse_enc_prefix(rest, WRITE_USAGE)?;
+    Ok((encoding, (!path.is_empty()).then_some(path)))
 }
 
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
@@ -246,45 +339,23 @@ fn refusal_status(path: &Path, refusal: &Refusal) -> String {
 /// `:e` 的用法列（#138）：`++enc=` 只能放在路徑前面。
 const OPEN_USAGE: &str = "用法：:e [++enc=<編碼>] <路徑>";
 
-/// 解析 `:e` 的引數：`[++enc=<名稱>] <路徑>`（#138）。
+/// 解析 `:e` 的引數：`[++enc=<名稱>] <路徑>`（#138）；路徑必填。
 ///
-/// 路徑可以含空白（沿用既有行為），所以只有在 `++` 開頭時才把第一個空白前
-/// 的 token 當選項：`++enc=` 之後整段是路徑。`++` 開頭但不是 `++enc=`、
-/// 重複的 `++` 選項、缺路徑都是用法錯誤；未知編碼與非 CSV 路徑各自有訊息。
-/// 成功時回傳這次的編碼選擇與路徑（借用 `rest`）。
+/// `++` 選項的語法由 [`parse_enc_prefix`] 共用；缺路徑是用法錯誤，非 CSV
+/// 路徑不默默忽略編碼（存在與否都先看副檔名）。
 fn parse_open_args(rest: &str) -> Result<(EncodingChoice, &str), String> {
-    if !rest.starts_with("++") {
-        if rest.is_empty() {
-            return Err(OPEN_USAGE.to_string());
-        }
-        return Ok((EncodingChoice::Auto, rest));
-    }
-    let (option, path) = match rest.split_once(char::is_whitespace) {
-        Some((option, path)) => (option, path.trim_start()),
-        None => (rest, ""),
-    };
-    let Some(name) = option.strip_prefix("++enc=") else {
-        // `++` 開頭但不是 `++enc=`：不猜使用者意思，給用法。
-        return Err(OPEN_USAGE.to_string());
-    };
-    if name.is_empty() {
-        return Err(OPEN_USAGE.to_string());
-    }
-    let Some(encoding) = FileEncoding::parse(name) else {
-        return Err(format!("不支援的編碼：{name}"));
-    };
+    let (encoding, path) = parse_enc_prefix(rest, OPEN_USAGE)?;
     if path.is_empty() {
         return Err(OPEN_USAGE.to_string());
     }
-    if path.starts_with("++") {
-        // 重複的 `++enc`（或第二個 `++` 選項）：一次開啟只有一個編碼。
-        return Err(OPEN_USAGE.to_string());
-    }
-    // 編碼只影響 CSV 的讀取；非 CSV 不默默忽略選項（存在與否都先看副檔名）。
-    if !crate::format::Format::is_csv(Path::new(path)) {
+    // 只有明確指定編碼時才檢查副檔名；非 CSV 不默默忽略選項。
+    if encoding.is_some() && !crate::format::Format::is_csv(Path::new(path)) {
         return Err("編碼只適用於 CSV 檔".to_string());
     }
-    Ok((EncodingChoice::Explicit(encoding), path))
+    Ok((
+        encoding.map_or(EncodingChoice::Auto, EncodingChoice::Explicit),
+        path,
+    ))
 }
 
 /// 列／欄插入的相對側（`ri`/`ro`、`ci`/`co`；ADR-0017）。
@@ -721,6 +792,12 @@ pub struct AppState {
     /// 存檔重建警告待顯示（#165）：從檔案載入的文件為 `true`；第一次
     /// `:w`／`:wq` 顯示警告後清除，換文件時重設。
     save_rebuild_warning_pending: bool,
+    /// CSV 寫出警告待確認（#166）：這次寫出會丟公式或多表時設；下一次
+    /// `:w` 直接寫出，成功後清除。
+    csv_save_warning_pending: bool,
+    /// 文件的寫出慣例（#166）：CSV 開啟時記下來源的編碼、BOM 與換行，
+    /// `:w` 沿用；xlsx 存檔忽略。新檔與非 CSV 來源是 UTF-8／無 BOM／LF。
+    write_convention: WriteConvention,
     /// 上次開啟或上次 `:w` 的檔案內容（未存檔比對基準）。
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
@@ -805,6 +882,8 @@ impl AppState {
             paste_unconfirmed: false,
             file_path: None,
             save_rebuild_warning_pending: false,
+            csv_save_warning_pending: false,
+            write_convention: WriteConvention::default(),
             saved_content,
             unsaved: false,
             last_autosave_tick: SystemTime::now(),
@@ -3348,27 +3427,47 @@ impl AppState {
         let path = self
             .file_path
             .clone()
-            .ok_or_else(|| "未指定檔名，用 :w <路徑> 存檔".to_string())?;
-        self.save_to(&path)
+            .ok_or_else(|| NO_SAVE_TARGET.to_string())?;
+        self.save_to(&path, None)
     }
 
-    /// 存檔到指定路徑：只有 `.xlsx` 能寫（#124）；只有寫出成功才把存檔目標
-    /// 換過去、才更新未存檔基準（ADR-0020）。
+    /// 存檔到指定路徑：`.xlsx` 與 `.csv` 是存檔格式（#166、ADR-0037）；只有
+    /// 寫出成功才把存檔目標換過去、才更新未存檔基準（ADR-0020）。
+    ///
+    /// `encoding` 是 `:w ++enc=<編碼>` 的覆寫，只作用於 CSV：成功後成為該
+    /// 文件的編碼，BOM 與換行沿用原本的寫出慣例。
     ///
     /// 「主檔寫成」與「暫存檔清除」是兩步（#153）：主檔成功、清除失敗時仍
     /// 更新基準並回報成功，只在狀態列加註 `（暫存檔清除失敗）`。
-    fn save_to(&mut self, path: &Path) -> Result<(), String> {
-        if !crate::format::Format::is_save_target(path) {
-            return Err(crate::format::SAVE_TARGET_REASON.to_string());
+    fn save_to(&mut self, path: &Path, encoding: Option<FileEncoding>) -> Result<(), String> {
+        if let Some(message) = save_target_error(path, encoding) {
+            return Err(message);
         }
+        let is_csv = crate::format::Format::is_csv(path);
+        let convention = match encoding {
+            Some(encoding) => self.write_convention.with_encoding(encoding),
+            None => self.write_convention,
+        };
+        let options = crate::io::SaveOptions {
+            active_sheet: self.sheet,
+            convention,
+        };
         let previous = self.file_path.clone();
-        let outcome = crate::io::save_workbook_and_clear_autosave(&self.workbook, path)
+        let outcome = crate::io::save_workbook_and_clear_autosave(&self.workbook, path, options)
             .map_err(|e| e.to_string())?;
         // 先寫檔成功，才把基準換成目前檔案內容；失敗保留舊基準與髒狀態。
         self.saved_content = commit::file_content(&self.workbook);
         self.file_path = Some(path.to_path_buf());
-        // #165：存檔成功＝這份文件的重建警告已用過，不再提示。
-        self.save_rebuild_warning_pending = false;
+        // #166：CSV 存檔成功＝這個寫出慣例成為文件的編碼；下一次 `:w` 沿用。
+        if is_csv {
+            self.write_convention = convention;
+        }
+        // #165、#166：CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出
+        // 成功才代表這份文件的重建提示已用過。
+        if !is_csv {
+            self.save_rebuild_warning_pending = false;
+        }
+        self.csv_save_warning_pending = false;
         self.refresh_unsaved();
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
@@ -3450,9 +3549,14 @@ impl AppState {
     /// 未存檔基準以開啟後的簿重算；換文件本身不入復原棧，故清空 undo／redo
     /// 與編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，
     /// 一律保留。
-    fn replace_document(&mut self, workbook: Workbook, path: Option<PathBuf>) {
+    fn replace_document(
+        &mut self,
+        workbook: Workbook,
+        path: Option<PathBuf>,
+        convention: WriteConvention,
+    ) {
         let saved_content = commit::file_content(&workbook);
-        self.replace_document_with_baseline(workbook, path, saved_content);
+        self.replace_document_with_baseline(workbook, path, saved_content, convention);
     }
 
     /// 換文件接縫的基準變體（#154）：未存檔基準可不同於目前的簿。
@@ -3465,9 +3569,13 @@ impl AppState {
         workbook: Workbook,
         path: Option<PathBuf>,
         saved_content: commit::FileContent,
+        convention: WriteConvention,
     ) {
         self.workbook = workbook;
         self.saved_content = saved_content;
+        // #166：寫出慣例屬於文件；CSV 來源由載入端傳入，其餘預設。
+        self.write_convention = convention;
+        self.csv_save_warning_pending = false;
         // #165：換文件是新的重建警告生命週期；載入端（含復原）在成功後
         // 重新設定，空白簿維持不提示。
         self.save_rebuild_warning_pending = false;
@@ -3567,14 +3675,15 @@ impl AppState {
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
                 let warns = needs_save_rebuild_warning(&path);
-                self.replace_document(loaded.workbook, Some(path));
+                let convention = loaded.write_convention.unwrap_or_default();
+                self.replace_document(loaded.workbook, Some(path), convention);
                 // #165：載入成功才設；CSV 沒有樣式可丟，不提示。
                 self.save_rebuild_warning_pending = warns;
                 self.set_status(status);
             }
             Admitted::New(path) => {
                 let status = format!("新檔：{}", path.display());
-                self.replace_document(Workbook::new(), Some(path));
+                self.replace_document(Workbook::new(), Some(path), WriteConvention::default());
                 self.set_status(status);
             }
         }
@@ -3586,7 +3695,7 @@ impl AppState {
     /// `forced`（`:new!`）成功後清舊文件的暫存檔：強制換文件等於明示丟棄（#155）。
     pub(crate) fn new_untitled(&mut self, forced: Forced) {
         let previous = self.file_path.clone();
-        self.replace_document(Workbook::new(), None);
+        self.replace_document(Workbook::new(), None, WriteConvention::default());
         self.clear_replaced_autosave(forced, previous.as_deref(), None);
         self.set_status("新檔：未命名".to_string());
     }
@@ -3708,6 +3817,28 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
+    /// 這次 `:w` 要不要先顯示警告（#165、#166）：回 `Some` 表示已顯示、
+    /// 這次不寫。
+    ///
+    /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
+    /// 修掉的消耗順序）。`.xlsx` 目標用 #165 的一次性重建警告；`.csv` 目標
+    /// 只在這次寫出會丟公式或多表時警告，確認旗標留到成功存檔才清。
+    fn take_save_warning(&mut self, target: &Path) -> Option<String> {
+        if crate::format::Format::is_csv(target) {
+            if self.csv_save_warning_pending {
+                return None;
+            }
+            let warning = csv_save_warning(&self.workbook, self.sheet)?;
+            self.csv_save_warning_pending = true;
+            Some(warning)
+        } else if self.save_rebuild_warning_pending {
+            self.save_rebuild_warning_pending = false;
+            Some(SAVE_REBUILD_WARNING.to_string())
+        } else {
+            None
+        }
+    }
+
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
@@ -3756,17 +3887,39 @@ impl AppState {
                 false
             }
             "w" | "wq" => {
-                // #165：從檔案載入的文件第一次存檔只警告、不寫也不離開；
-                // 警告顯示後（同一個文件）後續指令直接執行。
-                if self.save_rebuild_warning_pending {
-                    self.save_rebuild_warning_pending = false;
-                    self.set_status(SAVE_REBUILD_WARNING.to_string());
+                // #166：`[++enc=<編碼>] [路徑]`；省略路徑時寫回目前存檔目標。
+                let (encoding, path) = match parse_write_args(&rest) {
+                    Ok(parsed) => parsed,
+                    Err(message) => {
+                        self.report_error(message);
+                        return false;
+                    }
+                };
+                let target = match path {
+                    Some(path) => PathBuf::from(path),
+                    None => match self.file_path.clone() {
+                        Some(path) => path,
+                        None => {
+                            self.report_error(NO_SAVE_TARGET.to_string());
+                            return false;
+                        }
+                    },
+                };
+                // 先驗目標與選項，再碰警告：被拒的存檔不得吃掉那一次提示
+                // （#165 的消耗順序，ADR-0037 順手修掉）。
+                if let Some(message) = save_target_error(&target, encoding) {
+                    self.report_error(message);
                     return false;
                 }
-                let result = if rest.is_empty() {
+                // #165、#166：第一次存檔只警告、不寫也不離開；確認後才寫。
+                if let Some(warning) = self.take_save_warning(&target) {
+                    self.set_status(warning);
+                    return false;
+                }
+                let result = if path.is_none() && encoding.is_none() {
                     self.save()
                 } else {
-                    self.save_to(Path::new(&rest))
+                    self.save_to(&target, encoding)
                 };
                 match result {
                     Ok(()) => head == "wq",
@@ -3786,18 +3939,19 @@ impl AppState {
                 }
             }
             "q!" => {
-                // #165：明示丟棄文件，重建警告的生命週期隨文件結束。
+                // #165、#166：明示丟棄文件，兩種存檔警告的生命週期隨文件結束。
                 self.save_rebuild_warning_pending = false;
+                self.csv_save_warning_pending = false;
                 self.clear_current_autosave();
                 true
             }
             "help" => {
                 self.set_status(format!(
-                    "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv；{} | \
-                     :w [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
+                    "xlsx/…/csv；{} | \
+                     :w [++enc=編碼] [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
                      自動暫存每 60 秒（未存檔變更；同目錄 .<檔名>.autosave.xlsx） | \
                      當機還原：暫存檔不比主檔舊時 r 取回、d 丟棄、s 另存 | \
-                     :q 離開 | :wq [路徑] 存檔離開 | \
+                     :q 離開 | :wq [++enc=編碼] [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :g= 使用範圍自動適寬 | \
@@ -4259,12 +4413,24 @@ impl AppState {
             Ok(workbook) => {
                 // 未存檔基準＝主檔的檔案內容；主檔讀不起來用空白簿，救援不
                 // 因壞主檔失效。`[+]` 仍由基準比較推導，不手寫旗標（ADR-0013）。
-                let baseline = match crate::io::load_workbook_with_encoding(&original, encoding) {
-                    Ok(loaded) => commit::file_content(&loaded.workbook),
-                    Err(_) => commit::file_content(&Workbook::new()),
-                };
+                let (baseline, convention) =
+                    match crate::io::load_workbook_with_encoding(&original, encoding) {
+                        Ok(loaded) => (
+                            commit::file_content(&loaded.workbook),
+                            loaded.write_convention.unwrap_or_default(),
+                        ),
+                        Err(_) => (
+                            commit::file_content(&Workbook::new()),
+                            WriteConvention::default(),
+                        ),
+                    };
                 self.recovery = None;
-                self.replace_document_with_baseline(workbook, Some(original.clone()), baseline);
+                self.replace_document_with_baseline(
+                    workbook,
+                    Some(original.clone()),
+                    baseline,
+                    convention,
+                );
                 // #165：取回的內容存回主檔同樣會重建（主檔的樣式等會丟），
                 // 主檔格式需要提示時照樣警告一次；CSV 沒有樣式可丟。
                 self.save_rebuild_warning_pending = needs_save_rebuild_warning(&original);
@@ -4359,8 +4525,8 @@ impl AppState {
         }
     }
 
-    /// Enter 確認另存（#155）：規則同 `:w`（只收 xlsx、父目錄由 writer 判定、
-    /// 手動指定的既有路徑可覆蓋）。
+    /// Enter 確認另存（#155、#166）：規則同 `:w`（xlsx 與 csv 是存檔格式、
+    /// 父目錄由 writer 判定、手動指定的既有路徑可覆蓋）。
     ///
     /// 成功後文件＝新路徑、未存檔基準＝剛寫出的內容（乾淨）、暫存檔已刪、
     /// 狀態列 `已另存 <路徑>`；失敗留在輸入列顯示 `另存失敗：<原因>` 並保留
@@ -4395,7 +4561,19 @@ impl AppState {
                 // 剛寫出的內容就是基準：另存後的文件是乾淨的。
                 let baseline = commit::file_content(&workbook);
                 self.recovery = None;
-                self.replace_document_with_baseline(workbook, Some(target.clone()), baseline);
+                // #166：另存 CSV 用預設寫出慣例——pending 階段還沒載入主檔，
+                // 沒有可靠的來源慣例可沿用；`r` 取回後才會從主檔取得。
+                let convention = if crate::format::Format::is_csv(&target) {
+                    WriteConvention::default()
+                } else {
+                    self.write_convention
+                };
+                self.replace_document_with_baseline(
+                    workbook,
+                    Some(target.clone()),
+                    baseline,
+                    convention,
+                );
                 // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
                 // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
                 self.clear_autosave_at(&target);

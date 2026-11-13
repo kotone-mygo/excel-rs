@@ -6,11 +6,12 @@
 //! 只帶它指名的父目錄，因為理由本身就要說出那個目錄。
 //!
 //! 規則依意圖分開：`Intent::Open` 只問「這個路徑能不能讀」，不看副檔名；
-//! `Intent::New` 只問「它能不能當存檔目標」，xlsx 白名單、不存在與父目錄都在
-//! 那裡。啟動只決定意圖（存在→Open、缺檔→New），再交給同一份判定。
+//! `Intent::New` 只問「它能不能當存檔目標」，存檔格式白名單（xlsx 與 csv）、
+//! 不存在與父目錄都在那裡。啟動只決定意圖（存在→Open、缺檔→New），再交給
+//! 同一份判定。
 //!
-//! 行為由 ADR-0019（開啟／新檔與缺檔的不對稱）與 ADR-0028（只有 xlsx 能存、
-//! 啟動缺檔的非 xlsx 直接拒絕）釘住；本模組不改變任何使用者可見字串。
+//! 行為由 ADR-0019（開啟／新檔與缺檔的不對稱）、ADR-0028（副檔名分派）與
+//! ADR-0037（xlsx 與 csv 能存）釘住；本模組不改變任何使用者可見字串。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ pub(crate) enum Refusal {
     Directory,
     /// 存在但不是普通檔（FIFO、裝置等）。
     NotAFile,
-    /// 不是 `.xlsx`，不能當存檔目標（ADR-0028）。
+    /// 不是存檔格式（`.xlsx`／`.csv`），不能當存檔目標（ADR-0028、ADR-0037）。
     NotSaveTarget,
     /// New 的目標已經存在。
     AlreadyExists,
@@ -115,9 +116,10 @@ fn admit_new(path: &Path) -> Result<Admitted, Refusal> {
     Ok(Admitted::New(path.to_path_buf()))
 }
 
-/// 新檔的存檔目標（#124／ADR-0028）：只認 `.xlsx`，不能已存在，父目錄要在。
+/// 新檔的存檔目標（#124、#166／ADR-0028、ADR-0037）：只認 `.xlsx` 與 `.csv`，
+/// 不能已存在，父目錄要在。
 ///
-/// 存檔目標排在最前面：已存在的非 xlsx 拿到的仍是存檔目標訊息，不是
+/// 存檔目標排在最前面：已存在的非存檔格式拿到的仍是存檔目標訊息，不是
 /// 「檔案已存在」（`src/tests/cmdline.rs` 釘住的順序）。
 fn admit_new_target(path: &Path) -> Result<(), Refusal> {
     if !crate::format::Format::is_save_target(path) {
@@ -182,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn new_intent_requires_a_missing_xlsx_target_in_an_existing_parent() {
+    fn new_intent_requires_a_missing_save_target_in_an_existing_parent() {
         let dir = fixture("new");
         let target = dir.join("draft.xlsx");
         assert_eq!(
@@ -190,16 +192,29 @@ mod tests {
             Ok(Admitted::New(target.clone()))
         );
         assert!(!target.exists(), "admission must not create the target");
+        // #166：CSV 也是存檔格式，缺檔時可當新檔目標。
+        let csv_target = dir.join("draft.csv");
+        assert_eq!(
+            admit(&csv_target, Intent::New),
+            Ok(Admitted::New(csv_target.clone()))
+        );
+        assert!(!csv_target.exists(), "admission must not create the target");
 
-        // 已存在的非 xlsx：存檔目標先於存在（`:new` 的既有順序）。
-        let csv = dir.join("data.csv");
-        std::fs::write(&csv, b"a,b\n").unwrap();
-        assert_eq!(admit(&csv, Intent::New), Err(Refusal::NotSaveTarget));
+        // 已存在的非存檔格式：存檔目標先於存在（`:new` 的既有順序）。
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, b"notes\n").unwrap();
+        assert_eq!(admit(&text, Intent::New), Err(Refusal::NotSaveTarget));
 
-        // 已存在的 xlsx 與同名目錄都是「已存在」，不是「是目錄」。
+        // 已存在的存檔格式與同名目錄都是「已存在」，不是「是目錄」。
         let existing = dir.join("book.xlsx");
         std::fs::write(&existing, b"x").unwrap();
         assert_eq!(admit(&existing, Intent::New), Err(Refusal::AlreadyExists));
+        let existing_csv = dir.join("taken.csv");
+        std::fs::write(&existing_csv, b"a,b\n").unwrap();
+        assert_eq!(
+            admit(&existing_csv, Intent::New),
+            Err(Refusal::AlreadyExists)
+        );
         let directory_target = dir.join("dir.xlsx");
         std::fs::create_dir(&directory_target).unwrap();
         assert_eq!(
@@ -221,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_opens_what_exists_and_plans_new_only_for_xlsx() {
+    fn startup_opens_what_exists_and_plans_new_only_for_save_targets() {
         let dir = fixture("startup");
         let csv = dir.join("data.csv");
         std::fs::write(&csv, b"a,b\n").unwrap();
@@ -229,9 +244,15 @@ mod tests {
 
         let target = dir.join("book.xlsx");
         assert_eq!(admit_startup(&target), Ok(Admitted::New(target.clone())));
+        // #166：缺檔的 .csv 也是新檔存檔目標。
+        let csv_target = dir.join("draft.csv");
+        assert_eq!(
+            admit_startup(&csv_target),
+            Ok(Admitted::New(csv_target.clone()))
+        );
 
-        let non_xlsx = dir.join("data.txt");
-        assert_eq!(admit_startup(&non_xlsx), Err(Refusal::NotSaveTarget));
+        let non_save_target = dir.join("data.txt");
+        assert_eq!(admit_startup(&non_save_target), Err(Refusal::NotSaveTarget));
 
         let subdir = dir.join("sub");
         std::fs::create_dir(&subdir).unwrap();

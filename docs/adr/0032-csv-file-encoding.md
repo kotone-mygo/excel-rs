@@ -192,3 +192,11 @@ fixture 與 grid 斷言，都先 `./scripts/cargo.sh build`：
   grid 中文與 `自動偵測 big5`），再以 `:e ++enc=cp950 <csv>` 在 app 內覆寫（斷言
   grid 中文、狀態列 `big5`、沒有「自動偵測」）。
   `./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding.py`
+
+## 後續（ADR-0037）
+
+2026-11-13：本 ADR 的「編碼不是文件狀態、不影響存檔」由 ADR-0037（CSV 寫回，
+實作 #166）修訂。編碼仍是開啟時的讀取參數，但 CSV 現在會寫回：文件記住開啟時
+的編碼（連同 BOM 與換行），`:w` 沿用，`:w ++enc=` 可覆寫；新檔是 UTF-8 無 BOM。
+「明確指定優先、UTF-8 解不開才偵測、不做有損替換」這三條不變。原決策保留為
+歷史記錄。

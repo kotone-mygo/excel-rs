@@ -89,8 +89,8 @@ fn help_flags_exit_zero_and_point_to_help() {
             out.stdout
         );
         assert!(
-            out.stdout.contains("只有 .xlsx 能存"),
-            "{flag} stdout must explain only .xlsx can be saved: {}",
+            out.stdout.contains("只有 .xlsx 與 .csv 能存"),
+            "{flag} stdout must explain xlsx and csv can be saved: {}",
             out.stdout
         );
         // #129：`-h` 是完整格式清單的家；全部支援副檔名都要出現。
@@ -206,11 +206,12 @@ fn encoding_usage_errors_exit_two_before_the_tui() {
 }
 
 #[test]
-fn encoding_with_missing_csv_keeps_the_save_target_refusal() {
-    // #140：`--encoding` 搭配不存在的 .csv 仍走既有准入拒絕（exit 1，
-    // 「只有 .xlsx 能存」），不是用法錯誤，也不建立檔案。
+fn encoding_with_missing_csv_reaches_admission_instead_of_the_save_rule() {
+    // #140、#166：`--encoding` 搭配缺檔的 .csv 是合法的存檔目標，啟動失敗
+    // 只來自父目錄不存在（不是用法錯誤，也不是「不能存」）；不建立檔案。
     let dir = unique_temp_dir("encoding-missing-csv");
-    let path = dir.join("missing.csv");
+    let parent = dir.join("nope");
+    let path = parent.join("missing.csv");
     let out = run([
         OsString::from("--encoding"),
         OsString::from("big5"),
@@ -219,8 +220,17 @@ fn encoding_with_missing_csv_keeps_the_save_target_refusal() {
     assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
     assert_eq!(
         out.stderr.trim_end(),
-        format!("excel-rs: 開啟失敗：{}：只有 .xlsx 能存", path.display()),
+        format!(
+            "excel-rs: 開啟失敗：{}：目錄不存在：{}",
+            path.display(),
+            parent.display()
+        ),
         "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("只有 .xlsx"),
+        "a missing .csv must pass the save-target check: {}",
         out.stderr
     );
     assert!(!path.exists(), "startup must not create the CSV");
@@ -290,15 +300,18 @@ fn encoding_flag_reaches_the_csv_decoder_at_startup() {
 }
 
 #[test]
-fn missing_non_xlsx_exits_one_before_the_tui_with_the_path_once() {
-    // #124：只有 .xlsx 能當存檔目標；缺檔的 .csv／.xls／.txt／無副檔名在
-    // 啟動就拒絕（run 的 10 秒逾時釘住不進 TUI）。
-    let dir = unique_temp_dir("missing-non-xlsx");
-    for name in ["missing.csv", "missing.xls", "missing.txt", "plain"] {
+fn missing_non_save_targets_exit_one_before_the_tui_with_the_path_once() {
+    // #124、#166：只有 .xlsx 與 .csv 能當存檔目標；缺檔的 .xls／.txt／無
+    // 副檔名在啟動就拒絕（run 的 10 秒逾時釘住不進 TUI）。
+    let dir = unique_temp_dir("missing-non-save-target");
+    for name in ["missing.xls", "missing.txt", "plain"] {
         let path = dir.join(name);
         let out = run([path.as_os_str()]);
         assert_eq!(out.code, Some(1), "{name} stderr: {}", out.stderr);
-        let expected = format!("excel-rs: 開啟失敗：{}：只有 .xlsx 能存", path.display());
+        let expected = format!(
+            "excel-rs: 開啟失敗：{}：只有 .xlsx 與 .csv 能存",
+            path.display()
+        );
         assert_eq!(out.stderr.trim_end(), expected, "{name}");
         assert_eq!(
             occurrences(&out.stderr, &path.display().to_string()),

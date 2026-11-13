@@ -43,6 +43,11 @@ fn read_only_status(path: &std::path::Path) -> String {
     )
 }
 
+/// CSV 的開啟訊息（#166）：CSV 是存檔格式，沒有唯讀提示。
+fn open_status(path: &std::path::Path) -> String {
+    format!("已開啟 {}", path.display())
+}
+
 // ---- 多格式開啟（#124） ----
 
 #[test]
@@ -205,18 +210,32 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
 
-    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才進存檔守衛。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", rejected.display()));
-    assert!(!rejected.exists(), "the warning must not write the target");
-
+    // #166：存檔目標先驗，被拒的 `.xls` 不得消耗 #165 的重建警告。
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
-    assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "{}：{}",
+                crate::format::SAVE_TARGET_REASON,
+                rejected.display()
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a rejected target must not consume the warning"
+    );
     assert_eq!(h.state.file_path(), Some(path.as_path()));
     assert!(
         !rejected.exists(),
         "a rejected .xls target must not be written"
     );
 
+    // #165：第一次寫真正的 `.xlsx` 只提示重建，第二次才寫。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
         h.state.status(),
@@ -338,11 +357,23 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     );
 
     let rejected = tmp_path("from-xlsb.xlsb");
-    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才進存檔守衛。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", rejected.display()));
-    assert!(!rejected.exists(), "the warning must not write the target");
+    // #166：存檔目標先驗，被拒的 `.xlsb` 不得消耗 #165 的重建警告。
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
-    assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "{}：{}",
+                crate::format::SAVE_TARGET_REASON,
+                rejected.display()
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a rejected target must not consume the warning"
+    );
     assert_eq!(
         h.state.file_path(),
         Some(path.as_path()),
@@ -351,6 +382,9 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     assert!(!rejected.exists(), "a rejected target must not be written");
 
     let out = tmp_path("from-xlsb.xlsx");
+    // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
         h.state.status(),
@@ -371,7 +405,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     let _ = std::fs::remove_file(&out);
 }
 
-// ---- CSV 唯讀開啟（#95） ----
+// ---- CSV 開啟（#95） ----
 
 #[test]
 fn colon_e_opens_csv_and_resets_document() {
@@ -423,7 +457,7 @@ fn colon_e_opens_csv_and_resets_document() {
         crate::model::Value::Number(42.0),
         "a numeric field must be a number under field classification"
     );
-    let opened_status = read_only_status(&path);
+    let opened_status = open_status(&path);
     assert_eq!(h.state.status(), Some(opened_status.as_str()));
     assert_eq!(
         std::fs::read(&path).expect("read csv after open"),
@@ -470,7 +504,7 @@ fn colon_e_opens_empty_single_row_and_uppercase_csv() {
     assert_eq!(h.state.sheet_name(0), Some("empty"));
     assert_eq!(h.state.cell(0, 0), crate::model::Cell::default());
     assert!(!h.state.is_dirty());
-    assert_eq!(h.state.status(), Some(read_only_status(&empty).as_str()));
+    assert_eq!(h.state.status(), Some(open_status(&empty).as_str()));
 
     assert!(!type_cmd(&mut h, &format!("e {}", single.display())));
     assert_eq!(h.state.value(0, 0), Value::Text("only".to_string()));
@@ -494,11 +528,7 @@ fn colon_e_csv_truncated_rows_report_excel_grid_limit() {
     let path = write_csv_fixture("rows.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!(
-        "已開啟 {}（僅載入前 1048576 列；{}）",
-        path.display(),
-        crate::format::READ_ONLY_SAVE_HINT
-    );
+    let expected = format!("已開啟 {}（僅載入前 1048576 列）", path.display(),);
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(
         !h.state.status().unwrap().contains("[+]"),
@@ -533,11 +563,7 @@ fn colon_e_csv_truncated_columns_report_excel_grid_limit() {
     let path = write_csv_fixture("wide.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!(
-        "已開啟 {}（僅載入前 16384 欄；{}）",
-        path.display(),
-        crate::format::READ_ONLY_SAVE_HINT
-    );
+    let expected = format!("已開啟 {}（僅載入前 16384 欄）", path.display(),);
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(!h.state.status().unwrap().contains("[+]"));
     assert_eq!(
@@ -570,11 +596,7 @@ fn colon_e_csv_truncated_rows_and_columns_report_both_limits() {
     let path = write_csv_fixture("both.csv", &content);
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    let expected = format!(
-        "已開啟 {}（僅載入前 1048576 列、16384 欄；{}）",
-        path.display(),
-        crate::format::READ_ONLY_SAVE_HINT
-    );
+    let expected = format!("已開啟 {}（僅載入前 1048576 列、16384 欄）", path.display(),);
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert_eq!(
         h.state.value(0, MAX_COLS - 1),
@@ -612,7 +634,7 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     assert!(!type_cmd(&mut h, &format!("e {}", row_path.display())));
     assert_eq!(
         h.state.status(),
-        Some(read_only_status(&row_path).as_str()),
+        Some(open_status(&row_path).as_str()),
         "exactly 1,048,576 rows must not be reported as truncated"
     );
     assert_eq!(
@@ -623,7 +645,7 @@ fn colon_e_csv_exact_limits_keep_status_unchanged() {
     assert!(!type_cmd(&mut h, &format!("e {}", col_path.display())));
     assert_eq!(
         h.state.status(),
-        Some(read_only_status(&col_path).as_str()),
+        Some(open_status(&col_path).as_str()),
         "exactly 16,384 columns must not be reported as truncated"
     );
     cleanup_csv_fixture(&row_path);
@@ -683,7 +705,7 @@ fn colon_e_bang_forces_csv_open_when_dirty() {
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.undo_depth(), 0);
     assert_eq!(h.state.redo_depth(), 0);
-    assert_eq!(h.state.status(), Some(read_only_status(&path).as_str()));
+    assert_eq!(h.state.status(), Some(open_status(&path).as_str()));
     cleanup_csv_fixture(&path);
 }
 
@@ -909,8 +931,8 @@ fn write_big5_csv(name: &str, text: &str) -> PathBuf {
 
 #[test]
 fn colon_e_explicit_big5_decodes_grid_and_reports_canonical_label() {
-    // #138：`:e ++enc=big5` 以 Big5 解碼；grid 顯示中文，狀態列在唯讀提示
-    // 之前說 `big5`（canonical；輸入的別名不進訊息）。
+    // #138：`:e ++enc=big5` 以 Big5 解碼；grid 顯示中文，狀態列說
+    // `big5`（canonical；輸入的別名不進訊息）。
     let path = write_big5_csv("big5.csv", "姓名,城市\n小明,台北\n");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(
@@ -931,14 +953,7 @@ fn colon_e_explicit_big5_decodes_grid_and_reports_canonical_label() {
     );
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（big5；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（big5）", path.display(),).as_str())
     );
     h.render();
     let text = h.buffer_text();
@@ -970,11 +985,7 @@ fn colon_e_big5_aliases_open_and_display_canonical_label() {
             Value::Text("蘋果".to_string()),
             "`{alias}` must decode the Big5 fixture"
         );
-        let expected = format!(
-            "已開啟 {}（big5；{}）",
-            path.display(),
-            crate::format::READ_ONLY_SAVE_HINT
-        );
+        let expected = format!("已開啟 {}（big5）", path.display(),);
         assert_eq!(h.state.status(), Some(expected.as_str()), "alias: {alias}");
     }
     cleanup_csv_fixture(&path);
@@ -1035,7 +1046,7 @@ fn colon_e_explicit_utf8_is_strict_and_has_no_encoding_notice() {
         &format!("e ++enc=utf-8 {}", good.display())
     ));
     assert_eq!(h.state.value(1, 0), Value::Text("小明".to_string()));
-    assert_eq!(h.state.status(), Some(read_only_status(&good).as_str()));
+    assert_eq!(h.state.status(), Some(open_status(&good).as_str()));
 
     assert!(!type_cmd(
         &mut h,
@@ -1164,10 +1175,9 @@ fn colon_e_big5_notice_precedes_truncation_and_decodes_past_column_limit() {
         &format!("e ++enc=big5 {}", path.display())
     ));
     let expected = format!(
-        "已開啟 {}（big5；僅載入前 {} 欄；{}）",
+        "已開啟 {}（big5；僅載入前 {} 欄）",
         path.display(),
         MAX_COLS,
-        crate::format::READ_ONLY_SAVE_HINT
     );
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert_eq!(h.state.value(0, 0), Value::Text("起始".to_string()));
@@ -1226,8 +1236,8 @@ fn write_encoded_csv(name: &str, encoding: &'static encoding_rs::Encoding, text:
 
 #[test]
 fn colon_e_explicit_gbk_decodes_grid_and_reports_canonical_label() {
-    // #139：`:e ++enc=gbk` 以 GBK 解碼簡中欄位；grid 顯示原文，狀態列在唯讀
-    // 提示之前說 canonical `gbk`。
+    // #139：`:e ++enc=gbk` 以 GBK 解碼簡中欄位；grid 顯示原文，狀態列說
+    // canonical `gbk`。
     use crate::model::Value;
     let path = write_encoded_csv("gbk.csv", encoding_rs::GBK, "名称,城市\n张三,北京\n");
     let mut h = Harness::new(200, 20);
@@ -1240,14 +1250,7 @@ fn colon_e_explicit_gbk_decodes_grid_and_reports_canonical_label() {
     assert_eq!(h.state.value(1, 1), Value::Text("北京".to_string()));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（gbk；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（gbk）", path.display(),).as_str())
     );
     h.render();
     assert!(
@@ -1288,22 +1291,15 @@ fn colon_e_explicit_gb18030_decodes_four_byte_sequence() {
     );
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（gb18030；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（gb18030）", path.display(),).as_str())
     );
     cleanup_csv_fixture(&path);
 }
 
 #[test]
 fn colon_e_explicit_shift_jis_decodes_grid_and_reports_canonical_label() {
-    // #139：`:e ++enc=shift_jis` 以 Shift_JIS 解碼日文欄位；狀態列在唯讀提示
-    // 之前說 canonical `shift_jis`。
+    // #139：`:e ++enc=shift_jis` 以 Shift_JIS 解碼日文欄位；狀態列說
+    // canonical `shift_jis`。
     use crate::model::Value;
     let path = write_encoded_csv(
         "shift_jis.csv",
@@ -1320,14 +1316,7 @@ fn colon_e_explicit_shift_jis_decodes_grid_and_reports_canonical_label() {
     assert_eq!(h.state.value(1, 1), Value::Text("東京".to_string()));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（shift_jis；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（shift_jis）", path.display(),).as_str())
     );
     h.render();
     assert!(
@@ -1354,14 +1343,7 @@ fn colon_e_explicit_euc_kr_decodes_grid_and_reports_canonical_label() {
     assert_eq!(h.state.value(1, 1), Value::Text("서울".to_string()));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（euc-kr；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（euc-kr）", path.display(),).as_str())
     );
     h.render();
     assert!(
@@ -1392,14 +1374,7 @@ fn colon_e_explicit_windows_1252_decodes_grid_and_reports_canonical_label() {
     assert_eq!(h.state.value(1, 1), Value::Text("zürich".to_string()));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（windows-1252；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（windows-1252）", path.display(),).as_str())
     );
     h.render();
     assert!(
@@ -1428,14 +1403,7 @@ fn colon_e_latin1_alias_uses_the_windows_1252_mapping() {
     assert_eq!(h.state.value(1, 0), Value::Text("€".to_string()));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（windows-1252；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（windows-1252）", path.display(),).as_str())
     );
     h.render();
     assert!(
@@ -1573,11 +1541,7 @@ fn colon_e_new_encoding_aliases_open_and_display_canonical_label() {
             Value::Text(first_field.to_string()),
             "alias `{alias}` must decode with the target encoding"
         );
-        let expected = format!(
-            "已開啟 {}（{label}；{}）",
-            path.display(),
-            crate::format::READ_ONLY_SAVE_HINT
-        );
+        let expected = format!("已開啟 {}（{label}）", path.display(),);
         assert_eq!(h.state.status(), Some(expected.as_str()), "alias: {alias}");
         cleanup_csv_fixture(&path);
     }
@@ -1597,7 +1561,7 @@ const BIG5_AUTO_TEXT: &str = "姓名,電話,地址,金額,日期,備註\n\
 #[test]
 fn auto_detects_big5_and_reports_the_auto_label() {
     // #141：不指定編碼開 Big5 CSV；UTF-8 解不開後偵測到 big5，grid 是正確
-    // 中文，狀態列在唯讀提示之前揭露 `自動偵測 big5`。
+    // 中文，狀態列揭露 `自動偵測 big5`。
     use crate::model::Value;
     let path = write_encoded_csv("big5-auto.csv", encoding_rs::BIG5, BIG5_AUTO_TEXT);
     let mut h = Harness::new(200, 20);
@@ -1612,11 +1576,7 @@ fn auto_detects_big5_and_reports_the_auto_label() {
         h.state.value(1, 2),
         Value::Text("台北市中山區南京東路三段100號".to_string())
     );
-    let expected = format!(
-        "已開啟 {}（自動偵測 big5；{}）",
-        path.display(),
-        crate::format::READ_ONLY_SAVE_HINT
-    );
+    let expected = format!("已開啟 {}（自動偵測 big5）", path.display(),);
     assert_eq!(h.state.status(), Some(expected.as_str()));
     h.render();
     assert!(
@@ -1650,7 +1610,7 @@ Lefèvre,François,02 34 56 78 90,45 avenue de la République,8800,2024-01-03,À
 #[test]
 fn auto_detects_gbk_shift_jis_euc_kr_and_windows_1252() {
     // #141：四種非 UTF-8 的 CSV 不指定編碼也能開；grid 文字正確，狀態列揭露
-    // canonical 的 `自動偵測 <label>`，排在唯讀提示之前。
+    // canonical 的 `自動偵測 <label>`。
     use crate::model::Value;
     struct Case {
         name: &'static str,
@@ -1724,12 +1684,7 @@ fn auto_detects_gbk_shift_jis_euc_kr_and_windows_1252() {
             "{} grid must keep the whole field",
             case.name
         );
-        let expected = format!(
-            "已開啟 {}（自動偵測 {}；{}）",
-            path.display(),
-            case.label,
-            crate::format::READ_ONLY_SAVE_HINT
-        );
+        let expected = format!("已開啟 {}（自動偵測 {}）", path.display(), case.label,);
         assert_eq!(h.state.status(), Some(expected.as_str()), "{}", case.name);
         cleanup_csv_fixture(&path);
     }
@@ -1827,12 +1782,7 @@ fn explicit_encoding_reopens_every_auto_fixture_with_its_canonical_label() {
             "{} grid must keep the whole field",
             case.name
         );
-        let expected = format!(
-            "已開啟 {}（{}；{}）",
-            path.display(),
-            case.label,
-            crate::format::READ_ONLY_SAVE_HINT
-        );
+        let expected = format!("已開啟 {}（{}）", path.display(), case.label,);
         assert_eq!(h.state.status(), Some(expected.as_str()), "{}", case.name);
         assert!(
             !h.state.status().unwrap_or_default().contains("自動偵測"),
@@ -1865,11 +1815,7 @@ fn auto_detects_french_cp1252_and_never_a_cjk_encoding() {
         Value::Text("45 avenue de la République".to_string())
     );
     let status = h.state.status().unwrap_or_default().to_string();
-    let expected = format!(
-        "已開啟 {}（自動偵測 windows-1252；{}）",
-        path.display(),
-        crate::format::READ_ONLY_SAVE_HINT
-    );
+    let expected = format!("已開啟 {}（自動偵測 windows-1252）", path.display(),);
     assert_eq!(status, expected);
     for cjk in ["big5", "gbk", "gb18030", "shift_jis", "euc-kr"] {
         assert!(
@@ -1901,7 +1847,7 @@ fn auto_utf8_and_ascii_open_without_detection_notice() {
         assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
         assert_eq!(
             h.state.status(),
-            Some(read_only_status(path).as_str()),
+            Some(open_status(path).as_str()),
             "UTF-8/ASCII must keep the existing opened message"
         );
         assert!(!h.state.status().unwrap_or_default().contains("自動偵測"));
@@ -2020,14 +1966,7 @@ fn explicit_encoding_overrides_detection_and_explicit_utf8_stays_strict() {
     ));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（gbk；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（gbk）", path.display(),).as_str())
     );
     assert!(
         !h.state.status().unwrap_or_default().contains("自動偵測"),
@@ -2041,14 +1980,7 @@ fn explicit_encoding_overrides_detection_and_explicit_utf8_stays_strict() {
     ));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（big5；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（big5）", path.display(),).as_str())
     );
     assert_eq!(h.state.value(1, 0), Value::Text("陳怡君".to_string()));
 
@@ -2088,11 +2020,7 @@ fn auto_detects_gb18030_four_byte_text_as_gbk_and_keeps_text() {
     let status = h.state.status().unwrap_or_default().to_string();
     assert_eq!(
         status,
-        format!(
-            "已開啟 {}（自動偵測 gbk；{}）",
-            path.display(),
-            crate::format::READ_ONLY_SAVE_HINT
-        )
+        format!("已開啟 {}（自動偵測 gbk）", path.display(),)
     );
     assert!(
         !status.contains("自動偵測 gb18030"),
@@ -2135,14 +2063,7 @@ fn auto_detection_tolerates_a_sample_cut_inside_a_big5_character() {
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     assert_eq!(
         h.state.status(),
-        Some(
-            format!(
-                "已開啟 {}（自動偵測 big5；{}）",
-                path.display(),
-                crate::format::READ_ONLY_SAVE_HINT
-            )
-            .as_str()
-        )
+        Some(format!("已開啟 {}（自動偵測 big5）", path.display(),).as_str())
     );
     assert_eq!(
         h.state.value(0, 1),
@@ -2321,7 +2242,7 @@ fn utf8_bom_wins_over_explicit_encoding_and_adds_no_notice() {
     assert_eq!(h.state.value(1, 1), Value::Text("台北".to_string()));
     assert_eq!(
         h.state.status(),
-        Some(read_only_status(&path).as_str()),
+        Some(open_status(&path).as_str()),
         "a UTF-8 BOM open must not add an encoding notice"
     );
     h.render();
@@ -2548,13 +2469,13 @@ fn encoding_is_not_remembered_across_opens() {
         &format!("e ++enc=big5 {}", big5.display())
     ));
     assert!(
-        h.state.status().unwrap_or_default().contains("（big5；"),
+        h.state.status().unwrap_or_default().contains("（big5）"),
         "setup must open explicitly as big5"
     );
     assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
     assert_eq!(
         h.state.status(),
-        Some(read_only_status(&utf8).as_str()),
+        Some(open_status(&utf8).as_str()),
         "the explicit choice must not leak into the next document"
     );
     assert!(!h.state.status().unwrap_or_default().contains("big5"));
@@ -2569,7 +2490,7 @@ fn encoding_is_not_remembered_across_opens() {
     assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
     assert_eq!(
         h.state.status(),
-        Some(read_only_status(&utf8).as_str()),
+        Some(open_status(&utf8).as_str()),
         "the second document must not inherit big5 either way"
     );
 
@@ -3329,21 +3250,30 @@ fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
     let dir = std::env::temp_dir().join(format!("excel-rs-ods-save-{stamp}"));
     std::fs::create_dir_all(&dir).expect("create save dir");
     let out_ods = dir.join("out.ods");
-    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才進存檔守衛。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out_ods.display()));
-    assert!(
-        !out_ods.exists(),
-        "the warning must not create the refused target"
-    );
+    // #166：存檔目標先驗，被拒的 `.ods` 不得消耗 #165 的重建警告。
     assert!(!type_cmd(&mut h, &format!("w {}", out_ods.display())));
     assert_eq!(
         h.state.status(),
-        Some(crate::format::SAVE_TARGET_REASON),
+        Some(
+            format!(
+                "{}：{}",
+                crate::format::SAVE_TARGET_REASON,
+                out_ods.display()
+            )
+            .as_str()
+        ),
         "a .ods save target is refused with the shared reason"
+    );
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a rejected target must not consume the warning"
     );
     assert!(!out_ods.exists(), "the refused save must not create a file");
 
     let out_xlsx = dir.join("out.xlsx");
+    // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out_xlsx.display()));
+    assert!(!out_xlsx.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
     assert_eq!(
         h.state.status(),

@@ -82,11 +82,16 @@ def check_decoded_rows(screen, check, when, headers, values):
 
 
 def check_status(screen, check, path, notice, when="open"):
-    """Assert the opened path and the encoding notice before the read-only hint."""
+    """Assert the opened path and the encoding notice (#166: no read-only hint)."""
     status = screen.status()
     check(
-        f"{when}: status reports the canonical label before the read-only hint",
-        f"（{notice}；唯讀格式，存檔請用 :w <檔名>.xlsx）" in status,
+        f"{when}: status reports the canonical label",
+        f"（{notice}）" in status,
+        screen,
+    )
+    check(
+        f"{when}: a CSV is not called read-only",
+        "唯讀格式" not in status,
         screen,
     )
     check(f"{when}: status names the opened path", f"已開啟 {path}" in status, screen)

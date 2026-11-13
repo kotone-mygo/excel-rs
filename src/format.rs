@@ -1,6 +1,6 @@
-//! 副檔名分派與唯讀邊界（#124）：一處回答「這個路徑是什麼格式、預期什麼
-//! 容器、能不能當存檔目標」。`io` 的讀取分派、`app` 的存檔與新檔守衛、`cli`
-//! 的啟動解析與說明文字都只讀這裡。
+//! 副檔名分派與唯讀邊界（#124、#166）：一處回答「這個路徑是什麼格式、預期
+//! 什麼容器、能不能當存檔目標」。`io` 的讀取與寫出分派、`app` 的存檔與新檔
+//! 守衛、`cli` 的啟動解析與說明文字都只讀這裡。
 
 use std::path::Path;
 
@@ -51,7 +51,7 @@ impl Container {
 /// 副檔名決定的格式（#124）：每個支援格式一個變體，families 以 match 表示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
-    /// `.xlsx`（唯一可存檔的格式）。
+    /// `.xlsx`（存檔格式之一）。
     Xlsx,
     /// `.xlsm`：OOXML 巨集活頁簿，讀取時不執行巨集。
     Xlsm,
@@ -71,7 +71,7 @@ pub(crate) enum Format {
     Xlsb,
     /// `.ods`：OpenDocument 試算表。
     Ods,
-    /// `.csv`：逗號分隔文字。
+    /// `.csv`：逗號分隔文字（存檔格式之一）。
     Csv,
     /// 其他或不帶副檔名：當 OOXML 試（#123 US7）。
     Unknown,
@@ -150,9 +150,12 @@ impl Format {
         }
     }
 
-    /// 存檔目標能不能寫：只有 `.xlsx`（不分大小寫）。
+    /// 存檔目標能不能寫：`.xlsx` 與 `.csv`（不分大小寫；#166）。
+    ///
+    /// 有 writer 的格式才是存檔目標，writer 由副檔名在 `io` 分派；
+    /// `:w`／`:new`／啟動缺檔共用這一條。
     pub(crate) fn is_save_target(path: &Path) -> bool {
-        Self::from_path(path) == Self::Xlsx
+        matches!(Self::from_path(path), Self::Xlsx | Self::Csv)
     }
 
     /// 唯讀格式：不是存檔目標就是唯讀；只有開啟提示會用（存檔守衛用
@@ -161,17 +164,17 @@ impl Format {
         !Self::is_save_target(path)
     }
 
-    /// 是不是 CSV（副檔名）：編碼選項與存檔重建警告共用的唯一判準。
+    /// 是不是 CSV（副檔名）：編碼選項、寫出慣例與存檔警告共用的唯一判準。
     pub(crate) fn is_csv(path: &Path) -> bool {
         Self::from_path(path) == Self::Csv
     }
 }
 
-/// 唯讀格式不能當存檔目標的使用者原因（#124）。
+/// 不是存檔格式的路徑不能當存檔目標的使用者原因（#124、#166）。
 ///
 /// `app`（`:w`、`:new`）、`cli`（啟動缺檔）與 `-h`／`:help` 共用同一句；
 /// 需要路徑的呼叫端自己接上。
-pub(crate) const SAVE_TARGET_REASON: &str = "只有 .xlsx 能存";
+pub(crate) const SAVE_TARGET_REASON: &str = "只有 .xlsx 與 .csv 能存";
 
 /// 唯讀格式開啟後的存檔指引（#124）：狀態列提示與測試共用同一句。
 pub(crate) const READ_ONLY_SAVE_HINT: &str = "唯讀格式，存檔請用 :w <檔名>.xlsx";
@@ -263,28 +266,30 @@ mod tests {
     }
 
     #[test]
-    fn only_xlsx_is_a_save_target() {
-        // #124：存檔白名單只有 .xlsx，不分大小寫；其餘（含未知與無副檔名）
-        // 都不是存檔目標。
-        for path in ["a.xlsx", "A.XLSX", "dir/a.Xlsx"] {
+    fn only_xlsx_and_csv_are_save_targets() {
+        // #124、#166：存檔白名單是 xlsx 與 csv，不分大小寫；其餘（含未知與
+        // 無副檔名）都不是存檔目標。
+        for path in ["a.xlsx", "A.XLSX", "dir/a.Xlsx", "a.csv", "dir/A.CSV"] {
             assert!(Format::is_save_target(Path::new(path)), "{path}");
         }
         for path in [
             "a.xlsm", "a.xltx", "a.xltm", "a.xlam", "a.xls", "a.xlt", "a.xla", "a.xlsb", "a.ods",
-            "a.csv", "a.dat", "a.txt", "a",
+            "a.dat", "a.txt", "a",
         ] {
             assert!(!Format::is_save_target(Path::new(path)), "{path}");
         }
     }
 
     #[test]
-    fn read_only_is_everything_but_xlsx() {
-        // #124：唯讀判定收斂成「不是 .xlsx」，只給開啟提示用。
-        for path in ["a.xlsm", "a.xls", "a.xlsb", "a.ods", "a.csv", "a.dat", "a"] {
+    fn read_only_is_everything_but_the_save_targets() {
+        // #124、#166：唯讀判定收斂成「不是存檔目標」，只給開啟提示用；
+        // CSV 不再是唯讀格式。
+        for path in ["a.xlsm", "a.xls", "a.xlsb", "a.ods", "a.dat", "a"] {
             assert!(Format::is_read_only(Path::new(path)), "{path}");
         }
-        assert!(!Format::is_read_only(Path::new("a.xlsx")));
-        assert!(!Format::is_read_only(Path::new("A.XLSX")));
+        for path in ["a.xlsx", "A.XLSX", "a.csv", "A.CSV"] {
+            assert!(!Format::is_read_only(Path::new(path)), "{path}");
+        }
     }
 
     #[test]

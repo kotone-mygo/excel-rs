@@ -388,14 +388,17 @@ fn recover_uses_a_blank_baseline_when_the_main_file_cannot_be_loaded() {
 
 #[test]
 fn recover_from_a_read_only_source_shows_the_save_as_hint() {
+    // #154、#166：取回唯讀格式的來源仍指引另存 xlsx；CSV 不是唯讀格式，
+    // 取回後直接寫回原檔。
     let dir = TempDir::new("recovery-read-only");
-    let csv = dir.join("data.csv");
-    std::fs::write(&csv, "a,b\n1,2\n").expect("write csv fixture");
-    let auto = autosave_fixture(&csv, "recovered");
-    set_mtime(&csv, instant(1_000_000));
+    let fixture = committed_fixture("xls/types.xls");
+    let main = dir.join("types.xls");
+    std::fs::copy(&fixture, &main).expect("copy the read-only fixture");
+    let auto = autosave_fixture(&main, "recovered");
+    set_mtime(&main, instant(1_000_000));
     set_mtime(&auto, instant(1_000_001));
     let mut h = Harness::new(200, 20);
-    assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
     h.render();
     assert!(compact(&h.buffer_text()).contains("當機還原"));
 
@@ -404,7 +407,7 @@ fn recover_from_a_read_only_source_shows_the_save_as_hint() {
 
     let expected = format!(
         "已取回（未存檔） {}（來源唯讀，用 :w <新路徑>.xlsx 存檔）",
-        csv.display()
+        main.display()
     );
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(
@@ -413,9 +416,9 @@ fn recover_from_a_read_only_source_shows_the_save_as_hint() {
         h.status_rows()[0]
     );
     assert!(h.state.is_dirty());
-    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    assert_eq!(h.state.file_path(), Some(main.as_path()));
     assert!(
-        csv.exists(),
+        main.exists(),
         "recovery must not write the read-only main file"
     );
 }
@@ -546,11 +549,7 @@ fn d_loads_a_non_utf8_csv_with_the_pending_explicit_encoding() {
         "discard must decode the CSV with the pending encoding"
     );
     assert_eq!(h.state.file_path(), Some(csv.as_path()));
-    let expected = format!(
-        "已開啟 {}（big5；{}）",
-        csv.display(),
-        crate::format::READ_ONLY_SAVE_HINT
-    );
+    let expected = format!("已開啟 {}（big5）", csv.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(!h.state.is_dirty(), "the loaded main file is the baseline");
     assert!(
@@ -971,7 +970,7 @@ fn a_manually_typed_existing_path_may_be_overwritten() {
 fn save_as_failure_keeps_the_input_row_and_keeps_the_text() {
     let dir = TempDir::new("recovery-save-as-failure");
     let (main, auto) = crashed_pair(&dir, "saved", "recovered");
-    let bad = dir.join("bad.csv");
+    let bad = dir.join("bad.xls");
     let fixed = dir.join("bad.xlsx");
     let prefill = format!("{}.recovered.xlsx", dir.join("report").display());
     let mut h = Harness::new(200, 20);
@@ -989,7 +988,7 @@ fn save_as_failure_keeps_the_input_row_and_keeps_the_text() {
         "a failed save-as stays in the modal: {screen}"
     );
     assert!(
-        screen.contains("另存失敗：") && screen.contains("只有.xlsx能存"),
+        screen.contains("另存失敗：") && screen.contains("只有.xlsx與.csv能存"),
         "the failure reason must be shown: {screen}"
     );
     assert!(
@@ -1185,4 +1184,44 @@ fn forced_open_to_a_plain_path_cleans_the_old_documents_autosave() {
         !current_auto.exists(),
         "a direct forced swap deletes the old document's autosave"
     );
+}
+
+#[test]
+fn recovered_csv_keeps_an_xlsx_autosave_and_w_saves_back_to_the_csv() {
+    // #166 驗收：CSV 文件的 autosave 仍是 `.<檔名>.autosave.xlsx`；取回後
+    // `:w` 沿用來源編碼寫回 `.csv`。
+    let dir = TempDir::new("recovery-csv-save-back");
+    let csv = write_big5_csv(&dir, "data.csv", "姓名\n小明\n");
+    let auto = autosave_fixture(&csv, "recovered");
+    assert_eq!(
+        auto.file_name().and_then(|name| name.to_str()),
+        Some(".data.autosave.xlsx"),
+        "autosave stays xlsx even for a CSV document"
+    );
+    set_mtime(&csv, instant(1_000_000));
+    set_mtime(&auto, instant(1_000_001));
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", csv.display())
+    ));
+    h.render();
+    assert!(compact(&h.buffer_text()).contains("當機還原"));
+
+    assert!(!h.press(KeyCode::Char('r')));
+    assert_eq!(h.state.cell_text(0, 0), "recovered");
+    assert!(h.state.is_dirty());
+
+    edit_commit(&mut h, 0, 0, "台北");
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", csv.display()).as_str())
+    );
+    assert_eq!(
+        std::fs::read(&csv).expect("read saved csv"),
+        encoding_rs::BIG5.encode("台北\n").0.into_owned(),
+        ":w after recovery must write the CSV with the source encoding"
+    );
+    assert!(!auto.exists(), "a successful :w clears the autosave");
 }

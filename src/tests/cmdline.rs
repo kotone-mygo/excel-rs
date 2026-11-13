@@ -13,13 +13,14 @@ use crate::vim::Mode;
 // ---- 存檔邊界（#124） ----
 
 #[test]
-fn colon_w_refuses_non_xlsx_targets_and_saves_xlsx_as_new_target() {
-    // #124（Seam 1）：存檔目標只認 .xlsx。`:w`／`:wq` 對非 .xlsx 目標在寫檔
-    // 前拒絕，活頁簿與存檔目標不變；`:w out.xlsx` 另存成功。
+fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
+    // #166（Seam 1）：CSV 是存檔格式；`:w`／`:wq` 寫回作用中工作表的值，
+    // `.xls`／`.txt`／無副檔名仍在寫檔前拒絕，活頁簿與存檔目標不變。
     use crate::model::Value;
     let csv = write_csv_fixture("data.csv", "a,b\n1,2\n");
     let bytes_before = std::fs::read(&csv).expect("read csv fixture");
     let dir = csv.parent().expect("fixture has a dir").to_path_buf();
+    let out_csv = dir.join("out.csv");
     let out_xlsx = dir.join("out.xlsx");
     let msg = crate::format::SAVE_TARGET_REASON;
 
@@ -27,37 +28,52 @@ fn colon_w_refuses_non_xlsx_targets_and_saves_xlsx_as_new_target() {
     assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
     assert_eq!(h.state.file_path(), Some(csv.as_path()));
 
-    // 無參數 `:w`：目標是 CSV → 不寫檔。
+    // 無參數 `:w`：寫回 CSV；沒有公式或多表，無損存檔不警告。
     assert!(!type_cmd(&mut h, "w"));
-    assert_eq!(h.state.status(), Some(msg));
     assert_eq!(
-        h.state.file_path(),
-        Some(csv.as_path()),
-        "rejected save must keep the CSV save target"
+        h.state.status(),
+        Some(format!("已存檔 {}", csv.display()).as_str())
     );
     assert_eq!(
-        std::fs::read(&csv).expect("read csv after rejected save"),
+        std::fs::read(&csv).expect("read csv after save"),
         bytes_before,
-        "rejected save must not write the CSV file"
+        "an unchanged CSV must round-trip byte for byte"
     );
     assert!(!h.state.is_dirty());
 
-    // 任何文件 `:w <非 xlsx>`：拒絕，且不得先換存檔目標才失敗。
+    // `:w out.csv`：另存成功、存檔目標換過去，內容是作用中工作表。
+    assert!(!type_cmd(&mut h, &format!("w {}", out_csv.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_csv.display()).as_str())
+    );
+    assert_eq!(h.state.file_path(), Some(out_csv.as_path()));
+    assert_eq!(
+        std::fs::read(&out_csv).expect("read saved csv"),
+        b"a,b\n1,2\n"
+    );
+
+    // 非存檔格式：拒絕、訊息帶路徑、存檔目標與磁碟都不動。
     for target in [
-        dir.join("out.csv"),
         dir.join("out.xls"),
         dir.join("out.txt"),
         dir.join("no-extension"),
     ] {
+        let expected = format!("{}：{}", msg, target.display());
         assert!(
             !type_cmd(&mut h, &format!("w {}", target.display())),
             "{}",
             target.display()
         );
-        assert_eq!(h.state.status(), Some(msg), "{}", target.display());
+        assert_eq!(
+            h.state.status(),
+            Some(expected.as_str()),
+            "{}",
+            target.display()
+        );
         assert_eq!(
             h.state.file_path(),
-            Some(csv.as_path()),
+            Some(out_csv.as_path()),
             "rejected save-as must not move the save target: {}",
             target.display()
         );
@@ -68,18 +84,16 @@ fn colon_w_refuses_non_xlsx_targets_and_saves_xlsx_as_new_target() {
         );
     }
 
-    // `:wq <非 xlsx>` 同樣拒絕，不離開。
-    let out_csv = dir.join("out.csv");
-    assert!(!type_cmd(&mut h, &format!("wq {}", out_csv.display())));
-    assert_eq!(h.state.status(), Some(msg));
-    assert_eq!(h.state.file_path(), Some(csv.as_path()));
-    assert!(!out_csv.exists());
-    // 無參數 `:wq` 在 CSV 文件上也不寫檔、不離開。
-    assert!(!type_cmd(&mut h, "wq"));
-    assert_eq!(h.state.status(), Some(msg));
-    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    // `:wq <非存檔>` 同樣拒絕，不離開。
+    let rejected = dir.join("out.xls");
+    assert!(!type_cmd(&mut h, &format!("wq {}", rejected.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("{}：{}", msg, rejected.display()).as_str())
+    );
+    assert_eq!(h.state.file_path(), Some(out_csv.as_path()));
 
-    // `:w <x>.xlsx`：寫出成功才更新存檔目標與未存檔基準。
+    // `:w <x>.xlsx`：仍可另存；成功後 `:w` 走新目標。
     assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
     assert_eq!(
         h.state.status(),
@@ -91,54 +105,51 @@ fn colon_w_refuses_non_xlsx_targets_and_saves_xlsx_as_new_target() {
     assert_eq!(back.sheets[0].name, "data");
     assert_eq!(back.sheets[0].get(0, 0).value, Value::Text("a".to_string()));
     assert_eq!(back.sheets[0].get(1, 1).value, Value::Number(2.0));
-    // 存檔後 `:w` 走新目標，不再被守衛擋。
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(
         h.state.status(),
         Some(format!("已存檔 {}", out_xlsx.display()).as_str())
     );
 
-    // 存檔目標不是 xlsx 的文件，`:w <非 xlsx>` 同樣被拒且目標不變。
+    // 未命名的空白簿也能直接另存 CSV（新檔用預設寫出慣例）。
     let mut fresh = Harness::new(80, 20);
-    let previous = dir.join("previous.xlsx");
-    fresh.stage_file_path(previous.clone());
     fresh.press(KeyCode::Char('i'));
     type_str(&mut fresh, "draft");
     fresh.press(KeyCode::Esc);
-    assert!(fresh.state.is_dirty());
-    for target in [&out_csv, &dir.join("draft.xls")] {
-        assert!(!type_cmd(&mut fresh, &format!("w {}", target.display())));
-        assert_eq!(fresh.state.status(), Some(msg));
-        assert_eq!(
-            fresh.state.file_path(),
-            Some(previous.as_path()),
-            "rejected save-as must not move a non-CSV target either"
-        );
-        assert!(fresh.state.is_dirty(), "rejected save must stay dirty");
-    }
+    let fresh_csv = dir.join("draft.csv");
+    assert!(!type_cmd(&mut fresh, &format!("w {}", fresh_csv.display())));
+    assert_eq!(fresh.state.file_path(), Some(fresh_csv.as_path()));
+    assert_eq!(std::fs::read(&fresh_csv).expect("read new csv"), b"draft\n");
     cleanup_csv_fixture(&csv);
 }
 
 #[test]
-fn colon_new_rejects_non_xlsx_target_and_keeps_document() {
-    // #124（Seam 1）：只有 .xlsx 能當新檔的存檔目標；文件、存檔目標不變，
-    // `:new!` 也不能繞過。
+fn colon_new_admits_csv_targets_and_rejects_non_save_targets() {
+    // #166（Seam 1）：`:new data.csv` 放行（空白簿、存檔目標就是它）；
+    // `.xls`／`.txt`／無副檔名仍拒；已存在的 csv 是「檔案已存在」。
     let existing_csv = write_csv_fixture("taken.csv", "a\n");
     let dir = existing_csv
         .parent()
         .expect("fixture has a dir")
         .to_path_buf();
+    let new_csv = dir.join("new.csv");
     let new_xlsx = dir.join("new.xlsx");
     let mut h = Harness::new(120, 20);
     put_cell(&mut h, 0, 0, "keep");
-    let before = h.state.workbook_snapshot();
 
-    for target in [
-        dir.join("new.csv"),
-        dir.join("data.xls"),
-        dir.join("data.txt"),
-        dir.join("data"),
-    ] {
+    // CSV 新檔：空白簿、存檔目標＝路徑、不建檔。
+    assert!(!type_cmd(&mut h, &format!("new {}", new_csv.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("新檔：{}", new_csv.display()).as_str())
+    );
+    assert_eq!(h.state.file_path(), Some(new_csv.as_path()));
+    assert_eq!(h.state.workbook_snapshot(), crate::model::Workbook::new());
+    assert!(!new_csv.exists(), ":new must not write the file");
+
+    // 非存檔格式：文件、存檔目標都不變，`:new!` 也不能繞過。
+    let before = h.state.workbook_snapshot();
+    for target in [dir.join("data.xls"), dir.join("data.txt"), dir.join("data")] {
         let msg = format!(
             "{}：{}",
             crate::format::SAVE_TARGET_REASON,
@@ -158,7 +169,7 @@ fn colon_new_rejects_non_xlsx_target_and_keeps_document() {
         );
         assert_eq!(
             h.state.file_path(),
-            None,
+            Some(new_csv.as_path()),
             "save target must not change: {}",
             target.display()
         );
@@ -174,12 +185,8 @@ fn colon_new_rejects_non_xlsx_target_and_keeps_document() {
         assert_eq!(h.state.workbook_snapshot(), before);
     }
 
-    // 已存在的非 xlsx 也給存檔目標訊息，不先報「檔案已存在」。
-    let msg_existing = format!(
-        "{}：{}",
-        crate::format::SAVE_TARGET_REASON,
-        existing_csv.display()
-    );
+    // 已存在的存檔格式也給「檔案已存在」，不是存檔目標訊息。
+    let msg_existing = format!("檔案已存在：{}（用 :e 開啟）", existing_csv.display());
     assert!(!type_cmd(
         &mut h,
         &format!("new {}", existing_csv.display())
@@ -447,15 +454,11 @@ fn save_rebuild_warning_is_not_written_to_the_log() {
 // ---- 說明文字（#129） ----
 
 #[test]
-fn colon_help_says_only_xlsx_can_be_saved() {
-    // #129（Seam 2）：`:help` 是一行狀態列，開頭先列出全部 11 個副檔名，再
-    // 接共用的存檔規則；100 欄的狀態列前段就看得到兩者（完整命令清單在
-    // `state.status()` 斷言）。
-    const EXTENSIONS: [&str; 11] = [
-        "xlsx", "xlsm", "xltx", "xltm", "xlam", "xls", "xlt", "xla", "xlsb", "ods", "csv",
-    ];
-    const LIST: &str = "xlsx/xlsm/xltx/xltm/xlam/xls/xlt/xla/xlsb/ods/csv";
-    let message_prefix = format!("{LIST}；{}", crate::format::SAVE_TARGET_REASON);
+fn colon_help_says_xlsx_and_csv_can_be_saved() {
+    // #129、#166（Seam 2）：`:help` 是一行狀態列，開頭是省略的格式清單與
+    // 共用的存檔規則；100 欄的狀態列前段就看得到兩者（完整清單在 `-h`）。
+    const PREFIX: &str = "xlsx/…/csv";
+    let message_prefix = format!("{PREFIX}；{}", crate::format::SAVE_TARGET_REASON);
     let status_prefix = format!("[N][vim:on] Sheet1!A1 [1/1]  {message_prefix}");
     assert!(
         crate::text::display_width(&status_prefix) <= 100,
@@ -468,12 +471,12 @@ fn colon_help_says_only_xlsx_can_be_saved() {
     let msg = h.state.status().unwrap_or_default().to_string();
     assert!(
         msg.starts_with(&message_prefix),
-        ":help must start with the extension list and the save rule, got: {msg}"
+        ":help must start with the format list and the save rule, got: {msg}"
     );
-    for extension in EXTENSIONS {
+    for extension in ["xlsx", "csv"] {
         assert!(
             msg.contains(extension),
-            ":help must list the {extension} extension, got: {msg}"
+            ":help must name the {extension} extension, got: {msg}"
         );
     }
     assert!(
@@ -487,12 +490,6 @@ fn colon_help_says_only_xlsx_can_be_saved() {
     );
     h.render();
     let rendered = &h.status_rows()[0];
-    for extension in EXTENSIONS {
-        assert!(
-            rendered.contains(extension),
-            ":help must render the {extension} extension in 100 columns, got: {rendered}"
-        );
-    }
     assert!(
         rendered.contains(crate::format::SAVE_TARGET_REASON),
         ":help must render the save-target rule in 100 columns, got: {rendered}"
@@ -719,7 +716,7 @@ fn colon_help_lists_commands_in_status() {
     // #129：狀態列只截斷、不換行；80 欄看得到開頭的格式清單前段，
     // 完整命令清單已在 `state.status()` 斷言。
     assert!(
-        compact.contains("xlsx/xlsm/xltx"),
+        compact.contains("xlsx/…/csv"),
         "help must render the format list in the status bar:\n{text}"
     );
 }
@@ -1040,5 +1037,338 @@ fn user_errors_surface_in_status_and_log() {
     assert!(
         log_text.contains("WARN") && log_text.contains("1 條公式無法解析"),
         "skipped 須寫 log，got:\n{log_text}"
+    );
+}
+
+// ---- CSV 寫回（#166） ----
+
+#[test]
+fn colon_w_writes_csv_values_and_reopens_with_the_same_types() {
+    // #166 驗收（Seam 1）：讀 data.csv → 改 → `:w` 覆寫原檔；數字／日期／
+    // 布林／文字重開後值一致；狀態列 `已存檔 <path>`。
+    use crate::model::Value;
+    let path = write_csv_fixture("values.csv", "text,42\ntrue,2024-01-02\n");
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(
+        h.state.value(0, 1),
+        Value::Number(42.0),
+        "setup: numbers classify on open"
+    );
+
+    edit_commit(&mut h, 0, 0, "changed");
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", path.display()).as_str())
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read saved csv"),
+        b"changed,42\nTRUE,2024-01-02\n"
+    );
+
+    let back = crate::io::load_workbook(&path).expect("saved csv must reopen");
+    assert_eq!(
+        back.sheets[0].get(0, 0).value,
+        Value::Text("changed".to_string())
+    );
+    assert_eq!(back.sheets[0].get(0, 1).value, Value::Number(42.0));
+    assert_eq!(back.sheets[0].get(1, 0).value, Value::Bool(true));
+    assert_eq!(
+        back.sheets[0].get(1, 1).value,
+        Value::Date("2024-01-02".to_string())
+    );
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_w_csv_keeps_the_source_encoding_bom_and_line_endings() {
+    // #166 驗收（Seam 1）：寫出慣例沿用來源檔——Big5＋CRLF 寫回仍是 Big5、
+    // 仍是 CRLF、仍帶原本的 BOM 狀態；UTF-8 無 BOM 不會長出 BOM。
+    let big5_text = "姓名,備註\r\n小明,ok\r\n";
+    let big5 = encoding_rs::BIG5.encode(big5_text).0.into_owned();
+    let path = write_csv_fixture("big5.csv", &big5);
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e ++enc=big5 {}", path.display())
+    ));
+    edit_commit(&mut h, 1, 1, "台北");
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        std::fs::read(&path).expect("read saved big5 csv"),
+        encoding_rs::BIG5
+            .encode("姓名,備註\r\n小明,台北\r\n")
+            .0
+            .into_owned()
+    );
+    cleanup_csv_fixture(&path);
+
+    let utf8 = write_csv_fixture("utf8.csv", b"a,b\n1,2\n");
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", utf8.display())));
+    edit_commit(&mut h, 0, 0, "x");
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        std::fs::read(&utf8).expect("read saved utf8 csv"),
+        b"x,b\n1,2\n",
+        "a BOM-less source must not grow a BOM"
+    );
+    cleanup_csv_fixture(&utf8);
+}
+
+#[test]
+fn colon_w_encoding_override_is_csv_only_and_becomes_the_document_encoding() {
+    // #166 驗收（Seam 1）：`:w ++enc=` 省略路徑時寫回目前存檔目標；來源
+    // 編碼表示不了某字元時拒絕並指出編碼與格位址、磁碟不變；成功後成為
+    // 文件的編碼；用在 `.xlsx` 目標時拒絕。
+    let path = write_csv_fixture("override.csv", "name\nok\n");
+    let before = std::fs::read(&path).expect("read csv before");
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    edit_commit(&mut h, 0, 0, "😀");
+    assert!(!type_cmd(&mut h, "w ++enc=big5"));
+    assert_eq!(h.state.status(), Some("big5 無法表示 A1 的字元"));
+    assert_eq!(
+        std::fs::read(&path).expect("read csv after refusal"),
+        before,
+        "a refused encoding must leave the file untouched"
+    );
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+
+    assert!(!type_cmd(&mut h, "w ++enc=utf-8"));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", path.display()).as_str())
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read utf-8 csv"),
+        "😀\nok\n".as_bytes()
+    );
+
+    // 成功後編碼成為文件的；下一次無參數 `:w` 沿用 big5。
+    edit_commit(&mut h, 0, 0, "高雄");
+    assert!(!type_cmd(&mut h, "w ++enc=big5"));
+    edit_commit(&mut h, 0, 0, "台北");
+    assert!(!type_cmd(&mut h, "w"));
+    let bytes = std::fs::read(&path).expect("read big5 csv");
+    assert_eq!(
+        encoding_rs::BIG5
+            .decode_without_bom_handling_and_without_replacement(&bytes)
+            .expect("the document must keep big5"),
+        "台北\nok\n"
+    );
+
+    // `.xlsx` 目標：`++enc` 不適用，拒絕且不寫檔。
+    let out = path.parent().expect("fixture dir").join("out.xlsx");
+    assert!(!type_cmd(
+        &mut h,
+        &format!("w ++enc=big5 {}", out.display())
+    ));
+    assert_eq!(h.state.status(), Some("編碼只適用於 CSV 檔"));
+    assert!(!out.exists(), "an xlsx target must not be written");
+    // 未知編碼與缺名稱都是用法錯誤。
+    assert!(!type_cmd(&mut h, "w ++enc=koi8-r"));
+    assert_eq!(h.state.status(), Some("不支援的編碼：koi8-r"));
+    assert!(!type_cmd(&mut h, "w ++enc="));
+    assert_eq!(h.state.status(), Some("用法：:w [++enc=<編碼>] [路徑]"));
+    cleanup_csv_fixture(&path);
+}
+
+#[test]
+fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
+    // #166 驗收（Seam 1）：CSV 警告只在這次寫出真的會丟東西時出現（公式或
+    // 多表），先警告、再 `:w` 才寫；目標被拒不得消耗警告。
+    let dir = TempDir::new("csv-warning");
+    let out = dir.join("plain.csv");
+    let mut h = Harness::new(200, 24);
+    put_cell(&mut h, 0, 0, "plain");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str()),
+        "a lossless CSV save must not warn"
+    );
+    assert_eq!(std::fs::read(&out).expect("read plain csv"), b"plain\n");
+
+    // 公式：值取代公式；第一次只警告、不寫。
+    edit_commit(&mut h, 1, 0, "=1+1");
+    let formula_out = dir.join("formula.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", formula_out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some("CSV 只寫值，公式會變成值。再 :w 確認")
+    );
+    assert!(!formula_out.exists(), "the warning must not write");
+    assert!(!type_cmd(&mut h, &format!("w {}", formula_out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", formula_out.display()).as_str())
+    );
+    let bytes = std::fs::read(&formula_out).expect("read formula csv");
+    assert_eq!(
+        bytes, b"plain\n2\n",
+        "the formula writes its computed value"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains('='),
+        "CSV never writes formula text"
+    );
+
+    // 多表：只寫作用中工作表；組合警告用同一句。
+    assert!(!type_cmd(&mut h, "sheetnew Extra"));
+    assert_eq!(h.state.active_sheet(), 1);
+    let sheets_out = dir.join("sheets.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", sheets_out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some("CSV 只寫作用中工作表，其餘 1 張不存。再 :w 確認")
+    );
+    assert!(!sheets_out.exists());
+    assert!(!type_cmd(&mut h, &format!("w {}", sheets_out.display())));
+    assert_eq!(std::fs::read(&sheets_out).expect("read sheets csv"), b"");
+
+    // 兩者同時：組合句；被拒的目標不消耗警告。
+    edit_commit(&mut h, 0, 0, "=2+2");
+    let both_out = dir.join("both.csv");
+    let rejected = dir.join("refused.txt");
+    assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "{}：{}",
+                crate::format::SAVE_TARGET_REASON,
+                rejected.display()
+            )
+            .as_str()
+        )
+    );
+    assert!(!type_cmd(&mut h, &format!("w {}", both_out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some("CSV 只寫作用中工作表，其餘 1 張不存；只寫值，公式會變成值。再 :w 確認")
+    );
+    assert!(!both_out.exists());
+    assert!(!type_cmd(&mut h, &format!("w {}", both_out.display())));
+    assert_eq!(std::fs::read(&both_out).expect("read both csv"), b"4\n");
+}
+
+#[test]
+fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
+    // #166 驗收（Seam 1）：xlsx（2 表＋公式）`:w out.csv` 第一次只警告、
+    // 不寫檔；第二次寫作用中工作表的值，輸出只有一表、無公式。
+    use crate::model::{Cell, Formula, Value, Workbook};
+    let dir = TempDir::new("csv-from-xlsx");
+    let source = dir.join("book.xlsx");
+    let mut wb = Workbook::new();
+    wb.sheets[0].set(0, 0, Cell::from_input("top")).unwrap();
+    wb.sheets[0]
+        .set(
+            0,
+            1,
+            Cell {
+                formula: Some(Formula::new("=1+1")),
+                value: Value::Number(2.0),
+            },
+        )
+        .unwrap();
+    let second = wb.add_sheet("second").expect("add a second sheet");
+    wb.sheets[second]
+        .set(0, 0, Cell::from_input("other"))
+        .unwrap();
+    crate::io::save_workbook(&wb, &source).expect("write the xlsx fixture");
+
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
+    assert_eq!(h.state.sheet_count(), 2);
+    let out = dir.join("out.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some("CSV 只寫作用中工作表，其餘 1 張不存；只寫值，公式會變成值。再 :w 確認")
+    );
+    assert!(!out.exists(), "the first :w must not write the CSV");
+
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    let bytes = std::fs::read(&out).expect("read the exported CSV");
+    assert_eq!(
+        bytes, b"top,2\n",
+        "only the active sheet's values are written"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains('='),
+        "the CSV must not carry formula text"
+    );
+
+    let back = crate::io::load_workbook(&out).expect("the exported CSV must reopen");
+    assert_eq!(back.sheet_count(), 1, "CSV carries exactly one sheet");
+    assert_eq!(back.sheets[0].name, "out");
+    assert_eq!(
+        back.sheets[0].get(0, 0).value,
+        Value::Text("top".to_string())
+    );
+    assert_eq!(back.sheets[0].get(0, 1).value, Value::Number(2.0));
+    assert_eq!(back.sheets[0].get(0, 1).formula, None);
+}
+
+#[test]
+fn csv_save_does_not_consume_an_xlsx_rebuild_warning() {
+    // #165、#166：CSV 寫出不重建來源，不能吃掉之後 `.xlsx` 存檔的一次性
+    // 重建警告。
+    use crate::model::{Cell, Workbook};
+    let dir = TempDir::new("csv-keeps-rebuild-warning");
+    let source = dir.join("book.xlsx");
+    let mut wb = Workbook::new();
+    wb.sheets[0]
+        .set(0, 0, Cell::from_input("value"))
+        .expect("in-bounds cell");
+    crate::io::save_workbook(&wb, &source).expect("write the xlsx fixture");
+
+    let mut h = Harness::new(160, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+    let out_csv = dir.join("out.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out_csv.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_csv.display()).as_str())
+    );
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a CSV save must leave the xlsx rebuild warning pending"
+    );
+
+    let out_xlsx = dir.join("out.xlsx");
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out_xlsx.display()));
+    assert!(!out_xlsx.exists(), "the rebuild warning must not write");
+    assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out_xlsx.display()).as_str())
+    );
+    assert!(!h.state.save_rebuild_warning_pending());
+}
+
+#[test]
+fn csv_new_document_saves_with_the_default_convention() {
+    // #166：新檔 CSV 用 UTF-8 無 BOM、LF；`:new data.csv` 之後 `:w` 直接寫。
+    let dir = TempDir::new("csv-new-default");
+    let path = dir.join("data.csv");
+    let mut h = Harness::new(160, 24);
+    assert!(!type_cmd(&mut h, &format!("new {}", path.display())));
+    put_cell(&mut h, 0, 0, "姓名");
+    put_cell(&mut h, 1, 0, "小明");
+    assert!(!type_cmd(&mut h, "w"));
+    let bytes = std::fs::read(&path).expect("read new csv");
+    assert_eq!(bytes, "姓名\n小明\n".as_bytes());
+    assert!(
+        !bytes.starts_with(b"\xEF\xBB\xBF"),
+        "a new CSV must not grow a BOM"
     );
 }

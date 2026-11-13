@@ -248,7 +248,7 @@ excel-rs — 終端機試算表（Vim 風格操控）
   <檔案>  開啟既有的檔案，或建立以該路徑為存檔目標的新檔（父目錄須存在）。
 
 支援格式：.xlsx .xlsm .xltx .xltm .xlam .xls .xlt .xla .xlsb .ods .csv
-  以上皆可開啟；只有 .xlsx 能存，其他格式為唯讀，存檔請用 :w <檔名>.xlsx
+  以上皆可開啟；只有 .xlsx 與 .csv 能存，其餘格式唯讀（存檔請用 :w <檔名>.xlsx）
 
 選項：
   --encoding <編碼>  CSV 檔案的編碼（--encoding=<編碼> 同義）；只適用於單一
@@ -333,10 +333,10 @@ mod tests {
 
     #[test]
     fn missing_file_in_existing_directory_becomes_new_at() {
-        // #124：缺檔的存檔目標只認 .xlsx，副檔名不分大小寫。
+        // #124、#166：缺檔的存檔目標是 .xlsx 與 .csv，副檔名不分大小寫。
         let dir = unique_temp_path("resolve-new");
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["book.xlsx", "BOOK.XLSX"] {
+        for name in ["book.xlsx", "BOOK.XLSX", "data.csv", "DATA.CSV"] {
             let path = dir.join(name);
             let resolved = resolve_startup(auto(path.clone())).unwrap();
             assert_eq!(
@@ -349,12 +349,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_non_xlsx_targets_are_startup_errors_not_new_targets() {
-        // #124：`.csv`／`.xls`／`.txt`／無副檔名都不能當新檔的存檔目標；
+    fn missing_non_save_targets_are_startup_errors_not_new_targets() {
+        // #124、#166：`.xls`／`.txt`／無副檔名都不能當新檔的存檔目標；
         // 啟動解析就擋，訊息中的路徑只出現一次，也不建立檔案。
-        let dir = unique_temp_path("resolve-non-xlsx");
+        let dir = unique_temp_path("resolve-non-save-target");
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["data.csv", "data.xls", "data.txt", "data"] {
+        for name in ["data.xls", "data.txt", "data"] {
             let path = dir.join(name);
             let err = resolve_startup(auto(path.clone())).unwrap_err();
             assert_eq!(
@@ -660,23 +660,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_csv_with_encoding_is_still_the_save_target_refusal() {
-        // #140：`--encoding` 搭配不存在的 .csv 不是用法錯誤；沿用既有的
-        // 存檔目標拒絕（exit 1 在 tests/cli.rs），也不建立檔案。
+    fn missing_csv_with_encoding_is_admitted_as_a_new_target() {
+        // #140、#166：`--encoding` 搭配不存在的 .csv 不是用法錯誤，也不再是
+        // 存檔目標拒絕：CSV 是存檔格式，缺檔就是新檔目標，不建立檔案。
         let dir = unique_temp_path("resolve-encoding-missing");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("missing.csv");
-        let err = resolve_startup(Invocation::File(
+        let resolved = resolve_startup(Invocation::File(
             path.clone(),
             EncodingChoice::Explicit(FileEncoding::Big5),
         ))
-        .unwrap_err();
+        .unwrap();
         assert_eq!(
-            err.to_string(),
-            format!(
-                "excel-rs: 開啟失敗：{}：{}",
-                path.display(),
-                crate::format::SAVE_TARGET_REASON
+            resolved,
+            admitted(
+                Admitted::New(path.clone()),
+                EncodingChoice::Explicit(FileEncoding::Big5)
             )
         );
         assert!(!path.exists(), "resolution must not create the CSV");

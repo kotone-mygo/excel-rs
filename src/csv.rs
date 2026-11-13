@@ -1,6 +1,7 @@
 //! CSV 讀取器與來源（#96、#97、ADR-0020、#130）：吃 `BufRead`、回傳列與
 //! 欄位文字；[`CsvSource`] 是讀取接縫的一個來源，負責開檔、欄位分類、工作表
-//! 名與截斷摘要。
+//! 名與截斷摘要。它同時判出來源檔的寫出慣例（編碼、BOM、換行；#166），
+//! 交給文件在 `:w` 時沿用。
 //!
 //! 方言政策由 ADR-0020 擁有，這裡是唯一實作。組裝政策（空簿兜底、
 //! `MAX_SHEETS`、單表容忍、摘要合併）不在這裡，由 [`crate::load::assemble`]
@@ -34,7 +35,9 @@
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
-use crate::encoding::{self, EncodingChoice, EncodingOutcome, FileEncoding};
+use crate::encoding::{
+    self, EncodingChoice, EncodingOutcome, FileEncoding, LineEnding, WriteConvention,
+};
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{CsvTruncation, LoadError, LoadSummary, SheetLoad, Source};
 use crate::model::{Cell, Worksheet};
@@ -173,6 +176,10 @@ pub(crate) struct CsvRows {
     pub(crate) cols_truncated: bool,
     /// 這次把位元組讀成文字用的編碼（#138）。
     pub(crate) encoding: FileEncoding,
+    /// 檔首是否帶 UTF-8 BOM（#166）：寫回時沿用。
+    pub(crate) bom: bool,
+    /// 來源檔的換行（#166）：第一個引號外的列分隔；寫回時沿用。
+    pub(crate) line_ending: LineEnding,
 }
 
 /// 逐列讀取 CSV：回傳已剖析的列與兩個截斷旗標；上限由呼叫端傳入。
@@ -226,6 +233,9 @@ pub(crate) fn read_rows<R: BufRead>(
     let mut in_quotes = false;
     let mut rows_truncated = false;
     let mut cols_truncated = false;
+    // #166：寫出慣例的換行取第一個引號外的列分隔；引號內的 CR／LF 是欄位
+    // 內容，不是檔案的列分隔。單獨 CR 沒有 LF 可辨，寫回時正規化成 LF。
+    let mut line_ending: Option<LineEnding> = None;
 
     // 每次只讀一列（含換行）進 `line`；引號內換行是欄位內容，狀態跨列延續。
     let mut line: Vec<u8> = Vec::new();
@@ -295,6 +305,13 @@ pub(crate) fn read_rows<R: BufRead>(
                     field_start = offset + i;
                 }
                 b'\r' | b'\n' => {
+                    line_ending.get_or_insert(
+                        if byte == b'\r' && line.get(i + 1) == Some(&b'\n') {
+                            LineEnding::CrLf
+                        } else {
+                            LineEnding::Lf
+                        },
+                    );
                     push_field(
                         &mut fields,
                         &mut field,
@@ -339,6 +356,8 @@ pub(crate) fn read_rows<R: BufRead>(
         rows_truncated,
         cols_truncated,
         encoding,
+        bom: bom_len > 0,
+        line_ending: line_ending.unwrap_or_default(),
     })
 }
 
@@ -437,6 +456,8 @@ pub(crate) struct CsvSource {
     truncation: CsvTruncation,
     /// 這次開啟用的編碼與來源（#138）；`Source::encoding` 讀它。
     encoding: Option<EncodingOutcome>,
+    /// 這次開啟判定的寫出慣例（#166）：`Source::write_convention` 讀它。
+    convention: WriteConvention,
 }
 
 impl CsvSource {
@@ -494,6 +515,11 @@ impl CsvSource {
                 encoding: parsed.encoding,
                 origin: choice.origin(),
             }),
+            convention: WriteConvention {
+                encoding: parsed.encoding,
+                bom: parsed.bom,
+                eol: parsed.line_ending,
+            },
         })
     }
 }
@@ -505,6 +531,10 @@ impl Source for CsvSource {
 
     fn encoding(&self) -> Option<EncodingOutcome> {
         self.encoding
+    }
+
+    fn write_convention(&self) -> Option<WriteConvention> {
+        Some(self.convention)
     }
 
     fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
