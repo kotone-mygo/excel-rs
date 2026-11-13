@@ -12,7 +12,7 @@ use calamine::{CellErrorType, Data, DataRef};
 use thiserror::Error;
 
 use crate::encoding::{EncodingOutcome, WriteConvention};
-use crate::model::{Cell, CellError, Formula, MAX_SHEETS, Value, Workbook, Worksheet};
+use crate::model::{Cell, CellError, Formula, MAX_SHEETS, MergeRect, Value, Workbook, Worksheet};
 
 /// 讀取領域錯誤（#91、#124–#128）。
 ///
@@ -296,13 +296,17 @@ impl LoadSummary {
     }
 }
 
-/// 一張表的讀取結果：模型的工作表，加上這張表貢獻的摘要。
+/// 一張表的讀取結果：模型的工作表，加上這張表貢獻的摘要與原始合併矩形。
 #[derive(Debug)]
 pub(crate) struct SheetLoad {
     /// 這張表讀到的 Cells（稀疏）。
     pub(crate) worksheet: Worksheet,
     /// 這張表貢獻的摘要；`assemble` 只在讀取成功時合併。
     pub(crate) summary: LoadSummary,
+    /// 來源回報的原始合併矩形（未驗證、未套用；ADR-0029）。`assemble` 是唯一
+    /// 的驗證與套用點（[`Worksheet::apply_load_merges`]），格式模組不得自己
+    /// 套用或清除覆蓋格。xlsb／ods 沒有合併 API，永遠回空清單。
+    pub(crate) merges: Vec<MergeRect>,
 }
 
 /// 一次開檔的結果（#130）：呼叫端只看這個型別，不再拆 tuple。
@@ -367,8 +371,11 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
     for name in names {
         match source.read_sheet(&name) {
             Ok(loaded) => {
+                let mut worksheet = loaded.worksheet;
                 summary.merge(loaded.summary);
-                sheets.push(loaded.worksheet);
+                // 格先載入、合併後套用（套用會清掉覆蓋格；D5）。
+                worksheet.apply_load_merges(loaded.merges);
+                sheets.push(worksheet);
             }
             // 與舊 loader 的容忍政策相同：單表讀不動留同名空表，開檔不失敗
             // （ADR-0025）。
@@ -387,11 +394,14 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
 mod tests {
     use super::*;
 
-    /// 可設定的假來源：表名、每張表是否失敗、每張表貢獻的摘要，以及讀表次數。
+    /// 可設定的假來源：表名、每張表是否失敗、每張表貢獻的摘要、額外格與原始
+    /// 合併矩形，以及讀表次數。
     struct FakeSource {
         names: Vec<String>,
         fail: Vec<bool>,
         summaries: Vec<LoadSummary>,
+        cells: Vec<Vec<((usize, usize), Cell)>>,
+        merges: Vec<Vec<MergeRect>>,
         reads: usize,
     }
 
@@ -402,6 +412,8 @@ mod tests {
                 names,
                 fail: vec![false; count],
                 summaries: vec![LoadSummary::default(); count],
+                cells: vec![Vec::new(); count],
+                merges: vec![Vec::new(); count],
                 reads: 0,
             }
         }
@@ -426,9 +438,15 @@ mod tests {
             worksheet
                 .set(0, 0, Cell::from_input(name))
                 .expect("the fake sheet's A1 is in bounds");
+            for ((row, col), cell) in &self.cells[index] {
+                worksheet
+                    .set(*row, *col, cell.clone())
+                    .expect("fake sheet cells are in bounds");
+            }
             Ok(SheetLoad {
                 worksheet,
                 summary: self.summaries[index],
+                merges: self.merges[index].clone(),
             })
         }
     }
@@ -541,6 +559,60 @@ mod tests {
         let mut source = FakeSource::from_names(vec!["plain".to_string()]);
         let loaded = assemble(&mut source).expect("open");
         assert_eq!(loaded.summary, LoadSummary::default());
+    }
+
+    #[test]
+    fn assemble_applies_merges_after_cells_and_clears_covered_values() {
+        // #168／ADR-0029：來源只回原始矩形，套用與清除覆蓋格只在 `assemble`。
+        let mut source = FakeSource::from_names(vec!["merged".to_string()]);
+        source.cells[0] = vec![
+            ((0, 1), Cell::from_input("covered")),
+            ((0, 2), Cell::from_input("covered")),
+        ];
+        source.merges[0] = vec![MergeRect::new(0, 0, 0, 2)];
+        let loaded = assemble(&mut source).expect("open");
+        let sheet = &loaded.workbook.sheets[0];
+        assert_eq!(sheet.merges(), &[MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(
+            sheet.get(0, 0).value,
+            Value::Text("merged".to_string()),
+            "the anchor keeps the loaded value"
+        );
+        assert_eq!(sheet.get(0, 1), Cell::default(), "covered value is cleared");
+        assert_eq!(sheet.get(0, 2), Cell::default(), "covered value is cleared");
+    }
+
+    #[test]
+    fn assemble_applies_merges_in_file_order_and_drops_invalid_ones() {
+        let mut source = FakeSource::from_names(vec!["merged".to_string()]);
+        source.cells[0] = vec![((0, 3), Cell::from_input("kept"))];
+        source.merges[0] = vec![
+            MergeRect::new(0, 0, 0, 2),
+            MergeRect::new(0, 2, 0, 3), // 與前者重疊：丟棄，先出現者勝
+            MergeRect::new(0, 0, 0, 0), // 單格：丟棄
+            MergeRect::new(2, 0, 1, 0), // 反向：丟棄
+        ];
+        let loaded = assemble(&mut source).expect("open");
+        let sheet = &loaded.workbook.sheets[0];
+        assert_eq!(
+            sheet.merges(),
+            &[MergeRect::new(0, 0, 0, 2)],
+            "only the first valid region is applied"
+        );
+        assert_eq!(
+            sheet.get(0, 3).value,
+            Value::Text("kept".to_string()),
+            "a dropped region must not clear its cells"
+        );
+    }
+
+    #[test]
+    fn assemble_keeps_no_merges_when_a_sheet_fails() {
+        let mut source = FakeSource::from_names(vec!["broken".to_string()]);
+        source.merges[0] = vec![MergeRect::new(0, 0, 0, 2)];
+        source.fail[0] = true;
+        let loaded = assemble(&mut source).expect("open");
+        assert!(loaded.workbook.sheets[0].merges().is_empty());
     }
 
     #[test]

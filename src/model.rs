@@ -433,7 +433,6 @@ pub struct MergeRect {
     pub right: usize,
 }
 
-#[allow(dead_code)] // 載入／顯示在 #168 的後續 commit 接線；先定義模型介面。
 impl MergeRect {
     /// 建立矩形（不正規化；`top <= bottom`、`left <= right` 由 [`Self::is_valid`] 檢查）。
     pub fn new(top: usize, left: usize, bottom: usize, right: usize) -> Self {
@@ -581,7 +580,6 @@ impl Worksheet {
     ///
     /// 排序是儲存不變量：`apply_load_merges` 與之後的建立路徑都在寫入後排序，
     /// 所以 `file_content` 的穩定排序與 undo 快照相等性可以直接沿用。
-    #[allow(dead_code)] // 檔案內容投影與顯示層接著使用。
     pub fn merges(&self) -> &[MergeRect] {
         &self.merges
     }
@@ -630,7 +628,6 @@ impl Worksheet {
     ///
     /// 驗證與套用只存在這裡：來源只回原始矩形（ADR-0029），建立路徑（#170）
     /// 重用同一組規則。
-    #[allow(dead_code)] // `load::assemble` 接著接線（#168 的讀取 commit）。
     pub(crate) fn apply_load_merges(&mut self, raw: impl IntoIterator<Item = MergeRect>) -> usize {
         let mut discarded = 0;
         for merge in raw {

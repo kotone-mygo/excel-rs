@@ -81,6 +81,8 @@ impl Source for OdsSource {
         Ok(SheetLoad {
             worksheet: ws,
             summary,
+            // ods 沒有合併 API（ADR-0038 §2）：維持不讀。
+            merges: Vec::new(),
         })
     }
 }

@@ -89,6 +89,8 @@ impl Source for XlsSource {
         Ok(SheetLoad {
             worksheet: ws,
             summary,
+            // xls 的合併讀取在 #174 接線（calamine 已解析）；這票只定義欄位。
+            merges: Vec::new(),
         })
     }
 }
