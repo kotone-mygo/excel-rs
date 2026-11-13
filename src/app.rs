@@ -47,8 +47,8 @@ const OVERLAY_WHEEL_STEP: isize = 3;
 pub(crate) const SAVE_REBUILD_WARNING: &str =
     "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 
-/// 從不讀合併的來源（目前 xls／xlsb／ods）載入時的重建警告（#169）：
-/// 來源的合併不會被保留，其餘重建損失照列。xls 的文案在 #174 翻轉。
+/// 從不讀合併的來源（xlsb／ods）載入時的重建警告（#169）：來源的合併不會
+/// 被保留，其餘重建損失照列。xls 在 #174 接上合併讀取後改用保留版。
 pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
     "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
 

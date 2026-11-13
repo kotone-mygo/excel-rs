@@ -306,8 +306,8 @@ pub(crate) fn type_cmd_warns_rebuild(h: &mut Harness, s: &str) {
     type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING);
 }
 
-/// 從不讀合併的來源（xls／xlsb／ods）載入的文件的第一次存檔（#169）：
-/// 顯示「來源的合併不保留」版（xls 的文案在 #174 翻轉）。
+/// 從不讀合併的來源（xlsb／ods）載入的文件的第一次存檔（#169）：
+/// 顯示「來源的合併不保留」版（xls 在 #174 接上合併讀取後改用保留版）。
 pub(crate) fn type_cmd_warns_rebuild_without_merges(h: &mut Harness, s: &str) {
     type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING_NO_SOURCE_MERGES);
 }

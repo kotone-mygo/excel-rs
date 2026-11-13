@@ -327,8 +327,8 @@ fn colon_e_opens_xls_merges_and_saves_them_like_xlsx() {
     );
 
     let out = tmp_path("xls-merges-roundtrip.xlsx");
-    // #165／#169：xls 來源目前仍是「來源合併不保留」版（#174 翻轉）。
-    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
+    // #165／#169／#174：xls 現在讀得到合併，重建警告用「合併保留」版。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -386,8 +386,9 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
         "a rejected .xls target must not be written"
     );
 
-    // #165：第一次寫真正的 `.xlsx` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
+    // #165、#174：第一次寫真正的 `.xlsx` 只提示重建（xls 現在合併保留），
+    // 第二次才寫。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
