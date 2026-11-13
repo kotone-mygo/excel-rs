@@ -610,9 +610,8 @@ impl Worksheet {
 
     /// 這張表的合併面積總和（格數）。
     ///
-    /// #169 的存檔上限與 #170 的建立上限會用到；#168 只定義介面與
-    /// [`Workbook::merged_area_total`]。
-    #[allow(dead_code)]
+    /// #169 的存檔上限（經 [`Workbook::merged_area_total`]）與 #170 的建立
+    /// 上限會用到。
     pub(crate) fn merged_area(&self) -> usize {
         self.merges.iter().map(MergeRect::area).sum()
     }
@@ -1095,8 +1094,7 @@ impl Workbook {
 
     /// 全簿合併面積總和（格數）：[`MAX_MERGED_AREA`] 是對這個數字的上限。
     ///
-    /// #169 的存檔上限與 #170 的建立上限會用到；#168 只定義介面。
-    #[allow(dead_code)]
+    /// #169 的存檔上限與 #170 的建立上限會用到。
     pub(crate) fn merged_area_total(&self) -> usize {
         self.sheets.iter().map(Worksheet::merged_area).sum()
     }

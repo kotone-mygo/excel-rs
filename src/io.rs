@@ -24,7 +24,9 @@ use crate::csv::CsvLimits;
 use crate::encoding::{EncodingChoice, WriteConvention};
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{LoadError, Loaded, assemble};
-use crate::model::{Address, Formula, MAX_COLS, MAX_ROWS, Value, Workbook, Worksheet};
+use crate::model::{
+    Address, Formula, MAX_COLS, MAX_MERGED_AREA, MAX_ROWS, Value, Workbook, Worksheet,
+};
 use thiserror::Error;
 
 /// autosave 間隔（沿 spec：60 秒）。
@@ -358,11 +360,20 @@ fn encode_field(
 ///
 /// - 公式：原文 + 引擎快取值（`set_result`），Excel 開啟重算覆蓋。
 /// - 合併（#169）：每張表先 `merge_range` 註冊（空字串＋預設格式＝真正的
-///   blank），再逐格覆寫錨點；覆蓋格防禦性跳過。
+///   blank），再逐格覆寫錨點；覆蓋格防禦性跳過。全簿面積超過
+///   [`MAX_MERGED_AREA`] 直接拒絕，不嘗試註冊超量 blank。
 /// - 基本樣式：日期 `yyyy-mm-dd` 數值格式；其餘無額外樣式。
 /// - 空格跳過（稀疏）；非有限數字轉字串（Excel 無 NaN/Inf）。
 /// - 空簿（0 表）補一空表，保證 Excel 可開。
 fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
+    // #169 / US53：模型維持全簿 100,000 格上限；writer 再守一次，超過就
+    // 直接拒絕，不去註冊 10 萬＋個 blank（防禦性，正常路徑不會走到）。
+    let merged_area = workbook.merged_area_total();
+    if merged_area > MAX_MERGED_AREA {
+        return Err(IoError::Write(format!(
+            "合併面積 {merged_area} 格超過上限 {MAX_MERGED_AREA}"
+        )));
+    }
     let mut xw = XlsxWorkbook::new();
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
     // #49：含格內換行的文字格寫 wrap，Excel 開啟即多行顯示。
@@ -701,7 +712,7 @@ mod tests {
     use super::*;
     use crate::encoding::{FileEncoding, LineEnding};
     use crate::load::{LoadSummary, Loaded};
-    use crate::model::{Cell, CellError, MergeRect, Value};
+    use crate::model::{Cell, CellError, MAX_MERGED_AREA, MergeRect, Value};
     use crate::test_support::{
         TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, instant, set_mtime, sheet_xml,
         tmp_path, write_csv_fixture, xlsx_part,
@@ -2142,6 +2153,30 @@ mod tests {
             "a non-formula error must reload as text"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn merged_area_cap_is_enforced_before_writing() {
+        // #169 / US53：全簿 100,000 格是模型上限；writer 防禦性再擋一次，
+        // 超過就不嘗試註冊 10 萬＋個 blank。100,000 = 10 列 × 10,000 欄；
+        // 100,001 = 11 列 × 9,091 欄。
+        let at_cap = merged_workbook(&[MergeRect::new(0, 0, 9, 9_999)]);
+        assert_eq!(at_cap.merged_area_total(), MAX_MERGED_AREA);
+        let path = tmp_path("merge-at-cap.xlsx");
+        save_workbook(&at_cap, &path).expect("a workbook exactly at the cap must write");
+        let back = load_workbook(&path).expect("the at-cap file must reopen");
+        assert_eq!(back.sheets[0].merges(), at_cap.sheets[0].merges());
+        let _ = std::fs::remove_file(&path);
+
+        let over = merged_workbook(&[MergeRect::new(0, 0, 10, 9_090)]);
+        assert_eq!(over.merged_area_total(), MAX_MERGED_AREA + 1);
+        let path = tmp_path("merge-over-cap.xlsx");
+        let err = save_workbook(&over, &path).expect_err("an over-cap workbook must not write");
+        assert!(
+            matches!(err, IoError::Write(_)),
+            "an over-cap workbook must fail with IoError::Write, got {err:?}"
+        );
+        assert!(!path.exists(), "an over-cap write must not touch the disk");
     }
 
     #[test]
