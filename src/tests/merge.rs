@@ -1392,10 +1392,21 @@ fn visual_colon_merge_merges_and_normal_colon_merge_is_refused() {
         &[MergeRect::new(0, 0, 0, 1)]
     );
 
-    // Normal `:merge` 需要多格選取：拒絕、不寫入、不入歷史。
+    // 命令列的合併也進重播暫存器：`.` 以同一選取尺寸在當前格重播。
+    h.place_cursor(1, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.status(),
+        Some("合併 A2:B2"),
+        "a Visual :merge is replayable with ."
+    );
+    assert_eq!(h.state.undo_depth(), 2);
+    h.press(KeyCode::Char('u'));
     h.press(KeyCode::Char('u'));
     assert_eq!(h.state.undo_depth(), 0);
     assert_eq!(h.state.cursor(), (0, 1), "undo restores the Visual cursor");
+
+    // Normal `:merge` 需要多格選取：拒絕、不寫入、不入歷史。
     assert!(!type_cmd(&mut h, "merge"));
     assert_eq!(h.state.status(), Some("選取單格不能合併"));
     assert_eq!(h.state.undo_depth(), 0, "the refusal records no history");
@@ -1711,4 +1722,39 @@ fn help_directory_and_colon_help_list_the_merge_actions() {
     for want in [":merge", ":unmerge"] {
         assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
     }
+}
+
+#[test]
+fn dot_replay_absorbs_a_touched_region_at_the_current_cell() {
+    let mut h = Harness::new(80, 20);
+    // 先建立 B1:C2（2x2），讓 `.` 記住 2x2 的選取尺寸。
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+    assert_eq!(h.state.status(), Some("合併 B1:C2"));
+
+    // 移到 A1 重播：A1:B2 與 B1:C2 相交，擴張吸收成 A1:C2。
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.status(), Some("合併 A1:C2"));
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 0, 1, 2)],
+        "the replay expands to the union bounding box"
+    );
+    assert_eq!(h.state.undo_depth(), 2);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 0),
+        "the cursor lands on the new anchor"
+    );
+
+    // undo 回到重播前的 B1:C2。
+    h.press(KeyCode::Char('u'));
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(0, 1, 1, 2)]
+    );
 }
