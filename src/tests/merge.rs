@@ -447,3 +447,37 @@ fn normal_status_shows_the_full_merged_range() {
         "Normal status must show the whole merged range:\n{status}"
     );
 }
+
+#[test]
+fn insert_cursor_and_content_stay_at_the_anchor() {
+    // 在合併錨點進入 Insert：反白游標與編輯內容只在錨點，覆蓋格仍是空的。
+    let path = write_merge_fixture("insert_anchor.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
+    h.render();
+
+    let (ax, ay) = screen_cell(&h, "A", "1");
+    assert_eq!(
+        cell_bg(&h, ax, ay),
+        ratatui::style::Color::White,
+        "the reverse-video insert cursor stays on the anchor"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "1"),
+        "T",
+        "content starts at the anchor"
+    );
+    assert_eq!(
+        cell_symbol(&h, "B", "1"),
+        " ",
+        "the editor text is not repeated"
+    );
+    assert_eq!(
+        cell_symbol(&h, "C", "1"),
+        " ",
+        "the editor text is not repeated"
+    );
+}
