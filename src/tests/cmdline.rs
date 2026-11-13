@@ -1329,6 +1329,194 @@ fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
     assert_eq!(std::fs::read(&both_out).expect("read both csv"), b"4\n");
 }
 
+// ---- CSV 合併損失類別（#169） ----
+
+/// 以 rust_xlsxwriter 產生 CSV 警告分類 fixture（不依賴本功能的 writer）。
+///
+/// 每張表一個 `(merge, formula)`：`merge` 是 A1:C1 合併、`formula` 是 A2
+/// 公式；其餘放一格文字。第一張表是作用中工作表。
+fn write_csv_warning_fixture(
+    dir: &TempDir,
+    name: &str,
+    sheets: &[(bool, bool)],
+) -> std::path::PathBuf {
+    use rust_xlsxwriter::{Format, Formula as XlsxFormula, Workbook as XlsxWorkbook};
+    let path = dir.join(name);
+    let mut wb = XlsxWorkbook::new();
+    for (index, &(merge, formula)) in sheets.iter().enumerate() {
+        let ws = wb.add_worksheet();
+        ws.set_name(format!("Sheet{}", index + 1))
+            .expect("sheet name");
+        if formula {
+            ws.write_formula(1, 0, XlsxFormula::new("=1+1").set_result("2"))
+                .expect("fixture formula");
+        } else {
+            ws.write_string(1, 0, "plain").expect("fixture cell");
+        }
+        if merge {
+            ws.merge_range(0, 0, 0, 2, "title", &Format::new())
+                .expect("fixture merge");
+        }
+    }
+    wb.save(&path).expect("save csv-warning fixture");
+    path
+}
+
+#[test]
+fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
+    // #169 / US50–51：CSV 不承載合併；只有作用中工作表有合併時才多「不保留
+    // 合併」，且與公式／多表依實際損失組合。沒有合併時字串與 #166 逐字相同。
+    const MERGE_ONLY: &str = "CSV 不保留合併。再 :w 確認";
+    const MERGE_FORMULA: &str = "CSV 只寫值，公式會變成值；不保留合併。再 :w 確認";
+    const ALL_THREE: &str = "CSV 只寫作用中工作表的值；其餘 1 張、公式與合併不存。再 :w 確認";
+    const SHEETS_ONLY: &str = "CSV 只寫作用中工作表，其餘 1 張不存。再 :w 確認";
+    const FORMULA_SHEETS: &str =
+        "CSV 只寫作用中工作表，其餘 1 張不存；只寫值，公式會變成值。再 :w 確認";
+    const SHEETS_MERGE: &str = "CSV 只寫作用中工作表，其餘 1 張不存；不保留合併。再 :w 確認";
+    let dir = TempDir::new("csv-merge-warning");
+
+    // 單表、只有合併。
+    let merge_only = write_csv_warning_fixture(&dir, "merge-only.xlsx", &[(true, false)]);
+    let mut h = Harness::new(240, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", merge_only.display())));
+    let out = dir.join("merge-only.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(MERGE_ONLY));
+    assert!(!out.exists(), "the merge warning must not write");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+
+    // 單表、合併＋公式。
+    let merge_formula = write_csv_warning_fixture(&dir, "merge-formula.xlsx", &[(true, true)]);
+    let mut h = Harness::new(240, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", merge_formula.display())));
+    let out = dir.join("merge-formula.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(MERGE_FORMULA));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+
+    // 兩表、作用中＝合併＋公式：三類別。
+    let all = write_csv_warning_fixture(&dir, "merge-all.xlsx", &[(true, true), (false, false)]);
+    let mut h = Harness::new(240, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", all.display())));
+    let out = dir.join("all-three.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(ALL_THREE));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+
+    // 切到沒有合併的另一張表：只剩多表類別，字串與 #166 相同。
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('t'));
+    assert_eq!(h.state.active_sheet(), 1);
+    let out = dir.join("other-sheet.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(SHEETS_ONLY));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+
+    // 在沒有合併的表加公式：公式＋多表（無合併）。
+    edit_commit(&mut h, 0, 0, "=2+2");
+    let out = dir.join("formula-sheets.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(FORMULA_SHEETS));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+
+    // 回到有合併的第一張表、把公式改成文字：多表＋合併（無公式）。
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('t'));
+    assert_eq!(h.state.active_sheet(), 0);
+    edit_commit(&mut h, 1, 0, "plain");
+    let out = dir.join("sheets-merge.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(SHEETS_MERGE));
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+}
+
+#[test]
+fn xlsx_and_csv_warnings_do_not_display_or_consume_each_other() {
+    // #169 / US52：CSV 目標不顯示也不消耗 xlsx 重建警告；xlsx 目標不顯示
+    // 也不消耗 CSV 的「再 :w 確認」。
+    const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
+    const CSV_ALL: &str = "CSV 只寫作用中工作表的值；其餘 1 張、公式與合併不存。再 :w 確認";
+    let dir = TempDir::new("warning-non-interference");
+    let source = write_csv_warning_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
+    let mut h = Harness::new(240, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+
+    // CSV 目標：只顯示 CSV 損失警告，不動 xlsx 重建警告。
+    let csv = dir.join("out.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
+    assert_eq!(h.state.status(), Some(CSV_ALL));
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "the CSV warning must not consume the xlsx rebuild warning"
+    );
+
+    // xlsx 目標：只顯示重建警告，不顯示 CSV 警告、也不消耗它的確認。
+    let xlsx = dir.join("out.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", xlsx.display())));
+    assert_eq!(h.state.status(), Some(KEEP));
+    assert!(!xlsx.exists());
+    assert!(!type_cmd(&mut h, &format!("w {}", xlsx.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", xlsx.display()).as_str())
+    );
+
+    // 回到 CSV：先前顯示過的確認還在，直接寫、不再警告。
+    assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", csv.display()).as_str())
+    );
+    assert!(csv.exists());
+}
+
+#[test]
+fn a_refused_target_consumes_neither_warning() {
+    // #169：目標被拒在兩條警告路徑之前判定，不消耗任何一次提示。
+    const CSV_ALL: &str = "CSV 只寫作用中工作表的值；其餘 1 張、公式與合併不存。再 :w 確認";
+    let dir = TempDir::new("warning-refused-target");
+    let source = write_csv_warning_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
+    let mut h = Harness::new(240, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+
+    let refused = dir.join("refused.txt");
+    assert!(!type_cmd(&mut h, &format!("w {}", refused.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(
+            format!(
+                "{}：{}",
+                crate::format::SAVE_TARGET_REASON,
+                refused.display()
+            )
+            .as_str()
+        )
+    );
+    assert!(!refused.exists());
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a refused target must not consume the rebuild warning"
+    );
+
+    // CSV 警告照樣先顯示；顯示後的確認也不因被拒目標而消失。
+    let csv = dir.join("out.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
+    assert_eq!(h.state.status(), Some(CSV_ALL));
+    assert!(!type_cmd(&mut h, &format!("w {}", refused.display())));
+    assert!(!csv.exists(), "the warning must not write the CSV");
+    assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", csv.display()).as_str())
+    );
+}
+
 #[test]
 fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
     // #166 驗收（Seam 1）：xlsx（2 表＋公式）`:w out.csv` 第一次只警告、

@@ -96,10 +96,14 @@ fn recovery_rebuild_warning(path: &Path) -> Option<RebuildWarning> {
     (!crate::format::Format::is_csv(path)).then_some(RebuildWarning::KeepMerges)
 }
 
-/// CSV 存檔警告（#166）：這次寫出真的會丟東西時回傳要顯示的一句。
+/// CSV 存檔警告（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
 ///
-/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存。兩者都沒有時
-/// 回 `None`（無損存檔不警告）。
+/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
+/// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
+/// 存檔不警告）。
+///
+/// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
+/// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
 fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> {
     let sheet = workbook.sheets.get(active_sheet);
     let formulas = sheet.map_or(0, |sheet| {
@@ -109,14 +113,23 @@ fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> 
             .count()
     });
     let other_sheets = workbook.sheets.len().saturating_sub(1);
-    match (formulas > 0, other_sheets > 0) {
-        (false, false) => None,
-        (true, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
-        (false, true) => Some(format!(
+    let merged = sheet.is_some_and(|sheet| !sheet.merges().is_empty());
+    match (formulas > 0, other_sheets > 0, merged) {
+        (false, false, false) => None,
+        (true, false, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
+        (false, true, false) => Some(format!(
             "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存。再 :w 確認"
         )),
-        (true, true) => Some(format!(
+        (true, true, false) => Some(format!(
             "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；只寫值，公式會變成值。再 :w 確認"
+        )),
+        (false, false, true) => Some("CSV 不保留合併。再 :w 確認".to_string()),
+        (true, false, true) => Some("CSV 只寫值，公式會變成值；不保留合併。再 :w 確認".to_string()),
+        (false, true, true) => Some(format!(
+            "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；不保留合併。再 :w 確認"
+        )),
+        (true, true, true) => Some(format!(
+            "CSV 只寫作用中工作表的值；其餘 {other_sheets} 張、公式與合併不存。再 :w 確認"
         )),
     }
 }
