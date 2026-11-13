@@ -437,7 +437,10 @@ fn content_merges(sheet: &Worksheet, row: usize) -> Vec<MergeRect> {
         .collect()
 }
 
-/// 合併區域的可用文字寬：各欄寬之和（欄距是表格間隔，不放文字）。
+/// 合併區域的可用文字寬：各欄寬之和。
+///
+/// `COLUMN_SPACING` 是表格欄與欄之間的間隔，不承載字形，因此不計入可用
+/// 寬度；區域右緣的裁切仍由逐欄切片保證（ADR-0038 §6）。
 fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
     (merge.left..=merge.right)
         .map(|col| sheet.col_width(col) as usize)
@@ -482,10 +485,7 @@ fn wrapped_columns(
     let mut per_col = Vec::with_capacity(end.saturating_sub(left));
     let mut col = left;
     while col < end {
-        let Some(merge) = merges
-            .iter()
-            .find(|merge| col >= merge.left && col <= merge.right)
-        else {
+        let Some(merge) = MergeRect::covering(&merges, row, col) else {
             per_col.push(match edit {
                 Some(edit) if edit.col == col => edit.lines.clone(),
                 _ => wrap_cell_text(
@@ -510,7 +510,7 @@ fn wrapped_columns(
                 });
             }
         } else {
-            let lines = merge_wrapped_lines(sheet, merge);
+            let lines = merge_wrapped_lines(sheet, &merge);
             let mut offset: usize = (merge.left..col).map(|c| sheet.col_width(c) as usize).sum();
             for c in col..=last {
                 let width = sheet.col_width(c) as usize;

@@ -96,3 +96,12 @@ A3=`APPLE`：
   `Alt+C` 一列。
 - 案例：`scripts/pty_cases/search_case.py`
   （`./scripts/pty_accept.py --size 120x90 scripts/pty_cases/search_case.py`）。
+
+## 後續（#167 合併，2026-11-13）
+
+合併功能加入 `M`／`:merge`／`:unmerge` 三列後，目錄一度是 82 條／90 行。
+#167 的 review 把三列併成一列（`M` 的說明帶出兩個命令），目錄成為
+**80 條／88 行**：120×90 扣邊框與 footer 仍只顯示 87 行，因此超出一行、
+最大捲動 1。這取代原本「剛好打滿 87 行」的預算；**120×90 的新預算記為
+88 行（可視 87＋捲動 1）**，再增條目前先處理。測試 pin 80 條／88 行／
+最大捲動 1（`src/tests/search.rs`）。

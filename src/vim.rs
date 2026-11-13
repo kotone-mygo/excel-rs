@@ -713,7 +713,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Visual 與剪貼結構",
             key: "M",
             action: "合併／取消合併",
-            desc: "Visual 合併選取，Normal 取消所在合併",
+            desc: "Visual 合併選取、取消；:merge／:unmerge 不須Vim",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1057,20 +1057,6 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: ":new [路徑]",
             action: "建立新檔",
             desc: "換空白簿不寫檔；髒則擋，:new! 強制",
-            needs_vim: false,
-        },
-        KeybindingEntry {
-            group: "命令區",
-            key: ":merge",
-            action: "合併選取",
-            desc: "Visual 多格選取；單格不能合併",
-            needs_vim: false,
-        },
-        KeybindingEntry {
-            group: "命令區",
-            key: ":unmerge",
-            action: "取消合併",
-            desc: "Normal 所在區域，Visual 所有相交區域",
             needs_vim: false,
         },
         KeybindingEntry {

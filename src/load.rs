@@ -241,36 +241,20 @@ pub(crate) struct MergeSummary {
     /// calamine 的合併讀取失敗（XML 錯誤或 panic）而整表沒有合併的次數；
     /// 每張表最多一次。
     pub(crate) read_failures: usize,
-    /// 不在 grid 內、方向反向或面積不大於 1 而跳過的區域。
-    pub(crate) invalid: usize,
-    /// 與已套用區域重疊而保留先出現者、跳過的區域。
-    pub(crate) overlap: usize,
-    /// 幾何合法但單筆面積超過 [`MAX_MERGED_AREA`] 而跳過的區域。
-    pub(crate) oversized: usize,
-    /// 超過全簿剩餘面積預算而跳過的區域。
-    pub(crate) over_total: usize,
-    /// 套用成功的合併區域所清掉的覆蓋格值數。
-    pub(crate) covered_values: usize,
+    /// 套用時的分類計數（與 [`MergeApplyCounts`] 同一組欄位，不再複製）。
+    pub(crate) applies: MergeApplyCounts,
 }
 
 impl MergeSummary {
     /// 把一張表的合併摘要併進整份活頁簿的摘要。
     fn merge(&mut self, other: Self) {
         self.read_failures += other.read_failures;
-        self.invalid += other.invalid;
-        self.overlap += other.overlap;
-        self.oversized += other.oversized;
-        self.over_total += other.over_total;
-        self.covered_values += other.covered_values;
+        self.applies.add(other.applies);
     }
 
     /// 把一次套用的分類計數加進摘要（`assemble` 是唯一呼叫端）。
     fn absorb(&mut self, counts: MergeApplyCounts) {
-        self.invalid += counts.invalid;
-        self.overlap += counts.overlap;
-        self.oversized += counts.oversized;
-        self.over_total += counts.over_total;
-        self.covered_values += counts.covered_values;
+        self.applies.add(counts);
     }
 }
 
@@ -658,7 +642,7 @@ mod tests {
         assert_eq!(sheet.get(0, 1), Cell::default(), "covered value is cleared");
         assert_eq!(sheet.get(0, 2), Cell::default(), "covered value is cleared");
         assert_eq!(
-            loaded.summary.merges.covered_values, 2,
+            loaded.summary.merges.applies.covered_values, 2,
             "the discarded covered values are disclosed in the summary"
         );
     }
@@ -685,8 +669,14 @@ mod tests {
             Value::Text("kept".to_string()),
             "a dropped region must not clear its cells"
         );
-        assert_eq!(loaded.summary.merges.invalid, 2, "single-cell and reversed");
-        assert_eq!(loaded.summary.merges.overlap, 1, "the later overlap");
+        assert_eq!(
+            loaded.summary.merges.applies.invalid, 2,
+            "single-cell and reversed"
+        );
+        assert_eq!(
+            loaded.summary.merges.applies.overlap, 1,
+            "the later overlap"
+        );
     }
 
     #[test]
@@ -713,11 +703,12 @@ mod tests {
             loaded.summary.merges,
             MergeSummary {
                 read_failures: 3,
-                invalid: 1,
-                overlap: 1,
-                oversized: 0,
-                over_total: 0,
-                covered_values: 1,
+                applies: MergeApplyCounts {
+                    invalid: 1,
+                    overlap: 1,
+                    covered_values: 1,
+                    ..MergeApplyCounts::default()
+                },
             },
             "read failures and apply counts sum, failed sheets do not leak"
         );
@@ -733,7 +724,7 @@ mod tests {
         source.cells[1] = vec![((10, 10), Cell::from_input("keep me"))];
         let loaded = assemble(&mut source).expect("open");
 
-        assert_eq!(loaded.summary.merges.over_total, 1);
+        assert_eq!(loaded.summary.merges.applies.over_total, 1);
         assert_eq!(
             loaded.workbook.sheets[0].merges(),
             &[MergeRect::new(0, 0, 899, 99)]
@@ -761,7 +752,7 @@ mod tests {
         source.merges[0] = vec![MergeRect::new(0, 0, 999, 100)];
         source.cells[0] = vec![((500, 50), Cell::from_input("survives"))];
         let loaded = assemble(&mut source).expect("open");
-        assert_eq!(loaded.summary.merges.oversized, 1);
+        assert_eq!(loaded.summary.merges.applies.oversized, 1);
         assert!(loaded.workbook.sheets[0].merges().is_empty());
         assert_eq!(
             loaded.workbook.sheets[0].get(500, 50).value,

@@ -384,10 +384,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         for (text, c) in texts.into_iter().zip(cols.clone()) {
-            let region = row_merges
-                .iter()
-                .find(|merge| c >= merge.left && c <= merge.right)
-                .copied();
+            let region = MergeRect::covering(&row_merges, r, c);
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
             // 游標、Visual 選取與搜尋命中都塗滿整個合併矩形（ADR-0038 §6）。
             let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));

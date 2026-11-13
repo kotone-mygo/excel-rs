@@ -14,7 +14,6 @@ pub const MAX_COLS: usize = 16_384;
 pub const MAX_SHEETS: usize = 32;
 /// 全簿合併區域的面積上限（格數，#168／ADR-0038）：建立超過拒絕，載入超過
 /// 不套用；存檔替每個覆蓋格寫 blank，所以上限同時是 writer 的記憶體護欄。
-#[allow(dead_code)] // #169 的 writer 與 #170 的建立上限接著使用。
 pub const MAX_MERGED_AREA: usize = 100_000;
 /// 預設欄寬（字元數）。
 pub const DEFAULT_COL_WIDTH: u16 = 12;
@@ -469,6 +468,27 @@ impl MergeRect {
             && other.left <= self.right
     }
 
+    /// 兩矩形的聯集 bounding box（擴張吸收與選取擴張共用）。
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            top: self.top.min(other.top),
+            left: self.left.min(other.left),
+            bottom: self.bottom.max(other.bottom),
+            right: self.right.max(other.right),
+        }
+    }
+
+    /// 清單中第一個含該格的合併區域（清單不重疊）。
+    ///
+    /// `merges` 可先經本列的 `merges_in_row` 篩選；`contains` 仍會檢查列，
+    /// 讓呼叫端不必自行比對四邊。
+    pub fn covering(merges: &[Self], row: usize, col: usize) -> Option<Self> {
+        merges
+            .iter()
+            .copied()
+            .find(|merge| merge.contains(row, col))
+    }
+
     /// 是否是模型可接受的合併區域：落在 grid 內、方向正確、面積大於 1。
     ///
     /// 重疊不在此檢查（需要既有的區域清單），由
@@ -493,7 +513,7 @@ impl MergeRect {
 
 /// 一次合併套用的分類計數（#174）：每一筆被跳過的原因，加上清掉的覆蓋值。
 ///
-/// 載入路徑把這個結構併進 [`crate::load::MergeSummary`]；格式模組與 `app`
+/// 載入路徑把這個結構嵌入 [`crate::load::MergeSummary`]；格式模組與 `app`
 /// 不各自重算分類。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MergeApplyCounts {
@@ -507,6 +527,17 @@ pub(crate) struct MergeApplyCounts {
     pub(crate) over_total: usize,
     /// 套用成功的區域所清掉的覆蓋格值數。
     pub(crate) covered_values: usize,
+}
+
+impl MergeApplyCounts {
+    /// 把另一批計數加進自己（`assemble` 的摘要彙總用）。
+    pub(crate) fn add(&mut self, other: Self) {
+        self.invalid += other.invalid;
+        self.overlap += other.overlap;
+        self.oversized += other.oversized;
+        self.over_total += other.over_total;
+        self.covered_values += other.covered_values;
+    }
 }
 
 /// 一次成功建立合併的結果（#170）。
@@ -664,6 +695,26 @@ impl Worksheet {
             .take_while(|merge| merge.top <= row)
             .copied()
             .find(|merge| merge.contains(row, col))
+    }
+
+    /// 反覆把與 `bounds` 相交的合併區域併入，直到不再擴張（固定點）。
+    ///
+    /// 選取擴張（#171）與建立合併的擴張吸收（#170）共用同一條規則；只回傳
+    ///  bounding box，不改動模型。
+    pub(crate) fn expand_to_merges(&self, bounds: MergeRect) -> MergeRect {
+        let mut rect = bounds;
+        loop {
+            let mut expanded = rect;
+            for merge in &self.merges {
+                if merge.intersects(&rect) {
+                    expanded = expanded.union(*merge);
+                }
+            }
+            if expanded == rect {
+                return rect;
+            }
+            rect = expanded;
+        }
     }
 
     /// 該格是否為合併區域的覆蓋格（不是錨點）。
@@ -1402,22 +1453,7 @@ impl Workbook {
             return Err(ModelError::InvalidMerge(bounds));
         };
         // 擴張吸收：選取與所有相交區域的聯集，重複到不再擴張（固定點）。
-        let mut rect = bounds;
-        loop {
-            let mut expanded = rect;
-            for merge in worksheet.merges() {
-                if merge.intersects(&rect) {
-                    expanded.top = expanded.top.min(merge.top);
-                    expanded.left = expanded.left.min(merge.left);
-                    expanded.bottom = expanded.bottom.max(merge.bottom);
-                    expanded.right = expanded.right.max(merge.right);
-                }
-            }
-            if expanded == rect {
-                break;
-            }
-            rect = expanded;
-        }
+        let rect = worksheet.expand_to_merges(bounds);
         let absorbed: Vec<MergeRect> = worksheet
             .merges()
             .iter()

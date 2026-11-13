@@ -358,20 +358,24 @@ fn opened_status(
     if merges.read_failures > 0 {
         notices.push(format!("合併讀取失敗 {} 張表", merges.read_failures));
     }
-    if merges.invalid > 0 {
-        notices.push(format!("無效合併 {} 筆", merges.invalid));
+    let applies = merges.applies;
+    if applies.invalid > 0 {
+        notices.push(format!("無效合併 {} 筆", applies.invalid));
     }
-    if merges.overlap > 0 {
-        notices.push(format!("重疊合併 {} 筆", merges.overlap));
+    if applies.overlap > 0 {
+        notices.push(format!("重疊合併 {} 筆", applies.overlap));
     }
-    if merges.oversized > 0 {
-        notices.push(format!("合併面積超過上限 {} 筆", merges.oversized));
+    if applies.oversized > 0 {
+        notices.push(format!("合併面積超過上限 {} 筆", applies.oversized));
     }
-    if merges.over_total > 0 {
-        notices.push(format!("合併總面積超過上限，略過 {} 筆", merges.over_total));
+    if applies.over_total > 0 {
+        notices.push(format!(
+            "合併總面積超過上限，略過 {} 筆",
+            applies.over_total
+        ));
     }
-    if merges.covered_values > 0 {
-        notices.push(format!("合併覆蓋格值丟棄 {} 格", merges.covered_values));
+    if applies.covered_values > 0 {
+        notices.push(format!("合併覆蓋格值丟棄 {} 格", applies.covered_values));
     }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())
@@ -1657,16 +1661,16 @@ impl AppState {
     /// 原始範圍先正規化，再反覆併入所有與它相交的合併區域，直到不再擴張
     /// （ADR-0038 §5）：游標與錨點都只停錨點，但矩形仍可能切過區域——例如
     /// 選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到下一個區域。
-    /// 因此露出的選取永遠是完整區域，不會是半個合併格（#171）。
+    /// 因此露出的選取永遠是完整區域，不會是半個合併區域（#171）。
     pub fn selected_bounds(&self) -> (usize, usize, usize, usize) {
-        let (mut top, mut left, mut bottom, mut right) = match self.anchor {
-            Some((ar, ac)) => (
+        let bounds = match self.anchor {
+            Some((ar, ac)) => MergeRect::new(
                 ar.min(self.cursor_row),
                 ac.min(self.cursor_col),
                 ar.max(self.cursor_row),
                 ac.max(self.cursor_col),
             ),
-            None => (
+            None => MergeRect::new(
                 self.cursor_row,
                 self.cursor_col,
                 self.cursor_row,
@@ -1674,26 +1678,10 @@ impl AppState {
             ),
         };
         let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
-            return (top, left, bottom, right);
+            return (bounds.top, bounds.left, bounds.bottom, bounds.right);
         };
-        loop {
-            let bounds = MergeRect::new(top, left, bottom, right);
-            let mut expanded = bounds;
-            for merge in sheet.merges() {
-                if !merge.intersects(&bounds) {
-                    continue;
-                }
-                expanded.top = expanded.top.min(merge.top);
-                expanded.left = expanded.left.min(merge.left);
-                expanded.bottom = expanded.bottom.max(merge.bottom);
-                expanded.right = expanded.right.max(merge.right);
-            }
-            if expanded == bounds {
-                return (top, left, bottom, right);
-            }
-            (top, left, bottom, right) =
-                (expanded.top, expanded.left, expanded.bottom, expanded.right);
-        }
+        let expanded = sheet.expand_to_merges(bounds);
+        (expanded.top, expanded.left, expanded.bottom, expanded.right)
     }
 
     /// 進入 Visual（錨點為當前格）。

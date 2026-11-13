@@ -225,8 +225,9 @@ fn help_overlay_toggle_is_readonly() {
 fn help_overlay_shows_six_groups_combos_and_vim_markers() {
     // #22 主切面：一覽呈現六群全量條目，含組合鍵與 Vim 標註。
     // 高終端機容納全量（捲動為 #23，小高度截斷屬預期）。
-    // 目錄現有 82 條＋6 群＋2 行標頭＝90 行（#170 後超過 120×90 的 87 行
-    // 可視高度，捲動由 #23 承擔）。
+    // 目錄現有 80 條＋6 群＋2 行標頭＝88 行（#167 review 把 M／:merge／
+    // :unmerge 併成一列；仍超過 120×90 的 87 行可視高度，捲動由 #23 承擔，
+    // 新預算見 ADR-0027 的後續）。
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
@@ -621,7 +622,7 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     );
 
     // 一覽命令區列出存檔離開與開關設定（含搜尋走訪 n/N，沿 #20 故事 14）。
-    // #170 目錄增為 82 條（90 行），100×90 只容納 87 行；拉高終端機容納全量。
+    // #167 review 目錄為 80 條（88 行），100×90 只容納 87 行；拉高終端機容納全量。
     let mut o = Harness::new(100, 95);
     o.press(KeyCode::Char('?'));
     assert!(o.state.help_visible());
@@ -718,7 +719,7 @@ fn help_overlay_narrow_truncates_without_panic_and_wide_shows_all_columns() {
     assert_eq!(nbottom, narrow.buffer_text(), "narrow bottom stable");
 
     // 寬窗：四欄完整可見。
-    // #170：目錄 90 行，80 高的 77 行內容已看不到命令區後段；拉高終端機。
+    // #167 review：目錄 88 行，80 高的 77 行內容已看不到命令區後段；拉高終端機。
     let mut wide = Harness::new(120, 95);
     wide.press(KeyCode::Char('?'));
     assert!(wide.state.help_visible());
