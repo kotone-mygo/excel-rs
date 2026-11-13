@@ -352,6 +352,27 @@ fn opened_status(
     if crate::format::Format::is_read_only(path) {
         notices.push(crate::format::READ_ONLY_SAVE_HINT.to_string());
     }
+    // #174：合併降級只在真的發生時追加；沒有合併問題時既有提示與順序逐字
+    // 不變。讀取失敗依表、其餘依區域筆數，覆蓋值以格數計。
+    let merges = summary.merges;
+    if merges.read_failures > 0 {
+        notices.push(format!("合併讀取失敗 {} 張表", merges.read_failures));
+    }
+    if merges.invalid > 0 {
+        notices.push(format!("無效合併 {} 筆", merges.invalid));
+    }
+    if merges.overlap > 0 {
+        notices.push(format!("重疊合併 {} 筆", merges.overlap));
+    }
+    if merges.oversized > 0 {
+        notices.push(format!("合併面積超過上限 {} 筆", merges.oversized));
+    }
+    if merges.over_total > 0 {
+        notices.push(format!("合併總面積超過上限，略過 {} 筆", merges.over_total));
+    }
+    if merges.covered_values > 0 {
+        notices.push(format!("合併覆蓋格值丟棄 {} 格", merges.covered_values));
+    }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())
     } else {

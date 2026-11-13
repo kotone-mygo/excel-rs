@@ -201,6 +201,92 @@ fn colon_e_xls_unparseable_formula_reports_a_partial_load() {
 
 // ---- xls 合併（#174） ----
 
+/// 產生含 A1:B1 合併與 C1 值的 xlsx，再由 `patch` 改寫 sheet1.xml（#174
+/// 的降級 fixture；不提交額外二進位檔）。
+fn patched_merge_fixture(name: &str, patch: impl FnOnce(String) -> String) -> PathBuf {
+    use crate::model::MergeRect;
+    let mut workbook = Workbook::new();
+    workbook.sheets[0]
+        .set(0, 0, ModelCell::from_input("title"))
+        .expect("A1");
+    workbook.sheets[0]
+        .set(0, 2, ModelCell::from_input("other"))
+        .expect("C1");
+    workbook.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
+    let path = tmp_path(name);
+    crate::io::save_workbook(&workbook, &path).expect("write merge fixture");
+    let xml = sheet_xml(&path);
+    rewrite_xlsx_part(&path, "xl/worksheets/sheet1.xml", &patch(xml));
+    path
+}
+
+#[test]
+fn colon_e_discloses_merge_load_degradation_in_order() {
+    // #174：無效（單格、出界）、重疊、單筆過大、總量超過與覆蓋值都只降級，
+    // 值照常載入；狀態列依固定順序逐類揭露。
+    let path = patched_merge_fixture("degraded-merges.xlsx", |xml| {
+        let extra = concat!(
+            r#"<mergeCell ref="C1:C1"/>"#,
+            r#"<mergeCell ref="D1:XFE1"/>"#,
+            r#"<mergeCell ref="B1:C1"/>"#,
+            r#"<mergeCell ref="D2:CZ1001"/>"#,
+            r#"<mergeCell ref="A2001:CV3000"/>"#,
+        );
+        let xml = xml.replace("</mergeCells>", &format!("{extra}</mergeCells>"));
+        assert!(xml.contains("XFE1"), "the merge block must exist to patch");
+        // 模擬覆蓋格有值（writer 不會寫）：B1 在 A1:B1 內，套用後應被清掉。
+        let xml = xml.replacen(
+            r#"<c r="A1""#,
+            r#"<c r="B1" t="inlineStr"><is><t>covered</t></is></c><c r="A1""#,
+            1,
+        );
+        assert!(xml.contains(r#"<c r="B1""#), "the covered cell must exist");
+        xml
+    });
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!(
+        "已開啟 {}（無效合併 2 筆；重疊合併 1 筆；合併面積超過上限 1 筆；合併總面積超過上限，略過 1 筆；合併覆蓋格值丟棄 1 格）",
+        path.display()
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    assert!(
+        h.buffer_text().contains("title"),
+        "the valid merge and the sheet values still load"
+    );
+    use crate::model::Value;
+    assert_eq!(h.state.value(0, 2), Value::Text("other".to_string()));
+    assert_eq!(
+        h.state.sheet_count(),
+        1,
+        "the sheet is not replaced with an empty one"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_e_discloses_a_merge_read_failure_after_the_existing_notices() {
+    // #174：壞 merge XML 只丟該表的合併並計一次讀取失敗；既有唯讀提示保持
+    // 在前，值仍載入、檔案照常開啟。
+    let path = patched_merge_fixture("bad-merge-status.xltx", |xml| {
+        assert!(xml.contains("</mergeCells>"), "the merge block must exist");
+        xml.replace("</mergeCells>", "")
+    });
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!(
+        "已開啟 {}（{}；合併讀取失敗 1 張表）",
+        path.display(),
+        crate::format::READ_ONLY_SAVE_HINT
+    );
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    use crate::model::Value;
+    assert_eq!(h.state.value(0, 0), Value::Text("title".to_string()));
+    assert_eq!(h.state.value(0, 2), Value::Text("other".to_string()));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn colon_e_opens_xls_merges_and_saves_them_like_xlsx() {
     // #174：BIFF 的合併（A1:B1、A2:A4、B2:D4）讀進模型後，顯示、游標吸附

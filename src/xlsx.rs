@@ -126,6 +126,7 @@ mod tests {
     use crate::io::save_workbook;
     use crate::load::{LoadSummary, assemble};
     use crate::model::{MergeRect, Workbook};
+    use crate::test_support::{rewrite_xlsx_part, sheet_xml};
     fn temp_path(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -198,6 +199,80 @@ mod tests {
             "the NxM anchor keeps its value"
         );
         assert_eq!(sheet.used_range(), Some((0, 0, 3, 2)));
+    }
+
+    #[test]
+    fn malformed_merge_xml_keeps_values_and_counts_a_read_failure() {
+        // #174：`<mergeCells>` 壞掉（缺結束標籤）時，cells 已串流完成；合併
+        // 整表丟棄、計一次讀取失敗，值仍在、不 panic。
+        let path = temp_path("bad-merge-xml.xlsx");
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("title"))
+            .expect("A1");
+        wb.sheets[0]
+            .set(0, 2, Cell::from_input("other"))
+            .expect("C1");
+        wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
+        save_workbook(&wb, &path).expect("write xlsx fixture");
+
+        let xml = sheet_xml(&path);
+        assert!(xml.contains("<mergeCells"), "fixture must carry a merge");
+        rewrite_xlsx_part(
+            &path,
+            "xl/worksheets/sheet1.xml",
+            &xml.replace("</mergeCells>", ""),
+        );
+
+        let mut source = XlsxSource::open(&path).expect("open xlsx source");
+        let loaded = assemble(&mut source).expect("a bad merge block must not fail the open");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.summary.merges.read_failures, 1);
+        let sheet = &loaded.workbook.sheets[0];
+        assert!(sheet.merges().is_empty());
+        assert_eq!(
+            sheet.get(0, 0).value,
+            Value::Text("title".to_string()),
+            "the anchor value still loads"
+        );
+        assert_eq!(
+            sheet.get(0, 2).value,
+            Value::Text("other".to_string()),
+            "the sheet is not replaced with an empty one"
+        );
+    }
+
+    #[test]
+    fn reversed_xlsx_merge_ref_is_a_read_failure_not_a_crash() {
+        // #174／D2：反向 ref 在 calamine 的 `get_dimension` 內 u32 下溢 panic；
+        // `collect_merges` 接住後整表合併丟棄並計一次讀取失敗，值照常載入。
+        let path = temp_path("reversed-merge.xlsx");
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("title"))
+            .expect("A1");
+        wb.sheets[0]
+            .set(1, 0, Cell::from_input("kept"))
+            .expect("A2");
+        wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
+        save_workbook(&wb, &path).expect("write xlsx fixture");
+
+        let xml = sheet_xml(&path);
+        assert!(xml.contains(r#"<mergeCell ref="A1:B1"/>"#), "{xml}");
+        rewrite_xlsx_part(
+            &path,
+            "xl/worksheets/sheet1.xml",
+            &xml.replace(r#"<mergeCell ref="A1:B1"/>"#, r#"<mergeCell ref="B2:A1"/>"#),
+        );
+
+        let mut source = XlsxSource::open(&path).expect("open xlsx source");
+        let loaded = assemble(&mut source).expect("the panic must be contained");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.summary.merges.read_failures, 1);
+        let sheet = &loaded.workbook.sheets[0];
+        assert!(sheet.merges().is_empty());
+        assert_eq!(sheet.get(0, 0).value, Value::Text("title".to_string()));
+        assert_eq!(sheet.get(1, 0).value, Value::Text("kept".to_string()));
     }
 
     #[test]

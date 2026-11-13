@@ -2159,7 +2159,7 @@ mod tests {
     fn merged_area_cap_is_enforced_before_writing() {
         // #169 / US53：全簿 100,000 格是模型上限；writer 防禦性再擋一次，
         // 超過就不嘗試註冊 10 萬＋個 blank。100,000 = 10 列 × 10,000 欄；
-        // 100,001 = 11 列 × 9,091 欄。
+        // 超過的情境由兩張表合計（99,999 + 2）造出。
         let at_cap = merged_workbook(&[MergeRect::new(0, 0, 9, 9_999)]);
         assert_eq!(at_cap.merged_area_total(), MAX_MERGED_AREA);
         let path = tmp_path("merge-at-cap.xlsx");
@@ -2168,7 +2168,16 @@ mod tests {
         assert_eq!(back.sheets[0].merges(), at_cap.sheets[0].merges());
         let _ = std::fs::remove_file(&path);
 
-        let over = merged_workbook(&[MergeRect::new(0, 0, 10, 9_090)]);
+        let over = {
+            // 兩張表各自在單表套用上限內，全簿合計超過：writer 的防禦性
+            // 全簿檢查仍要擋下（正式路徑由 `assemble` 的剩餘預算與 #170 的
+            // 建立上限保證到不了這裡）。
+            let mut wb = Workbook::new();
+            wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 8, 11_110)]); // 99,999
+            wb.add_sheet("Other").expect("second sheet");
+            wb.sheets[1].apply_load_merges([MergeRect::new(0, 0, 0, 1)]); // 2
+            wb
+        };
         assert_eq!(over.merged_area_total(), MAX_MERGED_AREA + 1);
         let path = tmp_path("merge-over-cap.xlsx");
         let err = save_workbook(&over, &path).expect_err("an over-cap workbook must not write");

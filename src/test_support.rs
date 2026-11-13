@@ -591,6 +591,38 @@ pub(crate) fn sheet_xml(path: &std::path::Path) -> String {
     xlsx_part(path, "xl/worksheets/sheet1.xml")
 }
 
+/// 把 xlsx 內的某個 part 換成指定內容（#174 的壞 merge XML fixture）。
+///
+/// 其餘 part 原樣複製；只給測試產生「生成後再破壞」的 fixture 用，呼叫端
+/// 負責之後刪檔。
+pub(crate) fn rewrite_xlsx_part(path: &std::path::Path, part: &str, content: &str) {
+    use std::io::{Read, Write};
+    let file = std::fs::File::open(path).expect("open xlsx");
+    let mut archive = zip::ZipArchive::new(file).expect("xlsx is a zip");
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).expect("zip entry");
+        let name = entry.name().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).expect("read zip entry");
+        entries.push((name, data));
+    }
+    drop(archive);
+    let file = std::fs::File::create(path).expect("rewrite xlsx");
+    let mut writer = zip::ZipWriter::new(file);
+    for (name, data) in entries {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(&name, options).expect("start zip entry");
+        if name == part {
+            writer.write_all(content.as_bytes()).expect("write part");
+        } else {
+            writer.write_all(&data).expect("copy zip entry");
+        }
+    }
+    writer.finish().expect("finish xlsx");
+}
+
 /// sheet1.xml 內某一格的完整 `<c ...>...</c>` 元素。
 pub(crate) fn cell_xml<'a>(xml: &'a str, reference: &str) -> &'a str {
     let open = format!(r#"<c r="{reference}""#);
