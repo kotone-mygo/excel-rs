@@ -588,6 +588,29 @@ fn counts_take_region_aware_steps_and_never_end_on_a_covered_cell() {
         (0, 0),
         "a count never ends on a covered cell"
     );
+    // 方向鍵共用同一個 Move 指令與 count 語意。
+    press_digits(&mut h, "3");
+    h.press(KeyCode::Right);
+    assert_eq!(
+        h.state.cursor(),
+        (0, 5),
+        "counted arrows take the same region-aware steps"
+    );
+}
+
+#[test]
+fn load_lands_on_the_anchor_and_exposes_the_whole_region() {
+    // 載入一律從 A1 起；A1 是錨點，露出的選取直接是完整區域（#171）。
+    let path = write_merge_fixture("load_snap.xlsx", &[(0, 0, 2, 2, "M")], &[]);
+    let h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(h.state.cursor(), (0, 0), "load starts on the region anchor");
+    assert_eq!(
+        h.state.selected_bounds(),
+        (0, 0, 2, 2),
+        "the exposed selection after load is the whole region"
+    );
 }
 
 #[test]
