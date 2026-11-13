@@ -338,3 +338,112 @@ fn wrap_does_not_span_covered_rows_of_a_multi_row_merge() {
         "the title must wrap, not fit on one line"
     );
 }
+
+// ---- 顯示：整區著色與狀態列範圍（#168） ----
+
+/// #162 命中配色（與 search.rs 同一組使用者可見常數）。
+const HIT_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0, 95, 0);
+
+/// 送出一個已提交的搜尋查詢。
+fn search(h: &mut Harness, query: &str) {
+    h.press(KeyCode::Char('/'));
+    type_str(h, query);
+    h.press(KeyCode::Enter);
+}
+
+/// 畫面某格（欄名＋列號）的背景色。
+fn bg(h: &Harness, column: &str, row: &str) -> ratatui::style::Color {
+    let (x, y) = screen_cell(h, column, row);
+    cell_bg(h, x, y)
+}
+
+#[test]
+fn cursor_paints_the_whole_region_and_content_stays_at_the_anchor() {
+    let path = write_merge_fixture("cursor_region.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 0);
+    h.render();
+
+    for column in ["A", "B", "C"] {
+        assert_eq!(
+            bg(&h, column, "1"),
+            ratatui::style::Color::Blue,
+            "column {column} belongs to the cursor's merged region"
+        );
+    }
+    assert_eq!(
+        bg(&h, "D", "1"),
+        ratatui::style::Color::Reset,
+        "outside the region stays unstyled"
+    );
+    // 內容只在錨點：A 是 T，覆蓋格沒有重複的文字。
+    assert_eq!(cell_symbol(&h, "A", "1"), "T");
+    assert_eq!(cell_symbol(&h, "B", "1"), " ");
+    assert_eq!(cell_symbol(&h, "C", "1"), " ");
+}
+
+#[test]
+fn visual_selection_paints_the_whole_region() {
+    // 選取只碰到覆蓋格 B1（B1:B2），整個 A1:C1 都要塗滿選取色。
+    let path = write_merge_fixture("visual_region.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 1);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.selected_bounds(), (0, 1, 1, 1));
+    h.render();
+
+    for column in ["A", "B", "C"] {
+        assert_eq!(
+            bg(&h, column, "1"),
+            ratatui::style::Color::Yellow,
+            "column {column} is part of the selected region"
+        );
+    }
+    assert_eq!(
+        bg(&h, "B", "2"),
+        ratatui::style::Color::Blue,
+        "the cursor cell keeps the cursor style"
+    );
+}
+
+#[test]
+fn search_hit_paints_the_whole_region() {
+    let path = write_merge_fixture("search_region.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    search(&mut h, "Title");
+    assert_eq!(h.state.cursor(), (0, 0), "search lands on the anchor");
+    // 游標移出命中格，才看得到命中底色（游標優先）。
+    h.press(KeyCode::Char('j'));
+    h.render();
+
+    for column in ["A", "B", "C"] {
+        assert_eq!(
+            bg(&h, column, "1"),
+            HIT_BG,
+            "the search hit paints column {column} of the region"
+        );
+    }
+    assert_eq!(
+        bg(&h, "D", "1"),
+        ratatui::style::Color::Reset,
+        "matching stops at the region's right edge"
+    );
+}
+
+#[test]
+fn normal_status_shows_the_full_merged_range() {
+    let path = write_merge_fixture("status_range.xlsx", &[(0, 0, 2, 1, "tall")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:B3"),
+        "Normal status must show the whole merged range:\n{status}"
+    );
+}

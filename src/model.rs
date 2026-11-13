@@ -482,7 +482,6 @@ impl MergeRect {
     }
 
     /// `A1:C1` 形式的範圍字串（不含表名；狀態列與錯誤訊息共用）。
-    #[allow(dead_code)] // #168 的狀態列與 #170 的訊息接著使用。
     pub fn to_a1(self) -> String {
         format!(
             "{}:{}",
@@ -601,7 +600,6 @@ impl Worksheet {
     }
 
     /// 與該列相交的合併區域（`top <= row <= bottom`），依儲存順序。
-    #[allow(dead_code)] // 顯示層接著使用。
     pub(crate) fn merges_in_row(&self, row: usize) -> impl Iterator<Item = MergeRect> + '_ {
         self.merges
             .iter()
