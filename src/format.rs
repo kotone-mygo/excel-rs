@@ -160,6 +160,11 @@ impl Format {
     pub(crate) fn is_read_only(path: &Path) -> bool {
         !Self::is_save_target(path)
     }
+
+    /// 是不是 CSV（副檔名）：編碼選項與存檔重建警告共用的唯一判準。
+    pub(crate) fn is_csv(path: &Path) -> bool {
+        Self::from_path(path) == Self::Csv
+    }
 }
 
 /// 唯讀格式不能當存檔目標的使用者原因（#124）。
@@ -280,6 +285,17 @@ mod tests {
         }
         assert!(!Format::is_read_only(Path::new("a.xlsx")));
         assert!(!Format::is_read_only(Path::new("A.XLSX")));
+    }
+
+    #[test]
+    fn csv_is_the_only_text_format() {
+        // #165：編碼選項與存檔重建警告共用「是不是 CSV」這個判準。
+        for path in ["a.csv", "dir/A.CSV"] {
+            assert!(Format::is_csv(Path::new(path)), "{path}");
+        }
+        for path in ["a.xlsx", "a.xls", "a.xlsb", "a.ods", "a.dat", "a"] {
+            assert!(!Format::is_csv(Path::new(path)), "{path}");
+        }
     }
 
     #[test]

@@ -39,6 +39,19 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
+/// 存檔重建警告（#165）：從檔案載入的文件第一次 `:w`／`:wq` 只顯示這句，
+/// 不寫檔、不離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
+pub(crate) const SAVE_REBUILD_WARNING: &str =
+    "存檔只保留值與公式；樣式、合併、圖表、隱藏工作表不保留。再 :w 確認";
+
+/// 這份從檔案載入的文件，第一次存檔要不要提示重建（#165）。
+///
+/// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
+/// 提示，因為重建會丟掉讀取器沒帶進來的東西。
+fn needs_save_rebuild_warning(path: &Path) -> bool {
+    !crate::format::Format::is_csv(path)
+}
+
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
 ///
 /// 模式、選取 anchor、內部剪貼簿、自動換行與視窗不在快照裡（ADR-0013）。
@@ -268,7 +281,7 @@ fn parse_open_args(rest: &str) -> Result<(EncodingChoice, &str), String> {
         return Err(OPEN_USAGE.to_string());
     }
     // 編碼只影響 CSV 的讀取；非 CSV 不默默忽略選項（存在與否都先看副檔名）。
-    if crate::format::Format::from_path(Path::new(path)) != crate::format::Format::Csv {
+    if !crate::format::Format::is_csv(Path::new(path)) {
         return Err("編碼只適用於 CSV 檔".to_string());
     }
     Ok((EncodingChoice::Explicit(encoding), path))
@@ -705,6 +718,9 @@ pub struct AppState {
     paste_unconfirmed: bool,
     /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
     file_path: Option<PathBuf>,
+    /// 存檔重建警告待顯示（#165）：從檔案載入的文件為 `true`；第一次
+    /// `:w`／`:wq` 顯示警告後清除，換文件時重設。
+    save_rebuild_warning_pending: bool,
     /// 上次開啟或上次 `:w` 的檔案內容（未存檔比對基準）。
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
@@ -788,6 +804,7 @@ impl AppState {
             range_edit: None,
             paste_unconfirmed: false,
             file_path: None,
+            save_rebuild_warning_pending: false,
             saved_content,
             unsaved: false,
             last_autosave_tick: SystemTime::now(),
@@ -1008,6 +1025,12 @@ impl AppState {
     #[cfg(test)]
     pub fn file_path(&self) -> Option<&std::path::Path> {
         self.file_path.as_deref()
+    }
+
+    /// 存檔重建警告是否待顯示（測試查詢；#165）。
+    #[cfg(test)]
+    pub fn save_rebuild_warning_pending(&self) -> bool {
+        self.save_rebuild_warning_pending
     }
 
     /// Vim 開關（測試查詢）。
@@ -3344,6 +3367,8 @@ impl AppState {
         // 先寫檔成功，才把基準換成目前檔案內容；失敗保留舊基準與髒狀態。
         self.saved_content = commit::file_content(&self.workbook);
         self.file_path = Some(path.to_path_buf());
+        // #165：存檔成功＝這份文件的重建警告已用過，不再提示。
+        self.save_rebuild_warning_pending = false;
         self.refresh_unsaved();
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
@@ -3443,6 +3468,9 @@ impl AppState {
     ) {
         self.workbook = workbook;
         self.saved_content = saved_content;
+        // #165：換文件是新的重建警告生命週期；載入端（含復原）在成功後
+        // 重新設定，空白簿維持不提示。
+        self.save_rebuild_warning_pending = false;
         // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
         self.mark_content_changed();
         self.refresh_unsaved();
@@ -3538,7 +3566,10 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
+                let warns = needs_save_rebuild_warning(&path);
                 self.replace_document(loaded.workbook, Some(path));
+                // #165：載入成功才設；CSV 沒有樣式可丟，不提示。
+                self.save_rebuild_warning_pending = warns;
                 self.set_status(status);
             }
             Admitted::New(path) => {
@@ -3725,6 +3756,13 @@ impl AppState {
                 false
             }
             "w" | "wq" => {
+                // #165：從檔案載入的文件第一次存檔只警告、不寫也不離開；
+                // 警告顯示後（同一個文件）後續指令直接執行。
+                if self.save_rebuild_warning_pending {
+                    self.save_rebuild_warning_pending = false;
+                    self.set_status(SAVE_REBUILD_WARNING.to_string());
+                    return false;
+                }
                 let result = if rest.is_empty() {
                     self.save()
                 } else {
@@ -3748,6 +3786,8 @@ impl AppState {
                 }
             }
             "q!" => {
+                // #165：明示丟棄文件，重建警告的生命週期隨文件結束。
+                self.save_rebuild_warning_pending = false;
                 self.clear_current_autosave();
                 true
             }
@@ -4225,6 +4265,9 @@ impl AppState {
                 };
                 self.recovery = None;
                 self.replace_document_with_baseline(workbook, Some(original.clone()), baseline);
+                // #165：取回的內容存回主檔同樣會重建（主檔的樣式等會丟），
+                // 主檔格式需要提示時照樣警告一次；CSV 沒有樣式可丟。
+                self.save_rebuild_warning_pending = needs_save_rebuild_warning(&original);
                 // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
                 self.set_status(recovered_status(&original));

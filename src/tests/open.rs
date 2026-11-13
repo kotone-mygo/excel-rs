@@ -205,6 +205,10 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
 
+    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才進存檔守衛。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", rejected.display()));
+    assert!(!rejected.exists(), "the warning must not write the target");
+
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
     assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
     assert_eq!(h.state.file_path(), Some(path.as_path()));
@@ -334,6 +338,9 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     );
 
     let rejected = tmp_path("from-xlsb.xlsb");
+    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才進存檔守衛。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", rejected.display()));
+    assert!(!rejected.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
     assert_eq!(h.state.status(), Some(crate::format::SAVE_TARGET_REASON));
     assert_eq!(
@@ -3322,6 +3329,12 @@ fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
     let dir = std::env::temp_dir().join(format!("excel-rs-ods-save-{stamp}"));
     std::fs::create_dir_all(&dir).expect("create save dir");
     let out_ods = dir.join("out.ods");
+    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才進存檔守衛。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out_ods.display()));
+    assert!(
+        !out_ods.exists(),
+        "the warning must not create the refused target"
+    );
     assert!(!type_cmd(&mut h, &format!("w {}", out_ods.display())));
     assert_eq!(
         h.state.status(),

@@ -161,7 +161,7 @@ where
         let Some(path) = file else {
             return Err(UsageError::MissingEncodingFile);
         };
-        if crate::format::Format::from_path(&path) != crate::format::Format::Csv {
+        if !crate::format::Format::is_csv(&path) {
             return Err(UsageError::EncodingOnlyForCsv);
         }
         Ok(Invocation::File(path, EncodingChoice::Explicit(encoding)))

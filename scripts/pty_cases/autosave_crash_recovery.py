@@ -100,6 +100,18 @@ def case(s, check):
     s.keys("Enter")
     time.sleep(0.8)
     screen = s.screen()
+    check(
+        "the first :w after recovery warns about the rebuild",
+        "存檔只保留值與公式" in screen.status(),
+        screen,
+    )
+    check("the warning keeps the autosave", os.path.exists(autosave), screen)
+    check("the warning keeps the document unsaved", "[+]" in screen.status(), screen)
+
+    s.type(":w")
+    s.keys("Enter")
+    time.sleep(0.8)
+    screen = s.screen()
     check(":w reports the save", "已存檔" in screen.status(), screen)
     check(":w removes the autosave", not os.path.exists(autosave), screen)
     check("the document is clean after :w", "[+]" not in screen.status(), screen)

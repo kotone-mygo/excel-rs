@@ -1,10 +1,10 @@
 """Shared fixtures and checks for the autosave/recovery PTY cases (#156).
 
 The cases need real files on both sides of a crash: a main document and a
-readable xlsx autosave beside it. A minimal one-sheet xlsx is generated with
-`zipfile` here (inline strings) so no binary fixture is committed; CSV inputs
-are generated with Python's codecs. Each fixture is tracked and removed with
-its autosave when the case exits.
+readable xlsx autosave beside it. A one-sheet xlsx is generated with
+`zipfile` here (inline strings, optionally styled) so no binary fixture is
+committed; CSV inputs are generated with Python's codecs. Each fixture is
+tracked and removed with its autosave when the case exits.
 
     ./scripts/cargo.sh build
     ./scripts/pty_accept.py scripts/pty_cases/autosave_crash_recovery.py
@@ -46,6 +46,10 @@ _WORKBOOK_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 </Relationships>
 """
 
+_STYLES_CONTENT_TYPE = '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+
+_STYLES_RELATIONSHIP = '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+
 
 def autosave_path(main):
     """The binary's autosave name for `main`: `.<stem>.autosave.xlsx` beside it."""
@@ -78,12 +82,33 @@ def new_xlsx(prefix, cells):
 
 def write_xlsx(path, cells):
     """Write a minimal readable one-sheet xlsx with inline-string `cells`."""
+    write_xlsx_with_sheet(path, _sheet_xml(cells))
+
+
+def write_xlsx_with_sheet(path, sheet_xml, styles_xml=None):
+    """Write a one-sheet xlsx around caller-supplied `sheet_xml`.
+
+    `styles_xml` adds the style part (and its content type and workbook
+    relationship) so a case can ship styled cells or a merged range; without
+    it the package is the minimal one [`write_xlsx`] uses.
+    """
+    content_types = _CONTENT_TYPES
+    workbook_rels = _WORKBOOK_RELS
+    if styles_xml is not None:
+        content_types = _CONTENT_TYPES.replace(
+            "</Types>", f"{_STYLES_CONTENT_TYPE}\n</Types>"
+        )
+        workbook_rels = _WORKBOOK_RELS.replace(
+            "</Relationships>", f"{_STYLES_RELATIONSHIP}\n</Relationships>"
+        )
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        archive.writestr("[Content_Types].xml", content_types)
         archive.writestr("_rels/.rels", _ROOT_RELS)
         archive.writestr("xl/workbook.xml", _WORKBOOK)
-        archive.writestr("xl/_rels/workbook.xml.rels", _WORKBOOK_RELS)
-        archive.writestr("xl/worksheets/sheet1.xml", _sheet_xml(cells))
+        archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        if styles_xml is not None:
+            archive.writestr("xl/styles.xml", styles_xml)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet_xml)
 
 
 def _column_number(ref):

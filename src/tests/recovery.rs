@@ -275,7 +275,17 @@ fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
     );
     assert!(auto.exists(), "a blocked :q must keep the autosave");
 
-    // `:w` 成功：主檔寫成、暫存檔清掉、`[+]` 消失。
+    // #165：取回的內容存回主檔同樣會重建，第一次 `:w` 只警告、不寫。
+    let bytes_before = std::fs::read(&main).expect("read main fixture");
+    type_cmd_warns_rebuild(&mut h, "w");
+    assert_eq!(
+        std::fs::read(&main).expect("reread main fixture"),
+        bytes_before,
+        "the warning must not rewrite the main file"
+    );
+    assert!(auto.exists(), "the warning must keep the autosave");
+
+    // 第二次 `:w` 成功：主檔寫成、暫存檔清掉、`[+]` 消失。
     assert!(!type_cmd(&mut h, "w"));
     assert!(!auto.exists(), ":w must clear the autosave");
     assert_eq!(h.state.cell_text(0, 0), "recovered");

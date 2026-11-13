@@ -77,6 +77,9 @@ known issues，而是「已知的破壞性行為在使用的當下與文件中�
 - 0.1.0 的 draft 與 tag 先留著；#165 落地後刪 draft、刪 tag、在新 commit
   重打 `v0.1.0`，重跑 release workflow。首發版本號不變。
 - README 多一個 blockquote 與五條已知限制；使用者第一次 `:w` 會看到警告。
+- 存檔警告的 rendered-screen 驗收：`scripts/pty_cases/save_rebuild_warning.py`
+  （`./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_rebuild_warning.py`），
+  以有樣式／合併的 xlsx 驗第一次警告、第二次寫出與重開。
 - `docs/release.md` 成為唯一 runbook；`AGENTS.md` 與 README 各有一條連結。
 - #150 關閉後，發佈節奏與 known limitation 政策有單一決策點；#164／#144
   的邊界不變。

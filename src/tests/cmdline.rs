@@ -213,7 +213,11 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
         Value::Error(CellError::Div0),
         "the fixture's B4 must be a non-formula error cell"
     );
+    // #165：從檔案載入的文件第一次 `:w` 只提示重建，第二次才寫。
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert!(out.exists(), "the second :w must write the target");
 
     let Loaded { workbook: back, .. } = crate::io::load_workbook_with_summary(&out)
         .expect("the saved xlsx must reopen through the dispatcher");
@@ -234,6 +238,210 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
         "the documented form is a shared-string cell, got: {cell}"
     );
     let _ = std::fs::remove_file(&out);
+}
+
+// ---- 存檔重建警告（#165） ----
+
+/// 寫一份可開啟的 xlsx（A1 = `original`），供重建警告測試開檔。
+fn write_open_xlsx(dir: &TempDir, name: &str) -> std::path::PathBuf {
+    let mut workbook = crate::model::Workbook::new();
+    workbook.sheets[0]
+        .set(0, 0, ModelCell::from_input("original"))
+        .expect("in-bounds cell");
+    let path = dir.join(name);
+    crate::io::save_workbook(&workbook, &path).expect("write xlsx fixture");
+    path
+}
+
+#[test]
+fn first_colon_w_warns_and_second_w_writes_after_file_open() {
+    let dir = TempDir::new("rebuild-w-xlsx");
+    let path = write_open_xlsx(&dir, "book.xlsx");
+    let bytes_before = std::fs::read(&path).expect("read fixture");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    edit_commit(&mut h, 0, 0, "edited");
+    assert!(h.state.is_dirty());
+
+    // 第一次 `:w`：只警告，不寫檔、不離開、不動存檔目標與髒狀態。
+    // 這裡刻意用逐字文案（不用共用常數）釘住使用者看到的句子。
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        h.state.status(),
+        Some("存檔只保留值與公式；樣式、合併、圖表、隱藏工作表不保留。再 :w 確認")
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("reread fixture"),
+        bytes_before,
+        "the warning must not rewrite the file"
+    );
+    assert!(
+        h.state.is_dirty(),
+        "the warning must not touch the baseline"
+    );
+    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    h.render();
+    assert!(
+        compact(&h.status_rows()[0]).contains("存檔只保留值與公式"),
+        "the warning must reach the status row: {}",
+        h.status_rows()[0]
+    );
+
+    // 第二次同一個指令才真的寫。
+    assert!(!type_cmd(&mut h, "w"));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", path.display()).as_str())
+    );
+    assert!(!h.state.is_dirty());
+    let back = crate::io::load_workbook(&path).expect("the saved file must reopen");
+    assert_eq!(back.sheets[0].get(0, 0).value.to_string(), "edited");
+}
+
+#[test]
+fn first_colon_wq_warns_without_quitting_then_second_wq_saves_and_quits() {
+    let dir = TempDir::new("rebuild-wq-xlsx");
+    let path = write_open_xlsx(&dir, "book.xlsx");
+    let bytes_before = std::fs::read(&path).expect("read fixture");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    edit_commit(&mut h, 0, 0, "edited");
+
+    type_cmd_warns_rebuild(&mut h, "wq");
+    assert_eq!(
+        std::fs::read(&path).expect("reread fixture"),
+        bytes_before,
+        "the first :wq must not write"
+    );
+    assert!(h.state.is_dirty(), "the first :wq must keep the document");
+
+    assert!(type_cmd(&mut h, "wq"), "the second :wq must quit");
+    assert!(!h.state.is_dirty());
+    let back = crate::io::load_workbook(&path).expect("the saved file must reopen");
+    assert_eq!(back.sheets[0].get(0, 0).value.to_string(), "edited");
+}
+
+#[test]
+fn colon_w_with_a_new_target_warns_once_then_writes() {
+    let dir = TempDir::new("rebuild-saveas");
+    let path = write_open_xlsx(&dir, "book.xlsx");
+    let out = dir.join("out.xlsx");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    edit_commit(&mut h, 0, 0, "edited");
+
+    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    assert!(!out.exists(), "the warning must not create the new target");
+    assert_eq!(
+        h.state.file_path(),
+        Some(path.as_path()),
+        "the warning must not move the save target"
+    );
+
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    assert!(out.exists(), "the second command must write the new target");
+    assert_eq!(h.state.file_path(), Some(out.as_path()));
+}
+
+#[test]
+fn document_swap_and_force_quit_reset_the_rebuild_warning() {
+    let dir = TempDir::new("rebuild-reset");
+    let first = write_open_xlsx(&dir, "first.xlsx");
+    let second = write_open_xlsx(&dir, "second.xlsx");
+    let mut h = Harness::new(200, 20);
+
+    // `:e` 換文件：每個從檔案載入的文件各提示一次。
+    assert!(!type_cmd(&mut h, &format!("e {}", first.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+    type_cmd_warns_rebuild(&mut h, "w");
+    assert!(!type_cmd(&mut h, &format!("e {}", second.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+    type_cmd_warns_rebuild(&mut h, "w");
+
+    // `:e!` 同路徑重載也重新取得警告（強制換文件走同一個載入接縫）。
+    assert!(!type_cmd(&mut h, &format!("e! {}", second.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+    type_cmd_warns_rebuild(&mut h, "w");
+
+    // `:new` 空白簿：換文件後不提示，`:w` 直接寫。
+    assert!(!type_cmd(&mut h, "new"));
+    assert!(!h.state.save_rebuild_warning_pending());
+    let fresh = dir.join("fresh.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", fresh.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", fresh.display()).as_str())
+    );
+    assert!(fresh.exists());
+
+    // `:q!`：明示丟棄文件，警告狀態重設。
+    assert!(!type_cmd(&mut h, &format!("e {}", first.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+    assert!(type_cmd(&mut h, "q!"), ":q! must quit");
+    assert!(!h.state.save_rebuild_warning_pending());
+}
+
+#[test]
+fn blank_new_documents_and_csv_do_not_warn_on_save() {
+    let dir = TempDir::new("rebuild-no-warn");
+    // 未命名空白簿：`:w <路徑>` 直接寫。
+    let mut h = Harness::new(200, 20);
+    edit_commit(&mut h, 0, 0, "draft");
+    let plain = dir.join("plain.xlsx");
+    assert!(!h.state.save_rebuild_warning_pending());
+    assert!(!type_cmd(&mut h, &format!("w {}", plain.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", plain.display()).as_str())
+    );
+    assert!(plain.exists());
+
+    // `:new <路徑>`：空白簿雖有存檔目標，也不是從檔案載入，不警告。
+    let new_path = dir.join("new.xlsx");
+    let mut n = Harness::new(120, 20);
+    assert!(!type_cmd(&mut n, &format!("new {}", new_path.display())));
+    assert!(!n.state.save_rebuild_warning_pending());
+    assert!(!type_cmd(&mut n, "w"));
+    assert_eq!(
+        n.state.status(),
+        Some(format!("已存檔 {}", new_path.display()).as_str())
+    );
+    assert!(new_path.exists());
+
+    // CSV：沒有樣式可丟，`:w <xlsx>` 直接寫。
+    let csv = write_csv_fixture("rebuild.csv", "a,b\n1,2\n");
+    let out = csv.parent().expect("fixture dir").join("out.xlsx");
+    let mut c = Harness::new(200, 20);
+    assert!(!type_cmd(&mut c, &format!("e {}", csv.display())));
+    assert!(!c.state.save_rebuild_warning_pending());
+    assert!(!type_cmd(&mut c, &format!("w {}", out.display())));
+    assert_eq!(
+        c.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    assert!(out.exists());
+    cleanup_csv_fixture(&csv);
+}
+
+#[test]
+fn save_rebuild_warning_is_not_written_to_the_log() {
+    let log = LogSandbox::new();
+    let dir = TempDir::new("rebuild-log");
+    let path = write_open_xlsx(&dir, "book.xlsx");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+
+    type_cmd_warns_rebuild(&mut h, "w");
+    assert_eq!(
+        log.lines_with(crate::app::SAVE_REBUILD_WARNING),
+        0,
+        "the warning is not an error and must not enter the log:\n{}",
+        log.text()
+    );
 }
 
 // ---- 說明文字（#129） ----

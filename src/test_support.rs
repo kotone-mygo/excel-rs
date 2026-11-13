@@ -298,6 +298,18 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
     h.press(KeyCode::Enter)
 }
 
+/// 從檔案載入的文件的第一次存檔（#165）：不離開、只顯示共用警告文案。
+///
+/// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與警告文字。
+pub(crate) fn type_cmd_warns_rebuild(h: &mut Harness, s: &str) {
+    assert!(!type_cmd(h, s), "the first save must not quit: {s}");
+    assert_eq!(
+        h.state.status(),
+        Some(crate::app::SAVE_REBUILD_WARNING),
+        "{s}"
+    );
+}
+
 pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
     type_str(h, digits);
 }
