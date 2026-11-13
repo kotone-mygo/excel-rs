@@ -12,6 +12,10 @@ pub const MAX_ROWS: usize = 1_048_576;
 pub const MAX_COLS: usize = 16_384;
 /// 每簿至多 32 個工作表。
 pub const MAX_SHEETS: usize = 32;
+/// 全簿合併區域的面積上限（格數，#168／ADR-0038）：建立超過拒絕，載入超過
+/// 不套用；存檔替每個覆蓋格寫 blank，所以上限同時是 writer 的記憶體護欄。
+#[allow(dead_code)] // #169 的 writer 與 #170 的建立上限接著使用。
+pub const MAX_MERGED_AREA: usize = 100_000;
 /// 預設欄寬（字元數）。
 pub const DEFAULT_COL_WIDTH: u16 = 12;
 /// 欄寬下限。
@@ -413,6 +417,82 @@ pub fn is_valid_date(s: &str) -> bool {
     day <= max_day
 }
 
+/// 合併區域：一個矩形（四邊皆含、0-based）。
+///
+/// **錨點格**是左上格，也是唯一持有內容的格；其餘**覆蓋格**恆為空。
+/// 區域屬檔案內容（`commit::file_content`），不屬檢視狀態（ADR-0038）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MergeRect {
+    /// 最上列。
+    pub top: usize,
+    /// 最左欄。
+    pub left: usize,
+    /// 最下列。
+    pub bottom: usize,
+    /// 最右欄。
+    pub right: usize,
+}
+
+#[allow(dead_code)] // 載入／顯示在 #168 的後續 commit 接線；先定義模型介面。
+impl MergeRect {
+    /// 建立矩形（不正規化；`top <= bottom`、`left <= right` 由 [`Self::is_valid`] 檢查）。
+    pub fn new(top: usize, left: usize, bottom: usize, right: usize) -> Self {
+        Self {
+            top,
+            left,
+            bottom,
+            right,
+        }
+    }
+
+    /// 面積（格數；反向矩形回 0 以上但不具語義）。
+    pub fn area(&self) -> usize {
+        let rows = self.bottom.saturating_sub(self.top).saturating_add(1);
+        let cols = self.right.saturating_sub(self.left).saturating_add(1);
+        rows.saturating_mul(cols)
+    }
+
+    /// 錨點格 `(row, col)`：內容只存在這裡。
+    pub fn anchor(&self) -> (usize, usize) {
+        (self.top, self.left)
+    }
+
+    /// 是否含該格（四邊皆含）。
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        row >= self.top && row <= self.bottom && col >= self.left && col <= self.right
+    }
+
+    /// 兩矩形是否相交（含邊界接觸）。
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.top <= other.bottom
+            && other.top <= self.bottom
+            && self.left <= other.right
+            && other.left <= self.right
+    }
+
+    /// 是否是模型可接受的合併區域：落在 grid 內、方向正確、面積大於 1。
+    ///
+    /// 重疊不在此檢查（需要既有的區域清單），由
+    /// [`Worksheet::apply_load_merges`] 與之後的建立路徑統一擋下。
+    pub fn is_valid(&self) -> bool {
+        self.top <= self.bottom
+            && self.left <= self.right
+            && self.bottom < MAX_ROWS
+            && self.right < MAX_COLS
+            && self.area() > 1
+    }
+
+    /// `A1:C1` 形式的範圍字串（不含表名；狀態列與錯誤訊息共用）。
+    #[allow(dead_code)] // #168 的狀態列與 #170 的訊息接著使用。
+    pub fn to_a1(self) -> String {
+        format!(
+            "{}:{}",
+            Address::new(0, self.top, self.left).to_a1(),
+            Address::new(0, self.bottom, self.right).to_a1()
+        )
+    }
+}
+
 /// 工作表：一張 grid（稀疏存放）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Worksheet {
@@ -424,6 +504,8 @@ pub struct Worksheet {
     col_widths: HashMap<usize, u16>,
     /// 列高覆寫（缺省為 [`DEFAULT_ROW_HEIGHT`]）。
     row_heights: HashMap<usize, u16>,
+    /// 合併區域（不重疊、已排序；錨點唯一持有內容，ADR-0038）。
+    merges: Vec<MergeRect>,
 }
 
 impl Worksheet {
@@ -434,6 +516,7 @@ impl Worksheet {
             cells: HashMap::new(),
             col_widths: HashMap::new(),
             row_heights: HashMap::new(),
+            merges: Vec::new(),
         }
     }
 
@@ -465,29 +548,120 @@ impl Worksheet {
         })
     }
 
-    /// 使用範圍 `(top, left, bottom, right)`：有值或有公式的儲存格的最小
-    /// 涵蓋矩形；欄寬、列高、游標與選取都不算，空表回 `None`。
+    /// 使用範圍 `(top, left, bottom, right)`：有值或有公式的儲存格與每個合併
+    /// 區域（含空錨點）的最小涵蓋矩形；欄寬、列高、游標與選取都不算，空表回
+    /// `None`。
     ///
-    /// 由稀疏格推導、不另存欄位，內容增刪（含 undo／redo）即時反映。
+    /// 由稀疏格與合併清單推導、不另存欄位，內容增刪（含 undo／redo）即時
+    /// 反映。合併區域要算，`G`／`$` 才到得了區域右下角（ADR-0038 §1）。
     pub(crate) fn used_range(&self) -> Option<(usize, usize, usize, usize)> {
-        let mut keys = self.cells.keys();
-        let &(row, col) = keys.next()?;
-        let mut range = (row, col, row, col);
-        for &(row, col) in keys {
-            range = (
-                range.0.min(row),
-                range.1.min(col),
-                range.2.max(row),
-                range.3.max(col),
-            );
+        let cell_keys = self.cells.keys();
+        let mut range: Option<(usize, usize, usize, usize)> = None;
+        let mut include = |(top, left, bottom, right): (usize, usize, usize, usize)| {
+            range = Some(match range {
+                Some(current) => (
+                    current.0.min(top),
+                    current.1.min(left),
+                    current.2.max(bottom),
+                    current.3.max(right),
+                ),
+                None => (top, left, bottom, right),
+            });
+        };
+        for &(row, col) in cell_keys {
+            include((row, col, row, col));
         }
-        Some(range)
+        for merge in &self.merges {
+            include((merge.top, merge.left, merge.bottom, merge.right));
+        }
+        range
     }
 
-    /// 寫格（含邊界檢查，超限回 `Err`）。
+    /// 合併區域清單，依 `(top, left, bottom, right)` 排序（穩定）。
+    ///
+    /// 排序是儲存不變量：`apply_load_merges` 與之後的建立路徑都在寫入後排序，
+    /// 所以 `file_content` 的穩定排序與 undo 快照相等性可以直接沿用。
+    #[allow(dead_code)] // 檔案內容投影與顯示層接著使用。
+    pub fn merges(&self) -> &[MergeRect] {
+        &self.merges
+    }
+
+    /// 含該格的合併區域（沒有回 `None`）。
+    pub fn merge_at(&self, row: usize, col: usize) -> Option<MergeRect> {
+        // 已按 top 排序：top 超過查詢列就不可能再命中。
+        self.merges
+            .iter()
+            .take_while(|merge| merge.top <= row)
+            .copied()
+            .find(|merge| merge.contains(row, col))
+    }
+
+    /// 該格是否為合併區域的覆蓋格（不是錨點）。
+    pub fn is_covered(&self, row: usize, col: usize) -> bool {
+        self.merge_at(row, col)
+            .is_some_and(|merge| merge.anchor() != (row, col))
+    }
+
+    /// 與該列相交的合併區域（`top <= row <= bottom`），依儲存順序。
+    #[allow(dead_code)] // 顯示層接著使用。
+    pub(crate) fn merges_in_row(&self, row: usize) -> impl Iterator<Item = MergeRect> + '_ {
+        self.merges
+            .iter()
+            .take_while(move |merge| merge.top <= row)
+            .copied()
+            .filter(move |merge| row <= merge.bottom)
+    }
+
+    /// 這張表的合併面積總和（格數）。
+    ///
+    /// #169 的存檔上限與 #170 的建立上限會用到；#168 只定義介面與
+    /// [`Workbook::merged_area_total`]。
+    #[allow(dead_code)]
+    pub(crate) fn merged_area(&self) -> usize {
+        self.merges.iter().map(MergeRect::area).sum()
+    }
+
+    /// 套用讀到的原始合併區域（#168；本檔唯一的驗證／套用入口）。
+    ///
+    /// 依檔案順序逐個驗證「在 grid 內、`top <= bottom`、`left <= right`、面積
+    /// 大於 1、不與已套用區域重疊」，通過才加入；重疊保留先出現者。加入時清
+    /// 空該區域的覆蓋格——直接移除稀疏格，不經過 [`Worksheet::set`]（那條路
+    /// 徑會拒絕覆蓋格寫入）。回傳被丟棄的覆蓋格值數，供 #174 的摘要揭露使用。
+    ///
+    /// 驗證與套用只存在這裡：來源只回原始矩形（ADR-0029），建立路徑（#170）
+    /// 重用同一組規則。
+    #[allow(dead_code)] // `load::assemble` 接著接線（#168 的讀取 commit）。
+    pub(crate) fn apply_load_merges(&mut self, raw: impl IntoIterator<Item = MergeRect>) -> usize {
+        let mut discarded = 0;
+        for merge in raw {
+            if !merge.is_valid() || self.merges.iter().any(|applied| applied.intersects(&merge)) {
+                continue;
+            }
+            // 只走稀疏格，成本與覆蓋格中的已用格成正比，不隨面積展開（#119）。
+            let covered: Vec<(usize, usize)> = self
+                .cells
+                .keys()
+                .filter(|&&(row, col)| merge.contains(row, col) && (row, col) != merge.anchor())
+                .copied()
+                .collect();
+            discarded += covered.len();
+            for key in covered {
+                self.cells.remove(&key);
+            }
+            self.merges.push(merge);
+        }
+        // 儲存不變量：`merges()` 永遠排序。
+        self.merges.sort_unstable();
+        discarded
+    }
+
+    /// 寫格（含邊界檢查，超限或覆蓋格回 `Err`）。
     pub fn set(&mut self, row: usize, col: usize, cell: Cell) -> Result<(), ModelError> {
         if row >= MAX_ROWS || col >= MAX_COLS {
             return Err(ModelError::OutOfBounds { row, col });
+        }
+        if self.is_covered(row, col) {
+            return Err(ModelError::CoveredCell { row, col });
         }
         if cell == Cell::default() {
             self.cells.remove(&(row, col));
@@ -923,6 +1097,14 @@ impl Workbook {
         self.sheets.insert(to, ws);
         Ok(())
     }
+
+    /// 全簿合併面積總和（格數）：[`MAX_MERGED_AREA`] 是對這個數字的上限。
+    ///
+    /// #169 的存檔上限與 #170 的建立上限會用到；#168 只定義介面。
+    #[allow(dead_code)]
+    pub(crate) fn merged_area_total(&self) -> usize {
+        self.sheets.iter().map(Worksheet::merged_area).sum()
+    }
 }
 
 /// 範圍：由對角兩格決定的矩形格集合。
@@ -1065,6 +1247,8 @@ pub enum ModelError {
     BadSheetName(String),
     /// 不可刪除最後一個工作表。
     LastSheet,
+    /// 寫入合併區域的覆蓋格：內容只存在錨點（ADR-0038 §1、D5）。
+    CoveredCell { row: usize, col: usize },
 }
 
 impl fmt::Display for ModelError {
@@ -1074,6 +1258,11 @@ impl fmt::Display for ModelError {
             Self::TooManySheets => write!(f, "工作表超過上限 {MAX_SHEETS}"),
             Self::BadSheetName(n) => write!(f, "非法工作表名：{n}"),
             Self::LastSheet => write!(f, "不可刪除最後一個工作表"),
+            Self::CoveredCell { row, col } => write!(
+                f,
+                "格 {} 屬於合併區域；內容只存在錨點格",
+                Address::new(0, *row, *col).to_a1()
+            ),
         }
     }
 }
@@ -1773,6 +1962,189 @@ mod tests {
             Err(ModelError::BadSheetName("main".into()))
         );
         assert_eq!(wb.sheets[1].name, "Data");
+    }
+
+    // ---- 合併區域（#168） ----
+
+    #[test]
+    fn merge_rect_reports_geometry() {
+        let rect = MergeRect::new(1, 2, 3, 5);
+        assert_eq!(rect.area(), 12, "3 rows by 4 columns");
+        assert_eq!(rect.anchor(), (1, 2), "the anchor is the top-left cell");
+        assert_eq!(rect.to_a1(), "C2:F4");
+        assert!(rect.contains(1, 2));
+        assert!(rect.contains(3, 5));
+        assert!(!rect.contains(0, 2));
+        assert!(!rect.contains(4, 5));
+        assert!(!rect.contains(1, 6));
+
+        let a = MergeRect::new(0, 0, 1, 1);
+        assert!(a.intersects(&MergeRect::new(1, 1, 2, 2)), "corner contact");
+        assert!(!a.intersects(&MergeRect::new(2, 0, 3, 1)), "one row apart");
+        assert!(!a.intersects(&MergeRect::new(0, 2, 1, 3)), "one col apart");
+        assert!(a.intersects(&a.clone()));
+    }
+
+    #[test]
+    fn merge_rect_validity_is_in_grid_non_single() {
+        assert!(MergeRect::new(0, 0, 0, 1).is_valid());
+        assert!(MergeRect::new(0, 0, 1, 0).is_valid());
+        assert!(
+            MergeRect::new(0, 0, MAX_ROWS - 1, MAX_COLS - 1).is_valid(),
+            "the whole grid is in bounds"
+        );
+        assert!(!MergeRect::new(0, 0, 0, 0).is_valid(), "single cell");
+        assert!(!MergeRect::new(2, 0, 1, 0).is_valid(), "reversed rows");
+        assert!(!MergeRect::new(0, 2, 0, 1).is_valid(), "reversed columns");
+        assert!(
+            !MergeRect::new(0, MAX_COLS - 1, 0, MAX_COLS).is_valid(),
+            "one column past XFD"
+        );
+        assert!(
+            !MergeRect::new(MAX_ROWS - 1, 0, MAX_ROWS, 0).is_valid(),
+            "one row past the last row"
+        );
+    }
+
+    #[test]
+    fn applied_merges_answer_queries_and_reject_covered_writes() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("title")).unwrap();
+        assert_eq!(ws.merges(), &[]);
+
+        let rect = MergeRect::new(0, 0, 0, 2);
+        ws.apply_load_merges([rect]);
+        assert_eq!(ws.merges(), &[rect]);
+        assert_eq!(ws.merge_at(0, 1), Some(rect));
+        assert_eq!(ws.merge_at(0, 3), None, "outside the region");
+        assert_eq!(ws.merge_at(1, 1), None, "one row below the region");
+        assert!(ws.is_covered(0, 1), "B1 is covered by the region");
+        assert!(!ws.is_covered(0, 0), "the anchor is not covered");
+        assert!(!ws.is_covered(0, 3));
+        assert_eq!(
+            ws.set(0, 1, Cell::from_input("lost")),
+            Err(ModelError::CoveredCell { row: 0, col: 1 }),
+            "writing a covered cell is rejected"
+        );
+        assert_eq!(
+            ws.set(0, 2, Cell::default()),
+            Err(ModelError::CoveredCell { row: 0, col: 2 }),
+            "clearing a covered cell is rejected too"
+        );
+        ws.set(0, 0, Cell::from_input("new")).unwrap();
+        assert_eq!(
+            ws.get(0, 0).value,
+            Value::Text("new".to_string()),
+            "the anchor stays writable"
+        );
+    }
+
+    #[test]
+    fn apply_load_merges_clears_covered_cells_and_counts_them() {
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("anchor")).unwrap();
+        ws.set(0, 1, Cell::from_input("b")).unwrap();
+        ws.set(0, 2, Cell::from_input("c")).unwrap();
+        ws.set(1, 1, Cell::from_input("outside")).unwrap();
+
+        let discarded = ws.apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(discarded, 2, "two covered values are discarded");
+        assert_eq!(
+            ws.get(0, 0).value,
+            Value::Text("anchor".to_string()),
+            "the anchor keeps its content"
+        );
+        assert_eq!(ws.get(0, 1), Cell::default());
+        assert_eq!(ws.get(0, 2), Cell::default());
+        assert_eq!(
+            ws.get(1, 1).value,
+            Value::Text("outside".to_string()),
+            "cells outside the region are untouched"
+        );
+    }
+
+    #[test]
+    fn apply_load_merges_drops_invalid_and_overlapping_in_file_order() {
+        let mut ws = Worksheet::new("S");
+        let first = MergeRect::new(0, 0, 0, 2);
+        let vertical = MergeRect::new(0, 4, 1, 4);
+        ws.apply_load_merges([
+            first,
+            MergeRect::new(0, 2, 0, 3), // overlaps `first` at C1
+            MergeRect::new(0, 0, 0, 0), // single cell
+            MergeRect::new(1, 1, 0, 1), // reversed rows
+            MergeRect::new(0, MAX_COLS - 1, 0, MAX_COLS), // out of grid
+            vertical,
+        ]);
+        assert_eq!(
+            ws.merges(),
+            &[first, vertical],
+            "file order decides overlaps; only valid regions are stored"
+        );
+        assert!(ws.merge_at(0, 2).is_some(), "the first region keeps C1");
+        assert!(ws.merge_at(0, 3).is_none(), "the later region was dropped");
+    }
+
+    #[test]
+    fn apply_load_merges_keeps_the_storage_sorted() {
+        let mut ws = Worksheet::new("S");
+        ws.apply_load_merges([
+            MergeRect::new(2, 0, 2, 1),
+            MergeRect::new(0, 5, 0, 6),
+            MergeRect::new(0, 1, 0, 2),
+        ]);
+        assert_eq!(
+            ws.merges(),
+            &[
+                MergeRect::new(0, 1, 0, 2),
+                MergeRect::new(0, 5, 0, 6),
+                MergeRect::new(2, 0, 2, 1),
+            ],
+            "merges() is sorted by (top, left, bottom, right)"
+        );
+    }
+
+    #[test]
+    fn used_range_covers_merge_rectangles_even_with_an_empty_anchor() {
+        let mut ws = Worksheet::new("S");
+        assert_eq!(ws.used_range(), None);
+        ws.apply_load_merges([MergeRect::new(3, 2, 4, 5)]);
+        assert_eq!(
+            ws.used_range(),
+            Some((3, 2, 4, 5)),
+            "an empty anchor still contributes the whole rectangle"
+        );
+
+        ws.set(9, 0, Cell::from_input("x")).unwrap();
+        assert_eq!(
+            ws.used_range(),
+            Some((3, 0, 9, 5)),
+            "cell bounds and merge bounds share one rectangle"
+        );
+
+        ws.set(9, 0, Cell::default()).unwrap();
+        ws.set_row_height(0, 7).unwrap();
+        assert_eq!(
+            ws.used_range(),
+            Some((3, 2, 4, 5)),
+            "widths and heights are not used range"
+        );
+    }
+
+    #[test]
+    fn workbook_merged_area_total_sums_every_sheet() {
+        let mut wb = Workbook::new();
+        wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(wb.sheets[0].merged_area(), 3);
+        assert_eq!(wb.merged_area_total(), 3);
+        wb.add_sheet("Data").unwrap();
+        wb.sheets[1].apply_load_merges([MergeRect::new(1, 1, 2, 2)]);
+        assert_eq!(wb.sheets[1].merged_area(), 4);
+        assert_eq!(wb.merged_area_total(), 7, "the cap is a whole-workbook sum");
+        assert_eq!(
+            MAX_MERGED_AREA, 100_000,
+            "the cap is 100,000 cells per workbook"
+        );
     }
 
     #[test]
