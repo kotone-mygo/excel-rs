@@ -397,7 +397,8 @@ fn visual_selection_paints_the_whole_region() {
     h.place_cursor(0, 1);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.selected_bounds(), (0, 1, 1, 1));
+    // #171：露出的選取矩形永遠是完整區域（B1 所屬的 A1:C1）。
+    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
     h.render();
 
     for column in ["A", "B", "C"] {
@@ -665,5 +666,48 @@ fn word_motion_targets_snap_to_the_anchor() {
         h.state.cursor(),
         (0, 0),
         "b still returns to the word start"
+    );
+}
+
+// ---- Visual 選取擴張到完整區域（#171） ----
+
+#[test]
+fn visual_selection_expands_to_whole_regions() {
+    // 原始選取 A1:B2 只碰到 B2:D2 的錨點；露出的矩形要擴張到整區。
+    let path = write_merge_fixture("visual_expand.xlsx", &[(1, 1, 1, 3, "wide")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (1, 1), "B2 is the region anchor");
+    assert_eq!(
+        h.state.selected_bounds(),
+        (0, 0, 1, 3),
+        "the exposed selection grows to the whole merged region"
+    );
+}
+
+#[test]
+fn visual_expansion_repeats_until_no_new_region_intersects() {
+    // B2:C3 與 A3:A4 不重疊但相鄰；第一次擴張後的邊界框才碰到 A3:A4，
+    // 因此要不斷取聯集直到穩定（單次掃描會留下 A3:A4 的切片）。
+    let path = write_merge_fixture(
+        "visual_chain.xlsx",
+        &[(1, 1, 2, 2, "block"), (2, 0, 3, 0, "tail")],
+        &[],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.cursor(), (1, 1), "B2 is the first region anchor");
+    assert_eq!(
+        h.state.selected_bounds(),
+        (0, 0, 3, 2),
+        "expansion must iterate to a stable union of every touched region"
     );
 }
