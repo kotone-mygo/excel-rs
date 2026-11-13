@@ -55,10 +55,13 @@
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/smoke.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/autosave_crash_recovery.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_rebuild_warning.py
+      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/merged_regions.py
 
 - [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到重建警告（文案不再說
       合併不保留），第二次存檔，重開確認值、公式與合併都在；樣式不保留。
       另存 `.xlsx`。
+- [ ] 手動：開 xlsb／ods 來源後存成 `.xlsx`，第一次 `:w` 要看到「存檔不保留
+      來源的合併…」；xls 來源與 xlsx 一樣說保留合併。
 - [ ] 把結果貼在 release issue 或 draft 的 comment。
 
 ## 5. Publish

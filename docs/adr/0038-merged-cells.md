@@ -185,8 +185,18 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
   驗收見 #167 的票。
 - 手動：開一個含多欄／多列合併的 xlsx，確認顯示、導覽、編輯、剪貼、結構操作
   拒絕、`:w` 後重開的合併與值都在；xlsb／ods 來源確認警告說來源合併不保留。
+- PTY（rendered-screen）：`scripts/pty_cases/merged_regions.py` 用多欄
+  `A1:C1`＋多列 `A3:A6` 合併驗錨點只畫一次、覆蓋格／列空白、游標吸附與
+  跳過、`$` 吸附、`:w` 兩段確認後重開，以及 `<mergeCell>` 與錨點值；
+  `scripts/pty_cases/save_rebuild_warning.py` 驗重建警告文案與 `<mergeCells>`
+  保留：
+
+      ./scripts/cargo.sh build
+      ./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_rebuild_warning.py
+      ./scripts/pty_accept.py --size 100x24 scripts/pty_cases/merged_regions.py
+
 - README 的 blockquote 與〈已知限制〉、`docs/release.md` 的人工驗收、
-  `save_rebuild_warning.py` 的斷言同步更新。
+  `save_rebuild_warning.py`／`merged_regions.py` 的斷言同步更新。
 
 ## 修訂（#169，2026-11-13）
 
@@ -206,3 +216,18 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
   `CSV 只寫作用中工作表的值；其餘 N 張、公式與合併不存。再 :w 確認` 以放進
   100 欄；其餘組合在既有句子後追加「不保留合併」（只有合併時是
   `CSV 不保留合併。再 :w 確認`）。兩條警告路徑只在各自目標寫出成功後消耗。
+
+## 修訂（#174，2026-11-13）
+
+- **xls 合併讀取**：xls 走 calamine 的 `merge_cells_by_sheet_name`，與 xlsx
+  共用 `load::assemble` 的驗證／套用與覆蓋格清除；#169 的「來源合併不保留」
+  文案此後只留給 xlsb／ods（`Format::reads_merges`）。
+- **降級揭露**：合併 XML 壞掉，或區域無效、反向、單格、出界、重疊、單筆或
+  全簿面積超過上限、覆蓋格有值時，都不讓單表或整檔失敗——值照常載入，該
+  合併不套用，狀態列以「合併讀取失敗 N 張表」「無效合併 N 筆」「重疊合併
+  N 筆」「合併面積超過上限 N 筆」「合併總面積超過上限，略過 N 筆」「合併
+  覆蓋格值丟棄 N 格」揭露；重疊保留檔案順序中先出現者。
+- **D2 pin**：calamine `57011cf` 的 xlsx `get_dimension` 對反向的 `ref`
+  會 `u32` 下溢（debug 建置 panic）；xlsx 的合併讀取以 `catch_unwind`
+  包住，panic 或 XML 錯誤都視為該表合併不可用、計入「合併讀取失敗」，
+  值仍照常載入。README 的〈已知限制〉同步列出這組降級通知。
