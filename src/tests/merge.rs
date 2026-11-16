@@ -632,6 +632,52 @@ fn partially_visible_covered_rows_keep_the_horizontal_band_slice() {
 }
 
 #[test]
+fn wrap_off_covered_row_wraps_a_long_neighbour_inside_its_column() {
+    // A1:A3 錨點 "tall\nlabel"（W 關也觸發跨列），B2 是 20 字長鄰欄。覆蓋列
+    // 是內容驅動列：W 關時鄰欄在自己的欄寬內折行（與硬換行列同一條規則），
+    // 不再溢出到右側空欄；錨點列帶仍是第 1 列 "tall"、第 2 列 "label"、第 3
+    // 列空帶（ADR-0039 §9）。
+    let neighbour = "0123456789ABCDEFGHIJ";
+    let path = write_merge_fixture(
+        "covered_neighbour_wrap.xlsx",
+        &[(0, 0, 2, 0, "tall\nlabel")],
+        &[(1, 1, neighbour)],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "the anchor row takes the first band line");
+    assert_eq!(y3, y2 + 2, "the covered row grows to B2's wrapped height");
+    assert!(
+        screen_row(&h, y1).contains("tall"),
+        "the anchor row shows the first hard line"
+    );
+    let covered = screen_row(&h, y2);
+    assert!(
+        covered.contains("label") && covered.contains("0123456789AB"),
+        "the covered row carries the second band line and B2's first wrapped line:\n{covered}"
+    );
+    assert!(
+        !covered.contains("CDEFGHIJ"),
+        "B2's tail wraps inside its column instead of spilling into C:\n{covered}"
+    );
+    assert_eq!(cell_symbol(&h, "C", "2"), " ", "no spill reaches C2");
+    assert!(
+        screen_row(&h, y2 + 1).contains("CDEFGHIJ"),
+        "B2's second wrapped line stays inside its column"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "3"),
+        " ",
+        "the empty band leaves the last covered row blank"
+    );
+}
+
+#[test]
 fn two_blocks_sharing_rows_both_fit_in_row_major_order() {
     // A1:A3 與 B2:B4 共用第 2、3 列；兩塊錨點各 56 字（寬 12 → 各 5 行）。
     // A 先：D = 2 → 第 1、2 列各 +1；B 後：B = 2+1+1 = 4、D = 1、餘數給最上方

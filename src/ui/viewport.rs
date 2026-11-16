@@ -335,11 +335,20 @@ impl ColumnWindow {
     }
 }
 
+/// 編輯列覆蓋（ADR-0014）：只有這一列以編輯緩衝取代模型內容。
+///
+/// `row` 是編輯中的游標列：`derive` 傳 `cursor_row`，單列查詢傳被查的列。
+#[derive(Debug, Clone, Copy)]
+struct EditOverride<'a> {
+    row: usize,
+    edit: &'a EditRow,
+}
+
 /// 每幀一份的量測會話：列高記憶、編輯列覆蓋與可見欄窗口的唯一擁有者。
 ///
 /// [`derive`]、[`row_height`] 與 [`scrolled_top`] 都建一個會話再查列高或取列
-/// 配置，不各自重算折行、封頂與編輯列規則。同一會話內每列至多量一次；折行
-/// 文字只在 [`Self::layout`] 取用時離開記憶。
+/// 配置，不各自重算折行、封頂與編輯列規則。同一會話內每列的基準列高與列配置
+/// 都至多算一次；折行文字只在 [`Self::take_layout`] 取用時離開記憶。
 struct MeasurementSession<'a> {
     sheet: &'a Worksheet,
     /// 可見欄窗口。
@@ -348,9 +357,11 @@ struct MeasurementSession<'a> {
     lines: usize,
     wrap_enabled: bool,
     /// 編輯列覆蓋（ADR-0014）：只有這一列以編輯緩衝取代模型內容。
-    edit: Option<(usize, &'a EditRow)>,
-    /// 已量測列；[`Self::layout`] 取用時移除，不跨列累積折行文字。
+    edit: Option<EditOverride<'a>>,
+    /// 已量測列；[`Self::take_layout`] 取用時移除，不跨列累積折行文字。
     memo: RefCell<HashMap<usize, MeasuredRow>>,
+    /// 每列基準列高（不含區塊分配的成長）；同一會話每列至多算一次（#178）。
+    baselines: RefCell<HashMap<usize, usize>>,
     /// 區塊量測計畫；第一次量測時建立，之後整幀共用（#179）。
     plan: RefCell<Option<BlockPlan>>,
 }
@@ -361,7 +372,7 @@ impl<'a> MeasurementSession<'a> {
         sheet: &'a Worksheet,
         viewport: Viewport,
         wrap_enabled: bool,
-        edit: Option<(usize, &'a EditRow)>,
+        edit: Option<EditOverride<'a>>,
     ) -> Self {
         let (left, cols, lines) = clamped(viewport);
         Self::new(
@@ -378,7 +389,7 @@ impl<'a> MeasurementSession<'a> {
         window: ColumnWindow,
         lines: usize,
         wrap_enabled: bool,
-        edit: Option<(usize, &'a EditRow)>,
+        edit: Option<EditOverride<'a>>,
     ) -> Self {
         Self {
             sheet,
@@ -387,12 +398,13 @@ impl<'a> MeasurementSession<'a> {
             wrap_enabled,
             edit,
             memo: RefCell::new(HashMap::new()),
+            baselines: RefCell::new(HashMap::new()),
             plan: RefCell::new(None),
         }
     }
 
     /// 這一列的列配置，取用後自記憶移除。
-    fn layout(&self, row: usize) -> RowLayout {
+    fn take_layout(&self, row: usize) -> RowLayout {
         let cached = self.memo.borrow_mut().remove(&row);
         let measured = match cached {
             Some(entry) => entry,
@@ -434,16 +446,13 @@ impl<'a> MeasurementSession<'a> {
             return self.measure_block_row(row, &plan);
         }
         drop(plan);
-        let edit = self
-            .edit
-            .and_then(|(edit_row, edit)| (edit_row == row).then_some(edit));
         measure_row(
             self.sheet,
             row,
             self.window,
             self.wrap_enabled,
             self.lines,
-            edit,
+            self.edit_for(row),
         )
     }
 
@@ -478,7 +487,7 @@ impl<'a> MeasurementSession<'a> {
             let mut offset = 0;
             while offset < rows && required < cap {
                 let row = block.rect.top + offset;
-                required += self.current_height(row, &blocks, &grown);
+                required += self.height_after_growth(row, &blocks, &grown);
                 offset += 1;
             }
             if required >= cap {
@@ -512,7 +521,10 @@ impl<'a> MeasurementSession<'a> {
             {
                 continue;
             }
-            if let Some((edit_row, edit)) = self.edit
+            if let Some(EditOverride {
+                row: edit_row,
+                edit,
+            }) = self.edit
                 && edit_row == merge.top
                 && edit.col == merge.left
             {
@@ -531,28 +543,30 @@ impl<'a> MeasurementSession<'a> {
     }
 
     /// 區塊列的量測：逐欄基準（區塊欄留空）＋各區塊的列帶切片。
+    ///
+    /// 逐欄基準只算一次：基準列高直接由同一份 `per_col` 推出並記進會話記憶，
+    /// 不重進 [`Self::baseline_height`]；最終列高再套上區塊累積的成長。
     fn measure_block_row(&self, row: usize, plan: &BlockPlan) -> MeasuredRow {
         let mut per_col = self.baseline_columns(row, &plan.blocks);
+        let baseline = self.baseline_height_from(row, &per_col);
+        self.baselines.borrow_mut().insert(row, baseline);
         for block in plan.blocks.iter().filter(|block| block.covers_row(row)) {
             self.fill_band(row, block, plan, &mut per_col);
         }
         MeasuredRow {
-            height: self.final_height(row, plan),
+            height: plan.grown.get(&row).copied().unwrap_or(baseline),
             content_driven: true,
             wrapped: Some(per_col),
         }
     }
 
-    /// 本列的最終列高：區塊累積後的結果，未成長的列取基準。
-    fn final_height(&self, row: usize, plan: &BlockPlan) -> usize {
-        plan.grown
-            .get(&row)
-            .copied()
-            .unwrap_or_else(|| self.baseline_height(row, &plan.blocks))
-    }
-
-    /// 目前（處理到一半的）列高：先前區塊已寫入的成長，或基準列高。
-    fn current_height(&self, row: usize, blocks: &[Block], grown: &HashMap<usize, usize>) -> usize {
+    /// 本列目前的列高：先前區塊已累積的成長，未成長的列取基準列高。
+    fn height_after_growth(
+        &self,
+        row: usize,
+        blocks: &[Block],
+        grown: &HashMap<usize, usize>,
+    ) -> usize {
         grown
             .get(&row)
             .copied()
@@ -562,40 +576,52 @@ impl<'a> MeasurementSession<'a> {
     /// 本列逐欄基準文字：活動區塊的欄位留空（由列帶切片補上），其餘欄位沿
     /// 用合併錨點與編輯列規則。
     fn baseline_columns(&self, row: usize, blocks: &[Block]) -> Vec<Vec<String>> {
-        let edit = self
-            .edit
-            .and_then(|(edit_row, edit)| (edit_row == row).then_some(edit));
-        wrapped_columns(self.sheet, row, self.window, edit, blocks)
+        wrapped_columns(self.sheet, row, self.window, self.edit_for(row), blocks)
     }
 
-    /// 區塊內一列的基準列高：不含任何活動區塊的錨點文字。
+    /// 本列的編輯緩衝覆蓋（ADR-0014）；只有編輯中的游標列有。
+    fn edit_for(&self, row: usize) -> Option<&'a EditRow> {
+        self.edit.and_then(
+            |EditOverride {
+                 row: edit_row,
+                 edit,
+             }| (edit_row == row).then_some(edit),
+        )
+    }
+
+    /// 區塊內一列的基準列高：不含任何活動區塊的錨點文字。同一會話每列至多算
+    /// 一次（#178 的驗收條件）。
     ///
     /// - W 開：其他欄位的折行數（至少 1），封頂可見行數（ADR-0004）。
     /// - W 關的編輯列：只看緩衝硬行數（ADR-0009），鄰欄不參與。
     /// - W 關：存量列高是地板，加上其他欄位的折行數，封頂可見行數（ADR-0009）。
     fn baseline_height(&self, row: usize, blocks: &[Block]) -> usize {
-        let stored = self.sheet.row_height(row) as usize;
-        if !self.wrap_enabled
-            && let Some((edit_row, edit)) = self.edit
-            && edit_row == row
-        {
-            return wrap_display_height(stored.max(edit.lines.len()), self.lines);
+        if let Some(height) = self.baselines.borrow().get(&row) {
+            return *height;
         }
         let per_col = self.baseline_columns(row, blocks);
-        if self.wrap_enabled {
-            let needed = per_col.iter().map(Vec::len).fold(1, usize::max);
-            wrap_display_height(needed, self.lines)
-        } else {
-            let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
-            wrap_display_height(needed, self.lines)
-        }
+        let height = self.baseline_height_from(row, &per_col);
+        self.baselines.borrow_mut().insert(row, height);
+        height
+    }
+
+    /// 由逐欄基準文字推基準列高（公式與 [`measure_row`] 共用）；不查記憶。
+    fn baseline_height_from(&self, row: usize, per_col: &[Vec<String>]) -> usize {
+        row_display_height(
+            per_col,
+            self.sheet.row_height(row) as usize,
+            self.edit_for(row),
+            self.wrap_enabled,
+            self.lines,
+        )
     }
 
     /// 把本列該顯示的錨點文字列帶寫進逐欄基準。
     ///
     /// 列帶 = `[Σ heights(top..r), +height(r)) ∩ [0, L)`；帶起點已達 `L` 的列
-    /// 是空帶（區塊欄位沒有文字行）。累加遇到 `L` 就停，成本以 `L` 為界，不隨
-    /// 區塊列數成長；區塊頂端在畫面外時仍自區塊頂端起算。
+    /// 是空帶（區塊欄位沒有文字行）。走訪只累加 `min(該列之上的區塊列數, L)`
+    /// 次（每列列高至少 1），不隨區塊列數成長；區塊頂端在畫面外時仍自區塊頂端
+    /// 起算。
     fn fill_band(&self, row: usize, block: &Block, plan: &BlockPlan, per_col: &mut [Vec<String>]) {
         let line_count = block.line_count();
         let first = block.rect.left.max(self.window.left);
@@ -605,7 +631,7 @@ impl<'a> MeasurementSession<'a> {
             if start >= line_count {
                 break;
             }
-            start += self.final_height(above, plan);
+            start += self.height_after_growth(above, &plan.blocks, &plan.grown);
         }
         if start >= line_count {
             // 帶起點已達 L：空帶，區塊欄位沒有文字行。
@@ -614,18 +640,16 @@ impl<'a> MeasurementSession<'a> {
             }
             return;
         }
-        let end = (start + self.final_height(row, plan)).min(line_count);
+        let end =
+            (start + self.height_after_growth(row, &plan.blocks, &plan.grown)).min(line_count);
         let lines = &block.lines[start..end];
-        let mut offset: usize = (block.rect.left..first)
+        let offset: usize = (block.rect.left..first)
             .map(|col| self.sheet.col_width(col) as usize)
             .sum();
-        for col in first..=last {
-            let width = self.sheet.col_width(col) as usize;
-            per_col[col - self.window.left] = lines
-                .iter()
-                .map(|line| line_slice_at(line, offset, width))
-                .collect();
-            offset += width;
+        for (col, slices) in
+            (first..=last).zip(column_slices(self.sheet, lines, first, last, offset))
+        {
+            per_col[col - self.window.left] = slices;
         }
     }
 }
@@ -733,7 +757,8 @@ fn row_has_hard_break(
 /// 量測一列的顯示列高與折行（#49 編輯緩衝覆蓋；ADR-0004/0009 規則）。
 ///
 /// `edit` 只供編輯中的游標列傳入；`window` 為實際繪製欄範圍（右緣已夾至
-/// [`MAX_COLS`]）。`wrapped` 於 `W` 開啟或含格內換行時為各可見欄折行。
+/// [`MAX_COLS`]）。`wrapped` 於 `W` 開啟或含格內換行時為各可見欄折行。列高
+/// 公式見 [`row_display_height`]。
 ///
 /// - `W` 開啟：`min(各欄折行/硬行數最大值, lines)`（存量列高不參與，沿用 ADR-0004）。
 /// - `W` 關閉且含格內換行：`min(max(存量列高, 行數), lines)`；存量列高是地板，不壓縮。
@@ -759,9 +784,31 @@ fn measure_row(
         };
     }
     let per_col = wrapped_columns(sheet, row, window, edit, &[]);
-    let height = if !wrap_enabled {
+    let height = row_display_height(&per_col, stored, edit, wrap_enabled, lines);
+    MeasuredRow {
+        height,
+        content_driven: true,
+        wrapped: Some(per_col),
+    }
+}
+
+/// 顯示列高公式：由逐欄折行文字、存量列高與編輯列覆蓋推列高。
+///
+/// 單列本體（[`measure_row`]）與區塊列的基準列高共用這條公式：
+///
+/// - `W` 開啟：各欄折行／硬行數最大值（至少 1），封頂 `lines`（ADR-0004）。
+/// - `W` 關閉的編輯列：只看編輯緩衝硬行數與存量列高的較大者，封頂 `lines`
+///   （ADR-0009），鄰欄折行不參與。
+/// - 其餘 `W` 關閉：存量列高是地板，加上各欄折行數，封頂 `lines`（ADR-0009）。
+fn row_display_height(
+    per_col: &[Vec<String>],
+    stored: usize,
+    edit: Option<&EditRow>,
+    wrap_enabled: bool,
+    lines: usize,
+) -> usize {
+    if !wrap_enabled {
         if let Some(edit) = edit {
-            // ADR-0009：W 關的編輯列只看緩衝硬行數，鄰格折行不參與。
             wrap_display_height(stored.max(edit.lines.len()), lines)
         } else {
             let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
@@ -770,11 +817,6 @@ fn measure_row(
     } else {
         let needed = per_col.iter().map(Vec::len).fold(1, usize::max);
         wrap_display_height(needed, lines)
-    };
-    MeasuredRow {
-        height,
-        content_driven: true,
-        wrapped: Some(per_col),
     }
 }
 
@@ -811,6 +853,31 @@ fn merge_wrapped_lines(sheet: &Worksheet, merge: &MergeRect) -> Vec<String> {
 fn line_slice_at(line: &str, offset: usize, width: usize) -> String {
     let (_, rest) = split_at_display_width(line, offset);
     split_at_display_width(&rest, width).0
+}
+
+/// 把一段折行文字自 `first` 欄切到 `last` 欄，每欄一個切片清單。
+///
+/// `offset` 是文字在 `first` 欄之前已佔用的顯示寬度（合併區域左緣到第一個可見
+/// 欄）；各欄依自己的欄寬累加，寬字不切半。合併錨點（[`wrapped_columns`]）與
+/// 區塊列帶（[`MeasurementSession::fill_band`]）共用這條切片路徑。
+fn column_slices(
+    sheet: &Worksheet,
+    lines: &[String],
+    first: usize,
+    last: usize,
+    mut offset: usize,
+) -> Vec<Vec<String>> {
+    (first..=last)
+        .map(|col| {
+            let width = sheet.col_width(col) as usize;
+            let slices = lines
+                .iter()
+                .map(|line| line_slice_at(line, offset, width))
+                .collect();
+            offset += width;
+            slices
+        })
+        .collect()
 }
 
 /// 內容驅動列的逐欄折行文字：合併錨點以合併寬度折行後分散到可見欄，覆蓋欄
@@ -873,17 +940,8 @@ fn wrapped_columns(
             }
         } else {
             let lines = merge_wrapped_lines(sheet, &merge);
-            let mut offset: usize = (merge.left..col).map(|c| sheet.col_width(c) as usize).sum();
-            for c in col..=last {
-                let width = sheet.col_width(c) as usize;
-                per_col.push(
-                    lines
-                        .iter()
-                        .map(|line| line_slice_at(line, offset, width))
-                        .collect(),
-                );
-                offset += width;
-            }
+            let offset: usize = (merge.left..col).map(|c| sheet.col_width(c) as usize).sum();
+            per_col.extend(column_slices(sheet, &lines, col, last, offset));
         }
         col = last + 1;
     }
@@ -916,8 +974,13 @@ pub fn row_height(
     wrap_enabled: bool,
     edit: Option<&EditRow>,
 ) -> RowHeight {
-    MeasurementSession::from_viewport(sheet, viewport, wrap_enabled, edit.map(|edit| (row, edit)))
-        .row_height(row)
+    MeasurementSession::from_viewport(
+        sheet,
+        viewport,
+        wrap_enabled,
+        edit.map(|edit| EditOverride { row, edit }),
+    )
+    .row_height(row)
 }
 
 /// 滾輪垂直自由捲動後的列原點（ADR-0022）：由 `prev` 沿列累加顯示列高，
@@ -990,7 +1053,10 @@ pub fn derive(
         ColumnWindow::new(left, cols),
         lines,
         wrap_enabled,
-        edit.map(|edit| (cursor_row, edit)),
+        edit.map(|edit| EditOverride {
+            row: cursor_row,
+            edit,
+        }),
     );
     let top = if follow {
         origin_height_aware(cursor_row, prev.top, lines, |row| {
@@ -1000,7 +1066,7 @@ pub fn derive(
         prev.top.min(MAX_ROWS - 1)
     };
     let end_row = (top + lines).min(MAX_ROWS);
-    let rows: Vec<RowLayout> = (top..end_row).map(|row| session.layout(row)).collect();
+    let rows: Vec<RowLayout> = (top..end_row).map(|row| session.take_layout(row)).collect();
     let viewport = Viewport {
         top,
         left,
@@ -2247,6 +2313,60 @@ mod tests {
     }
 
     #[test]
+    fn block_participation_follows_the_visible_column_window() {
+        // A1:B3 錨點 "a\nb\nc"、W 關：區塊在可見欄窗口內時各列拿自己的列帶
+        // （[1, 1, 1]，第三列帶 = "c"）。水平捲到 B 欄之外後區塊不與窗口
+        // 相交，不再參與量測：三列回到存量列高、不再是內容驅動列；捲回來又
+        // 恢復分配。這與「量測只看可見欄」的既有規則一致（ADR-0039 §9）。
+        let ws = merged_sheet(&[MergeRect::new(0, 0, 2, 1)], &[(0, 0, "a\nb\nc")]);
+        let scrolled_off = Viewport {
+            top: 0,
+            left: 2,
+            ..vp(2, 8, 17)
+        };
+        let hidden = derive(&ws, 0, 2, false, scrolled_off, 100, 20, false, None);
+        assert_eq!(hidden.viewport.left, 2);
+        assert_eq!(
+            hidden.rows[..3]
+                .iter()
+                .map(|row| (row.height, row.wrapped.is_some()))
+                .collect::<Vec<_>>(),
+            [(1, false), (1, false), (1, false)],
+            "區塊離開可見欄窗口後不再驅動覆蓋列"
+        );
+        assert_eq!(
+            row_height(&ws, hidden.viewport, 1, false, None),
+            RowHeight::Stored(1),
+            "覆蓋列回到存量列高"
+        );
+
+        let visible = derive(&ws, 0, 0, false, Viewport::default(), 100, 20, false, None);
+        assert_eq!(
+            visible.rows[..3]
+                .iter()
+                .map(|row| row.height)
+                .collect::<Vec<_>>(),
+            [1, 1, 1],
+            "捲回可見欄窗口後列帶分配恢復"
+        );
+        let covered = visible.rows[1]
+            .wrapped
+            .as_ref()
+            .expect("the covered row is content-driven again");
+        assert_eq!(covered[0], vec!["b"], "第一覆蓋列恢復自己的列帶");
+        let last = visible.rows[2]
+            .wrapped
+            .as_ref()
+            .expect("the last covered row is content-driven again");
+        assert_eq!(last[0], vec!["c"], "最後一列也恢復自己的列帶");
+        assert_eq!(
+            row_height(&ws, visible.viewport, 1, false, None),
+            RowHeight::Display(1),
+            "覆蓋列再次成為內容驅動列"
+        );
+    }
+
+    #[test]
     fn empty_multi_row_anchor_does_not_grow() {
         // 空錨點的 A1:B3、W 開：L = 1、B = 3 → 不長高；各列區塊欄都是空帶。
         let ws = merged_sheet(&[MergeRect::new(0, 0, 2, 1)], &[]);
@@ -2364,6 +2484,67 @@ mod tests {
         assert_eq!(
             row_height(&ws, far, 50_000, true, None),
             RowHeight::Display(1)
+        );
+    }
+
+    #[test]
+    fn a_long_anchor_over_a_huge_block_stops_the_band_walk_at_the_line_count() {
+        // 10 萬列的 A1:A100000 單欄合併、錨點 45 個硬行、W 關：區塊列數超過
+        // 可見行數 → 永不成長（一次畫面仍是 17 列、每列 1 行）。列帶起點自
+        // 區塊頂端累加，但走到 L = 45 行就停：原點深入區塊時（第 41 列仍有
+        // 文字、第 46 列起是空帶）只走 40 步、更深的原點走 45 步，不隨 10 萬
+        // 列成長。
+        let text = (0..45)
+            .map(|i| format!("line{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ws = merged_sheet(&[MergeRect::new(0, 0, 99_999, 0)], &[(0, 0, &text)]);
+        let lines = visible_lines(20);
+        assert_eq!(lines, 17);
+
+        let inner = Viewport {
+            top: 40,
+            ..vp(0, 8, lines)
+        };
+        let slice = derive(&ws, 40, 0, false, inner, 100, 20, false, None);
+        assert_eq!(slice.viewport.top, 40);
+        assert_eq!(slice.rows.len(), lines, "一次畫面仍是可見列數");
+        assert!(
+            slice.rows.iter().all(|row| row.height == 1),
+            "列數超過可見行數的區塊不成長"
+        );
+        assert_eq!(
+            slice.rows[0].wrapped.as_ref().expect("block row")[0],
+            vec!["line40"],
+            "深入區塊的第 41 列拿到自己的列帶"
+        );
+        assert_eq!(
+            slice.rows[4].wrapped.as_ref().expect("block row")[0],
+            vec!["line44"],
+            "錨點的最後一行落在第 45 列"
+        );
+        assert!(
+            slice.rows[5].wrapped.as_ref().expect("block row")[0].is_empty(),
+            "文字行數用完後的列是空帶"
+        );
+
+        let far = Viewport {
+            top: 50_000,
+            ..vp(0, 8, lines)
+        };
+        let deep = derive(&ws, 50_000, 0, false, far, 100, 20, false, None);
+        assert_eq!(deep.viewport.top, 50_000);
+        assert!(deep.rows.iter().all(|row| row.height == 1));
+        assert!(
+            deep.rows
+                .iter()
+                .all(|row| row.wrapped.as_ref().expect("block row")[0].is_empty()),
+            "更深的原點仍正確落在空帶，且不掃描整個區塊列數"
+        );
+        assert_eq!(
+            row_height(&ws, deep.viewport, 50_000, false, None),
+            RowHeight::Display(1),
+            "單列查詢與切片共用同一份列高"
         );
     }
 
