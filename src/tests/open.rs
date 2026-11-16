@@ -327,8 +327,8 @@ fn colon_e_opens_xls_merges_and_saves_them_like_xlsx() {
     );
 
     let out = tmp_path("xls-merges-roundtrip.xlsx");
-    // #165／#169／#174：xls 現在讀得到合併，重建警告用「合併保留」版。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    // #165／#169／#174：xls 現在讀得到合併，來源存檔揭露（重建版）用「合併保留」版。
+    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -363,7 +363,7 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
 
-    // #166：存檔目標先驗，被拒的 `.xls` 不得消耗 #165 的重建警告。
+    // #166：存檔目標先驗，被拒的 `.xls` 不得消耗 #165 的來源存檔揭露。
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
     assert_eq!(
         h.state.status(),
@@ -377,10 +377,10 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
         )
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a rejected target must not consume the warning"
     );
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(
         !rejected.exists(),
         "a rejected .xls target must not be written"
@@ -388,7 +388,7 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
 
     // #165、#174：第一次寫真正的 `.xlsx` 只提示重建（xls 現在合併保留），
     // 第二次才寫。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -464,7 +464,7 @@ fn open_failures_are_classified_and_keep_the_document() {
             path.display()
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             None,
             "{} must keep the save target",
             path.display()
@@ -511,7 +511,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     );
 
     let rejected = tmp_path("from-xlsb.xlsb");
-    // #166：存檔目標先驗，被拒的 `.xlsb` 不得消耗 #165 的重建警告。
+    // #166：存檔目標先驗，被拒的 `.xlsb` 不得消耗 #165 的來源存檔揭露。
     assert!(!type_cmd(&mut h, &format!("w {}", rejected.display())));
     assert_eq!(
         h.state.status(),
@@ -525,11 +525,11 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
         )
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a rejected target must not consume the warning"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(path.as_path()),
         "a rejected save must keep the xlsb save target"
     );
@@ -537,7 +537,7 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
 
     let out = tmp_path("from-xlsb.xlsx");
     // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_source_disclosure_without_merges(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -593,7 +593,7 @@ fn colon_e_opens_csv_and_resets_document() {
 
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     assert_eq!(h.state.mode(), Mode::Normal);
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(!h.state.is_dirty(), ":e must recompute the clean baseline");
     assert_eq!(h.state.undo_depth(), 0);
     assert_eq!(h.state.redo_depth(), 0);
@@ -850,11 +850,11 @@ fn colon_e_bang_forces_csv_open_when_dirty() {
         h.state.status()
     );
     assert_eq!(h.state.workbook_snapshot(), before);
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     assert!(h.state.is_dirty());
 
     assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(!h.state.is_dirty());
     assert_eq!(h.state.cursor(), (0, 0));
     assert_eq!(h.state.undo_depth(), 0);
@@ -873,7 +873,7 @@ fn colon_e_reports_non_utf8_csv_and_keeps_document() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
     h.press(KeyCode::Esc);
-    h.stage_file_path(target.clone());
+    h.stage_save_target(target.clone());
     let before = h.state.workbook_snapshot();
     assert!(h.state.is_dirty(), "setup must leave unsaved changes");
 
@@ -891,7 +891,7 @@ fn colon_e_reports_non_utf8_csv_and_keeps_document() {
         "failed open must keep the current document"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(target.as_path()),
         "failed open must keep the save target"
     );
@@ -913,7 +913,7 @@ fn colon_e_reports_binary_csv_and_keeps_document() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
     h.press(KeyCode::Esc);
-    h.stage_file_path(target.clone());
+    h.stage_save_target(target.clone());
     let before = h.state.workbook_snapshot();
     assert!(h.state.is_dirty(), "setup must leave unsaved changes");
 
@@ -931,7 +931,7 @@ fn colon_e_reports_binary_csv_and_keeps_document() {
             "failed open must keep the current document"
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             Some(target.as_path()),
             "failed open must keep the save target"
         );
@@ -954,7 +954,7 @@ fn colon_w_failed_write_keeps_save_target() {
     type_str(&mut h, "draft");
     h.press(KeyCode::Esc);
     assert!(h.state.is_dirty());
-    h.stage_file_path(previous.clone());
+    h.stage_save_target(previous.clone());
     let missing = previous
         .parent()
         .expect("baseline has a dir")
@@ -969,7 +969,7 @@ fn colon_w_failed_write_keeps_save_target() {
         h.state.status()
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(previous.as_path()),
         "failed write must not move the save target"
     );
@@ -1156,7 +1156,7 @@ fn colon_e_encoding_respects_unsaved_guard_and_bang_replaces_it() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
     h.press(KeyCode::Esc);
-    h.stage_file_path(target.clone());
+    h.stage_save_target(target.clone());
     let before = h.state.workbook_snapshot();
     assert!(h.state.is_dirty(), "setup must leave unsaved changes");
 
@@ -1173,14 +1173,14 @@ fn colon_e_encoding_respects_unsaved_guard_and_bang_replaces_it() {
         before,
         "guarded :e must keep the current document"
     );
-    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.save_target(), Some(target.as_path()));
     assert!(h.state.is_dirty());
 
     assert!(!type_cmd(
         &mut h,
         &format!("e! ++enc=big5 {}", path.display())
     ));
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(!h.state.is_dirty(), ":e! must recompute the clean baseline");
     assert_eq!(h.state.value(0, 0), Value::Text("甲".to_string()));
     cleanup_csv_fixture(&path);
@@ -1211,7 +1211,7 @@ fn colon_e_explicit_utf8_is_strict_and_has_no_encoding_notice() {
         Some(format!("開啟失敗：{}：不是 UTF-8 文字", bad.display()).as_str())
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(good.as_path()),
         "a failed strict UTF-8 open must keep the current document"
     );
@@ -1233,7 +1233,7 @@ fn colon_e_big5_decode_failure_keeps_document_and_save_target() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
     h.press(KeyCode::Esc);
-    h.stage_file_path(target.clone());
+    h.stage_save_target(target.clone());
     let before = h.state.workbook_snapshot();
 
     assert!(!type_cmd(
@@ -1255,7 +1255,7 @@ fn colon_e_big5_decode_failure_keeps_document_and_save_target() {
         "failed Big5 decode must keep the current document"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(target.as_path()),
         "failed Big5 decode must keep the save target"
     );
@@ -1306,7 +1306,7 @@ fn colon_e_encoding_usage_errors_do_not_open_or_touch_document() {
             "usage error must not touch the document: {cmd}"
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             None,
             "usage error must not set a save target: {cmd}"
         );
@@ -2036,7 +2036,7 @@ fn auto_reports_utf8_error_for_one_or_two_bad_bytes_without_detecting() {
             "{count} bad UTF-8 byte(s) must not be guessed"
         );
         assert!(!status.contains("自動偵測"));
-        assert_eq!(h.state.file_path(), None, "a failed open must not open");
+        assert_eq!(h.state.save_target(), None, "a failed open must not open");
         cleanup_csv_fixture(&path);
     }
 }
@@ -2063,7 +2063,7 @@ fn auto_reports_unidentified_encoding_and_keeps_document() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
     h.press(KeyCode::Esc);
-    h.stage_file_path(target.clone());
+    h.stage_save_target(target.clone());
     let before = h.state.workbook_snapshot();
     assert!(h.state.is_dirty(), "setup must leave unsaved changes");
 
@@ -2087,7 +2087,7 @@ fn auto_reports_unidentified_encoding_and_keeps_document() {
             "an unidentified open must keep the current document"
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             Some(target.as_path()),
             "an unidentified open must keep the save target"
         );
@@ -2147,7 +2147,7 @@ fn explicit_encoding_overrides_detection_and_explicit_utf8_stays_strict() {
         h.state.status(),
         Some(format!("開啟失敗：{}：不是 UTF-8 文字", path.display()).as_str())
     );
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert_eq!(h.state.value(1, 0), Value::Text("陳怡君".to_string()));
     cleanup_csv_fixture(&path);
 }
@@ -2257,7 +2257,7 @@ fn eof_truncated_multibyte_tail_is_not_treated_as_a_sample_cut() {
         "a truncated tail must not open as a clean detection: {status}"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         None,
         "a truncated tail must not open the file"
     );
@@ -2287,7 +2287,7 @@ fn detected_encoding_errors_after_the_sample_name_the_selected_encoding() {
         !status.contains("byte"),
         "details stay in the log: {status}"
     );
-    assert_eq!(h.state.file_path(), None, "a failed open must not open");
+    assert_eq!(h.state.save_target(), None, "a failed open must not open");
     cleanup_csv_fixture(&path);
 }
 
@@ -2310,7 +2310,7 @@ fn colon_e_reports_utf16_bom_and_keeps_document() {
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "keep");
     h.press(KeyCode::Esc);
-    h.stage_file_path(target.clone());
+    h.stage_save_target(target.clone());
     let before = h.state.workbook_snapshot();
     assert!(h.state.is_dirty(), "setup must leave unsaved changes");
 
@@ -2332,7 +2332,7 @@ fn colon_e_reports_utf16_bom_and_keeps_document() {
             "a UTF-16 BOM open failure must keep the current document"
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             Some(target.as_path()),
             "a UTF-16 BOM open failure must keep the save target"
         );
@@ -2367,7 +2367,7 @@ fn colon_e_rejects_nul_bytes_as_not_csv() {
             )
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             None,
             "a NUL failure must not open the file"
         );
@@ -2425,7 +2425,7 @@ fn utf8_bom_still_requires_utf8_content_even_when_big5_is_requested() {
         Some(format!("開啟失敗：{}：不是 UTF-8 文字", path.display()).as_str())
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         None,
         "a failed BOM-declared UTF-8 open must not open the file"
     );
@@ -2688,7 +2688,7 @@ fn colon_e_opens_existing_xlsx_and_resets_document() {
         expected,
         ":e must replace the workbook with the file content"
     );
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(!h.state.is_dirty(), ":e must recompute the clean baseline");
     assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
     assert_eq!(h.state.active_sheet(), 0, "must activate the first sheet");
@@ -2787,7 +2787,7 @@ fn colon_e_guards_dirty_and_bang_forces_keeping_non_document_state() {
     assert_eq!(h.state.active_sheet(), sheet_before);
     assert_eq!(h.state.cursor(), (2, 1));
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         None,
         "guard must not touch save target"
     );
@@ -2795,7 +2795,7 @@ fn colon_e_guards_dirty_and_bang_forces_keeping_non_document_state() {
     // `:e!` 強制換檔。
     assert!(!type_cmd(&mut h, &format!("e! {}", path.display())));
     assert_eq!(h.state.workbook_snapshot(), expected);
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(
         !h.state.is_dirty(),
         "forced open must recompute the clean baseline"
@@ -2878,14 +2878,14 @@ fn colon_e_reports_primary_errors_and_keeps_document() {
             before,
             "{cmd} must keep the current document"
         );
-        assert_eq!(h.state.file_path(), None, "{cmd} must keep save target");
+        assert_eq!(h.state.save_target(), None, "{cmd} must keep save target");
         assert!(!h.state.is_dirty(), "{cmd} must keep unsaved state");
     }
     // `:e` 不帶路徑＝用法錯誤，同樣不動文件（#138 的語法多了 `++enc=`）。
     assert!(!type_cmd(&mut h, "e"));
     assert_eq!(h.state.status(), Some("用法：:e [++enc=<編碼>] <路徑>"));
     assert_eq!(h.state.workbook_snapshot(), before);
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     let _ = std::fs::remove_file(&corrupt);
 }
 
@@ -2902,7 +2902,7 @@ fn colon_e_rejects_non_regular_files() {
     assert!(!type_cmd(&mut h, "e /dev/null"));
     assert_eq!(h.state.status(), Some("開啟失敗：/dev/null：不是檔案"));
     assert_eq!(h.state.workbook_snapshot(), before);
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     assert!(!h.state.is_dirty());
 }
 
@@ -2924,7 +2924,7 @@ fn title_shows_file_basename_or_unnamed() {
         .expect("fixture has a basename")
         .to_string_lossy()
         .into_owned();
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     h.render();
     let text = h.buffer_text();
     let flat = compact(&text);
@@ -2953,7 +2953,7 @@ fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
     let bytes_before = std::fs::read(&path).expect("read fixture bytes");
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     h.place_cursor(2, 1);
 
     assert!(!type_cmd(&mut h, "new"));
@@ -2965,7 +2965,11 @@ fn colon_new_replaces_clean_document_with_untitled_blank_workbook() {
     );
     assert_eq!(h.state.sheet_count(), 1);
     assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
-    assert_eq!(h.state.file_path(), None, ":new must drop the save target");
+    assert_eq!(
+        h.state.save_target(),
+        None,
+        ":new must drop the save target"
+    );
     assert!(!h.state.is_dirty());
     assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
     assert_eq!(h.state.status(), Some("新檔：未命名"));
@@ -3006,7 +3010,7 @@ fn colon_new_with_path_sets_save_target_and_writes_only_on_w() {
     );
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("new {}", path.display())));
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     assert!(
         !path.exists(),
         ":new must not create the save target on disk"
@@ -3070,7 +3074,7 @@ fn colon_new_with_bare_filename_targets_cwd_without_creating_file() {
     assert!(!relative.exists(), "setup: relative target must not exist");
     let mut h = Harness::new(120, 20);
     assert!(!type_cmd(&mut h, &format!("new {name}")));
-    assert_eq!(h.state.file_path(), Some(relative.as_path()));
+    assert_eq!(h.state.save_target(), Some(relative.as_path()));
     assert!(
         !relative.exists(),
         ":new with a bare filename must not create the file"
@@ -3146,7 +3150,7 @@ fn colon_new_reports_primary_errors_and_keeps_document() {
             "{cmd} must keep the current document"
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             Some(fixture.as_path()),
             "{cmd} must keep the save target"
         );
@@ -3203,7 +3207,7 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
     h.stage_viewport_anchor(3, 2);
     let before = h.state.workbook_snapshot();
     let sheet_before = h.state.active_sheet();
-    let path_before = h.state.file_path().map(|p| p.to_path_buf());
+    let path_before = h.state.save_target().map(|p| p.to_path_buf());
 
     // 髒且無 `!`：擋下並顯示守衛訊息，文件與存檔目標不變。
     assert!(!type_cmd(&mut h, "new"));
@@ -3215,7 +3219,7 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
     assert!(h.state.is_dirty());
     assert_eq!(h.state.active_sheet(), sheet_before);
     assert_eq!(h.state.cursor(), (2, 1));
-    assert_eq!(h.state.file_path(), path_before.as_deref());
+    assert_eq!(h.state.save_target(), path_before.as_deref());
     assert_eq!(h.state.undo_depth(), 2);
     assert_eq!(h.state.redo_depth(), 1);
 
@@ -3224,7 +3228,7 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
     assert_eq!(h.state.workbook_snapshot(), Workbook::new());
     assert_eq!(h.state.sheet_count(), 1);
     assert_eq!(h.state.sheet_name(0), Some("Sheet1"));
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     assert!(!h.state.is_dirty(), "forced new must be clean");
     assert_eq!(h.state.cursor(), (0, 0), "cursor must return to A1");
     assert_eq!(h.state.active_sheet(), 0, "must activate the first sheet");
@@ -3263,7 +3267,7 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
     let target = tmp_path("forced-new-target.xlsx");
     let _ = std::fs::remove_file(&target);
     assert!(!type_cmd(&mut h, &format!("new! {}", target.display())));
-    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.save_target(), Some(target.as_path()));
     let want = format!("新檔：{}", target.display());
     assert_eq!(h.state.status(), Some(want.as_str()));
     assert!(!h.state.is_dirty());
@@ -3404,7 +3408,7 @@ fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
     let dir = std::env::temp_dir().join(format!("excel-rs-ods-save-{stamp}"));
     std::fs::create_dir_all(&dir).expect("create save dir");
     let out_ods = dir.join("out.ods");
-    // #166：存檔目標先驗，被拒的 `.ods` 不得消耗 #165 的重建警告。
+    // #166：存檔目標先驗，被拒的 `.ods` 不得消耗 #165 的來源存檔揭露。
     assert!(!type_cmd(&mut h, &format!("w {}", out_ods.display())));
     assert_eq!(
         h.state.status(),
@@ -3419,14 +3423,14 @@ fn colon_w_from_ods_rejects_ods_target_and_saves_xlsx_with_formulas() {
         "a .ods save target is refused with the shared reason"
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a rejected target must not consume the warning"
     );
     assert!(!out_ods.exists(), "the refused save must not create a file");
 
     let out_xlsx = dir.join("out.xlsx");
     // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
-    type_cmd_warns_rebuild_without_merges(&mut h, &format!("w {}", out_xlsx.display()));
+    type_cmd_warns_source_disclosure_without_merges(&mut h, &format!("w {}", out_xlsx.display()));
     assert!(!out_xlsx.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
     assert_eq!(

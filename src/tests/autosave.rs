@@ -20,7 +20,7 @@ fn dirty_due_tick_writes_committed_content_to_the_autosave() {
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     edit_commit(&mut h, 0, 0, "hello");
     assert!(h.state.is_dirty());
 
@@ -74,7 +74,7 @@ fn clean_due_tick_writes_nothing_and_counts_as_passed() {
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     assert!(!type_cmd(&mut h, "w"));
     assert!(!h.state.is_dirty());
 
@@ -96,7 +96,7 @@ fn insert_buffer_never_reaches_the_autosave() {
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "committed");
     h.place_cursor(0, 1);
     h.press(KeyCode::Char('i'));
@@ -124,7 +124,7 @@ fn autosave_success_only_logs_and_keeps_the_status_line() {
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "hello");
     assert!(!type_cmd(&mut h, "set case on"));
     let before = h.state.status().expect("case status").to_string();
@@ -198,7 +198,7 @@ fn colon_w_success_resets_the_autosave_timer() {
     let path = dir.join("report.xlsx");
     let auto = dir.join(".report.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     let due = SystemTime::now() + Duration::from_secs(61);
     h.autosave_tick(due);
     assert!(!auto.exists());
@@ -224,7 +224,7 @@ fn autosave_failure_is_reported_once_per_reason_and_never_blocks_quit() {
     let auto = dir.join(".book.autosave.xlsx");
     let tmp = dir.join(".book.autosave.xlsx.tmp");
     let mut h = Harness::new(200, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "draft");
     let mut perms = std::fs::metadata(dir.path())
         .expect("dir metadata")
@@ -263,7 +263,7 @@ fn autosave_failure_is_reported_once_per_reason_and_never_blocks_quit() {
     assert_eq!(h.state.status(), Some(other.as_str()));
 
     // 原因改變才重新報告：換到父目錄不存在的目標。
-    h.stage_file_path(dir.join("no-such-dir").join("book.xlsx"));
+    h.stage_save_target(dir.join("no-such-dir").join("book.xlsx"));
     h.autosave_tick(due + Duration::from_secs(120));
     let second = h.state.status().expect("second failure status").to_string();
     assert!(
@@ -293,7 +293,7 @@ fn autosave_success_rearms_same_reason_reporting() {
     let path = dir.join("book.xlsx");
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(200, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "draft");
     let set_mode = |mode: u32| {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
@@ -334,7 +334,7 @@ fn colon_w_clears_the_autosave_and_keeps_the_document_clean() {
     let path = dir.join("book.xlsx");
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "v1");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(auto.exists(), "seed autosave through the tick");
@@ -352,7 +352,7 @@ fn colon_w_as_new_path_clears_the_old_targets_autosave() {
     let new = dir.join("new.xlsx");
     let old_auto = dir.join(".old.autosave.xlsx");
     let mut h = Harness::new(200, 20);
-    h.stage_file_path(old);
+    h.stage_save_target(old);
     edit_commit(&mut h, 0, 0, "v1");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(old_auto.exists(), "seed the old target's autosave");
@@ -360,7 +360,7 @@ fn colon_w_as_new_path_clears_the_old_targets_autosave() {
     assert!(!type_cmd(&mut h, &format!("w {}", new.display())));
 
     assert!(new.exists());
-    assert_eq!(h.state.file_path(), Some(new.as_path()));
+    assert_eq!(h.state.save_target(), Some(new.as_path()));
     assert!(
         !old_auto.exists(),
         "changing the save target clears the old target's autosave"
@@ -378,7 +378,7 @@ fn old_target_cleanup_failure_does_not_turn_save_into_failure() {
     std::fs::create_dir_all(&old_auto).expect("occupy old autosave path");
     std::fs::write(old_auto.join("blocker"), b"x").expect("seed blocker");
     let mut h = Harness::new(200, 20);
-    h.stage_file_path(old);
+    h.stage_save_target(old);
     edit_commit(&mut h, 0, 0, "v1");
 
     assert!(!type_cmd(&mut h, &format!("w {}", new.display())));
@@ -398,7 +398,7 @@ fn undo_returning_to_the_baseline_clears_the_autosave() {
     let path = dir.join("book.xlsx");
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "one");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(auto.exists(), "seed autosave through the tick");
@@ -424,7 +424,7 @@ fn redo_returning_to_the_baseline_clears_the_autosave() {
     let path = dir.join("book.xlsx");
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "one");
     edit_commit(&mut h, 1, 0, "two");
     assert!(!type_cmd(&mut h, "w"), "baseline is one+two");
@@ -459,7 +459,7 @@ fn clean_colon_q_clears_the_autosave() {
     let path = dir.join("book.xlsx");
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     assert!(!type_cmd(&mut h, "w"), "write a clean baseline");
     crate::io::save_autosave(&Workbook::new(), &path).expect("seed autosave");
     assert!(auto.exists());
@@ -475,7 +475,7 @@ fn colon_q_bang_clears_the_autosave() {
     let path = dir.join("book.xlsx");
     let auto = dir.join(".book.autosave.xlsx");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
     edit_commit(&mut h, 0, 0, "draft");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(auto.exists(), "seed autosave through the tick");
@@ -493,7 +493,7 @@ fn colon_q_still_exits_when_the_autosave_cannot_be_removed() {
     std::fs::create_dir_all(&auto).expect("occupy autosave path");
     std::fs::write(auto.join("blocker"), b"x").expect("seed blocker");
     let mut h = Harness::new(120, 20);
-    h.stage_file_path(path);
+    h.stage_save_target(path);
 
     assert!(type_cmd(&mut h, "q"), "deletion failure must only log");
 
@@ -512,7 +512,7 @@ fn colon_w_partial_success_updates_baseline_and_annotates_clear_failure() {
     std::fs::create_dir_all(&auto).expect("occupy autosave path");
     std::fs::write(auto.join("blocker"), b"x").expect("seed blocker");
     let mut h = Harness::new(200, 20);
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "kept");
     h.press(KeyCode::Esc);
@@ -546,7 +546,7 @@ fn failed_main_write_keeps_the_autosave_and_stays_dirty() {
     // 主檔路徑被目錄占住：寫主檔必然失敗。
     std::fs::create_dir_all(&path).expect("occupy main path");
     let mut h = Harness::new(200, 20);
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "draft");
     h.press(KeyCode::Esc);

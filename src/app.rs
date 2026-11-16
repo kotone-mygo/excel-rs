@@ -2,7 +2,11 @@
 //! （前快照 → 命令 → 重算 → 後快照）→ 每幀全量重繪視窗。
 //!
 //! 跨層只許 `app` 調度；`model` 不依賴兄弟；`commit` 只依賴 `model`；
-//! `editor` 位在 `ui` 之下（`app → ui → editor`），不回頭依 `app`／`ui`。
+//! `document` 位在 `app` 之下，只依賴 `model`／`commit`／`encoding`，擁有
+//! 文件的識別且不做 I/O（`app → document`；不依賴 `load`／`io`／`ui`）；
+//! 識別只由 `Install`／`Document::install` 建立、由 `Document::record_write`
+//! 認領，沒有其他 setter；`editor` 位在 `ui` 之下（`app → ui → editor`），
+//! 不回頭依 `app`／`ui`。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,6 +17,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
+use crate::document::{Document, Install, SourceDisclosure, WriteKind};
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::encoding::{
     EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
@@ -41,70 +46,61 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 存檔重建警告（#165、#169、#174）：從支援合併讀取的來源（xlsx／xls
-/// 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不
-/// 離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
+/// 來源的存檔揭露（重建版；#165、#169、#174）：從支援合併讀取的來源
+/// （xlsx／xls 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，
+/// 不寫檔、不離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_REBUILD_WARNING: &str =
     "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 
-/// 從不讀合併的來源（xlsb／ods）載入時的重建警告（#169）：來源的合併不會
+/// 來源的存檔揭露（重建版）的另一句（#169）：來源（xlsb／ods）的合併不會
 /// 被保留，其餘重建損失照列。xls 在 #174 接上合併讀取後改用保留版。
 pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
     "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
 
-/// 一次性重建警告的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
-/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RebuildWarning {
-    /// 來源支援合併讀取：值、公式與合併都保留。
-    KeepMerges,
-    /// 來源不讀合併：來源的合併不保留。
-    DropSourceMerges,
-}
-
-impl RebuildWarning {
-    /// 顯示在狀態列的一句話（100 欄內）。
-    fn message(self) -> &'static str {
-        match self {
-            Self::KeepMerges => SAVE_REBUILD_WARNING,
-            Self::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
-        }
+/// 來源的存檔揭露（重建版）的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
+/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。事實存在
+/// [`Document`]（[`SourceDisclosure`]），文案由 [`source_disclosure_message`]
+/// 對應到這裡的常數。
+fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
+    match disclosure {
+        SourceDisclosure::KeepMerges => SAVE_REBUILD_WARNING,
+        SourceDisclosure::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
     }
 }
 
-/// 這次從檔案載入的文件，第一次存檔要不要提示重建、提示哪一版（#165、
-/// #169）。
+/// 這次從檔案載入的文件，第一次 `:w` 要不要揭露來源的重建損失、揭露哪一
+/// 版（#165、#169）。
 ///
 /// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
 /// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本只看來源 reader 的合併
 /// 能力（[`crate::format::Format::reads_merges`]）。
-fn rebuild_warning_for(path: &Path) -> Option<RebuildWarning> {
+fn source_disclosure_for(path: &Path) -> Option<SourceDisclosure> {
     if crate::format::Format::is_csv(path) {
         return None;
     }
     Some(if crate::format::Format::from_path(path).reads_merges() {
-        RebuildWarning::KeepMerges
+        SourceDisclosure::KeepMerges
     } else {
-        RebuildWarning::DropSourceMerges
+        SourceDisclosure::DropSourceMerges
     })
 }
 
-/// 當機復原的重建警告（#154、#169）：取回的內容存回主檔同樣會重建；復原
+/// 當機復原的來源存檔揭露（重建版；#154、#169）：取回的內容存回主檔同樣會重建；復原
 /// 讀的是 xlsx autosave，合併一定讀得到，所以固定用「保留合併」版，即使
 /// 主檔格式原本不讀合併。CSV 沒有樣式可丟，不提示。
-fn recovery_rebuild_warning(path: &Path) -> Option<RebuildWarning> {
-    (!crate::format::Format::is_csv(path)).then_some(RebuildWarning::KeepMerges)
+fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
+    (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMerges)
 }
 
-/// CSV 存檔警告（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
+/// CSV 的內容存檔揭露（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
 ///
 /// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
 /// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
-/// 存檔不警告）。
+/// 存檔不揭露）。
 ///
 /// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
 /// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
-fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> {
+fn csv_loss_disclosure(workbook: &Workbook, active_sheet: usize) -> Option<String> {
     let sheet = workbook.sheets.get(active_sheet);
     let formulas = sheet.map_or(0, |sheet| {
         sheet
@@ -142,8 +138,8 @@ const NO_SAVE_TARGET: &str = "未指定檔名，用 :w <路徑> 存檔";
 
 /// `:w` 目標的靜態檢查（#166）：存檔格式與 `++enc` 是否適用。
 ///
-/// 命令列在顯示警告前先跑一次（被拒的目標不得消耗警告），`save_to` 再守
-/// 一次；兩處共用同一份規則與訊息框（理由＋路徑）。
+/// 命令列在取得存檔揭露前先跑一次（被拒的目標不得消耗揭露），`save_to` 再
+/// 守一次；兩處共用同一份規則與訊息框（理由＋路徑）。
 fn save_target_error(path: &Path, encoding: Option<FileEncoding>) -> Option<String> {
     if !crate::format::Format::is_save_target(path) {
         return Some(format!(
@@ -643,8 +639,6 @@ struct RecoveryPending {
     error: Option<String>,
     /// 這次換文件是否為強制（`:e!`／`:new!`）；成功後才清舊文件的暫存檔（#155）。
     forced: Forced,
-    /// 舊文件的存檔目標：換文件成功後清它的暫存檔（#155）。
-    previous_target: Option<PathBuf>,
     /// `s` 之後的另存輸入列；`Some` 期間 modal 只編輯路徑（#155）。
     save_as: Option<RecoverySaveAs>,
 }
@@ -855,10 +849,10 @@ struct SearchHitCache {
 
 /// 單一應用狀態（簿 + 選取 + 模式 + undo 棧 + 未存檔快取）。
 pub struct AppState {
-    /// 活頁簿（測試只能經具名查詢或情境 hook 存取）。
-    workbook: Workbook,
-    /// 作用中工作表。
-    sheet: usize,
+    /// 文件：活頁簿、作用中工作表、存檔目標、寫出慣例、基準與髒快取。
+    ///
+    /// 識別欄位全部私有，只能經 [`Document`] 的方法改；`AppState` 只持有它。
+    document: Document,
     /// 游標列。
     cursor_row: usize,
     /// 游標欄。
@@ -903,21 +897,6 @@ pub struct AppState {
     /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
     /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
     paste_unconfirmed: bool,
-    /// 存檔目標（`:w` 落盤路徑；`None` 表示尚未指定）。
-    file_path: Option<PathBuf>,
-    /// 一次性存檔重建警告（#165、#169）：載入時記下版本；第一次 `:w`／
-    /// `:wq` 顯示後清除，換文件時重設。版本不從存檔目標推導。
-    save_rebuild_warning: Option<RebuildWarning>,
-    /// CSV 寫出警告待確認（#166）：這次寫出會丟公式或多表時設；下一次
-    /// `:w` 直接寫出，成功後清除。
-    csv_save_warning_pending: bool,
-    /// 文件的寫出慣例（#166）：CSV 開啟時記下來源的編碼、BOM 與換行，
-    /// `:w` 沿用；xlsx 存檔忽略。新檔與非 CSV 來源是 UTF-8／無 BOM／LF。
-    write_convention: WriteConvention,
-    /// 上次開啟或上次 `:w` 的檔案內容（未存檔比對基準）。
-    saved_content: commit::FileContent,
-    /// 目前檔案內容是否與基準不同（私有快取；唯一查詢是 [`AppState::is_dirty`]）。
-    unsaved: bool,
     /// 上次自動暫存到期判定的時間（session／換文件／`:w` 成功起算，#153）。
     last_autosave_tick: SystemTime,
     /// 上次已報告的自動暫存失敗原因（同原因不重複洗版；成功後清）。
@@ -970,13 +949,13 @@ impl AppState {
         if let Some(ref w) = status_message {
             append_log_line(&format!("WARN {w}"));
         }
-        // 啟動先建空白簿；`main` 在進終端機前套用命令列初始文件（#90），
-        // 所以這裡的基準就是這本空白活頁簿的檔案內容。
-        let workbook = Workbook::new();
-        let saved_content = commit::file_content(&workbook);
-        Self {
-            workbook,
-            sheet: 0,
+        // 啟動先安裝空白文件；`main` 在進終端機前套用命令列初始文件（#90），
+        // 所以這裡的基準就是這本空白活頁簿的檔案內容。建構子欄位裡的
+        // `Document::install(Install::blank(None))` 只是讓狀態齊全的佔位安裝；
+        // 真正的初次安裝是下面那一行 `install_document`，與其餘五條路徑共用
+        // 同一個安裝者——啟動不是第七條沒人記得的入口。兩次空白安裝不可觀察。
+        let mut state = Self {
+            document: Document::install(Install::blank(None)),
             cursor_row: 0,
             cursor_col: 0,
             mode: Mode::Normal,
@@ -997,12 +976,6 @@ impl AppState {
             editor: None,
             range_edit: None,
             paste_unconfirmed: false,
-            file_path: None,
-            save_rebuild_warning: None,
-            csv_save_warning_pending: false,
-            write_convention: WriteConvention::default(),
-            saved_content,
-            unsaved: false,
             last_autosave_tick: SystemTime::now(),
             autosave_failure_reason: None,
             autosave_unnamed_prompted: false,
@@ -1024,7 +997,9 @@ impl AppState {
             cheat_sheet_scroll: 0,
             cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
             recovery: None,
-        }
+        };
+        state.install_document(Install::blank(None), Forced::No);
+        state
     }
 
     /// 無警告的便捷建立（測試 harness 用）。
@@ -1035,14 +1010,19 @@ impl AppState {
 
     /// 目前檔案內容是否與上次存檔（或開啟）不同。
     ///
-    /// 唯一公開查詢；狀態列 `[+]` 與 `:q` 都讀這個答案。
+    /// 唯一公開查詢；狀態列 `[+]` 與 `:q` 都讀 [`Document`] 的快取答案。
     pub fn is_dirty(&self) -> bool {
-        self.unsaved
+        self.document.is_dirty()
     }
 
-    /// 以目前活頁簿重新投影檔案內容，更新私有未存檔快取。
-    fn refresh_unsaved(&mut self) {
-        self.unsaved = commit::file_content(&self.workbook) != self.saved_content;
+    /// 目前活頁簿（文件擁有；多數畫面層程式碼只讀）。
+    fn workbook(&self) -> &Workbook {
+        self.document.workbook()
+    }
+
+    /// 作用中工作表索引（文件維持 `sheet < sheets.len()`）。
+    fn sheet(&self) -> usize {
+        self.document.sheet()
     }
 
     /// 位址空間的列數（Excel grid；ADR-0024）。
@@ -1070,19 +1050,19 @@ impl AppState {
     /// 作用中工作表索引（測試查詢）。
     #[cfg(test)]
     pub fn active_sheet(&self) -> usize {
-        self.sheet
+        self.sheet()
     }
 
     /// 工作表數量（測試查詢）。
     #[cfg(test)]
     pub fn sheet_count(&self) -> usize {
-        self.workbook.sheet_count()
+        self.document.sheet_count()
     }
 
     /// 指定索引的工作表名稱（測試查詢；越界回 `None`）。
     #[cfg(test)]
     pub fn sheet_name(&self, index: usize) -> Option<&str> {
-        self.workbook
+        self.workbook()
             .sheets
             .get(index)
             .map(|sheet| sheet.name.as_str())
@@ -1123,14 +1103,14 @@ impl AppState {
 
     /// 情境 hook：設定存檔目標（測試專用；不落盤、不改未存檔基準）。
     #[cfg(test)]
-    pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
-        self.file_path = Some(path.into());
+    pub fn stage_save_target(&mut self, path: impl Into<PathBuf>) {
+        self.document.stage_save_target(path.into());
     }
 
     /// 游標 `A1` 字串（測試斷言用）。
     #[cfg(test)]
     pub fn cursor_a1(&self) -> String {
-        Address::new(self.sheet, self.cursor_row, self.cursor_col).to_a1()
+        Address::new(self.sheet(), self.cursor_row, self.cursor_col).to_a1()
     }
 
     /// 狀態列訊息（測試查詢；畫面優先規則下的預渲染斷言）。
@@ -1219,14 +1199,20 @@ impl AppState {
 
     /// 存檔目標（測試查詢；尚未指定回 `None`）。
     #[cfg(test)]
-    pub fn file_path(&self) -> Option<&std::path::Path> {
-        self.file_path.as_deref()
+    pub fn save_target(&self) -> Option<&std::path::Path> {
+        self.document.save_target()
     }
 
-    /// 存檔重建警告是否待顯示（測試查詢；#165、#169）。
+    /// 文件的寫出慣例（測試查詢；CSV 有意義）。
     #[cfg(test)]
-    pub fn save_rebuild_warning_pending(&self) -> bool {
-        self.save_rebuild_warning.is_some()
+    pub fn write_convention(&self) -> WriteConvention {
+        self.document.write_convention()
+    }
+
+    /// 來源的存檔揭露（重建版）是否待顯示（測試查詢；#165、#169）。
+    #[cfg(test)]
+    pub fn source_disclosure_pending(&self) -> bool {
+        self.document.source_disclosure_pending()
     }
 
     /// Vim 開關（測試查詢）。
@@ -1261,19 +1247,19 @@ impl AppState {
     /// 活頁簿複本（測試查詢；只用於整體不變式的前後比較）。
     #[cfg(test)]
     pub fn workbook_snapshot(&self) -> Workbook {
-        self.workbook.clone()
+        self.workbook().clone()
     }
 
     /// 作用中工作表的格（測試查詢；空位回空儲存格，同 [`crate::model::Worksheet::get`]）。
     #[cfg(test)]
     pub fn cell(&self, row: usize, col: usize) -> ModelCell {
-        self.workbook.sheets[self.sheet].get(row, col)
+        self.workbook().sheets[self.sheet()].get(row, col)
     }
 
     /// 指定工作表的格（測試查詢；越界工作表回 `None`）。
     #[cfg(test)]
     pub fn cell_in(&self, sheet: usize, row: usize, col: usize) -> Option<ModelCell> {
-        self.workbook.sheets.get(sheet).map(|ws| ws.get(row, col))
+        self.workbook().sheets.get(sheet).map(|ws| ws.get(row, col))
     }
 
     /// 作用中工作表格的顯示文字（測試查詢；與渲染層共用 [`crate::ui::cell_text`]）。
@@ -1305,19 +1291,22 @@ impl AppState {
     /// 作用中工作表欄寬（測試查詢）。
     #[cfg(test)]
     pub fn col_width(&self, col: usize) -> u16 {
-        self.workbook.sheets[self.sheet].col_width(col)
+        self.workbook().sheets[self.sheet()].col_width(col)
     }
 
     /// 指定工作表欄寬（測試查詢；越界工作表回 `None`）。
     #[cfg(test)]
     pub fn col_width_in(&self, sheet: usize, col: usize) -> Option<u16> {
-        self.workbook.sheets.get(sheet).map(|ws| ws.col_width(col))
+        self.workbook()
+            .sheets
+            .get(sheet)
+            .map(|ws| ws.col_width(col))
     }
 
     /// 作用中工作表列高（測試查詢）。
     #[cfg(test)]
     pub fn row_height(&self, row: usize) -> u16 {
-        self.workbook.sheets[self.sheet].row_height(row)
+        self.workbook().sheets[self.sheet()].row_height(row)
     }
 
     /// 情境 hook：把原始 [`crate::model::Cell`] 寫到作用中工作表的指定格。
@@ -1326,7 +1315,8 @@ impl AppState {
     /// [`crate::model::Cell::from_input`] 改寫。越界忽略（fixture 只在界內用）。
     #[cfg(test)]
     pub fn stage_cell(&mut self, row: usize, col: usize, cell: ModelCell) {
-        let _ = self.workbook.sheets[self.sheet].set(row, col, cell);
+        let sheet = self.sheet();
+        let _ = self.document.workbook_mut().sheets[sheet].set(row, col, cell);
         // #162：測試鋪排也算內容變更，避免先搜尋後鋪排留下過期命中。
         self.mark_content_changed();
     }
@@ -1334,7 +1324,7 @@ impl AppState {
     /// 情境 hook：把原始格寫到指定工作表（多表 fixture；越界忽略）。
     #[cfg(test)]
     pub fn stage_cell_in(&mut self, sheet: usize, row: usize, col: usize, cell: ModelCell) {
-        if let Some(ws) = self.workbook.sheets.get_mut(sheet) {
+        if let Some(ws) = self.document.workbook_mut().sheets.get_mut(sheet) {
             let _ = ws.set(row, col, cell);
             self.mark_content_changed();
         }
@@ -1343,13 +1333,14 @@ impl AppState {
     /// 情境 hook：設定作用中工作表欄寬（與命令同一套夾取規則）。
     #[cfg(test)]
     pub fn stage_col_width(&mut self, col: usize, width: u16) {
-        let _ = self.workbook.sheets[self.sheet].set_col_width(col, width);
+        let sheet = self.sheet();
+        let _ = self.document.workbook_mut().sheets[sheet].set_col_width(col, width);
     }
 
     /// 情境 hook：設定指定工作表欄寬（多表 fixture；越界忽略）。
     #[cfg(test)]
     pub fn stage_col_width_in(&mut self, sheet: usize, col: usize, width: u16) {
-        if let Some(ws) = self.workbook.sheets.get_mut(sheet) {
+        if let Some(ws) = self.document.workbook_mut().sheets.get_mut(sheet) {
             let _ = ws.set_col_width(col, width);
         }
     }
@@ -1360,8 +1351,8 @@ impl AppState {
     /// 回傳求值格數，供公式引擎測試比對增量。
     #[cfg(test)]
     pub fn recalc_for_test(&mut self) -> usize {
-        let mut seed = formula::all_formula_seed(&self.workbook);
-        let evaluated = formula::recalc(&mut self.workbook, &mut seed).evaluated;
+        let mut seed = formula::all_formula_seed(self.workbook());
+        let evaluated = formula::recalc(self.document.workbook_mut(), &mut seed).evaluated;
         // #162：公式值變了，顯示文字與命中集合都要重算。
         self.mark_content_changed();
         evaluated
@@ -1369,14 +1360,14 @@ impl AppState {
 
     /// 該格是否為空（`w`/`b` 詞跳的空白定義：預設空儲存格）。
     fn is_empty_cell(&self, row: usize, col: usize) -> bool {
-        self.workbook.sheets[self.sheet].get(row, col) == ModelCell::default()
+        self.workbook().sheets[self.sheet()].get(row, col) == ModelCell::default()
     }
 
     /// 最後使用列（空表回第 1 列）。
     ///
     /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
     fn last_used_row(&self) -> usize {
-        self.workbook.sheets[self.sheet]
+        self.workbook().sheets[self.sheet()]
             .used_range()
             .map_or(0, |(_, _, bottom, _)| bottom)
     }
@@ -1385,16 +1376,16 @@ impl AppState {
     ///
     /// 由稀疏格推導、不另存；欄寬、列高、游標與選取都不算（ADR-0024）。
     fn last_used_col(&self) -> usize {
-        self.workbook.sheets[self.sheet]
+        self.workbook().sheets[self.sheet()]
             .used_range()
             .map_or(0, |(_, _, _, right)| right)
     }
 
     /// 游標所在的合併區域（沒有回 `None`；查詢只認錨點語意）。
     fn merge_at_cursor(&self) -> Option<MergeRect> {
-        self.workbook
+        self.workbook()
             .sheets
-            .get(self.sheet)?
+            .get(self.sheet())?
             .merge_at(self.cursor_row, self.cursor_col)
     }
 
@@ -1404,9 +1395,9 @@ impl AppState {
     /// [`AppState::move_cursor_to`]。
     fn snap_position(&self, row: usize, col: usize) -> (usize, usize) {
         match self
-            .workbook
+            .workbook()
             .sheets
-            .get(self.sheet)
+            .get(self.sheet())
             .and_then(|sheet| sheet.merge_at(row, col))
         {
             Some(merge) => merge.anchor(),
@@ -1650,7 +1641,7 @@ impl AppState {
     #[cfg(test)]
     pub fn selection(&self) -> Selection {
         Selection {
-            sheet: self.sheet,
+            sheet: self.sheet(),
             row: self.cursor_row,
             col: self.cursor_col,
             anchor: self.anchor,
@@ -1678,7 +1669,7 @@ impl AppState {
                 self.cursor_col,
             ),
         };
-        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+        let Some(sheet) = self.workbook().sheets.get(self.sheet()) else {
             return (bounds.top, bounds.left, bounds.bottom, bounds.right);
         };
         let expanded = sheet.expand_to_merges(bounds);
@@ -1949,7 +1940,7 @@ impl AppState {
         bottom: usize,
         right: usize,
     ) -> (Clipboard, bool) {
-        let sheet = &self.workbook.sheets[self.sheet];
+        let sheet = &self.workbook().sheets[self.sheet()];
         let bounds = MergeRect::new(top, left, bottom, right);
         let intersects = sheet.merges().iter().any(|merge| merge.intersects(&bounds));
         let (top, left, bottom, right) = match sheet.merges().iter().find(|merge| **merge == bounds)
@@ -2011,9 +2002,9 @@ impl AppState {
         intersects_merge: bool,
     ) -> Commit {
         let (rows, cols) = (clip.rows, clip.cols);
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         let committed = self.commit(format!("剪下 {rows}x{cols}"), move |state| {
-            state.workbook.sheets[sheet].clear_range(t, l, b, r);
+            state.document.workbook_mut().sheets[sheet].clear_range(t, l, b, r);
             state.set_status(format!(
                 "已剪下 {rows}x{cols}{}",
                 merge_clip_note(intersects_merge)
@@ -2038,7 +2029,8 @@ impl AppState {
     fn merge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
         let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
         self.commit("合併", move |state| {
-            match state.workbook.merge_selection(state.sheet, rect) {
+            let sheet = state.sheet();
+            match state.document.workbook_mut().merge_selection(sheet, rect) {
                 Ok(Some(applied)) => {
                     (state.cursor_row, state.cursor_col) = applied.rect.anchor();
                     state.exit_visual();
@@ -2060,7 +2052,8 @@ impl AppState {
     fn unmerge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
         let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
         self.commit("取消合併", move |state| {
-            let removed = match state.workbook.sheets.get_mut(state.sheet) {
+            let sheet = state.sheet();
+            let removed = match state.document.workbook_mut().sheets.get_mut(sheet) {
                 Some(worksheet) if rect.top == rect.bottom && rect.left == rect.right => worksheet
                     .unmerge_at(rect.top, rect.left)
                     .into_iter()
@@ -2159,7 +2152,7 @@ impl AppState {
             return None;
         };
         let covered_target = {
-            let sheet = &self.workbook.sheets[self.sheet];
+            let sheet = &self.workbook().sheets[self.sheet()];
             // 實際貼上矩形是「塊數 × 剪貼簿尺寸」，不是選取本身：選取較小
             // 時沿該軸擴張到整塊（ADR-0021），擴張後才可能碰到覆蓋格。
             let target_rows = blocks_down.saturating_mul(clip.rows);
@@ -2236,7 +2229,7 @@ impl AppState {
         let label_cols =
             (region.blocks_across * clip_cols).min(MAX_COLS.saturating_sub(region.left));
         let label = format!("貼上 {} 格", label_rows * label_cols);
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         self.commit(label, move |state| {
             let mut skipped = 0usize;
             let mut pasted = 0usize;
@@ -2267,7 +2260,9 @@ impl AppState {
                         };
                         *cell_formula = Formula::new(shifted);
                     }
-                    match state.workbook.sheets[sheet].paste_clipboard(dr, dc, &block) {
+                    match state.document.workbook_mut().sheets[sheet]
+                        .paste_clipboard(dr, dc, &block)
+                    {
                         Ok(landed) => pasted += landed.len(),
                         Err(e) => return Err(e.to_string()),
                     }
@@ -2303,7 +2298,7 @@ impl AppState {
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
     fn apply_structural(&mut self, change: StructuralChange, label: &str, status: &str) -> Commit {
         self.commit(label, move |state| {
-            let outcome = match structural::apply(&mut state.workbook, change) {
+            let outcome = match structural::apply(state.document.workbook_mut(), change) {
                 Ok(shift) => {
                     state.apply_shift(&shift);
                     state.set_skipped_status(status, shift.skipped);
@@ -2321,7 +2316,7 @@ impl AppState {
     pub fn insert_row_at(&mut self, at: usize) -> Commit {
         self.apply_structural(
             StructuralChange {
-                sheet: self.sheet,
+                sheet: self.sheet(),
                 axis: Axis::Row,
                 at,
                 kind: StructuralKind::Insert,
@@ -2335,7 +2330,7 @@ impl AppState {
     pub fn delete_row_at(&mut self, at: usize) -> Commit {
         self.apply_structural(
             StructuralChange {
-                sheet: self.sheet,
+                sheet: self.sheet(),
                 axis: Axis::Row,
                 at,
                 kind: StructuralKind::Delete,
@@ -2349,7 +2344,7 @@ impl AppState {
     pub fn insert_col_at(&mut self, at: usize) -> Commit {
         self.apply_structural(
             StructuralChange {
-                sheet: self.sheet,
+                sheet: self.sheet(),
                 axis: Axis::Col,
                 at,
                 kind: StructuralKind::Insert,
@@ -2363,7 +2358,7 @@ impl AppState {
     pub fn delete_col_at(&mut self, at: usize) -> Commit {
         self.apply_structural(
             StructuralChange {
-                sheet: self.sheet,
+                sheet: self.sheet(),
                 axis: Axis::Col,
                 at,
                 kind: StructuralKind::Delete,
@@ -2376,32 +2371,33 @@ impl AppState {
     /// 加寬游標欄。
     pub fn widen_col(&mut self) -> Commit {
         let c = self.cursor_col;
-        let width = self.workbook.sheets[self.sheet]
+        let width = self.workbook().sheets[self.sheet()]
             .adjusted_col_width(c, 1)
-            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].col_width(c));
+            .unwrap_or_else(|_| self.workbook().sheets[self.sheet()].col_width(c));
         self.adjust_col_width(c, 1, width)
     }
 
     /// 收窄游標欄。
     pub fn narrow_col(&mut self) -> Commit {
         let c = self.cursor_col;
-        let width = self.workbook.sheets[self.sheet]
+        let width = self.workbook().sheets[self.sheet()]
             .adjusted_col_width(c, -1)
-            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].col_width(c));
+            .unwrap_or_else(|_| self.workbook().sheets[self.sheet()].col_width(c));
         self.adjust_col_width(c, -1, width)
     }
 
     /// 欄寬命令共同路徑：提交接縫內調整，標籤為調整後的寬度。
     fn adjust_col_width(&mut self, col: usize, delta: isize, width: u16) -> Commit {
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         self.commit(format!("欄寬 {width}"), move |state| {
-            let outcome = match state.workbook.sheets[sheet].adjust_col_width(col, delta) {
-                Ok(w) => {
-                    state.set_status(format!("欄寬 {w}"));
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            };
+            let outcome =
+                match state.document.workbook_mut().sheets[sheet].adjust_col_width(col, delta) {
+                    Ok(w) => {
+                        state.set_status(format!("欄寬 {w}"));
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
             state.exit_visual();
             outcome
         })
@@ -2423,13 +2419,15 @@ impl AppState {
 
     /// 對指定欄範圍自動適寬（`g=`／`:g=`／重播共用；所有變更合併一筆 undo）。
     fn autofit_columns(&mut self, left: usize, right: usize) -> Commit {
-        let (left, widths) = Self::autofit_widths(&self.workbook.sheets[self.sheet], left, right);
+        let (left, widths) =
+            Self::autofit_widths(&self.workbook().sheets[self.sheet()], left, right);
         let changed: Vec<(usize, u16)> = widths
             .into_iter()
             .enumerate()
             .filter_map(|(offset, width)| {
                 let col = left + offset;
-                (self.workbook.sheets[self.sheet].col_width(col) != width).then_some((col, width))
+                (self.workbook().sheets[self.sheet()].col_width(col) != width)
+                    .then_some((col, width))
             })
             .collect();
         self.apply_autofit_widths(changed)
@@ -2508,8 +2506,8 @@ impl AppState {
     /// 基礎寬（逐格合併歸屬沿用 `merge_at`），再套用同一條合併約束；不退回
     /// 逐欄掃全部格。空表沒有欄可調，狀態列回「欄寬未變」。
     fn autofit_used_range(&mut self) -> Commit {
-        let sheet = self.sheet;
-        let Some((_, left, _, right)) = self.workbook.sheets[sheet].used_range() else {
+        let sheet = self.sheet();
+        let Some((_, left, _, right)) = self.workbook().sheets[sheet].used_range() else {
             return self.apply_autofit_widths(Vec::new());
         };
         self.autofit_columns(left, right)
@@ -2523,7 +2521,7 @@ impl AppState {
             many => format!("自動適寬 {} 欄", many.len()),
         };
         let status = label.clone();
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         self.commit(label, move |state| {
             let outcome = if changed.is_empty() {
                 state.set_status("欄寬未變".to_string());
@@ -2531,7 +2529,9 @@ impl AppState {
             } else {
                 let mut outcome = Ok(());
                 for (col, width) in changed {
-                    if let Err(e) = state.workbook.sheets[sheet].set_col_width(col, width) {
+                    if let Err(e) =
+                        state.document.workbook_mut().sheets[sheet].set_col_width(col, width)
+                    {
                         outcome = Err(e.to_string());
                         break;
                     }
@@ -2549,33 +2549,34 @@ impl AppState {
     /// 加高游標列。
     pub fn taller_row(&mut self) -> Commit {
         let r = self.cursor_row;
-        let height = self.workbook.sheets[self.sheet]
+        let height = self.workbook().sheets[self.sheet()]
             .adjusted_row_height(r, 1)
-            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].row_height(r));
+            .unwrap_or_else(|_| self.workbook().sheets[self.sheet()].row_height(r));
         self.adjust_row_height(r, 1, height)
     }
 
     /// 降低游標列。
     pub fn shorter_row(&mut self) -> Commit {
         let r = self.cursor_row;
-        let height = self.workbook.sheets[self.sheet]
+        let height = self.workbook().sheets[self.sheet()]
             .adjusted_row_height(r, -1)
-            .unwrap_or_else(|_| self.workbook.sheets[self.sheet].row_height(r));
+            .unwrap_or_else(|_| self.workbook().sheets[self.sheet()].row_height(r));
         self.adjust_row_height(r, -1, height)
     }
 
     /// 列高命令共同路徑：提交接縫內調整，標籤為調整後的高度。
     fn adjust_row_height(&mut self, row: usize, delta: isize, height: u16) -> Commit {
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         self.commit(format!("列高 {height}"), move |state| {
-            let outcome = match state.workbook.sheets[sheet].adjust_row_height(row, delta) {
-                Ok(h) => {
-                    let status = state.row_height_status(h);
-                    state.set_status(status);
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            };
+            let outcome =
+                match state.document.workbook_mut().sheets[sheet].adjust_row_height(row, delta) {
+                    Ok(h) => {
+                        let status = state.row_height_status(h);
+                        state.set_status(status);
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
             state.exit_visual();
             outcome
         })
@@ -2605,8 +2606,10 @@ impl AppState {
     /// 以已存的視窗預算與剛寫入的存量列高查詢，沿用上一幀預算
     /// （按鍵後、畫幀前不重新推導）。
     fn display_height_for_row(&self, row: usize) -> Option<usize> {
-        let si = self.sheet.min(self.workbook.sheets.len().saturating_sub(1));
-        let sheet = self.workbook.sheets.get(si)?;
+        let si = self
+            .sheet()
+            .min(self.workbook().sheets.len().saturating_sub(1));
+        let sheet = self.workbook().sheets.get(si)?;
         // 只有編輯列以編輯器的量測輸入取代模型內容（ADR-0014）。
         let edit_row = if row == self.cursor_row {
             self.edit_row()
@@ -2660,7 +2663,7 @@ impl AppState {
             self.report_error(error);
             return CommitOutcome::default();
         }
-        let stale = commit::stale_diff(&before.workbook, &self.workbook);
+        let stale = commit::stale_diff(&before.workbook, self.workbook());
         // #162：只有顯示文字可能改變的提交才換內容世代；欄寬／列高與
         // no-op 不讓命中快取白掃一次已用格。重算造成的相依格變更也由
         // 非空陳舊集涵蓋。
@@ -2670,8 +2673,13 @@ impl AppState {
         if stale.is_empty() {
             // 空差分且有原始差異＝只差欄寬／列高：檔案內容不含檢視狀態，
             // 所以不重算也不影響未存檔；版面仍可復原。
-            if self.workbook != before.workbook {
-                self.refresh_unsaved();
+            if self.workbook() != &before.workbook {
+                // 合併是檔案內容卻不進陳舊集：只改合併也要換內容世代，
+                // 否則 CSV 損失揭露會停在舊內容（#185）。
+                if commit::merges_changed(&before.workbook, self.workbook()) {
+                    self.mark_content_changed();
+                }
+                self.document.refresh_dirty();
                 let pushed = self.push_history(label, before);
                 return CommitOutcome {
                     commit: Commit {
@@ -2687,15 +2695,15 @@ impl AppState {
             self.restore_sheet_and_cursor(&before);
             return CommitOutcome::default();
         }
-        let mut seed: HashSet<Address> = stale.seed(&self.workbook).into_iter().collect();
-        let stats = crate::formula::recalc(&mut self.workbook, &mut seed);
+        let mut seed: HashSet<Address> = stale.seed(self.workbook()).into_iter().collect();
+        let stats = crate::formula::recalc(self.document.workbook_mut(), &mut seed);
         // 揭露由前後快照推導（不動 recalc 簽名）；必須在 `push_history`
         // 取走前快照之前完成。
-        let reveal = UnsupportedReveal::detect(&before.workbook, &self.workbook, self_reported);
-        self.refresh_unsaved();
+        let reveal = UnsupportedReveal::detect(&before.workbook, self.workbook(), self_reported);
+        self.document.refresh_dirty();
         let pushed = self.push_history(label, before);
         let disclosure = reveal.as_ref().map(|reveal| {
-            reveal.log(&self.workbook);
+            reveal.log(self.workbook());
             let disclosure = reveal.message();
             // 命令已設狀態（例如「已插入一列」「工作表 Data」）時接在後面，
             // 一則訊息講完整次提交，不逐格洗版。
@@ -2721,8 +2729,8 @@ impl AppState {
     /// 目前狀態快照（command pattern 前快照）。
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            workbook: self.workbook.clone(),
-            sheet: self.sheet,
+            workbook: self.workbook().clone(),
+            sheet: self.sheet(),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
         }
@@ -2739,7 +2747,7 @@ impl AppState {
 
     /// 只還原作用中工作表與游標（活頁簿已回到命令前時的 no-op 收尾）。
     fn restore_sheet_and_cursor(&mut self, snap: &Snapshot) {
-        self.sheet = snap.sheet;
+        self.document.select_sheet(snap.sheet);
         self.cursor_row = snap.cursor_row;
         self.cursor_col = snap.cursor_col;
         self.snap_cursor_to_anchor();
@@ -2748,14 +2756,13 @@ impl AppState {
     /// 還原活頁簿／工作表／游標（undo／redo 與命令失敗共用；模式與前綴由
     /// 呼叫端收尾）。
     fn restore_workbook_and_cursor(&mut self, snap: &Snapshot) {
-        self.workbook = snap.workbook.clone();
-        self.sheet = snap.sheet;
+        self.document.replace_workbook(snap.workbook.clone());
+        self.document.select_sheet(snap.sheet);
         self.cursor_row = snap.cursor_row;
         self.cursor_col = snap.cursor_col;
         // #162：undo／redo 與失敗回滾都換了內容，舊命中不得沿用。
         self.mark_content_changed();
-        // 存檔基準可能在條目記錄後才移動，還原後要重新比對。
-        self.refresh_unsaved();
+        // 存檔基準可能在條目記錄後才移動；替換入口已重新比對。
         self.ensure_sheet_valid();
         // 快照可能是在合併變更前後取得的：還原後仍只停錨點（#171）。
         self.snap_cursor_to_anchor();
@@ -3029,51 +3036,44 @@ impl AppState {
 
     /// 保證作用中工作表索引有效（刪表後夾取，空簿兜底 0）。
     fn ensure_sheet_valid(&mut self) {
-        let n = self.workbook.sheet_count();
-        if n == 0 {
-            self.sheet = 0;
-            return;
-        }
-        if self.sheet >= n {
-            self.sheet = n - 1;
-        }
+        self.document.clamp_sheet();
     }
 
     /// 切到指定工作表（越界則狀態列報錯不切）。
     pub fn switch_to_sheet(&mut self, index: usize) {
-        let n = self.workbook.sheet_count();
+        let n = self.document.sheet_count();
         if index >= n {
             self.report_error(format!("工作表 {index} 不存在"));
             return;
         }
-        self.sheet = index;
+        self.document.select_sheet(index);
         if self.mode == Mode::Visual {
             self.exit_visual();
         }
         self.mode = Mode::Normal;
         // 換表後同一列欄可能落在新表的合併區域內（#171）。
         self.snap_cursor_to_anchor();
-        let name = self.workbook.sheets[self.sheet].name.clone();
+        let name = self.workbook().sheets[self.sheet()].name.clone();
         self.set_status(format!("工作表 {name}"));
     }
 
     /// `gt` 下一張工作表（含環繞）。
     pub fn next_sheet(&mut self) {
-        let n = self.workbook.sheet_count();
+        let n = self.document.sheet_count();
         if n == 0 {
             return;
         }
-        let next = (self.sheet + 1) % n;
+        let next = (self.sheet() + 1) % n;
         self.switch_to_sheet(next);
     }
 
     /// `gT` 上一張工作表（含環繞）。
     pub fn prev_sheet(&mut self) {
-        let n = self.workbook.sheet_count();
+        let n = self.document.sheet_count();
         if n == 0 {
             return;
         }
-        let prev = (self.sheet + n - 1) % n;
+        let prev = (self.sheet() + n - 1) % n;
         self.switch_to_sheet(prev);
     }
 
@@ -3082,13 +3082,13 @@ impl AppState {
         let name_str = name.into();
         let status = format!("工作表 {name_str}");
         self.commit(format!("新增工作表 {name_str}"), move |state| {
-            let idx = match state.workbook.add_sheet(name_str) {
+            let idx = match state.document.workbook_mut().add_sheet(name_str) {
                 Ok(idx) => idx,
                 Err(e) => {
                     return Err(e.to_string());
                 }
             };
-            state.sheet = idx;
+            state.document.select_sheet(idx);
             state.exit_visual();
             state.snap_cursor_to_anchor();
             state.set_status(status);
@@ -3101,12 +3101,13 @@ impl AppState {
         let new_str = new_name.into();
         let status = format!("工作表 {new_str}");
         self.commit(format!("改名工作表 {new_str}"), move |state| {
-            let outcome = match structural::rename_sheet(&mut state.workbook, index, new_str) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    return Err(e.to_string());
-                }
-            };
+            let outcome =
+                match structural::rename_sheet(state.document.workbook_mut(), index, new_str) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        return Err(e.to_string());
+                    }
+                };
             state.set_skipped_status(&status, outcome.skipped);
             Ok(())
         })
@@ -3115,24 +3116,29 @@ impl AppState {
     /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
     pub fn delete_sheet(&mut self, index: usize) -> Commit {
         self.commit(format!("刪除工作表 {}", index + 1), move |state| {
-            if let Err(e) = state.workbook.remove_sheet(index) {
+            if let Err(e) = state.document.workbook_mut().remove_sheet(index) {
                 return Err(e.to_string());
             }
-            if state.sheet == index {
+            let active = state.sheet();
+            let new_active = if active == index {
                 // 刪作用中：停在同索引（已滑入下一表）或末表。
-                if state.sheet >= state.workbook.sheet_count() {
-                    state.sheet = state.workbook.sheet_count().saturating_sub(1);
+                if active >= state.document.sheet_count() {
+                    state.document.sheet_count().saturating_sub(1)
+                } else {
+                    active
                 }
-            } else if state.sheet > index {
-                state.sheet -= 1;
-            }
-            state.ensure_sheet_valid();
+            } else if active > index {
+                active - 1
+            } else {
+                active
+            };
+            state.document.select_sheet(new_active);
             state.snap_cursor_to_anchor();
             state.exit_visual();
             let name = state
-                .workbook
+                .workbook()
                 .sheets
-                .get(state.sheet)
+                .get(state.sheet())
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
             state.set_status(format!("工作表 {name}"));
@@ -3145,17 +3151,21 @@ impl AppState {
         self.commit(
             format!("移動工作表 {}->{}", from + 1, to + 1),
             move |state| {
-                if let Err(e) = state.workbook.move_sheet(from, to) {
+                if let Err(e) = state.document.workbook_mut().move_sheet(from, to) {
                     return Err(e.to_string());
                 }
                 if from != to {
-                    if state.sheet == from {
-                        state.sheet = to;
-                    } else if from < to && state.sheet > from && state.sheet <= to {
-                        state.sheet -= 1;
-                    } else if from > to && state.sheet >= to && state.sheet < from {
-                        state.sheet += 1;
-                    }
+                    let active = state.sheet();
+                    let new_active = if active == from {
+                        to
+                    } else if from < to && active > from && active <= to {
+                        active - 1
+                    } else if from > to && active >= to && active < from {
+                        active + 1
+                    } else {
+                        active
+                    };
+                    state.document.select_sheet(new_active);
                 }
                 state.ensure_sheet_valid();
                 state.snap_cursor_to_anchor();
@@ -3175,7 +3185,7 @@ impl AppState {
 
     /// 進入 Insert：取當前格可編輯文字為緩衝；`at_end` 決定文首/文尾。
     pub fn enter_insert(&mut self, at_end: bool) {
-        let text = self.workbook.sheets[self.sheet]
+        let text = self.workbook().sheets[self.sheet()]
             .get(self.cursor_row, self.cursor_col)
             .editable_text();
         self.editor = Some(Editor::begin(&text, at_end));
@@ -3198,7 +3208,7 @@ impl AppState {
             self.enter_insert(at_end);
             return;
         }
-        let text = self.workbook.sheets[self.sheet]
+        let text = self.workbook().sheets[self.sheet()]
             .get(self.cursor_row, self.cursor_col)
             .editable_text();
         let block = RangeBlock {
@@ -3242,7 +3252,7 @@ impl AppState {
         let committed = self.commit_cell(cell, drow, dcol);
         if committed.pushed {
             if loses_precision {
-                let stored = self.workbook.sheets[self.sheet].get(row, col).value;
+                let stored = self.workbook().sheets[self.sheet()].get(row, col).value;
                 self.set_status(format!("精度損失：已存 {stored}（原 {text}）"));
             }
             self.remember(
@@ -3265,7 +3275,7 @@ impl AppState {
     /// 無變更（同值或同公式原文）不推歷史，但仍清編輯器並套用移動；重播
     /// 路徑本來就在 Normal，收尾為 no-op。失敗時活頁簿不變、編輯器保留。
     fn commit_cell(&mut self, cell: ModelCell, drow: isize, dcol: isize) -> Commit {
-        let old = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
+        let old = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
         let changed = old != cell;
         // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
         // 內容，因此不重算、不入棧、不標未存檔（ADR-0013）。
@@ -3279,13 +3289,13 @@ impl AppState {
             }
             return Commit::default();
         }
-        let addr = Address::new(self.sheet, self.cursor_row, self.cursor_col);
+        let addr = Address::new(self.sheet(), self.cursor_row, self.cursor_col);
         let a1 = addr.to_a1();
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         let row = self.cursor_row;
         let col = self.cursor_col;
         let outcome = self.commit_reporting(format!("編輯 {a1}"), &[addr], move |state| {
-            state.workbook.sheets[sheet]
+            state.document.workbook_mut().sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
             // 先落格、成功才丟棄（失敗時編輯器與 Insert 原狀保留）。
@@ -3300,7 +3310,7 @@ impl AppState {
         // 這格由本路徑自行回報，所以不進接縫的揭露計數；同一輪其它格有
         // 揭露時接在同一行。`#NAME?` 若是未支援名字造成的，文案指名函數與存檔
         // 承諾（#158），其餘錯誤沿用泛用的一行。
-        let cur = self.workbook.sheets[addr.sheet].get(addr.row, addr.col);
+        let cur = self.workbook().sheets[addr.sheet].get(addr.row, addr.col);
         if let crate::model::Value::Error(e) = &cur.value {
             let base = landed_error_message(e, &cur);
             let message = match &outcome.disclosure {
@@ -3329,7 +3339,7 @@ impl AppState {
     ) -> (Vec<(usize, usize, ModelCell)>, usize) {
         let mut changes = Vec::new();
         let mut precision = 0usize;
-        let sheet = &self.workbook.sheets[self.sheet];
+        let sheet = &self.workbook().sheets[self.sheet()];
         for row in block.top..=block.bottom {
             for col in block.left..=block.right {
                 if sheet.is_covered(row, col) {
@@ -3380,7 +3390,7 @@ impl AppState {
         let addresses: Vec<(usize, usize)> =
             changes.iter().map(|(row, col, _)| (*row, *col)).collect();
         let label = format!("範圍編輯 {rows}x{cols}");
-        let sheet = self.sheet;
+        let sheet = self.sheet();
         // 這些格由下面的逐格錯誤統計自行回報，不重複進揭露計數（#157）。
         let reported: Vec<Address> = addresses
             .iter()
@@ -3388,7 +3398,7 @@ impl AppState {
             .collect();
         let outcome = self.commit_reporting(label, &reported, move |state| {
             for (row, col, cell) in &changes {
-                state.workbook.sheets[sheet]
+                state.document.workbook_mut().sheets[sheet]
                     .set(*row, *col, cell.clone())
                     .map_err(|e| e.to_string())?;
             }
@@ -3407,7 +3417,7 @@ impl AppState {
         let mut unsupported_only = true;
         let mut unsupported: Vec<String> = Vec::new();
         for (row, col) in &addresses {
-            let cell = self.workbook.sheets[self.sheet].get(*row, *col);
+            let cell = self.workbook().sheets[self.sheet()].get(*row, *col);
             let crate::model::Value::Error(e) = &cell.value else {
                 continue;
             };
@@ -3587,7 +3597,7 @@ impl AppState {
         if query.is_empty() {
             return out;
         }
-        let ws = match self.workbook.sheets.get(self.sheet) {
+        let ws = match self.workbook().sheets.get(self.sheet()) {
             Some(ws) => ws,
             None => return out,
         };
@@ -3630,7 +3640,7 @@ impl AppState {
         let valid = self.search_cache.key.as_ref().is_some_and(|key| {
             key.query == query
                 && key.case_sensitive == self.case_sensitive
-                && key.sheet == self.sheet
+                && key.sheet == self.sheet()
                 && key.content_revision == self.content_revision
         });
         if valid {
@@ -3642,7 +3652,7 @@ impl AppState {
         let key = SearchHitKey {
             query: query.to_string(),
             case_sensitive: self.case_sensitive,
-            sheet: self.sheet,
+            sheet: self.sheet(),
             content_revision: self.content_revision,
         };
         self.search_cache = SearchHitCache {
@@ -3809,7 +3819,7 @@ impl AppState {
 
     /// 刪除目前存檔目標的暫存檔；刪不掉只寫 log，不翻轉已完成的動作（#153）。
     fn clear_current_autosave(&self) {
-        if let Some(path) = self.file_path.as_deref() {
+        if let Some(path) = self.document.save_target() {
             self.clear_autosave_at(path);
         }
     }
@@ -3824,31 +3834,12 @@ impl AppState {
         }
     }
 
-    /// 強制換文件（`:e!`／`:new!`）成功後清被換掉那份文件的暫存檔（#155）。
-    ///
-    /// 只在強制且舊目標不同於新目標時刪除；一般換文件不動任何暫存檔。
-    /// 同路徑 `:e!`（新舊目標相同）由 [`Self::apply_admitted`] 自己清該路徑，
-    /// 因為那是「重載同一個檔、丟棄它的暫存檔」，不是換掉舊文件。刪不掉只
-    /// 寫 log。
-    fn clear_replaced_autosave(
-        &self,
-        forced: Forced,
-        previous: Option<&Path>,
-        new_target: Option<&Path>,
-    ) {
-        if forced == Forced::Yes
-            && let Some(old) = previous
-            && Some(old) != new_target
-        {
-            self.clear_autosave_at(old);
-        }
-    }
-
     /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
     pub fn save(&mut self) -> Result<(), String> {
         let path = self
-            .file_path
-            .clone()
+            .document
+            .save_target()
+            .map(Path::to_path_buf)
             .ok_or_else(|| NO_SAVE_TARGET.to_string())?;
         self.save_to(&path, None)
     }
@@ -3867,32 +3858,28 @@ impl AppState {
         }
         let is_csv = crate::format::Format::is_csv(path);
         let convention = match encoding {
-            Some(encoding) => self.write_convention.with_encoding(encoding),
-            None => self.write_convention,
+            Some(encoding) => self.document.write_convention().with_encoding(encoding),
+            None => self.document.write_convention(),
         };
         let options = crate::io::SaveOptions {
-            active_sheet: self.sheet,
+            active_sheet: self.document.sheet(),
             convention,
         };
-        let previous = self.file_path.clone();
-        let outcome = crate::io::save_workbook_and_clear_autosave(&self.workbook, path, options)
+        let previous = self.document.save_target().map(Path::to_path_buf);
+        let outcome = crate::io::save_workbook_and_clear_autosave(self.workbook(), path, options)
             .map_err(|e| e.to_string())?;
-        // 先寫檔成功，才把基準換成目前檔案內容；失敗保留舊基準與髒狀態。
-        self.saved_content = commit::file_content(&self.workbook);
-        self.file_path = Some(path.to_path_buf());
-        // #166：CSV 存檔成功＝這個寫出慣例成為文件的編碼；下一次 `:w` 沿用。
-        if is_csv {
-            self.write_convention = convention;
-        }
-        // #165、#166、#169：兩條警告路徑只在各自的目標寫成功後消耗，互不
-        // 污染。CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出成功才
-        // 代表這份文件的重建提示已用過，也不動 CSV 的確認旗標。
-        if is_csv {
-            self.csv_save_warning_pending = false;
+        // 先寫檔成功，才認領基準、存檔目標與寫出慣例；失敗保留舊識別與髒狀態。
+        let kind = if is_csv {
+            WriteKind::Csv {
+                revision: self.content_revision,
+            }
         } else {
-            self.save_rebuild_warning = None;
-        }
-        self.refresh_unsaved();
+            WriteKind::Xlsx
+        };
+        self.document.record_write(path, convention, kind);
+        // 存檔揭露的消耗順序：#165、#169 的來源事實（xlsx）在顯示時就
+        // `.take()` 消耗，比寫出早一步；#166 的內容事實（CSV）寫出成功後
+        // 結算到剛寫出的內容世代。兩者互不消耗。
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
         self.autosave_failure_reason = None;
@@ -3940,14 +3927,14 @@ impl AppState {
         if !self.is_dirty() {
             return;
         }
-        let Some(path) = self.file_path.clone() else {
+        let Some(path) = self.document.save_target().map(Path::to_path_buf) else {
             if !self.autosave_unnamed_prompted {
                 self.autosave_unnamed_prompted = true;
                 self.set_status("未命名：不自動暫存（先用 :w 指定檔名）".to_string());
             }
             return;
         };
-        match crate::io::save_autosave(&self.workbook, &path) {
+        match crate::io::save_autosave(self.workbook(), &path) {
             Ok(autosave) => {
                 self.autosave_failure_reason = None;
                 append_log_line(&format!("INFO 自動暫存 {}", autosave.display()));
@@ -3968,48 +3955,30 @@ impl AppState {
         }
     }
 
-    /// 換文件接縫（私有）：集中重置所有「屬於舊文件」的狀態（#91）。
+    /// 唯一的文件安裝者（#184）：換上 `Document`、重設屬於舊文件的工作階段
+    /// 狀態，並在 `forced` 時清被丟棄文件的暫存檔。
     ///
-    /// 未存檔基準以開啟後的簿重算；換文件本身不入復原棧，故清空 undo／redo
-    /// 與編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，
-    /// 一律保留。
-    fn replace_document(
-        &mut self,
-        workbook: Workbook,
-        path: Option<PathBuf>,
-        convention: WriteConvention,
-    ) {
-        let saved_content = commit::file_content(&workbook);
-        self.replace_document_with_baseline(workbook, path, saved_content, convention);
-    }
-
-    /// 換文件接縫的基準變體（#154）：未存檔基準可不同於目前的簿。
+    /// 六條進入文件的路徑（啟動、`:e`、`:new <路徑>`、`:new`、當機還原取回、
+    /// 當機還原另存）都只描述事實，換文件要重設什麼只有這一處；啟動的空白
+    /// 文件是佔位安裝，不另算第七條入口。文件識別
+    /// （活頁簿、作用中工作表、存檔目標、寫出慣例、基準、髒快取）與兩種存檔
+    /// 揭露全部由 [`Document::install`] 一次換上；這裡只碰工作階段。
     ///
-    /// 當機還原的「取回」用主檔內容當基準（主檔讀不到則用空白簿），所以
-    /// 取回的內容會顯示 `[+]`、`:q` 被擋；其餘重置與 [`Self::replace_document`]
-    /// 完全相同。
-    fn replace_document_with_baseline(
-        &mut self,
-        workbook: Workbook,
-        path: Option<PathBuf>,
-        saved_content: commit::FileContent,
-        convention: WriteConvention,
-    ) {
-        self.workbook = workbook;
-        self.saved_content = saved_content;
-        // #166：寫出慣例屬於文件；CSV 來源由載入端傳入，其餘預設。
-        self.write_convention = convention;
-        self.csv_save_warning_pending = false;
-        // #165、#169：換文件是新的重建警告生命週期；載入端（含復原）在
-        // 成功後重新設定版本，空白簿維持不提示。
-        self.save_rebuild_warning = None;
+    /// 換文件本身不入復原棧，故清空 undo／redo 與編輯階段狀態。剪貼簿、搜尋
+    /// 字串、vim 與自動換行開關不屬於文件，一律保留。
+    ///
+    /// `forced`（`:e!`／`:new!`）是明示丟棄：只有安裝成功後才清被丟棄文件的
+    /// 暫存檔；同路徑 `:e!` 的新舊目標相同，清的就是那條路徑本身。非強制
+    /// 安裝不動任何暫存檔。呼叫端必須在載入成功之後才呼叫，失敗時這裡不會
+    /// 執行，所以目前文件與暫存檔都原封不動（#155）。
+    fn install_document(&mut self, install: Install, forced: Forced) {
+        let discarded = self.document.save_target().map(Path::to_path_buf);
+        self.document = Document::install(install);
         // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
         self.mark_content_changed();
-        self.refresh_unsaved();
-        self.file_path = path;
-        self.sheet = 0;
-        // 載入一律從 A1 起；A1 不可能被覆蓋（覆蓋格之上必有左上錨點），
-        // 仍走吸附入口，讓「游標只停錨點」只有一個落點實作（#171）。
+        // 載入一律從 A1 起（文件安裝時作用中工作表已是第 0 張）；A1 不可能
+        // 被覆蓋（覆蓋格之上必有左上錨點），仍走吸附入口，讓「游標只停錨點」
+        // 只有一個落點實作（#171）。
         self.move_cursor_to(0, 0);
         self.mode = Mode::Normal;
         // 自動暫存從換文件起算；失敗與未命名提示屬於舊文件，一併重設（#153）。
@@ -4026,6 +3995,13 @@ impl AppState {
         self.paste_unconfirmed = false;
         self.viewport = crate::ui::viewport::Viewport::default();
         self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
+        // 強制換文件＝明示丟棄：安裝成功後才清被丟棄文件的暫存檔；刪不掉
+        // 只寫 log（#155）。
+        if forced == Forced::Yes
+            && let Some(path) = discarded
+        {
+            self.clear_autosave_at(&path);
+        }
     }
 
     /// 套用已准入的計畫（#135）；載入主檔前先做當機還原檢查（#154）。
@@ -4037,7 +4013,8 @@ impl AppState {
     /// （同路徑是 `:e!` 的既有語義，不進 modal）。
     ///
     /// `forced` 是這次換文件是否為 `:e!`／`:new!`：強制換文件等於明示丟棄，
-    /// 成功後才清舊文件（同路徑則是自己）的暫存檔；失敗不動任何檔案（#155）。
+    /// 只有 [`Self::install_document`] 在安裝成功後才清被丟棄文件（同路徑
+    /// 則是自己）的暫存檔；失敗不動任何檔案（#155）。
     pub(crate) fn apply_admitted(
         &mut self,
         admitted: Admitted,
@@ -4045,8 +4022,7 @@ impl AppState {
         forced: Forced,
     ) -> Result<(), crate::load::LoadError> {
         let target = admitted.path().to_path_buf();
-        let previous = self.file_path.clone();
-        let same_target = previous.as_deref() == Some(target.as_path());
+        let same_target = self.document.save_target() == Some(target.as_path());
         if !same_target && let Some(info) = crate::io::check_recovery(&target) {
             self.recovery = Some(RecoveryPending {
                 admitted,
@@ -4054,7 +4030,6 @@ impl AppState {
                 info,
                 error: None,
                 forced,
-                previous_target: previous,
                 save_as: None,
             });
             return Ok(());
@@ -4067,26 +4042,20 @@ impl AppState {
                 append_log_line(&format!("INFO 略過暫存檔：{}", autosave.display()));
             }
         }
-        self.apply_admitted_now(admitted, encoding)?;
-        if forced == Forced::Yes && same_target {
-            // 同路徑 `:e!`：重載這條路徑，丟棄它的暫存檔（#155）。
-            self.clear_autosave_at(&target);
-        }
-        // 換到別的路徑時才清舊文件的暫存檔；刪不掉只寫 log（#155）。
-        self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
-        Ok(())
+        self.apply_admitted_now(admitted, encoding, forced)
     }
 
     /// 套用已准入的計畫：讀取既有檔或換成新檔；失敗不動目前文件。
     ///
-    /// 呼叫端負責當機還原檢查（#154）；`:e!` 同路徑與 #155 的丟棄在確定要
-    /// 載入主檔後直接走這裡，不再重查。`encoding` 是這次開啟的 CSV 檔案
-    /// 編碼（#138），只有 `Admitted::Open` 會用到。讀取器的解析細節寫 log，
-    /// 狀態列只放一級原因。
+    /// 呼叫端負責當機還原檢查（#154）；`:e!` 同路徑不進 modal，載入主檔後
+    /// 也直接走這裡。`forced` 只影響安裝成功後的暫存檔清掃（#155）。`encoding`
+    /// 是這次開啟的 CSV 檔案編碼（#138），只有 `Admitted::Open` 會用到。讀取
+    /// 器的解析細節寫 log，狀態列只放一級原因。
     fn apply_admitted_now(
         &mut self,
         admitted: Admitted,
         encoding: EncodingChoice,
+        forced: Forced,
     ) -> Result<(), crate::load::LoadError> {
         match admitted {
             Admitted::Open(path) => {
@@ -4100,16 +4069,19 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
-                let warning = rebuild_warning_for(&path);
+                let notice = source_disclosure_for(&path);
                 let convention = loaded.write_convention.unwrap_or_default();
-                self.replace_document(loaded.workbook, Some(path), convention);
-                // #165、#169：載入成功才設；版本依來源能力定案。
-                self.save_rebuild_warning = warning;
+                self.install_document(
+                    Install::opened(loaded.workbook, path, convention, notice),
+                    forced,
+                );
+                // #165、#169：揭露版本已由 `notice` 隨文件安裝定案（不從
+                // 存檔目標推導）；這裡只負責狀態列。
                 self.set_status(status);
             }
             Admitted::New(path) => {
                 let status = format!("新檔：{}", path.display());
-                self.replace_document(Workbook::new(), Some(path), WriteConvention::default());
+                self.install_document(Install::blank(Some(path)), forced);
                 self.set_status(status);
             }
         }
@@ -4120,9 +4092,7 @@ impl AppState {
     ///
     /// `forced`（`:new!`）成功後清舊文件的暫存檔：強制換文件等於明示丟棄（#155）。
     pub(crate) fn new_untitled(&mut self, forced: Forced) {
-        let previous = self.file_path.clone();
-        self.replace_document(Workbook::new(), None, WriteConvention::default());
-        self.clear_replaced_autosave(forced, previous.as_deref(), None);
+        self.install_document(Install::blank(None), forced);
         self.set_status("新檔：未命名".to_string());
     }
 
@@ -4178,7 +4148,7 @@ impl AppState {
     /// 解析 1 基工作表序號並驗證範圍；錯誤走狀態列，回 `None`。
     fn sheet_ordinal_arg(&mut self, token: &str) -> Option<usize> {
         match token.parse::<usize>() {
-            Ok(n) if n >= 1 && n <= self.workbook.sheet_count() => Some(n),
+            Ok(n) if n >= 1 && n <= self.document.sheet_count() => Some(n),
             Ok(n) => {
                 self.report_error(format!("工作表 {n} 不存在"));
                 None
@@ -4243,26 +4213,29 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// 這次 `:w` 要不要先顯示警告（#165、#166、#169）：回 `Some` 表示已
-    /// 顯示、這次不寫。
+    /// 這次 `:w` 要不要先顯示存檔揭露（#165、#166、#169）：回 `Some` 表示
+    /// 已顯示、這次不寫。
     ///
-    /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
-    /// 修掉的消耗順序）。兩條路徑互不污染：`.xlsx` 目標用載入時定案的
-    /// 一次性重建警告（[`RebuildWarning`]）；`.csv` 目標只在這次寫出會丟
-    /// 公式、多表或作用中工作表的合併時警告，確認旗標留到該目標成功存檔
-    /// 才清。
-    fn take_save_warning(&mut self, target: &Path) -> Option<String> {
+    /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何揭露（#166
+    /// 修掉的消耗順序）。兩種揭露互不污染，消耗順序不同：`.xlsx` 目標用
+    /// 文件記住的來源事實（[`SourceDisclosure`]），顯示即 `.take()` 消耗；
+    /// `.csv` 目標只在這次寫出會丟公式、多表或作用中工作表的合併時揭露，
+    /// 以 `content_revision` 為鍵認領，內容一變就重新計算。CSV 的已揭露
+    /// 世代在寫出成功後由 [`Document::record_write`] 結算到剛寫出的內容；
+    /// 顯示本身不消耗另一種揭露。
+    fn take_save_disclosure(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
-            if self.csv_save_warning_pending {
+            if !self
+                .document
+                .claim_content_disclosure(self.content_revision)
+            {
                 return None;
             }
-            let warning = csv_save_warning(&self.workbook, self.sheet)?;
-            self.csv_save_warning_pending = true;
-            Some(warning)
+            csv_loss_disclosure(self.workbook(), self.sheet())
         } else {
-            self.save_rebuild_warning
-                .take()
-                .map(|warning| warning.message().to_string())
+            self.document
+                .take_source_disclosure()
+                .map(|disclosure| source_disclosure_message(disclosure).to_string())
         }
     }
 
@@ -4325,7 +4298,7 @@ impl AppState {
                 };
                 let target = match path {
                     Some(path) => PathBuf::from(path),
-                    None => match self.file_path.clone() {
+                    None => match self.document.save_target().map(Path::to_path_buf) {
                         Some(path) => path,
                         None => {
                             self.report_error(NO_SAVE_TARGET.to_string());
@@ -4333,15 +4306,15 @@ impl AppState {
                         }
                     },
                 };
-                // 先驗目標與選項，再碰警告：被拒的存檔不得吃掉那一次提示
-                // （#165 的消耗順序，ADR-0037 順手修掉）。
+                // 先驗目標與選項，再取存檔揭露：被拒的存檔不得吃掉那一次
+                // 揭露（#165 的消耗順序，ADR-0037 順手修掉）。
                 if let Some(message) = save_target_error(&target, encoding) {
                     self.report_error(message);
                     return false;
                 }
-                // #165、#166：第一次存檔只警告、不寫也不離開；確認後才寫。
-                if let Some(warning) = self.take_save_warning(&target) {
-                    self.set_status(warning);
+                // #165、#166：第一次存檔只揭露、不寫也不離開；確認後才寫。
+                if let Some(disclosure) = self.take_save_disclosure(&target) {
+                    self.set_status(disclosure);
                     return false;
                 }
                 let result = if path.is_none() && encoding.is_none() {
@@ -4379,10 +4352,6 @@ impl AppState {
                 }
             }
             "q!" => {
-                // #165、#166、#169：明示丟棄文件，兩種存檔警告的生命週期
-                // 隨文件結束。
-                self.save_rebuild_warning = None;
-                self.csv_save_warning_pending = false;
                 self.clear_current_autosave();
                 true
             }
@@ -4871,7 +4840,6 @@ impl AppState {
         let autosave = pending.info.autosave.clone();
         let encoding = pending.encoding;
         let forced = pending.forced;
-        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
@@ -4892,17 +4860,13 @@ impl AppState {
                         ),
                     };
                 self.recovery = None;
-                self.replace_document_with_baseline(
-                    workbook,
-                    Some(original.clone()),
-                    baseline,
-                    convention,
-                );
+                let notice = recovery_source_disclosure(&original);
                 // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
                 // xlsx autosave，合併一定在，所以固定用「保留合併」版。
-                self.save_rebuild_warning = recovery_rebuild_warning(&original);
-                // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
-                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
+                self.install_document(
+                    Install::recovered(workbook, baseline, convention, original.clone(), notice),
+                    forced,
+                );
                 self.set_status(recovered_status(&original));
             }
             Err(err) => self.fail_recovery(format!("暫存檔讀取失敗：{err}")),
@@ -4923,18 +4887,17 @@ impl AppState {
         let encoding = pending.encoding;
         let target = admitted.path().to_path_buf();
         let forced = pending.forced;
-        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
         }
-        match self.apply_admitted_now(admitted, encoding) {
+        // 丟棄與 `:e` 開啟同一個漏斗：安裝成功才清目標的暫存檔（覆蓋掉的
+        // 目標）；強制換文件時被丟棄文件的暫存檔由安裝自己清（#155）。
+        match self.apply_admitted_now(admitted, encoding, forced) {
             Ok(()) => {
                 self.recovery = None;
                 // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
                 self.clear_autosave_at(&target);
-                // 強制換文件成功才清舊文件的暫存檔（#155）。
-                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
             }
             Err(err) => self.fail_recovery(format!("開啟失敗：{}：{err}", target.display())),
         }
@@ -5009,7 +4972,6 @@ impl AppState {
         let original = pending.admitted.path().to_path_buf();
         let autosave = pending.info.autosave.clone();
         let forced = pending.forced;
-        let previous = pending.previous_target.clone();
         let target = PathBuf::from(text.trim());
         // 這一次選擇（含重試）先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
@@ -5029,22 +4991,20 @@ impl AppState {
                 let baseline = commit::file_content(&workbook);
                 self.recovery = None;
                 // #166：另存 CSV 用預設寫出慣例——pending 階段還沒載入主檔，
-                // 沒有可靠的來源慣例可沿用；`r` 取回後才會從主檔取得。
+                // 沒有可靠的來源慣例可沿用；`r` 取回後才會從主檔取得。非 CSV
+                // 沿用目前文件的慣例（安裝前讀，安裝會換掉它）。
                 let convention = if crate::format::Format::is_csv(&target) {
                     WriteConvention::default()
                 } else {
-                    self.write_convention
+                    self.document.write_convention()
                 };
-                self.replace_document_with_baseline(
-                    workbook,
-                    Some(target.clone()),
-                    baseline,
-                    convention,
+                self.install_document(
+                    Install::saved_as(workbook, baseline, convention, target.clone()),
+                    forced,
                 );
                 // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
-                // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
+                // 內容才是最新）；被丟棄文件的暫存檔由強制安裝清（#155）。
                 self.clear_autosave_at(&target);
-                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
                 self.set_status(format!("已另存 {}", target.display()));
             }
             Err(err) => self.fail_recovery(format!("另存失敗：{err}")),
@@ -5240,7 +5200,7 @@ impl AppState {
     /// [`crate::ui::viewport::scrolled_top`]，這裡只傳入 [`WHEEL_STEP_LINES`]
     /// 政策與已存視窗預算。
     fn scroll_viewport_rows(&mut self, down: bool) {
-        let Some(sheet) = self.workbook.sheets.get(self.sheet) else {
+        let Some(sheet) = self.workbook().sheets.get(self.sheet()) else {
             return;
         };
         self.viewport.top = crate::ui::viewport::scrolled_top(
@@ -5321,7 +5281,7 @@ impl AppState {
         is_first_segment: bool,
     ) {
         let pending_user_edit = is_first_segment && {
-            let target = self.workbook.sheets[self.sheet]
+            let target = self.workbook().sheets[self.sheet()]
                 .get(self.cursor_row, self.cursor_col)
                 .editable_text();
             self.editor.as_ref().map(Editor::text).unwrap_or_default() != target
@@ -5356,7 +5316,7 @@ impl AppState {
         if !matches!(self.mode, Mode::Normal | Mode::Visual) {
             return String::new();
         }
-        let cell = self.workbook.sheets[self.sheet].get(self.cursor_row, self.cursor_col);
+        let cell = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
         let Some(formula) = cell.formula.as_ref() else {
             return String::new();
         };
@@ -5399,7 +5359,7 @@ impl AppState {
         let (grid_width, grid_height) = (grid_area.width, grid_area.height);
         let edit_row = self.edit_row();
         let slice = crate::ui::viewport::derive(
-            &self.workbook.sheets[self.sheet],
+            &self.workbook().sheets[self.sheet()],
             self.cursor_row,
             self.cursor_col,
             self.follow,
@@ -5414,7 +5374,7 @@ impl AppState {
         self.mouse_geometry = crate::ui::viewport::HitGeometry::from_slice(
             grid_area,
             &slice,
-            &self.workbook.sheets[self.sheet],
+            &self.workbook().sheets[self.sheet()],
         );
         let cmd_buffer = if self.mode.is_cmd_input() {
             Some(self.cmd_buffer.as_slice())
@@ -5430,8 +5390,8 @@ impl AppState {
         };
         // #91：標題列只看存檔目標的 basename；無目標＝未命名。
         let file_name = self
-            .file_path
-            .as_deref()
+            .document
+            .save_target()
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned());
         // #154：當機還原 modal 的顯示內容由 `app` 組一次，`ui` 只排版。
@@ -5453,8 +5413,8 @@ impl AppState {
                     }),
             });
         let rs = crate::ui::RenderState {
-            workbook: &self.workbook,
-            sheet: self.sheet,
+            workbook: self.workbook(),
+            sheet: self.sheet(),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             anchor: self.anchor,
@@ -5541,7 +5501,7 @@ mod seam {
         let dirty_before = state.is_dirty();
 
         let failed = state.commit("測試失敗", |state| {
-            state.workbook.sheets[0]
+            state.document.workbook_mut().sheets[0]
                 .set(0, 0, ModelCell::from_input("mutated"))
                 .expect("in-bounds mutation");
             state.cursor_row = 3;

@@ -6,6 +6,7 @@ mod cli;
 mod commit;
 mod config;
 mod csv;
+mod document;
 mod editor;
 mod encoding;
 mod format;

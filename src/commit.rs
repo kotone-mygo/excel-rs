@@ -103,6 +103,20 @@ impl StaleDiff {
     }
 }
 
+/// 兩份活頁簿的合併區域是否不同（#185）。
+///
+/// 合併是檔案內容（ADR-0038）卻不在 [`stale_diff`] 裡：只改合併不會讓任何
+/// 格陳舊，所以提交接縫的空差分分支另外問這一個問題，決定是否換內容世代。
+/// 只比表數與每張表的 `merges()` 切片，不做第二次整本投影。
+pub fn merges_changed(before: &Workbook, after: &Workbook) -> bool {
+    before.sheets.len() != after.sheets.len()
+        || before
+            .sheets
+            .iter()
+            .zip(&after.sheets)
+            .any(|(before, after)| before.merges() != after.merges())
+}
+
 /// 由前後活頁簿推導陳舊集。
 ///
 /// 工作表數量或順序（以索引上的表名序列判定）改變時，公式解析與索引都會
@@ -383,6 +397,30 @@ mod tests {
             diff.is_empty() && file_content(&merged) != file_content(&before),
             "空差分＋檔案內容不同＝提交接縫的「只改版面」分支"
         );
+    }
+
+    #[test]
+    fn merges_changed_sees_merge_edits_and_sheet_membership() {
+        // #185：提交接縫的空差分分支用它決定是否換內容世代；只比表數與
+        // 每張表的合併切片，不做整本投影。
+        let mut before = Workbook::new();
+        before.sheets[0]
+            .set(0, 0, Cell::from_input("x"))
+            .expect("in-bounds");
+        assert!(!merges_changed(&before, &before.clone()), "同簿不算改變");
+
+        let mut view = before.clone();
+        view.sheets[0].set_col_width(0, 30).expect("in-bounds");
+        assert!(!merges_changed(&before, &view), "檢視狀態不是合併");
+
+        let mut merged = before.clone();
+        merged.sheets[0].apply_load_merges([MergeRect::new(0, 0, 1, 0)]);
+        assert!(merges_changed(&before, &merged), "新增合併必須看見");
+        assert!(merges_changed(&merged, &before), "移除合併必須看見");
+
+        let mut added_sheet = before.clone();
+        added_sheet.add_sheet("Data").expect("add");
+        assert!(merges_changed(&before, &added_sheet), "表數改變必須看見");
     }
 
     #[test]

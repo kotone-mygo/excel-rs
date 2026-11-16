@@ -116,8 +116,8 @@ impl Harness {
     }
 
     /// 情境 hook：設定存檔目標（不落盤、不改未存檔基準）。
-    pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
-        self.state.stage_file_path(path);
+    pub fn stage_save_target(&mut self, path: impl Into<PathBuf>) {
+        self.state.stage_save_target(path);
     }
 
     /// 情境 hook：以注入的 `now` 呼叫 production 自動暫存 tick（#153）。
@@ -299,23 +299,23 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
 }
 
 /// 從 xlsx 家族載入的文件的第一次存檔（#165、#169）：不離開、只顯示
-/// 「保留合併」版重建警告。
+/// 「保留合併」版的來源存檔揭露（重建版）。
 ///
-/// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與警告文字。
-pub(crate) fn type_cmd_warns_rebuild(h: &mut Harness, s: &str) {
-    type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING);
+/// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與揭露文字。
+pub(crate) fn type_cmd_warns_source_disclosure(h: &mut Harness, s: &str) {
+    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_REBUILD_WARNING);
 }
 
 /// 從不讀合併的來源（xlsb／ods）載入的文件的第一次存檔（#169）：
 /// 顯示「來源的合併不保留」版（xls 在 #174 接上合併讀取後改用保留版）。
-pub(crate) fn type_cmd_warns_rebuild_without_merges(h: &mut Harness, s: &str) {
-    type_cmd_warns_rebuild_with(h, s, crate::app::SAVE_REBUILD_WARNING_NO_SOURCE_MERGES);
+pub(crate) fn type_cmd_warns_source_disclosure_without_merges(h: &mut Harness, s: &str) {
+    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_REBUILD_WARNING_NO_SOURCE_MERGES);
 }
 
-/// 第一次存檔只顯示給定的重建警告：不離開、不寫檔。
-fn type_cmd_warns_rebuild_with(h: &mut Harness, s: &str, warning: &str) {
+/// 第一次存檔只顯示給定的來源存檔揭露（重建版）：不離開、不寫檔。
+fn type_cmd_warns_source_disclosure_with(h: &mut Harness, s: &str, wording: &str) {
     assert!(!type_cmd(h, s), "the first save must not quit: {s}");
-    assert_eq!(h.state.status(), Some(warning), "{s}");
+    assert_eq!(h.state.status(), Some(wording), "{s}");
 }
 
 pub(crate) fn press_digits(h: &mut Harness, digits: &str) {
@@ -546,7 +546,7 @@ impl Drop for TempDir {
 /// 把目前活頁簿存成未存檔基準（隔離 setup 直接改簿造成的差異）。
 pub(crate) fn save_baseline(h: &mut Harness) -> std::path::PathBuf {
     let path = tmp_path("baseline.xlsx");
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     h.state.save().expect("baseline save");
     assert!(!h.state.is_dirty(), "baseline must be clean");
     path

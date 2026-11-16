@@ -85,7 +85,7 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
   - **CSV 目標**：ADR-0037 的逐次損失警告，類別是公式、多表、合併；不顯示
     xlsx 的重建警告。兩條路徑都只在真的要寫之前消耗。
 - README 的 blockquote 與〈已知限制〉、`docs/release.md` 的人工驗收、ADR-0036／
-  ADR-0037 的後續註記、`save_rebuild_warning.py` 同步改；#165 的警告文案不再
+  ADR-0037 的後續註記、`save_disclosure.py` 同步改；#165 的警告文案不再
   說「合併不保留」。
 
 ### 5. 操作：覆蓋格永不寫入
@@ -192,15 +192,15 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
 - PTY（rendered-screen）：`scripts/pty_cases/merged_regions.py` 用多欄
   `A1:C1`＋多列 `A3:A6` 合併驗錨點只畫一次、覆蓋格／列空白、游標吸附與
   跳過、`$` 吸附、`:w` 兩段確認後重開，以及 `<mergeCell>` 與錨點值；
-  `scripts/pty_cases/save_rebuild_warning.py` 驗重建警告文案與 `<mergeCells>`
+  `scripts/pty_cases/save_disclosure.py` 驗重建警告文案與 `<mergeCells>`
   保留：
 
       ./scripts/cargo.sh build
-      ./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_rebuild_warning.py
+      ./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_disclosure.py
       ./scripts/pty_accept.py --size 100x24 scripts/pty_cases/merged_regions.py
 
 - README 的 blockquote 與〈已知限制〉、`docs/release.md` 的人工驗收、
-  `save_rebuild_warning.py`／`merged_regions.py` 的斷言同步更新。
+  `save_disclosure.py`／`merged_regions.py` 的斷言同步更新。
 
 ## 修訂（#169，2026-11-13）
 

@@ -88,7 +88,7 @@ fn colon_e_with_a_newer_autosave_shows_the_modal_before_loading_the_main_file() 
         "the only choice missing: {screen}"
     );
     // 主檔尚未載入、目前文件未換：仍是啟動的空白簿。
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     assert_eq!(h.state.cell_text(0, 0), "");
     assert_eq!(h.state.status(), None);
     assert!(auto.exists(), "the check must never delete the autosave");
@@ -110,7 +110,7 @@ fn colon_new_with_an_autosave_shows_the_modal() {
         "a missing main file must read as 不存在: {screen}"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         None,
         "the new document must not be applied"
     );
@@ -131,7 +131,7 @@ fn forced_new_to_a_path_with_an_autosave_keeps_the_current_document() {
     h.render();
 
     assert!(compact(&h.buffer_text()).contains("當機還原"));
-    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.save_target(), Some(current.as_path()));
     assert_eq!(h.state.cell_text(0, 0), "current");
     assert_eq!(h.state.cell_text(1, 0), "edit");
     assert!(h.state.is_dirty(), "the current document must stay dirty");
@@ -151,7 +151,7 @@ fn forced_open_with_a_newer_autosave_keeps_the_current_document() {
     h.render();
 
     assert!(compact(&h.buffer_text()).contains("當機還原"));
-    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.save_target(), Some(current.as_path()));
     assert_eq!(h.state.cell_text(0, 0), "current");
     assert!(h.state.is_dirty());
 }
@@ -169,7 +169,7 @@ fn older_autosave_or_no_autosave_opens_normally_without_the_modal() {
     let screen = compact(&h.buffer_text());
     assert!(!screen.contains("當機還原"), "no modal expected: {screen}");
     assert_eq!(h.state.cell_text(0, 0), "saved");
-    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert_eq!(h.state.save_target(), Some(main.as_path()));
     let expected = format!("已開啟 {}", main.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(auto.exists(), "the check must not delete an older autosave");
@@ -254,7 +254,7 @@ fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
         "the modal must close: {screen}"
     );
     assert_eq!(h.state.cell_text(0, 0), "recovered");
-    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert_eq!(h.state.save_target(), Some(main.as_path()));
     let expected = format!("已取回（未存檔） {}", main.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(h.state.is_dirty(), "a recovered document is unsaved");
@@ -275,9 +275,9 @@ fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
     );
     assert!(auto.exists(), "a blocked :q must keep the autosave");
 
-    // #165：取回的內容存回主檔同樣會重建，第一次 `:w` 只警告、不寫。
+    // #165：取回的內容存回主檔同樣會重建，第一次 `:w` 只揭露、不寫。
     let bytes_before = std::fs::read(&main).expect("read main fixture");
-    type_cmd_warns_rebuild(&mut h, "w");
+    type_cmd_warns_source_disclosure(&mut h, "w");
     assert_eq!(
         std::fs::read(&main).expect("reread main fixture"),
         bytes_before,
@@ -299,7 +299,7 @@ fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
 #[test]
 fn recovered_document_warns_with_the_keep_merges_wording() {
     // #169 / D6：復原讀的是 xlsx autosave（合併一定在），即使主檔是讀不到
-    // 合併的 xls，重建警告仍說合併保留。
+    // 合併的 xls，來源存檔揭露（重建版）仍說合併保留。
     const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
     let dir = TempDir::new("recovery-keep-merges");
     let main = dir.join("legacy.xls");
@@ -366,7 +366,7 @@ fn a_bad_autosave_keeps_the_modal_with_the_reason_and_allows_a_retry() {
         screen.contains("當機還原"),
         "must stay in the modal: {screen}"
     );
-    assert_eq!(h.state.file_path(), None, "no document swap on failure");
+    assert_eq!(h.state.save_target(), None, "no document swap on failure");
     assert_eq!(h.state.cell_text(0, 0), "");
     assert!(
         auto.exists(),
@@ -441,7 +441,7 @@ fn recover_from_a_read_only_source_shows_the_save_as_hint() {
         h.status_rows()[0]
     );
     assert!(h.state.is_dirty());
-    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert_eq!(h.state.save_target(), Some(main.as_path()));
     assert!(
         main.exists(),
         "recovery must not write the read-only main file"
@@ -506,7 +506,7 @@ fn the_modal_swallows_keys_mouse_and_paste_and_pauses_the_timer() {
         !screen.contains("點擊移動"),
         "no overlay may open: {screen}"
     );
-    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.save_target(), Some(current.as_path()));
     assert_eq!(h.state.cell_text(0, 0), "current");
     assert!(h.state.is_dirty());
 }
@@ -535,7 +535,7 @@ fn d_discards_the_autosave_and_opens_the_main_file() {
         "a successful discard closes the modal: {screen}"
     );
     assert_eq!(h.state.cell_text(0, 0), "saved");
-    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert_eq!(h.state.save_target(), Some(main.as_path()));
     let expected = format!("已開啟 {}", main.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(
@@ -573,7 +573,7 @@ fn d_loads_a_non_utf8_csv_with_the_pending_explicit_encoding() {
         "明",
         "discard must decode the CSV with the pending encoding"
     );
-    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    assert_eq!(h.state.save_target(), Some(csv.as_path()));
     let expected = format!("已開啟 {}（big5）", csv.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(!h.state.is_dirty(), "the loaded main file is the baseline");
@@ -597,7 +597,7 @@ fn d_on_a_missing_main_file_builds_a_blank_document() {
     h.render();
 
     assert!(!compact(&h.buffer_text()).contains("當機還原"));
-    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.save_target(), Some(target.as_path()));
     assert_eq!(h.state.cell_text(0, 0), "");
     let expected = format!("新檔：{}", target.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
@@ -631,7 +631,7 @@ fn a_bad_main_file_keeps_the_modal_and_the_autosave_and_other_choices_work() {
         screen.contains(&expected),
         "the load failure reason must be shown: {screen}"
     );
-    assert_eq!(h.state.file_path(), None, "no document swap on failure");
+    assert_eq!(h.state.save_target(), None, "no document swap on failure");
     assert_eq!(h.state.cell_text(0, 0), "");
     assert!(auto.exists(), "a failed discard must keep the autosave");
 
@@ -664,7 +664,7 @@ fn discard_failure_keeps_recover_available() {
 
     assert!(!compact(&h.buffer_text()).contains("當機還原"));
     assert_eq!(h.state.cell_text(0, 0), "recovered");
-    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert_eq!(h.state.save_target(), Some(main.as_path()));
     assert!(h.state.is_dirty(), "the blank baseline makes it unsaved");
     assert!(auto.exists(), "recover keeps the autosave until :w");
 }
@@ -735,7 +735,7 @@ fn forced_swap_keeps_the_old_autosave_until_the_new_recovery_succeeds() {
         "a failed recover keeps the modal"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(current.as_path()),
         "a failed swap keeps the old document"
     );
@@ -753,7 +753,7 @@ fn forced_swap_keeps_the_old_autosave_until_the_new_recovery_succeeds() {
 
     assert!(!compact(&h.buffer_text()).contains("當機還原"));
     assert_eq!(h.state.cell_text(0, 0), "recovered");
-    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.save_target(), Some(target.as_path()));
     assert!(
         !current_auto.exists(),
         "a successful forced swap deletes the old document's autosave"
@@ -797,7 +797,7 @@ fn forced_new_to_a_recovered_path_cleans_the_old_documents_autosave() {
     h.render();
 
     assert!(!compact(&h.buffer_text()).contains("當機還原"));
-    assert_eq!(h.state.file_path(), Some(target.as_path()));
+    assert_eq!(h.state.save_target(), Some(target.as_path()));
     assert_eq!(h.state.cell_text(0, 0), "");
     let expected = format!("新檔：{}", target.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
@@ -834,7 +834,7 @@ fn bare_forced_new_cleans_the_old_documents_autosave() {
     h.render();
 
     assert_eq!(h.state.status(), Some("新檔：未命名"));
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     assert_eq!(h.state.cell_text(0, 0), "");
     assert!(
         !current_auto.exists(),
@@ -895,7 +895,7 @@ fn s_prefills_a_free_path_and_enter_saves_a_clean_document() {
         "a successful save-as closes the modal: {screen}"
     );
     assert!(new_path.exists(), "Enter writes the recovered workbook");
-    assert_eq!(h.state.file_path(), Some(new_path.as_path()));
+    assert_eq!(h.state.save_target(), Some(new_path.as_path()));
     let saved = crate::io::load_workbook(&new_path).expect("saved workbook must be readable");
     assert_eq!(
         saved.sheets[0].get(0, 0).value,
@@ -946,7 +946,7 @@ fn s_default_path_skips_existing_recovered_names() {
 
     assert!(!h.press(KeyCode::Enter));
     assert!(free.exists());
-    assert_eq!(h.state.file_path(), Some(free.as_path()));
+    assert_eq!(h.state.save_target(), Some(free.as_path()));
     assert_eq!(
         std::fs::read(dir.join("report.recovered.xlsx")).expect("base slot intact"),
         b"taken",
@@ -983,7 +983,7 @@ fn a_manually_typed_existing_path_may_be_overwritten() {
         Value::Text("recovered".to_string()),
         "an explicitly typed existing path may be overwritten"
     );
-    assert_eq!(h.state.file_path(), Some(chosen.as_path()));
+    assert_eq!(h.state.save_target(), Some(chosen.as_path()));
     assert!(!auto.exists());
     assert!(
         !chosen_auto.exists(),
@@ -1020,7 +1020,7 @@ fn save_as_failure_keeps_the_input_row_and_keeps_the_text() {
         screen.contains(&bad.display().to_string()),
         "the typed text must be kept for a retry: {screen}"
     );
-    assert_eq!(h.state.file_path(), None, "no document swap on failure");
+    assert_eq!(h.state.save_target(), None, "no document swap on failure");
     assert!(
         auto.exists(),
         "a failed save-as must not delete the autosave"
@@ -1041,7 +1041,7 @@ fn save_as_failure_keeps_the_input_row_and_keeps_the_text() {
         "a fixed retry closes the modal: {screen}"
     );
     assert!(fixed.exists(), "the retry writes the xlsx");
-    assert_eq!(h.state.file_path(), Some(fixed.as_path()));
+    assert_eq!(h.state.save_target(), Some(fixed.as_path()));
     assert!(!auto.exists());
 }
 
@@ -1069,7 +1069,7 @@ fn escape_returns_to_the_modal_without_writing() {
         "Esc returns to the modal: {screen}"
     );
     assert!(!new_path.exists(), "Esc must not write a file");
-    assert_eq!(h.state.file_path(), None);
+    assert_eq!(h.state.save_target(), None);
     assert!(auto.exists());
 
     // 回 modal 後仍可取回。
@@ -1103,7 +1103,7 @@ fn the_autosave_timer_stays_paused_while_the_save_as_row_is_open() {
         !current_auto.exists(),
         "the timer must stay paused while the input row is open"
     );
-    assert_eq!(h.state.file_path(), Some(current.as_path()));
+    assert_eq!(h.state.save_target(), Some(current.as_path()));
     assert!(h.state.is_dirty());
 }
 
@@ -1125,7 +1125,7 @@ fn a_newer_main_file_keeps_the_older_autosave_without_a_prompt() {
         "an older autosave must not prompt"
     );
     assert_eq!(h.state.cell_text(0, 0), "saved");
-    assert_eq!(h.state.file_path(), Some(main.as_path()));
+    assert_eq!(h.state.save_target(), Some(main.as_path()));
     let expected = format!("已開啟 {}", main.display());
     assert_eq!(h.state.status(), Some(expected.as_str()));
     assert!(
@@ -1175,7 +1175,7 @@ fn a_retry_replaces_the_previous_error_line() {
         "the previous choice's error line must be cleared: {screen}"
     );
     assert!(screen.contains("當機還原"), "failures never exit the modal");
-    assert_eq!(h.state.file_path(), None, "failures swap no document");
+    assert_eq!(h.state.save_target(), None, "failures swap no document");
     assert!(
         main.exists() && auto.exists(),
         "failures delete neither the main file nor the autosave"
@@ -1203,7 +1203,7 @@ fn forced_open_to_a_plain_path_cleans_the_old_documents_autosave() {
 
     assert!(!compact(&h.buffer_text()).contains("當機還原"));
     assert_eq!(h.state.cell_text(0, 0), "other");
-    assert_eq!(h.state.file_path(), Some(other.as_path()));
+    assert_eq!(h.state.save_target(), Some(other.as_path()));
     assert!(!h.state.is_dirty());
     assert!(
         !current_auto.exists(),
