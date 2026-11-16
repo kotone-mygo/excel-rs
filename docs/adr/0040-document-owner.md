@@ -70,8 +70,9 @@ ADR-0013 把 `Document` 延後：「等未接線的工作表命令或 autosave �
 ### 3. 寫出的認領，不是寫出
 
 - `Document::record_write(target, convention, kind)` 收「寫出成功之後」的一次性
-  認領：更新基準與存檔目標、CSV 時把這次的寫出慣例變成文件的慣例、清掉已兌現的
-  揭露。
+  認領：更新基準與存檔目標、CSV 時把這次的寫出慣例變成文件的慣例、把內容的
+  揭露結算到剛寫出的內容世代。結算不是「清掉已兌現的揭露」：同一份內容換
+  另一個 csv 目標或再寫一次都保持安靜（US4）。
 - 寫出前的拒絕與揭露序列**不在這裡**：那是架構檢視的下一個候選「存檔計畫」
   （目標＋慣例＋作用中工作表＋損失 → 拒絕或一次有序的寫出）。`Document::save`
   不做 I/O，否則「存檔計畫可以在沒有暫存目錄的情況下測試」這個唯一優勢就沒了。
@@ -81,9 +82,13 @@ ADR-0013 把 `Document` 延後：「等未接線的工作表命令或 autosave �
 - **來源的事實**（重建會丟掉讀取器沒帶進來的東西）屬於文件：每份文件揭露一次，
   版本由載入定案，不從存檔目標推導（ADR-0037／#169 的既有決定）。
 - **內容的事實**（CSV 只寫作用中工作表、公式變值、不保留合併）屬於內容：以
-  `content_revision` 為鍵，內容一變就重新計算。今天的 `csv_save_warning_pending`
-  是一個旗標，`:w a.csv` 只警告不寫之後再改內容，第二次 `:w` 會直接寫出從未被
-  揭露的損失——這是一個會說謊的揭露。
+  `content_revision` 為鍵，內容一變就重新計算。只改合併也算內容變了：合併是
+  檔案內容卻不在陳舊集裡，提交接縫的空差分分支另外比對一次合併。工作表切換
+  不換內容世代，所以不重新揭露（#182 接受的殘留）。今天的
+  `csv_save_warning_pending` 是一個旗標，`:w a.csv` 只警告不寫之後再改內容，
+  第二次 `:w` 會直接寫出從未被揭露的損失——這是一個會說謊的揭露。
+- 寫出成功後把已揭露的世代**結算**到剛寫出的世代，不是清成「未揭露」：同一份
+  內容換任何 csv 目標、或第三個 `:w` 都保持安靜（US4）。
 - **文案留在邊緣**：狀態列那幾句（100 欄內、八種 CSV 組合）由 app／ui 產生，
   `Document` 只存事實。
 - 順帶清掉兩件事：`src/app.rs:3887–3890` 的註解改成實際行為；`:q!` 的兩行死碼與
@@ -93,8 +98,10 @@ ADR-0013 把 `Document` 延後：「等未接線的工作表命令或 autosave �
 
 - `workbook()` 與 `workbook_mut()` 都給：`AppState` 有 193 個 production 方法，
   大量直接讀寫活頁簿，只給 `&Workbook` 等於要重寫全部。
-- 識別欄位（基準、存檔目標、寫出慣例、揭露）沒有 setter，只由 `install` 與
-  `record_write` 改。
+- 識別欄位（基準、存檔目標、寫出慣例）沒有 setter，只由 `install` 與
+  `record_write` 改。揭露同樣沒有 setter：顯示時經
+  `take_source_disclosure`／`claim_content_disclosure` 消耗或認領，成功寫出後
+  由 `record_write` 結算，沒有第三條改動揭露的路徑（顯示期的消耗是必要的）。
 - 整本替換走 `Document::replace_workbook(workbook)`，內部刷新髒快取；undo／redo／
   失敗回滾（`src/app.rs:2750–2762`）用它，而不是 `*workbook_mut() = …` 加一句
   「別忘了刷新」。
@@ -136,7 +143,7 @@ Rust 的私有欄位只在**模組**邊界成立。`Document` 若定義在 `src/
   `install_document` 一次換上 `Document` ＋ 重設工作階段」。
 - 刪除：`replace_document_with_baseline`、`replace_document` 與它的 31 行清單、
   `refresh_unsaved`（搬成 `Document` 私有）、`clear_replaced_autosave`、`:q!` 的
-  兩行死碼與其測試斷言。`rebuild_warning_for` 仍以副檔名判定，生產者要等「來源能力」
+  兩行死碼與其測試斷言。`source_disclosure_for` 仍以副檔名判定，生產者要等「來源能力」
   落地才換（`Document` 的持有方式不變）。
 - 唯一使用者可見的改變：CSV 損失在「警告過、又改了內容」之後會再說一次。其餘
   行為凍結，包含狀態列文案、`:e!`／`:new!` 的暫存檔清理、當機還原三選。
@@ -167,10 +174,12 @@ Rust 的私有欄位只在**模組**邊界成立。`Document` 若定義在 `src/
   `a_successful_write_clears_the_old_targets_autosave`（寫出成功才清舊目標的
   暫存檔）；失敗面由
   `a_failed_write_leaves_the_baseline_target_and_source_disclosure_untouched`
-  與 `a_failed_write_does_not_clear_the_content_disclosure` 釘住。
+  與 `a_failed_write_does_not_clear_the_content_disclosure` 釘住；舊目標
+  暫存檔的失敗面由 `a_failed_write_leaves_the_old_targets_autosave_intact`
+  釘住。
 - 揭露作用域（同在 `src/tests/document.rs`）：
   `csv_loss_is_disclosed_again_after_the_content_changes`、
-  `csv_loss_is_disclosed_again_after_the_active_sheet_changes`、
+  `csv_loss_is_disclosed_again_after_a_merge_only_edit`、
   `source_disclosure_does_not_reappear_after_the_content_changes`、
   `same_content_with_a_different_csv_target_is_disclosed_once`、
   `same_content_written_repeatedly_is_disclosed_once`。
