@@ -14,7 +14,7 @@ use crossterm::event::KeyCode;
 use crate::model::{Cell as ModelCell, Workbook};
 use crate::test_support::{
     Harness, TempDir, compact, edit_commit, instant, put_text, set_mtime, type_cmd,
-    type_cmd_warns_rebuild, type_str,
+    type_cmd_warns_source_disclosure, type_str,
 };
 
 /// 只有公式會丟的 CSV 揭露（逐字釘住使用者看到的句子）。
@@ -115,10 +115,10 @@ fn source_disclosure_does_not_reappear_after_the_content_changes() {
     let path = write_xlsx(&dir, "book.xlsx", ModelCell::from_input("original"));
     let mut h = Harness::new(200, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
 
-    type_cmd_warns_rebuild(&mut h, "w");
-    assert!(!h.state.save_rebuild_warning_pending());
+    type_cmd_warns_source_disclosure(&mut h, "w");
+    assert!(!h.state.source_disclosure_pending());
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(h.state.status(), Some(saved(&path).as_str()));
 
@@ -129,7 +129,7 @@ fn source_disclosure_does_not_reappear_after_the_content_changes() {
         Some(saved(&path).as_str()),
         "a content change must not re-raise the source disclosure"
     );
-    assert!(!h.state.save_rebuild_warning_pending());
+    assert!(!h.state.source_disclosure_pending());
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn a_refused_save_target_consumes_neither_disclosure() {
     let source = write_xlsx(&dir, "source.xlsx", ModelCell::from_input("=1+1"));
     let mut h = Harness::new(200, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
 
     let refused = dir.join("refused.txt");
     assert!(!type_cmd(&mut h, &format!("w {}", refused.display())));
@@ -202,7 +202,7 @@ fn a_refused_save_target_consumes_neither_disclosure() {
     );
     assert!(!refused.exists());
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a refused target must not consume the source disclosure"
     );
 
@@ -212,13 +212,13 @@ fn a_refused_save_target_consumes_neither_disclosure() {
     assert_eq!(h.state.status(), Some(CSV_FORMULAS));
     assert!(!out.exists());
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "the CSV disclosure must not consume the source one"
     );
 
     // 已經揭露的內容也不因再一次被拒而消失。
     assert!(!type_cmd(&mut h, &format!("w {}", refused.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(h.state.status(), Some(saved(&out).as_str()));
     assert!(out.exists());
@@ -232,7 +232,7 @@ fn a_successful_write_clears_the_old_targets_autosave() {
     let old_autosave = dir.join(".old.autosave.xlsx");
     let new = dir.join("new.xlsx");
     let mut h = Harness::new(160, 24);
-    h.stage_file_path(old.clone());
+    h.stage_save_target(old.clone());
     edit_commit(&mut h, 0, 0, "draft");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     assert!(old_autosave.exists(), "seed the old target's autosave");
@@ -241,7 +241,7 @@ fn a_successful_write_clears_the_old_targets_autosave() {
 
     assert_eq!(h.state.status(), Some(saved(&new).as_str()));
     assert!(new.exists());
-    assert_eq!(h.state.file_path(), Some(new.as_path()));
+    assert_eq!(h.state.save_target(), Some(new.as_path()));
     assert!(
         !old_autosave.exists(),
         "changing the save target clears the old target's autosave"
@@ -257,7 +257,7 @@ fn a_failed_write_leaves_the_baseline_target_and_source_disclosure_untouched() {
     let broken = dir.join("missing").join("out.csv");
     let mut h = Harness::new(200, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
     edit_commit(&mut h, 0, 0, "changed");
 
     // 損失為零的 csv 目標不揭露，直接嘗試寫出而失敗。
@@ -270,7 +270,7 @@ fn a_failed_write_leaves_the_baseline_target_and_source_disclosure_untouched() {
         h.state.status()
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(source.as_path()),
         "a failed write must not move the save target"
     );
@@ -279,7 +279,7 @@ fn a_failed_write_leaves_the_baseline_target_and_source_disclosure_untouched() {
         "a failed write must not move the baseline"
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a failed write must not consume the source disclosure"
     );
 
@@ -288,16 +288,16 @@ fn a_failed_write_leaves_the_baseline_target_and_source_disclosure_untouched() {
     assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
     assert_eq!(h.state.status(), Some(saved(&csv).as_str()));
     assert!(csv.exists());
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
     let xlsx = dir.join("out.xlsx");
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", xlsx.display()));
+    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", xlsx.display()));
     assert!(
         !xlsx.exists(),
         "the source disclosure must still warn first"
     );
     assert!(!type_cmd(&mut h, &format!("w {}", xlsx.display())));
     assert_eq!(h.state.status(), Some(saved(&xlsx).as_str()));
-    assert!(!h.state.save_rebuild_warning_pending());
+    assert!(!h.state.source_disclosure_pending());
 }
 
 #[test]
@@ -322,7 +322,7 @@ fn a_failed_write_does_not_clear_the_content_disclosure() {
         h.state.status()
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         None,
         "a failed first write must not invent a save target"
     );
@@ -431,7 +431,7 @@ fn harness_before_install(f: &InstallFixtures) -> Harness {
     h.press(KeyCode::Char('W'));
     assert!(h.state.wrap_enabled(), "setup must enable wrap");
     // 乾淨的目前文件，但留一筆 redo 與非 A1 游標：換文件必須清掉它們。
-    h.stage_file_path(f.previous.clone());
+    h.stage_save_target(f.previous.clone());
     h.state.save().expect("write the previous document");
     assert!(!h.state.is_dirty());
     h.press(KeyCode::Char('i'));
@@ -593,13 +593,13 @@ fn every_install_entry_lands_the_same_reset_session_and_install_facts() {
             "{name}: installed workbook"
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             expected.path.as_deref(),
             "{name}: save target"
         );
         assert_eq!(h.state.is_dirty(), expected.dirty, "{name}: dirty cache");
         assert_eq!(
-            h.state.save_rebuild_warning_pending(),
+            h.state.source_disclosure_pending(),
             expected.disclosure,
             "{name}: source disclosure"
         );
@@ -660,7 +660,7 @@ fn a_failed_forced_install_leaves_the_document_and_autosave_untouched() {
 
     let mut h = Harness::new(200, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
     edit_commit(&mut h, 1, 0, "edit");
     h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
     let autosave = crate::io::autosave_path_for(&current);
@@ -687,7 +687,7 @@ fn a_failed_forced_install_leaves_the_document_and_autosave_untouched() {
         "a failed install must keep the current workbook"
     );
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(current.as_path()),
         "a failed install must keep the save target"
     );
@@ -696,7 +696,7 @@ fn a_failed_forced_install_leaves_the_document_and_autosave_untouched() {
         "a failed install must keep the dirty answer"
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a failed install must keep the source disclosure"
     );
     assert_eq!(
@@ -715,7 +715,7 @@ fn a_failed_forced_install_leaves_the_document_and_autosave_untouched() {
 
     // 強制清掃只在安裝成功之後：成功換檔才清被丟棄文件的暫存檔。
     assert!(!type_cmd(&mut h, &format!("e! {}", replacement.display())));
-    assert_eq!(h.state.file_path(), Some(replacement.as_path()));
+    assert_eq!(h.state.save_target(), Some(replacement.as_path()));
     assert!(!h.state.is_dirty());
     assert!(
         !autosave.exists(),
