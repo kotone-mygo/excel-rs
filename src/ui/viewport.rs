@@ -349,6 +349,8 @@ struct MeasurementSession<'a> {
     wrap_enabled: bool,
     /// 編輯列覆蓋（ADR-0014）：只有這一列以編輯緩衝取代模型內容。
     edit: Option<(usize, &'a EditRow)>,
+    /// 編輯中的多列合併錨點所屬區塊（#180）：存在時該區塊暫停跨列。
+    paused_block: Option<MergeRect>,
     /// 已量測列；[`Self::layout`] 取用時移除，不跨列累積折行文字。
     memo: RefCell<HashMap<usize, MeasuredRow>>,
     /// 區塊量測計畫；第一次量測時建立，之後整幀共用（#179）。
@@ -386,6 +388,7 @@ impl<'a> MeasurementSession<'a> {
             lines,
             wrap_enabled,
             edit,
+            paused_block: paused_block(sheet, edit),
             memo: RefCell::new(HashMap::new()),
             plan: RefCell::new(None),
         }
@@ -424,13 +427,28 @@ impl<'a> MeasurementSession<'a> {
     /// 依會話的窗口、行預算與編輯列覆蓋量測一列。
     ///
     /// 屬於區塊（#179）的列走跨列量測：先取逐欄基準（錨點文字不計入）、再依
-    /// 列帶切出本列該顯示的錨點文字；其餘列沿用原本的單列規則。
+    /// 列帶切出本列該顯示的錨點文字；其餘列沿用原本的單列規則。編輯中的多列
+    /// 合併錨點所屬區塊暫停（#180，ADR-0039 §8）：覆蓋列回到存量列高、不顯示
+    /// 錨點文字切片，錨點列仍走既有的編輯列規則。區塊參與只暫停被編輯的那一
+    /// 個——同一列若同時被其他活動區塊覆蓋，仍由該區塊量測（列主序累積）。
     fn measure(&self, row: usize) -> MeasuredRow {
         let plan = self.plan();
         if plan.blocks.iter().any(|block| block.covers_row(row)) {
             return self.measure_block_row(row, &plan);
         }
         drop(plan);
+        if let Some(block) = self.paused_block
+            && block.top < row
+            && row <= block.bottom
+        {
+            // 覆蓋列照存量高（W 開也一樣）；`wrapped = None` 讓 RowDisplay 走
+            // 非折行路徑，區塊欄位因此沒有錨點文字的列帶切片。
+            return MeasuredRow {
+                height: self.sheet.row_height(row) as usize,
+                content_driven: false,
+                wrapped: None,
+            };
+        }
         let edit = self
             .edit
             .and_then(|(edit_row, edit)| (edit_row == row).then_some(edit));
@@ -499,7 +517,8 @@ impl<'a> MeasurementSession<'a> {
     /// 本會話的活動區塊，依儲存順序（`(top, left)` 列主序）。
     ///
     /// 只收可見欄窗口內的多列合併；觸發條件是 W 開或錨點含格內換行。編輯錨點
-    /// 時區塊暫停（ADR-0039 §8）：列高與文字回到既有編輯列規則，由 #180 收尾。
+    /// 時區塊暫停（ADR-0039 §8）：列高與文字回到既有編輯列規則，覆蓋列的存量
+    /// 列高由 [`Self::measure`] 負責。
     fn active_blocks(&self) -> Vec<Block> {
         let mut blocks = Vec::new();
         for merge in self.sheet.merges() {
@@ -624,6 +643,19 @@ impl<'a> MeasurementSession<'a> {
             offset += width;
         }
     }
+}
+
+/// 編輯中錨點所屬的多列合併（#180；區塊暫停）。
+///
+/// 只有 Insert 編輯中的游標格正好是某個多列合併的錨點時才回傳該區域；單列
+/// 合併與一般格編輯沒有暫停語意，照舊走單列路徑。
+fn paused_block(sheet: &Worksheet, edit: Option<(usize, &EditRow)>) -> Option<MergeRect> {
+    let (edit_row, edit) = edit?;
+    sheet
+        .merges()
+        .iter()
+        .find(|merge| merge.top == edit_row && merge.left == edit.col && merge.bottom > merge.top)
+        .copied()
 }
 
 /// 由可用高度推可見行數（扣邊框/表頭/狀態列）。
@@ -2258,6 +2290,64 @@ mod tests {
         assert_eq!(wrapped(0)[0], vec![""], "錨點列帶只有一行空字串");
         assert!(wrapped(1)[0].is_empty(), "第一覆蓋列是空帶");
         assert!(wrapped(2)[0].is_empty(), "第二覆蓋列是空帶");
+    }
+
+    // ---- 編輯多列合併錨點時暫停跨列（#180） ----
+
+    #[test]
+    fn editing_an_anchor_pauses_block_participation_for_covered_rows() {
+        // A1:A3、錨點 34 字（合併寬 12）、W 開：穩定狀態三列各拿一條列帶。
+        // 編輯錨點時區塊暫停：覆蓋列回到存量列高（W 開也一樣）且沒有列帶
+        // 切片；錨點列仍依編輯列規則（W 開取緩衝硬行數）。
+        let text = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+        let mut ws = merged_sheet(&[MergeRect::new(0, 0, 2, 0)], &[(0, 0, text)]);
+        ws.set_row_height(1, 2).unwrap();
+        ws.set_row_height(2, 3).unwrap();
+        let edit = EditRow {
+            col: 0,
+            lines: vec![text.to_string()],
+        };
+        let slice = derive(
+            &ws,
+            0,
+            0,
+            true,
+            Viewport::default(),
+            100,
+            20,
+            true,
+            Some(&edit),
+        );
+
+        assert_eq!(slice.rows[0].height, 1, "錨點列只看緩衝硬行數");
+        assert!(
+            slice.rows[0].wrapped.is_some(),
+            "錨點列仍是內容驅動的編輯列"
+        );
+        assert_eq!(slice.rows[1].height, 2, "覆蓋列回到存量列高（W 開亦然）");
+        assert_eq!(slice.rows[2].height, 3);
+        assert!(
+            slice.rows[1].wrapped.is_none() && slice.rows[2].wrapped.is_none(),
+            "覆蓋列不顯示錨點文字的列帶切片"
+        );
+
+        // 取消編輯（edit = None）立刻恢復跨列分配。
+        let restored = derive(&ws, 0, 0, true, Viewport::default(), 100, 20, true, None);
+        assert_eq!(
+            restored.rows[..3]
+                .iter()
+                .map(|row| row.height)
+                .collect::<Vec<_>>(),
+            [1, 1, 1],
+            "取消後跨列分配恢復"
+        );
+        assert_eq!(
+            restored.rows[1]
+                .wrapped
+                .as_ref()
+                .map(|per_col| per_col[0].clone()),
+            Some(vec!["CDEFGHIJKLMN".to_string()])
+        );
     }
 
     #[test]
