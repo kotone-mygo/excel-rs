@@ -145,8 +145,9 @@ Rust 的私有欄位只在**模組**邊界成立。`Document` 若定義在 `src/
   `refresh_unsaved`（搬成 `Document` 私有）、`clear_replaced_autosave`、`:q!` 的
   兩行死碼與其測試斷言。`source_disclosure_for` 仍以副檔名判定，生產者要等「來源能力」
   落地才換（`Document` 的持有方式不變）。
-- 唯一使用者可見的改變：CSV 損失在「警告過、又改了內容」之後會再說一次。其餘
-  行為凍結，包含狀態列文案、`:e!`／`:new!` 的暫存檔清理、當機還原三選。
+- 使用者可見的改變都來自內容鍵：同一份內容（含換 csv 目標或重複 `:w`）只
+  揭露一次；內容一變（含只改合併）損失會再說一次。其餘行為凍結，包含狀態列
+  文案、`:e!`／`:new!` 的暫存檔清理、當機還原三選。
 - 自動暫存三欄仍在 `AppState`，但「換文件起算」只有 `install_document` 一個入口。
 - 提交接縫（ADR-0013）不動：它仍然只依賴 `model`，只多了「向 `Document` 拿髒
   狀態」這一步。
@@ -182,7 +183,8 @@ Rust 的私有欄位只在**模組**邊界成立。`Document` 若定義在 `src/
   `csv_loss_is_disclosed_again_after_a_merge_only_edit`、
   `source_disclosure_does_not_reappear_after_the_content_changes`、
   `same_content_with_a_different_csv_target_is_disclosed_once`、
-  `same_content_written_repeatedly_is_disclosed_once`。
+  `same_content_written_repeatedly_is_disclosed_once`。後者故意釘住「結算不是
+  清除」：第三次 `:w` 對同一份內容必須安靜（US4），不是回歸。
 - 不需要新的 rendered-screen case：畫面幾何不變，唯一差異是狀態列的時機，
   由 `Harness` 斷言；既有的 pty 案例已改名為
   `scripts/pty_cases/save_disclosure.py` 並實跑通過。
