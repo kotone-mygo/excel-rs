@@ -1402,10 +1402,12 @@ fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
     assert_eq!(h.state.status(), Some(ALL_THREE));
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
 
-    // 切到沒有合併的另一張表：只剩多表類別，字串與 #166 相同。
+    // 切到沒有合併的另一張表：只剩多表類別，字串與 #166 相同。工作表
+    // 切換不換內容世代（#182 的取捨），所以改一格內容讓揭露重新計算。
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('t'));
     assert_eq!(h.state.active_sheet(), 1);
+    edit_commit(&mut h, 2, 0, "note");
     let out = dir.join("other-sheet.csv");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(h.state.status(), Some(SHEETS_ONLY));

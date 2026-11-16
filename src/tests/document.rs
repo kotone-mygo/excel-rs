@@ -4,25 +4,27 @@
 //!
 //! 兩種作用域：來源的事實（重建會丟掉讀取器沒帶進來的東西）每份文件只揭露
 //! 一次；內容的事實（CSV 只寫作用中工作表、公式變值、不保留合併）以
-//! `(內容世代, 作用中工作表)` 為鍵，內容或工作表一變就重新揭露。
+//! `content_revision` 為鍵，內容一變就重新揭露。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::KeyCode;
 
-use crate::model::{Cell as ModelCell, Workbook};
+use crate::encoding::{FileEncoding, LineEnding, WriteConvention};
+use crate::model::{Cell as ModelCell, MergeRect, Workbook};
 use crate::test_support::{
-    Harness, TempDir, compact, edit_commit, instant, put_text, set_mtime, type_cmd,
+    Harness, TempDir, compact, edit_commit, instant, put_text, select_rect, set_mtime, type_cmd,
     type_cmd_warns_source_disclosure, type_str,
 };
+
+// ---- 存檔揭露（#185） ----
 
 /// 只有公式會丟的 CSV 揭露（逐字釘住使用者看到的句子）。
 const CSV_FORMULAS: &str = "CSV 只寫值，公式會變成值。再 :w 確認";
 
-/// 兩張表、作用中表有公式時的 CSV 揭露（逐字）。
-const CSV_SHEETS_FORMULAS: &str =
-    "CSV 只寫作用中工作表，其餘 1 張不存；只寫值，公式會變成值。再 :w 確認";
+/// 公式與合併都會丟的 CSV 揭露（逐字）。
+const CSV_FORMULAS_MERGES: &str = "CSV 只寫值，公式會變成值；不保留合併。再 :w 確認";
 
 /// `已存檔 <路徑>`（存檔成功的逐字狀態列）。
 fn saved(path: &Path) -> String {
@@ -75,37 +77,44 @@ fn csv_loss_is_disclosed_again_after_the_content_changes() {
 }
 
 #[test]
-fn csv_loss_is_disclosed_again_after_the_active_sheet_changes() {
-    // 工作表切換不換內容世代，但損失是對「將被寫出的那張表」算的；鍵只含
-    // 世代就會靜默寫出一張從未被揭露損失的表。
-    let dir = TempDir::new("document-csv-sheet");
+fn csv_loss_is_disclosed_again_after_a_merge_only_edit() {
+    // #185：合併是檔案內容（`commit::file_content`）但不進 `stale_diff`；
+    // 只在空白格上合併時，提交接縫的「只改版面」分支也必須換內容世代，
+    // 否則合併後的 `:w` 會靜默寫出從未被揭露的合併損失。
+    let dir = TempDir::new("document-csv-merge");
     let mut h = Harness::new(200, 24);
     edit_commit(&mut h, 0, 0, "=1+1");
-    assert!(!type_cmd(&mut h, "sheetnew Extra"));
-    assert_eq!(h.state.active_sheet(), 1);
-    edit_commit(&mut h, 0, 0, "=2+2");
-    h.press(KeyCode::Char('g'));
-    h.press(KeyCode::Char('t'));
-    assert_eq!(h.state.active_sheet(), 0);
+    let out = dir.join("book.csv");
 
-    let first = dir.join("first.csv");
-    assert!(!type_cmd(&mut h, &format!("w {}", first.display())));
-    assert_eq!(h.state.status(), Some(CSV_SHEETS_FORMULAS));
+    // 第一次：只揭露、不寫。
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(CSV_FORMULAS));
+    assert!(!out.exists(), "the disclosure must not write the CSV");
 
-    h.press(KeyCode::Char('g'));
-    h.press(KeyCode::Char('t'));
-    assert_eq!(h.state.active_sheet(), 1);
-    let second = dir.join("second.csv");
-    assert!(!type_cmd(&mut h, &format!("w {}", second.display())));
+    // 只在空白格 B2:C3 上做視覺合併：沒有任何格值改變，但檔案內容變了。
+    select_rect(&mut h, 1, 1, 2, 2);
+    h.press(KeyCode::Char('M'));
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[MergeRect::new(1, 1, 2, 2)],
+        "setup: the merge must be the only file-content change"
+    );
+
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
         h.state.status(),
-        Some(CSV_SHEETS_FORMULAS),
-        "the new sheet's loss must not be silently written"
+        Some(CSV_FORMULAS_MERGES),
+        "a merge-only edit must be disclosed again"
     );
-    assert!(!second.exists(), "the disclosure must not write the CSV");
-    assert!(!type_cmd(&mut h, &format!("w {}", second.display())));
-    assert_eq!(h.state.status(), Some(saved(&second).as_str()));
-    assert_eq!(std::fs::read(&second).expect("read csv"), b"4\n");
+    assert!(
+        !out.exists(),
+        "the re-disclosure must not write the merged content"
+    );
+
+    // 再下一次才寫出。
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(saved(&out).as_str()));
+    assert_eq!(std::fs::read(&out).expect("read csv"), b"2\n");
 }
 
 #[test]
@@ -247,6 +256,42 @@ fn a_successful_write_clears_the_old_targets_autosave() {
         "changing the save target clears the old target's autosave"
     );
     assert!(!h.state.is_dirty());
+}
+
+#[test]
+fn a_failed_write_leaves_the_old_targets_autosave_intact() {
+    // #185（f）：失敗的 `:w <新目標>` 不換存檔目標，也不清舊目標的暫存檔。
+    let dir = TempDir::new("document-failed-old-autosave");
+    let old = dir.join("old.xlsx");
+    let old_autosave = dir.join(".old.autosave.xlsx");
+    let broken = dir.join("missing").join("new.xlsx");
+    let mut h = Harness::new(160, 24);
+    h.stage_save_target(old.clone());
+    edit_commit(&mut h, 0, 0, "draft");
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    assert!(old_autosave.exists(), "seed the old target's autosave");
+
+    assert!(!type_cmd(&mut h, &format!("w {}", broken.display())));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|status| status.contains("寫入失敗")),
+        "the failed write must surface, got: {:?}",
+        h.state.status()
+    );
+    assert_eq!(
+        h.state.save_target(),
+        Some(old.as_path()),
+        "a failed write must not move the save target"
+    );
+    assert!(
+        h.state.is_dirty(),
+        "a failed write must not move the baseline"
+    );
+    assert!(
+        old_autosave.exists(),
+        "a failed write must not clear the old target's autosave"
+    );
 }
 
 #[test]
@@ -400,6 +445,8 @@ struct Installed {
     workbook: Workbook,
     /// 安裝後的存檔目標。
     path: Option<PathBuf>,
+    /// 安裝後的寫出慣例（六條入口目前都隱含預設值）。
+    convention: WriteConvention,
     /// 安裝後的未存檔狀態。
     dirty: bool,
     /// 安裝後是否還有來源事實待揭露。
@@ -459,6 +506,7 @@ fn install_startup(_: &InstallFixtures) -> (Harness, Installed) {
         Installed {
             workbook: Workbook::new(),
             path: None,
+            convention: WriteConvention::default(),
             dirty: false,
             disclosure: false,
             status: None,
@@ -476,6 +524,7 @@ fn install_opened(f: &InstallFixtures) -> (Harness, Installed) {
         Installed {
             workbook: sheet_with("opened"),
             path: Some(f.opened.clone()),
+            convention: WriteConvention::default(),
             dirty: false,
             disclosure: true,
             status: Some(format!("已開啟 {}", f.opened.display())),
@@ -494,6 +543,7 @@ fn install_new_with_path(f: &InstallFixtures) -> (Harness, Installed) {
         Installed {
             workbook: Workbook::new(),
             path: Some(f.new_path.clone()),
+            convention: WriteConvention::default(),
             dirty: false,
             disclosure: false,
             status: Some(format!("新檔：{}", f.new_path.display())),
@@ -511,6 +561,7 @@ fn install_new_untitled(f: &InstallFixtures) -> (Harness, Installed) {
         Installed {
             workbook: Workbook::new(),
             path: None,
+            convention: WriteConvention::default(),
             dirty: false,
             disclosure: false,
             status: Some("新檔：未命名".to_string()),
@@ -537,6 +588,7 @@ fn install_recovered(f: &InstallFixtures) -> (Harness, Installed) {
         Installed {
             workbook: sheet_with("recovered"),
             path: Some(f.recovered_main.clone()),
+            convention: WriteConvention::default(),
             dirty: true,
             disclosure: true,
             status: Some(format!("已取回（未存檔） {}", f.recovered_main.display())),
@@ -564,6 +616,7 @@ fn install_saved_as(f: &InstallFixtures) -> (Harness, Installed) {
         Installed {
             workbook: sheet_with("recovered"),
             path: Some(f.save_as.clone()),
+            convention: WriteConvention::default(),
             dirty: false,
             disclosure: false,
             status: Some(format!("已另存 {}", f.save_as.display())),
@@ -596,6 +649,11 @@ fn every_install_entry_lands_the_same_reset_session_and_install_facts() {
             h.state.save_target(),
             expected.path.as_deref(),
             "{name}: save target"
+        );
+        assert_eq!(
+            h.state.write_convention(),
+            expected.convention,
+            "{name}: write convention"
         );
         assert_eq!(h.state.is_dirty(), expected.dirty, "{name}: dirty cache");
         assert_eq!(
@@ -644,6 +702,43 @@ fn every_install_entry_lands_the_same_reset_session_and_install_facts() {
             None => assert_eq!(h.state.status(), None, "{name}: status"),
         }
     }
+}
+
+#[test]
+fn a_csv_source_convention_is_installed_through_open_and_written_back() {
+    // #184 安裝事實：六條入口的預設值之外，`:e` 必須把來源 CSV 的非預設
+    // 寫出慣例（UTF-8 BOM＋CRLF）裝進文件；`:w <新目標>` 照它寫出。
+    let dir = TempDir::new("document-csv-convention");
+    let source = dir.join("source.csv");
+    std::fs::write(&source, b"\xEF\xBB\xBFname,note\r\nalpha,ok\r\n")
+        .expect("write the csv fixture");
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
+    let convention = WriteConvention {
+        encoding: FileEncoding::Utf8,
+        bom: true,
+        eol: LineEnding::CrLf,
+    };
+    assert_eq!(
+        h.state.write_convention(),
+        convention,
+        ":e installs the source CSV's convention"
+    );
+
+    edit_commit(&mut h, 1, 1, "changed");
+    let out = dir.join("out.csv");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(h.state.status(), Some(saved(&out).as_str()));
+    assert_eq!(
+        h.state.write_convention(),
+        convention,
+        ":w keeps the installed convention"
+    );
+    assert_eq!(
+        std::fs::read(&out).expect("read the written csv"),
+        b"\xEF\xBB\xBFname,note\r\nalpha,changed\r\n",
+        "the BOM and CRLF must follow the source"
+    );
 }
 
 #[test]

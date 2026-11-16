@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
-use crate::document::{ContentKey, Document, Install, SourceDisclosure, Written};
+use crate::document::{Document, Install, SourceDisclosure, WriteKind};
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::encoding::{
     EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
@@ -1025,16 +1025,6 @@ impl AppState {
         self.document.sheet()
     }
 
-    /// 目前內容的 CSV 揭露鍵：內容世代＋將被寫出的作用中工作表。
-    ///
-    /// 工作表切換不換內容世代，但 CSV 損失是對這張表算的，所以鍵含它。
-    fn content_key(&self) -> ContentKey {
-        ContentKey {
-            revision: self.content_revision,
-            sheet: self.document.sheet(),
-        }
-    }
-
     /// 位址空間的列數（Excel grid；ADR-0024）。
     pub fn row_count(&self) -> usize {
         MAX_ROWS
@@ -1211,6 +1201,12 @@ impl AppState {
     #[cfg(test)]
     pub fn save_target(&self) -> Option<&std::path::Path> {
         self.document.save_target()
+    }
+
+    /// 文件的寫出慣例（測試查詢；CSV 有意義）。
+    #[cfg(test)]
+    pub fn write_convention(&self) -> WriteConvention {
+        self.document.write_convention()
     }
 
     /// 來源的存檔揭露（重建版）是否待顯示（測試查詢；#165、#169）。
@@ -2678,6 +2674,11 @@ impl AppState {
             // 空差分且有原始差異＝只差欄寬／列高：檔案內容不含檢視狀態，
             // 所以不重算也不影響未存檔；版面仍可復原。
             if self.workbook() != &before.workbook {
+                // 合併是檔案內容卻不進陳舊集：只改合併也要換內容世代，
+                // 否則 CSV 損失揭露會停在舊內容（#185）。
+                if commit::merges_changed(&before.workbook, self.workbook()) {
+                    self.mark_content_changed();
+                }
                 self.document.refresh_dirty();
                 let pushed = self.push_history(label, before);
                 return CommitOutcome {
@@ -3868,17 +3869,17 @@ impl AppState {
         let outcome = crate::io::save_workbook_and_clear_autosave(self.workbook(), path, options)
             .map_err(|e| e.to_string())?;
         // 先寫檔成功，才認領基準、存檔目標與寫出慣例；失敗保留舊識別與髒狀態。
-        let written = if is_csv {
-            Written::Csv {
-                content: self.content_key(),
+        let kind = if is_csv {
+            WriteKind::Csv {
+                revision: self.content_revision,
             }
         } else {
-            Written::Xlsx
+            WriteKind::Xlsx
         };
-        self.document.record_write(path, convention, written);
+        self.document.record_write(path, convention, kind);
         // 存檔揭露的消耗順序：#165、#169 的來源事實（xlsx）在顯示時就
-        // `.take()` 消耗，比寫出早一步；#166 的內容事實（CSV）在寫出成功後
-        // 結算到剛寫出的內容鍵。兩者互不消耗。
+        // `.take()` 消耗，比寫出早一步；#166 的內容事實（CSV）寫出成功後
+        // 結算到剛寫出的內容世代。兩者互不消耗。
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
         self.autosave_failure_reason = None;
@@ -4219,18 +4220,18 @@ impl AppState {
     /// 修掉的消耗順序）。兩種揭露互不污染，消耗順序不同：`.xlsx` 目標用
     /// 文件記住的來源事實（[`SourceDisclosure`]），顯示即 `.take()` 消耗；
     /// `.csv` 目標只在這次寫出會丟公式、多表或作用中工作表的合併時揭露，
-    /// 以 `(內容世代, 作用中工作表)` 為鍵記下已揭露，內容或工作表一變就
-    /// 重新計算。CSV 的鍵在寫出成功後由 [`Document::record_write`] 結算到
-    /// 剛寫出的內容；顯示本身不消耗另一種揭露。
+    /// 以 `content_revision` 為鍵認領，內容一變就重新計算。CSV 的已揭露
+    /// 世代在寫出成功後由 [`Document::record_write`] 結算到剛寫出的內容；
+    /// 顯示本身不消耗另一種揭露。
     fn take_save_disclosure(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
-            let key = self.content_key();
-            if !self.document.content_disclosure_needed(key) {
+            if !self
+                .document
+                .claim_content_disclosure(self.content_revision)
+            {
                 return None;
             }
-            let disclosure = csv_loss_disclosure(self.workbook(), self.sheet())?;
-            self.document.note_content_disclosure(key);
-            Some(disclosure)
+            csv_loss_disclosure(self.workbook(), self.sheet())
         } else {
             self.document
                 .take_source_disclosure()
