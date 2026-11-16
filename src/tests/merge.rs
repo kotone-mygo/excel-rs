@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 use rust_xlsxwriter::{Format, Workbook as XlsxWorkbook};
 
 use crate::model::MergeRect;
@@ -227,8 +227,10 @@ fn any_merge_blocks_foreign_spill_from_the_left_even_when_empty() {
 }
 
 #[test]
-fn multi_row_merge_shows_content_only_on_the_anchor_row() {
-    // A1:B3 的 3x2 合併：只有錨點列顯示內容，覆蓋列空白（v1 不做 row span）。
+fn single_line_anchor_with_wrap_off_does_not_activate_cross_row_display() {
+    // A1:B3 的 3×2 合併、錨點單行、W 關：跨列顯示的觸發條件（W 開或錨點含
+    // 格內換行）不成立，維持今天的溢出顯示——只有錨點列有內容，覆蓋列空白、
+    // 各列一顯示行。
     let path = write_merge_fixture("multi_row.xlsx", &[(0, 0, 2, 1, "tall")], &[]);
     let mut h = open_fixture(&path);
     let _ = std::fs::remove_file(&path);
@@ -411,8 +413,9 @@ fn wrap_uses_the_merged_width_and_spreads_lines_across_columns() {
 }
 
 #[test]
-fn wrap_does_not_span_covered_rows_of_a_multi_row_merge() {
-    // A1:B3 的合併：W 只在錨點列折行（列高 2），覆蓋列維持空白單列。
+fn wrap_on_wrapped_anchor_spans_the_covered_rows_of_a_multi_row_merge() {
+    // A1:B3 的合併寬 24：34 字在 W 開時折成 24 + 10 兩行。L = 2 小於 B = 3，
+    // 區塊不長高，兩行依列帶分到前兩列，第三列是空帶。
     let text = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
     let path = write_merge_fixture("wrap_multirow.xlsx", &[(0, 0, 2, 1, text)], &[]);
     let mut h = open_fixture(&path);
@@ -423,16 +426,280 @@ fn wrap_does_not_span_covered_rows_of_a_multi_row_merge() {
     let y1 = screen_cell(&h, "A", "1").1;
     let y2 = screen_cell(&h, "A", "2").1;
     let y3 = screen_cell(&h, "A", "3").1;
-    assert_eq!(y2, y1 + 2, "the anchor row carries both wrapped lines");
+    assert_eq!(y2, y1 + 1, "the covered row carries the second band line");
     assert_eq!(y3, y2 + 1, "covered rows are not grown or repeated");
+    let first = screen_row(&h, y1);
     assert!(
-        !screen_row(&h, y2).contains("0123") && !screen_row(&h, y3).contains("0123"),
-        "the merge content must not repeat on covered rows"
+        first.contains("0123456789AB") && first.contains("CDEFGHIJKLMN"),
+        "the first band line spreads across the region's columns:\n{first}"
     );
     assert!(
-        !screen_row(&h, y1).contains("0123456789ABCDEFGHIJKLMNOPQRSTUV"),
+        screen_row(&h, y2).contains("OPQRSTUV"),
+        "the wrapped tail lands on the first covered row"
+    );
+    assert!(
+        !screen_row(&h, y3).contains("OPQRSTUV") && !screen_row(&h, y3).contains("0123456789"),
+        "the empty band leaves no text on the last covered row"
+    );
+    assert!(
+        !first.contains(text),
         "the title must wrap, not fit on one line"
     );
+}
+
+// ---- 顯示：多列合併的跨列顯示（#179） ----
+
+#[test]
+fn in_cell_break_spans_covered_rows_when_wrap_is_off() {
+    // A1:B3 錨點 "tall\nlabel"、W 關：格內換行本身就是觸發條件。L = 2、B = 3
+    // → 不長高；硬換行跨列，第三列是空帶。
+    let path = write_merge_fixture("hard_break_span.xlsx", &[(0, 0, 2, 1, "tall\nlabel")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "the hard break spans the adjacent covered row");
+    assert_eq!(y3, y2 + 1, "the empty band stays one display line");
+    assert!(
+        screen_row(&h, y1).contains("tall"),
+        "the anchor row shows the first hard line"
+    );
+    assert!(
+        screen_row(&h, y2).contains("label"),
+        "the covered row shows the second hard line"
+    );
+    assert!(
+        !screen_row(&h, y3).contains("label") && !screen_row(&h, y3).contains("tall"),
+        "the empty band leaves no text behind"
+    );
+}
+
+#[test]
+fn wrap_on_short_anchor_stays_top_aligned_with_blank_rows_below() {
+    // A1:B3、錨點單行、W 開：跨列顯示觸發，但 L = 1 小於區塊高度（3 列）→
+    // 文字靠上、下方兩列空白，區塊不長高。
+    let path = write_merge_fixture("top_aligned.xlsx", &[(0, 0, 2, 1, "top")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "a short label does not grow the block");
+    assert_eq!(y3, y2 + 1);
+    assert!(
+        screen_row(&h, y1).contains("top"),
+        "the label stays at the block's top"
+    );
+    assert!(
+        !screen_row(&h, y2).contains("top") && !screen_row(&h, y3).contains("top"),
+        "rows below the label are blank"
+    );
+}
+
+#[test]
+fn multi_row_merge_grows_the_block_to_fit_in_cell_breaks() {
+    // A1:A2 錨點五個硬行、W 關：L = 5、B = 2、D = 3 → 顯示列高 [3, 2]；
+    // 第一列拿前三行、第二列拿後兩行。
+    let path = write_merge_fixture(
+        "grow_span.xlsx",
+        &[(0, 0, 1, 0, "one\ntwo\nthree\nfour\nfive")],
+        &[],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    assert_eq!(y2, y1 + 3, "the shortage is split across the block's rows");
+    for (offset, line) in ["one", "two", "three", "four", "five"].iter().enumerate() {
+        assert!(
+            screen_row(&h, y1 + offset as u16).contains(line),
+            "display line {offset} must show {line}"
+        );
+    }
+}
+
+#[test]
+fn multi_row_merge_caps_block_growth_at_one_screenful() {
+    // A1:A2 錨點折成 25 行，但可見行數是 14：區塊封頂在 14 行，兩列各 7 行。
+    let text: String = (0..25).map(|i| format!("{i:012}")).collect();
+    let path = write_merge_fixture("cap_span.xlsx", &[(0, 0, 1, 0, &text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    assert_eq!(
+        y2,
+        y1 + 7,
+        "growth stops at one screenful (14 lines over two rows)"
+    );
+    assert!(
+        screen_row(&h, y1).contains("000000000000"),
+        "the first band starts at the anchor text's first line"
+    );
+    assert!(
+        screen_row(&h, y2).contains("000000000007"),
+        "the second row starts at the eighth line"
+    );
+    assert!(
+        !h.buffer_text().contains("000000000024"),
+        "lines past the screenful are clipped"
+    );
+}
+
+#[test]
+fn scrolling_into_the_middle_of_a_block_shows_the_matching_band() {
+    // A1:A3 錨點 15 個硬行、W 關：L = 15、B = 3，成長封頂 14 行 → 列高
+    // [5, 5, 4]。滾輪下 3 行把原點移到第 2 列：畫面最上面是第二列的帶
+    // （第 6..10 行），區塊頂端在畫面外時切片仍自區塊頂端起算。
+    let text = (1..=15)
+        .map(|i| format!("line{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let path = write_merge_fixture("mid_block.xlsx", &[(0, 0, 2, 0, &text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.render();
+    let y1 = screen_cell(&h, "A", "1").1;
+    assert!(screen_row(&h, y1).contains("line01"));
+
+    h.mouse(MouseEventKind::ScrollDown, 10, 5);
+    assert_eq!(
+        h.state.viewport().top,
+        1,
+        "the wheel does not snap to the block"
+    );
+    h.render();
+    let y2 = screen_cell(&h, "A", "2").1;
+    assert!(
+        screen_row(&h, y2).contains("line06"),
+        "the band starts at the block top even though it is off screen"
+    );
+    assert!(
+        screen_row(&h, y2 + 4).contains("line10"),
+        "the covered row keeps its five-line band"
+    );
+    assert!(
+        !h.buffer_text().contains("line01"),
+        "the block top has scrolled off screen"
+    );
+}
+
+#[test]
+fn partially_visible_covered_rows_keep_the_horizontal_band_slice() {
+    // A1:B3 的合併寬 80（A/B 各 40）：170 字 W 開折成 80 + 80 + 10 三行，
+    // 列帶剛好一列一行。原點捲到 B 欄（A 欄在畫面外）：覆蓋列顯示自己的
+    // 帶，橫向切片自合併區域左緣起算（第 120..160 字），不是從 B 欄重新折行。
+    let text: String = (0..17).map(|i| format!("{i:010}")).collect();
+    let path = write_merge_fixture("partial_multirow.xlsx", &[(0, 0, 2, 1, &text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.stage_col_width(0, 40);
+    h.stage_col_width(1, 40);
+    h.press(KeyCode::Char('W'));
+    h.place_cursor(0, 2);
+    h.render();
+    assert_eq!(
+        h.state.viewport().left,
+        1,
+        "the anchor column must scroll off-screen left"
+    );
+
+    let y1 = screen_cell(&h, "B", "1").1;
+    let y2 = screen_cell(&h, "B", "2").1;
+    assert_eq!(y2, y1 + 1, "the covered row carries the second band line");
+    assert!(
+        screen_row(&h, y1).contains("0000000004000000000500000000060000000007")
+            && !screen_row(&h, y1).contains("0000000012"),
+        "the anchor row shows its own band's middle slice:\n{}",
+        screen_row(&h, y1)
+    );
+    assert!(
+        screen_row(&h, y2).contains("0000000012000000001300000000140000000015"),
+        "the covered row's slice starts at the region left edge:\n{}",
+        screen_row(&h, y2)
+    );
+}
+
+#[test]
+fn two_blocks_sharing_rows_both_fit_in_row_major_order() {
+    // A1:A3 與 B2:B4 共用第 2、3 列；兩塊錨點各 56 字（寬 12 → 各 5 行）。
+    // A 先：D = 2 → 第 1、2 列各 +1；B 後：B = 2+1+1 = 4、D = 1、餘數給最上方
+    // → 列高 [2, 3, 1, 1]。
+    let a = "A".repeat(56);
+    let b = "B".repeat(56);
+    let path = write_merge_fixture(
+        "shared_rows.xlsx",
+        &[(0, 0, 2, 0, &a), (1, 1, 3, 1, &b)],
+        &[],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    let y4 = screen_cell(&h, "A", "4").1;
+    assert_eq!(
+        y2,
+        y1 + 2,
+        "the first block's remainder goes to its top row"
+    );
+    assert_eq!(
+        y3,
+        y2 + 3,
+        "the later block fills the shared row's shortfall"
+    );
+    assert_eq!(y4, y3 + 1);
+    let shared = screen_row(&h, y2);
+    assert!(
+        shared.contains("AAAAAAAAAAAA") && shared.contains("BBBBBBBBBBBB"),
+        "the shared row carries both blocks' bands:\n{shared}"
+    );
+    assert!(
+        screen_row(&h, y4).contains("BBBBBBBB"),
+        "the later block's tail lands on its last row"
+    );
+    assert!(
+        !screen_row(&h, y3).contains("AAAAAAAAAAAA"),
+        "the first block's empty band leaves no text"
+    );
+}
+
+#[test]
+fn empty_multi_row_anchor_stays_blank_and_does_not_grow() {
+    // 空錨點的 A1:B3、W 開：觸發跨列但 L = 1、B = 3 → 不長高，各列區塊欄
+    // 都是空白。
+    let path = write_merge_fixture("empty_multirow.xlsx", &[(0, 0, 2, 1, "")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "an empty anchor does not grow the block");
+    assert_eq!(y3, y2 + 1);
+    for (column, row) in [("A", "1"), ("B", "1"), ("A", "2"), ("B", "2"), ("A", "3")] {
+        assert_eq!(
+            cell_symbol(&h, column, row),
+            " ",
+            "{column}{row} must stay blank"
+        );
+    }
 }
 
 // ---- 顯示：整區著色與狀態列範圍（#168） ----
