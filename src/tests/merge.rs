@@ -678,6 +678,150 @@ fn two_blocks_sharing_rows_both_fit_in_row_major_order() {
     );
 }
 
+// ---- 顯示：編輯多列合併錨點時暫停跨列（#180） ----
+
+#[test]
+fn editing_a_multi_row_merge_anchor_suspends_cross_row_display() {
+    // A1:A3 錨點 34 字、合併寬 12 → W 開時 L = 3，三列各拿一條列帶。覆蓋列
+    // 2、3 的存量列高先調成 2、3：編輯錨點時區塊不參與，覆蓋列回到存量列高
+    // 且沒有錨點文字切片（ADR-0039 §8）；錨點列只依編輯列規則（W 開取緩衝
+    // 硬行數）。取消後版面回到進入編輯前（W 開的跨列分配）。
+    let text = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let path = write_merge_fixture("edit_pause.xlsx", &[(0, 0, 2, 0, text)], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('W'));
+    // B2／B3 不是合併的一部分：游標停得上去，用 `+` 調整存量列高（檢視狀態）。
+    h.place_cursor(1, 1);
+    h.press(KeyCode::Char('+'));
+    h.place_cursor(2, 1);
+    h.press(KeyCode::Char('+'));
+    h.press(KeyCode::Char('+'));
+    h.place_cursor(0, 0);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "W 開時區塊三列各分到一條列帶");
+    assert_eq!(y3, y2 + 1, "W 開時覆蓋列各一顯示行");
+    assert!(
+        screen_row(&h, y2).contains("CDEFGHIJKLMN"),
+        "the second band line lands on the first covered row"
+    );
+
+    h.press(KeyCode::Char('i'));
+    assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(
+        y2,
+        y1 + 1,
+        "the edit buffer occupies one line on the anchor row (W on)"
+    );
+    assert_eq!(
+        y3,
+        y2 + 2,
+        "covered rows fall back to their stored heights (2 and 3)"
+    );
+    let (ax, _) = screen_cell(&h, "A", "2");
+    let (bx, _) = screen_cell(&h, "B", "2");
+    for y in y2..=y3 + 2 {
+        for x in [ax, bx] {
+            assert_eq!(
+                h.terminal.backend().buffer()[(x, y)].symbol(),
+                " ",
+                "covered row line y={y} must stay blank"
+            );
+        }
+    }
+    assert!(
+        screen_row(&h, y1).contains("0123456789AB"),
+        "the anchor row shows the edit buffer"
+    );
+    assert!(
+        !h.buffer_text().contains("CDEFGHIJKLMN"),
+        "the stable band slices are gone while editing"
+    );
+
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "cancelling restores the pre-edit block layout");
+    assert_eq!(y3, y2 + 1, "cancelling restores the pre-edit block layout");
+    assert!(
+        screen_row(&h, y2).contains("CDEFGHIJKLMN"),
+        "cancelling restores the covered row's band"
+    );
+}
+
+#[test]
+fn confirming_a_multi_row_merge_edit_restores_cross_row_allocation() {
+    // A1:A3 錨點 "top"、W 開：L = 1、B = 3，區塊不高，覆蓋列空白。編輯成
+    // 34 字（L = 3）並確認：不重新載入就恢復跨列分配，三列各拿一條列帶。
+    let text = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let path = write_merge_fixture("confirm_resume.xlsx", &[(0, 0, 2, 0, "top")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('W'));
+    h.render();
+    assert_eq!(
+        cell_symbol(&h, "A", "2"),
+        " ",
+        "a short anchor leaves the first covered row blank"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "3"),
+        " ",
+        "a short anchor leaves the second covered row blank"
+    );
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::Home);
+    for _ in 0..3 {
+        h.press(KeyCode::Delete);
+    }
+    h.paste(text);
+    h.render();
+    assert!(
+        !h.buffer_text().contains("CDEFGHIJKLMN"),
+        "while editing, the covered rows carry no anchor-text slice"
+    );
+
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
+    assert_eq!(h.state.cell_text(0, 0), text, "the edit is committed");
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 1, "confirming resumes cross-row display");
+    assert_eq!(
+        y3,
+        y2 + 1,
+        "the third band line lands on the second covered row"
+    );
+    assert!(
+        screen_row(&h, y2).contains("CDEFGHIJKLMN"),
+        "the first covered row shows its band without a reload"
+    );
+    assert!(
+        screen_row(&h, y3).contains("OPQRSTUV"),
+        "the second covered row shows the tail without a reload"
+    );
+}
+
 #[test]
 fn empty_multi_row_anchor_stays_blank_and_does_not_grow() {
     // 空錨點的 A1:B3、W 開：觸發跨列但 L = 1、B = 3 → 不長高，各列區塊欄
