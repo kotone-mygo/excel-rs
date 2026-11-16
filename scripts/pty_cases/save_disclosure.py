@@ -1,14 +1,14 @@
-"""Rendered-screen acceptance for the save-rebuild warning (#165).
+"""Rendered-screen acceptance for the source save disclosure (#165).
 
 The app seam tests pin the state machine; this pins what a real terminal draws
 for a styled, merged workbook: the first `:w` shows the source-capability
-warning on the status line and leaves the file untouched, the second `:w`
-saves, and the rebuilt file keeps the merge, its anchor text, the value and the
-formula (#169). The fixture is generated in `startup_arguments()` so no binary
-file is committed.
+disclosure (the rebuild variant) on the status line and leaves the file
+untouched, the second `:w` saves, and the rebuilt file keeps the merge, its
+anchor text, the value and the formula (#169). The fixture is generated in
+`startup_arguments()` so no binary file is committed.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py scripts/pty_cases/save_rebuild_warning.py --size 100x24
+    ./scripts/pty_accept.py scripts/pty_cases/save_disclosure.py --size 100x24
 """
 
 import os
@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autosave_support as support
 
 BOOK = ""
-WARNING = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認"
+DISCLOSURE = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認"
 MERGE = '<mergeCell ref="A1:D1"/>'
 
 _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -67,7 +67,7 @@ def case(s, check):
     screen = s.wait_ready()
     check("starts in Normal mode", "[N]" in screen.status(), screen)
     check("the styled fixture opens", "已開啟" in screen.status(), screen)
-    check("opening does not warn yet", WARNING not in screen.status(), screen)
+    check("opening does not disclose yet", DISCLOSURE not in screen.status(), screen)
     check("the merged title is visible", screen.cell("A", 1) == "合併標題", screen)
     check("the number is visible", screen.cell("B", 2) == "42", screen)
     check("the formula is evaluated", screen.cell("C", 2) == "84", screen)
@@ -80,8 +80,8 @@ def case(s, check):
     before = _bytes(BOOK)
     s.keys(":", "w", "Enter")
     screen = s.screen()
-    check("the first :w shows the warning", WARNING in screen.status(), screen)
-    check("the warning does not save", _bytes(BOOK) == before, screen)
+    check("the first :w shows the disclosure", DISCLOSURE in screen.status(), screen)
+    check("the disclosure does not save", _bytes(BOOK) == before, screen)
     check("the screen still shows the document", "合併標題" in str(screen), screen)
 
     s.keys(":", "w", "Enter")
@@ -109,11 +109,11 @@ def case(s, check):
     check("the reopened title survives", screen.cell("A", 1) == "合併標題", screen)
     check("the reopened number survives", screen.cell("B", 2) == "42", screen)
     check("the reopened formula survives", screen.cell("C", 2) == "84", screen)
-    check("the reopened file does not warn until :w", WARNING not in screen.status(), screen)
+    check("the reopened file does not disclose until :w", DISCLOSURE not in screen.status(), screen)
 
     s.keys(":", "w", "Enter")
     screen = s.screen()
-    check("the first :w of the reopened file warns", WARNING in screen.status(), screen)
+    check("the first :w of the reopened file discloses", DISCLOSURE in screen.status(), screen)
 
     s.keys(":", "q", "!", "Enter")
     check(":q! leaves the process", s.wait_gone(), s.screen())

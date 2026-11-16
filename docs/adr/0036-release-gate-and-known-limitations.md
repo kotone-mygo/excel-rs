@@ -83,8 +83,8 @@ gate 四條與「已知限制可首發、靜默破壞不行」的結論不變。
 - 0.1.0 的 draft 與 tag 先留著；#165 落地後刪 draft、刪 tag、在新 commit
   重打 `v0.1.0`，重跑 release workflow。首發版本號不變。
 - README 多一個 blockquote 與五條已知限制；使用者第一次 `:w` 會看到警告。
-- 存檔警告的 rendered-screen 驗收：`scripts/pty_cases/save_rebuild_warning.py`
-  （`./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_rebuild_warning.py`），
+- 存檔警告的 rendered-screen 驗收：`scripts/pty_cases/save_disclosure.py`
+  （`./scripts/pty_accept.py --size 100x24 scripts/pty_cases/save_disclosure.py`），
   以有樣式／合併的 xlsx 驗第一次警告、第二次寫出與重開（ADR-0038 後：重開
   要確認合併保留；警告文案不再說合併不保留）。
 - `docs/release.md` 成為唯一 runbook；`AGENTS.md` 與 README 各有一條連結。

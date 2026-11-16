@@ -77,3 +77,6 @@ Status: accepted
 - **不變**：沒有 production 程式碼、行為、按鍵、畫面、狀態列格式或 xlsx 形狀的變更；447 個行為測試的 leaf name 前後 diff 為空（full path 多一層 module 是可接受的），全套 801 個測試（790 bin 含 3 ignored＋11 CLI）。檔內 helper 重複只收斂了字元迴圈（`type_str` 為底，review 後補做）；ad-hoc temp 路徑、`put_text`／`put_cell` 等語意整併仍留待後續。
 - **驗證**：每個 commit `./scripts/check.sh` 綠；以 `#[test]` 後的 `fn` 名建 sorted leaf-name 清單逐區比對；最終 `cargo test -- --list` 交叉驗證。
 
+## 後續（#186）
+
+2026-11-16：文件所有者的收尾票把測試面的兩個名稱對齊 glossary——唯讀查詢 `file_path()` 改為 `save_target()`，情境 hook `stage_file_path` 改為 `stage_save_target`；語意（存檔目標的唯讀查詢與不落盤鋪排）不變。上方原決策保留為歷史記錄。

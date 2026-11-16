@@ -157,10 +157,27 @@ Rust 的私有欄位只在**模組**邊界成立。`Document` 若定義在 `src/
 ## 驗收
 
 - `./scripts/check.sh` 綠（fmt、clippy `-D warnings`、測試）。
-- 一張「六個安裝者 × 狀態表」的行為測試：同一份 `Install` 從任一條路徑進去，基準、
-  存檔目標、慣例、揭露與 sheet／游標都一樣。
-- 兩個順序測試：被拒的存檔不消耗揭露；寫出成功才清揭露與舊目標的暫存檔。
-- 不需要新的 rendered-screen case：畫面幾何不變，唯一差異是狀態列的時機，由
-  `Harness` 斷言。
-- 命名對齊 glossary：程式碼的 `save_rebuild_warning`／`csv_save_warning_pending`
-  在最後一張票改成**存檔揭露**的字彙。
+- 六個安裝者 × 狀態表：`src/tests/document.rs` 的
+  `every_install_entry_lands_the_same_reset_session_and_install_facts`（同一份
+  fixture 從六條路徑進入，基準、存檔目標、慣例、揭露與 sheet／游標都一樣），
+  安裝失敗順序由 `a_failed_forced_install_leaves_the_document_and_autosave_untouched`
+  釘住。
+- 兩個順序測試（同在 `src/tests/document.rs`）：
+  `a_refused_save_target_consumes_neither_disclosure`（被拒的存檔不消耗揭露）與
+  `a_successful_write_clears_the_old_targets_autosave`（寫出成功才清舊目標的
+  暫存檔）；失敗面由
+  `a_failed_write_leaves_the_baseline_target_and_source_disclosure_untouched`
+  與 `a_failed_write_does_not_clear_the_content_disclosure` 釘住。
+- 揭露作用域（同在 `src/tests/document.rs`）：
+  `csv_loss_is_disclosed_again_after_the_content_changes`、
+  `csv_loss_is_disclosed_again_after_the_active_sheet_changes`、
+  `source_disclosure_does_not_reappear_after_the_content_changes`、
+  `same_content_with_a_different_csv_target_is_disclosed_once`、
+  `same_content_written_repeatedly_is_disclosed_once`。
+- 不需要新的 rendered-screen case：畫面幾何不變，唯一差異是狀態列的時機，
+  由 `Harness` 斷言；既有的 pty 案例已改名為
+  `scripts/pty_cases/save_disclosure.py` 並實跑通過。
+- 命名對齊 glossary：#186 之後程式碼使用**存檔揭露**的字彙
+  （`source_disclosure`／`content_disclosure`、`source_disclosure_for`、
+  `recovery_source_disclosure`、`csv_loss_disclosure`、`take_save_disclosure`），
+  狀態列常數 `SAVE_REBUILD_WARNING*` 與文案逐字不變。
