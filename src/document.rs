@@ -123,9 +123,8 @@ pub(crate) enum Install {
     },
     /// 當機還原另存：基準是剛寫出的活頁簿投影。
     ///
-    /// #183 的六個安裝者仍走相容接縫（另存走 `Recovered` 語意）；
-    /// #184 把另存接上這個入口。另存是新寫出的文件，沒有來源的揭露。
-    #[allow(dead_code)]
+    /// 另存是新寫出的文件，沒有來源的揭露；寫出慣例由呼叫端描述（CSV 用
+    /// 預設，其餘沿用原文件）。
     SavedAs {
         /// 寫出的活頁簿。
         workbook: Workbook,
@@ -177,7 +176,6 @@ impl Install {
     }
 
     /// 當機還原另存；基準是剛寫出的檔案內容。
-    #[allow(dead_code)]
     pub(crate) fn saved_as(
         workbook: Workbook,
         baseline: commit::FileContent,
