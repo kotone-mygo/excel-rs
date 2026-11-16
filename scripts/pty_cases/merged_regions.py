@@ -198,9 +198,11 @@ def _check_wrapped_layout(screen, check, when):
     _check_band_row(screen, check, when, 1, WRAPPED_LINES[0:2])
     _check_band_row(screen, check, when, 2, WRAPPED_LINES[2:4])
     _check_band_row(screen, check, when, 3, WRAPPED_LINES[4:5])
+    # Rows 4-6 sit between the two merges: ordinary blank rows, not covered
+    # cells of either region. A1:B3 ends at row 3; A7:B11 starts at row 7.
     for row in (4, 5, 6):
         check(
-            f"{when}: the covered row {row} stays blank",
+            f"{when}: the row {row} below the A1:B3 merge stays blank",
             screen.cell("A", row) == "" and screen.cell("B", row) == "",
             screen,
         )
