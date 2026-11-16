@@ -682,23 +682,16 @@ fn two_blocks_sharing_rows_both_fit_in_row_major_order() {
 
 #[test]
 fn editing_a_multi_row_merge_anchor_suspends_cross_row_display() {
-    // A1:A3 錨點 34 字、合併寬 12 → W 開時 L = 3，三列各拿一條列帶。覆蓋列
-    // 2、3 的存量列高先調成 2、3：編輯錨點時區塊不參與，覆蓋列回到存量列高
-    // 且沒有錨點文字切片（ADR-0039 §8）；錨點列只依編輯列規則（W 開取緩衝
-    // 硬行數）。取消後版面回到進入編輯前（W 開的跨列分配）。
+    // A1:A3 錨點 34 字、合併寬 12 → W 開時 L = 3，三列各拿一條列帶。編輯
+    // 錨點時區塊暫停（不成長、不切帶）：覆蓋列落回普通的單列量測（空列一
+    // 顯示行、沒有錨點文字切片），錨點列只依編輯列規則（W 開取緩衝硬行
+    // 數）。取消後版面回到進入編輯前（W 開的跨列分配）。
     let text = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
     let path = write_merge_fixture("edit_pause.xlsx", &[(0, 0, 2, 0, text)], &[]);
     let mut h = open_fixture(&path);
     let _ = std::fs::remove_file(&path);
 
     h.press(KeyCode::Char('W'));
-    // B2／B3 不是合併的一部分：游標停得上去，用 `+` 調整存量列高（檢視狀態）。
-    h.place_cursor(1, 1);
-    h.press(KeyCode::Char('+'));
-    h.place_cursor(2, 1);
-    h.press(KeyCode::Char('+'));
-    h.press(KeyCode::Char('+'));
-    h.place_cursor(0, 0);
     h.render();
 
     let y1 = screen_cell(&h, "A", "1").1;
@@ -725,12 +718,12 @@ fn editing_a_multi_row_merge_anchor_suspends_cross_row_display() {
     );
     assert_eq!(
         y3,
-        y2 + 2,
-        "covered rows fall back to their stored heights (2 and 3)"
+        y2 + 1,
+        "covered rows keep the ordinary W-on measurement (one line)"
     );
     let (ax, _) = screen_cell(&h, "A", "2");
     let (bx, _) = screen_cell(&h, "B", "2");
-    for y in y2..=y3 + 2 {
+    for y in y2..=y3 {
         for x in [ax, bx] {
             assert_eq!(
                 h.terminal.backend().buffer()[(x, y)].symbol(),
@@ -819,6 +812,95 @@ fn confirming_a_multi_row_merge_edit_restores_cross_row_allocation() {
     assert!(
         screen_row(&h, y3).contains("OPQRSTUV"),
         "the second covered row shows the tail without a reload"
+    );
+}
+
+#[test]
+fn editing_an_anchor_keeps_a_neighbour_hard_break_on_a_covered_row() {
+    // A1:A3 錨點三行、B2 = "x\ny"、W 關。編輯錨點時區塊暫停（不成長、不切
+    // 帶），但覆蓋列不是空白資料：B2 的格內換行照普通單列規則把第 2 列撐成
+    // 兩行——非折行的列文字不得含硬換行（RowDisplay 的不變式）。
+    let path = write_merge_fixture(
+        "edit_pause_hard_break.xlsx",
+        &[(0, 0, 2, 0, "top\nmiddle\ntail")],
+        &[(1, 1, "x\ny")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 3, "the anchor row shows the three buffer lines");
+    assert_eq!(y3, y2 + 2, "B2's hard break still grows the covered row");
+    let (bx, _) = screen_cell(&h, "B", "2");
+    let buf = h.terminal.backend().buffer();
+    assert_eq!(buf[(bx, y2)].symbol(), "x", "B2's first hard line stays");
+    assert_eq!(
+        buf[(bx, y2 + 1)].symbol(),
+        "y",
+        "B2's second hard line stays"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "2"),
+        " ",
+        "the first covered cell carries no anchor-text band"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "3"),
+        " ",
+        "the second covered cell carries no anchor-text band"
+    );
+}
+
+#[test]
+fn editing_an_anchor_keeps_a_neighbour_wrapped_cell_on_a_covered_row() {
+    // A1:A3 錨點三行、B2 = 20 字、W 開。編輯錨點時區塊暫停，但覆蓋列仍照
+    // W 開的普通單列規則折行：B2 的兩行不能因為暫停而消失。
+    let neighbour = "0123456789ABCDEFGHIJ";
+    let path = write_merge_fixture(
+        "edit_pause_neighbour_wrap.xlsx",
+        &[(0, 0, 2, 0, "top\nmiddle\ntail")],
+        &[(1, 1, neighbour)],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('W'));
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.render();
+
+    let y1 = screen_cell(&h, "A", "1").1;
+    let y2 = screen_cell(&h, "A", "2").1;
+    let y3 = screen_cell(&h, "A", "3").1;
+    assert_eq!(y2, y1 + 3, "the anchor row shows the three buffer lines");
+    assert_eq!(
+        y3,
+        y2 + 2,
+        "W still wraps B2 into two lines on the covered row"
+    );
+    assert!(
+        screen_row(&h, y2).contains("0123456789AB"),
+        "B2's first wrapped line stays"
+    );
+    assert!(
+        screen_row(&h, y2 + 1).contains("CDEFGHIJ"),
+        "B2's second wrapped line stays"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "2"),
+        " ",
+        "the first covered cell carries no anchor-text band"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "3"),
+        " ",
+        "the second covered cell carries no anchor-text band"
     );
 }
 
