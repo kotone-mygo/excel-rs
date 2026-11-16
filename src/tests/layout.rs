@@ -1645,6 +1645,23 @@ fn autofit_shared_merge_columns_are_processed_in_row_major_order() {
 }
 
 #[test]
+fn autofit_expansion_follows_merges_to_the_left() {
+    // 目標 D1 先碰到 B2:D2，擴張後才碰到共用的 B/C 欄上的 A1:C1：固定點是
+    // A:D。單趟掃描若跳過「當時在左側」的 A:C，不但是錯的目標，還會讓
+    // 約束階段對 A:C 算出負的索引。
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, "a");
+    merge_region(&mut h, 0, 0, 0, 2); // A1:C1
+    put_text(&mut h, 1, 1, &"W".repeat(60));
+    merge_region(&mut h, 1, 1, 1, 3); // B2:D2
+
+    h.place_cursor(0, 3);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=3), [12, 20, 20, 20]);
+    assert_eq!(h.state.status(), Some("自動適寬 3 欄"));
+}
+
+#[test]
 fn colon_g_equals_applies_merge_constraints_across_the_used_range() {
     let mut h = Harness::new(120, 20);
     put_text(&mut h, 0, 0, &"a".repeat(40));

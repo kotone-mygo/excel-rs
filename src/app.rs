@@ -491,7 +491,8 @@ enum Repeat {
     TallerRow,
     /// 降低游標列。
     ShorterRow,
-    /// 自動適寬；`cols` 為上次作用的欄數（合併擴張前；Normal 為 1）。
+    /// 自動適寬；`cols` 為上次記錄的目標欄數（合併擴張前；Normal 為 1、
+    /// Visual 為選取寬）。
     Autofit { cols: usize },
     /// 在游標列前／後插入一列。
     InsertRow { side: Side },
@@ -2434,53 +2435,22 @@ impl AppState {
         self.apply_autofit_widths(changed)
     }
 
-    /// 把目標欄範圍擴張到與它相交的每個合併區域所涵蓋的每一欄，直到不再擴張。
-    ///
-    /// 以欄為界、與游標列無關：游標在 `B2`、`A1:C1` 有合併時，Normal `g=` 仍
-    /// 作用 A:C。目標範圍本身恆為連續區間（Normal 單欄、Visual 選取、`:g=`
-    /// 使用範圍、`.` 重播的擴張前欄數），所以擴張結果也是連續區間。
-    ///
-    /// 先線性檢查是否真的需要擴張（`:g=` 的使用範圍已含每個合併，通常直接
-    /// 返回）；需要時才把合併的欄區間排序後單趟併入，成本 O(合併數 log 合併數)。
-    fn expand_autofit_targets(sheet: &Worksheet, left: usize, right: usize) -> (usize, usize) {
-        let needs_expansion = sheet.merges().iter().any(|merge| {
-            merge.left <= right && merge.right >= left && (merge.left < left || merge.right > right)
-        });
-        if !needs_expansion {
-            return (left, right);
-        }
-        let mut column_spans: Vec<(usize, usize)> = sheet
-            .merges()
-            .iter()
-            .map(|merge| (merge.left, merge.right))
-            .collect();
-        column_spans.sort_unstable();
-        let (mut left, mut right) = (left, right);
-        for (span_left, span_right) in column_spans {
-            if span_left > right {
-                break;
-            }
-            if span_right >= left {
-                left = left.min(span_left);
-                right = right.max(span_right);
-            }
-        }
-        (left, right)
-    }
-
     /// 量測目標欄範圍的目標寬：每欄基礎寬，再加上只增不減的合併約束。
     ///
-    /// 基礎量測沿用 `ui::cell_text` + `ui::autofit_width`（公式取結果、CJK 佔
-    /// 2 欄、格內換行取最長硬行），但只看非合併格：錨點文字只透過合併約束
-    /// 參與，否則同一段文字會先撐寬錨點欄、再被分配加寬。空欄回
-    /// `DEFAULT_COL_WIDTH`，其餘為 `max(最長顯示寬, MIN_COL_WIDTH)`。
+    /// 目標範圍先經 [`Worksheet::expand_columns_to_merges`] 擴張到相交合併的
+    /// 每一欄（以欄為界、與游標列無關）。基礎量測沿用 `ui::cell_text` +
+    /// `ui::autofit_width`（公式取結果、CJK 佔 2 欄、格內換行取最長硬行），
+    /// 但只看非合併格：錨點文字只透過合併約束參與，否則同一段文字會先撐寬
+    /// 錨點欄、再被分配加寬。空欄回 `DEFAULT_COL_WIDTH`，其餘為
+    /// `max(最長顯示寬, MIN_COL_WIDTH)`。
     ///
     /// 合併約束以錨點顯示寬為需求，依 `merges()` 的 `(top, left)` 列主序就地
     /// 累積：區域現有欄寬和不足時，缺口 `D` 平均分攤（每欄 `+D/n`，餘數給最左
-    /// `D % n` 欄），總和剛好等於需求；已容得下就完全不動。回傳擴張後的最左欄
-    /// 與逐欄目標寬（索引 0 對應回傳的最左欄）。
+    /// `D % n` 欄），總和剛好等於需求；已容得下就完全不動。欄寬以 `u16` 儲存，
+    /// 需求超過 `u16::MAX` 時逐欄夾取。回傳擴張後的最左欄與逐欄目標寬（索引 0
+    /// 對應回傳的最左欄）。
     fn autofit_widths(sheet: &Worksheet, left: usize, right: usize) -> (usize, Vec<u16>) {
-        let (left, right) = Self::expand_autofit_targets(sheet, left, right);
+        let (left, right) = sheet.expand_columns_to_merges(left, right);
         let mut max_display_widths = vec![0usize; right - left + 1];
         for ((row, col), cell) in sheet.iter_cells() {
             if col < left || col > right || sheet.merge_at(row, col).is_some() {
@@ -2494,7 +2464,7 @@ impl AppState {
             .map(Self::autofit_target_width)
             .collect();
         for merge in sheet.merges() {
-            if merge.right < left || merge.left > right {
+            if !merge.intersects_columns(left, right) {
                 continue;
             }
             let anchor = sheet.get(merge.top, merge.left);
@@ -2535,7 +2505,7 @@ impl AppState {
     /// `:g=`：使用範圍內每一欄自動適寬（#163）。
     ///
     /// 與按鍵 `g=` 共用 [`AppState::autofit_widths`]：單趟掃描已用格取得每欄
-    /// 基礎寬，再套用同一條合併約束；成本 O(已用格＋欄數＋合併數)，不退回
+    /// 基礎寬（逐格合併歸屬沿用 `merge_at`），再套用同一條合併約束；不退回
     /// 逐欄掃全部格。空表沒有欄可調，狀態列回「欄寬未變」。
     fn autofit_used_range(&mut self) -> Commit {
         let sheet = self.sheet;

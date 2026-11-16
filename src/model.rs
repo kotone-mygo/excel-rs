@@ -468,6 +468,11 @@ impl MergeRect {
             && other.left <= self.right
     }
 
+    /// 是否與 `left..=right` 的欄區間相交（不看列；欄集合擴張與約束共用）。
+    pub(crate) fn intersects_columns(&self, left: usize, right: usize) -> bool {
+        self.left <= right && left <= self.right
+    }
+
     /// 兩矩形的聯集 bounding box（擴張吸收與選取擴張共用）。
     pub fn union(self, other: Self) -> Self {
         Self {
@@ -715,6 +720,45 @@ impl Worksheet {
             }
             rect = expanded;
         }
+    }
+
+    /// 把連續欄範圍 `left..=right` 擴張到與它相交的每個合併區域所涵蓋的每一欄。
+    ///
+    /// 以欄為界、與列無關；範圍本身連續，所以擴張結果也連續。先把所有合併
+    /// 的欄區間併成互不相交的區塊，再取與目標範圍相交區塊的聯集——這才是
+    /// 固定點：某個區塊可能只有透過另一個區塊才連上目標。目標範圍已涵蓋
+    /// 所有相交合併的每一欄時原樣返回（`:g=` 因此不必排序）。
+    pub(crate) fn expand_columns_to_merges(&self, left: usize, right: usize) -> (usize, usize) {
+        let needs_expansion = self.merges.iter().any(|merge| {
+            merge.intersects_columns(left, right) && (merge.left < left || merge.right > right)
+        });
+        if !needs_expansion {
+            return (left, right);
+        }
+        let mut spans: Vec<(usize, usize)> = self
+            .merges
+            .iter()
+            .map(|merge| (merge.left, merge.right))
+            .collect();
+        spans.sort_unstable();
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for (span_left, span_right) in spans {
+            match blocks.last_mut() {
+                Some(block) if span_left <= block.1 => block.1 = block.1.max(span_right),
+                _ => blocks.push((span_left, span_right)),
+            }
+        }
+        let (mut left, mut right) = (left, right);
+        for (block_left, block_right) in blocks {
+            if block_left > right {
+                break;
+            }
+            if block_right >= left {
+                left = left.min(block_left);
+                right = right.max(block_right);
+            }
+        }
+        (left, right)
     }
 
     /// 該格是否為合併區域的覆蓋格（不是錨點）。
@@ -2378,6 +2422,50 @@ mod tests {
         assert!(!a.intersects(&MergeRect::new(2, 0, 3, 1)), "one row apart");
         assert!(!a.intersects(&MergeRect::new(0, 2, 1, 3)), "one col apart");
         assert!(a.intersects(&a.clone()));
+    }
+
+    #[test]
+    fn merge_rect_reports_column_overlap() {
+        let rect = MergeRect::new(2, 1, 4, 3);
+        assert!(rect.intersects_columns(3, 5), "shares column 3");
+        assert!(rect.intersects_columns(0, 1), "shares column 1");
+        assert!(!rect.intersects_columns(4, 9), "one column right");
+        assert!(!rect.intersects_columns(0, 0), "one column left");
+    }
+
+    #[test]
+    fn expand_columns_to_merges_reaches_a_column_fixed_point() {
+        let mut ws = Worksheet::new("s");
+        ws.apply_load_merges([
+            MergeRect::new(0, 0, 0, 2),
+            MergeRect::new(1, 1, 1, 3),
+            MergeRect::new(2, 6, 2, 8),
+        ]);
+        // D 先接上 B:D，再經共用的 B/C 欄接上 A:C。
+        assert_eq!(ws.expand_columns_to_merges(3, 3), (0, 3));
+        assert_eq!(ws.expand_columns_to_merges(5, 5), (5, 5), "no merge");
+        assert_eq!(ws.expand_columns_to_merges(8, 8), (6, 8));
+        // 已涵蓋相交合併的每一欄：原樣返回。
+        assert_eq!(ws.expand_columns_to_merges(0, 3), (0, 3));
+        assert_eq!(ws.expand_columns_to_merges(4, 9), (4, 9));
+
+        // 目標同時被左、右兩個區塊擴張。
+        let mut both = Worksheet::new("s");
+        both.apply_load_merges([MergeRect::new(0, 4, 1, 5), MergeRect::new(0, 7, 1, 9)]);
+        assert_eq!(both.expand_columns_to_merges(5, 7), (4, 9));
+
+        // 相鄰的單欄區域不因邊界接觸而併成一塊：目標只納入真正共欄的區塊。
+        let mut adjacent = Worksheet::new("s");
+        adjacent.apply_load_merges([
+            MergeRect::new(0, 0, 1, 0),
+            MergeRect::new(0, 1, 1, 1),
+            MergeRect::new(0, 2, 0, 3),
+        ]);
+        assert_eq!(
+            adjacent.expand_columns_to_merges(3, 3),
+            (2, 3),
+            "adjacent column regions are separate blocks"
+        );
     }
 
     #[test]
