@@ -39,3 +39,10 @@ Status: accepted（實作見 #136）
 - `CODING_STANDARDS.md` 新增「Viewport measurement（`src/ui/viewport.rs`）」一節：量測只經 `row_height`、夾取只在 `clamped`、`derive` 是折行文字唯一生產者、`RowHeight` 兩變體不可互換、`scrolled_top` 不得反向依賴 `app`。`GLOSSARY.md` 不新增條目：這是架構語彙，不是領域語彙（詞彙表已有「列高」與「顯示列高」；ADR-0030 對 `RowDisplay` 的先例）。
 - 測試面：`viewport` 模組 30 個單元測試中，10 個斷言與 5 個滾動測試只改呼叫形狀，leaf name 不變；`measured_height` helper 刪除；新增 3 個單元測試（共 33 個）。既有 824 個 bin 測試（821 passed + 3 ignored）維持綠；新增三條後全套 827（824 passed + 3 ignored），12 個 CLI 測試不變。
 - 驗收：行為凍結的重構不改變終端畫面，因此不需要新的 pty rendered-screen case；以 `./scripts/check.sh`（fmt、clippy `-D warnings`、全套測試）作為驗收。
+
+## 修訂（#178，2026-11-16）
+
+- **派生路徑的機制**：`derive` 自 #178 起改經私有的 `MeasurementSession`（每幀
+  一份、共用列高記憶與區塊量測計畫），不再自行呼叫 `measure_row`；行為不變，
+  Considered Options 拒絕「`derive` 改走 `row_height`」的理由（會丟掉
+  `wrapped`、同一幀重複量測）仍然成立。
