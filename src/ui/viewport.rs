@@ -2247,6 +2247,60 @@ mod tests {
     }
 
     #[test]
+    fn block_participation_follows_the_visible_column_window() {
+        // A1:B3 錨點 "a\nb\nc"、W 關：區塊在可見欄窗口內時各列拿自己的列帶
+        // （[1, 1, 1]，第三列帶 = "c"）。水平捲到 B 欄之外後區塊不與窗口
+        // 相交，不再參與量測：三列回到存量列高、不再是內容驅動列；捲回來又
+        // 恢復分配。這與「量測只看可見欄」的既有規則一致（ADR-0039 §9）。
+        let ws = merged_sheet(&[MergeRect::new(0, 0, 2, 1)], &[(0, 0, "a\nb\nc")]);
+        let scrolled_off = Viewport {
+            top: 0,
+            left: 2,
+            ..vp(2, 8, 17)
+        };
+        let hidden = derive(&ws, 0, 2, false, scrolled_off, 100, 20, false, None);
+        assert_eq!(hidden.viewport.left, 2);
+        assert_eq!(
+            hidden.rows[..3]
+                .iter()
+                .map(|row| (row.height, row.wrapped.is_some()))
+                .collect::<Vec<_>>(),
+            [(1, false), (1, false), (1, false)],
+            "區塊離開可見欄窗口後不再驅動覆蓋列"
+        );
+        assert_eq!(
+            row_height(&ws, hidden.viewport, 1, false, None),
+            RowHeight::Stored(1),
+            "覆蓋列回到存量列高"
+        );
+
+        let visible = derive(&ws, 0, 0, false, Viewport::default(), 100, 20, false, None);
+        assert_eq!(
+            visible.rows[..3]
+                .iter()
+                .map(|row| row.height)
+                .collect::<Vec<_>>(),
+            [1, 1, 1],
+            "捲回可見欄窗口後列帶分配恢復"
+        );
+        let covered = visible.rows[1]
+            .wrapped
+            .as_ref()
+            .expect("the covered row is content-driven again");
+        assert_eq!(covered[0], vec!["b"], "第一覆蓋列恢復自己的列帶");
+        let last = visible.rows[2]
+            .wrapped
+            .as_ref()
+            .expect("the last covered row is content-driven again");
+        assert_eq!(last[0], vec!["c"], "最後一列也恢復自己的列帶");
+        assert_eq!(
+            row_height(&ws, visible.viewport, 1, false, None),
+            RowHeight::Display(1),
+            "覆蓋列再次成為內容驅動列"
+        );
+    }
+
+    #[test]
     fn empty_multi_row_anchor_does_not_grow() {
         // 空錨點的 A1:B3、W 開：L = 1、B = 3 → 不長高；各列區塊欄都是空帶。
         let ws = merged_sheet(&[MergeRect::new(0, 0, 2, 1)], &[]);
@@ -2364,6 +2418,67 @@ mod tests {
         assert_eq!(
             row_height(&ws, far, 50_000, true, None),
             RowHeight::Display(1)
+        );
+    }
+
+    #[test]
+    fn a_long_anchor_over_a_huge_block_stops_the_band_walk_at_the_line_count() {
+        // 10 萬列的 A1:A100000 單欄合併、錨點 45 個硬行、W 關：區塊列數超過
+        // 可見行數 → 永不成長（一次畫面仍是 17 列、每列 1 行）。列帶起點自
+        // 區塊頂端累加，但走到 L = 45 行就停：原點深入區塊時（第 41 列仍有
+        // 文字、第 46 列起是空帶）只走 40 步、更深的原點走 45 步，不隨 10 萬
+        // 列成長。
+        let text = (0..45)
+            .map(|i| format!("line{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ws = merged_sheet(&[MergeRect::new(0, 0, 99_999, 0)], &[(0, 0, &text)]);
+        let lines = visible_lines(20);
+        assert_eq!(lines, 17);
+
+        let inner = Viewport {
+            top: 40,
+            ..vp(0, 8, lines)
+        };
+        let slice = derive(&ws, 40, 0, false, inner, 100, 20, false, None);
+        assert_eq!(slice.viewport.top, 40);
+        assert_eq!(slice.rows.len(), lines, "一次畫面仍是可見列數");
+        assert!(
+            slice.rows.iter().all(|row| row.height == 1),
+            "列數超過可見行數的區塊不成長"
+        );
+        assert_eq!(
+            slice.rows[0].wrapped.as_ref().expect("block row")[0],
+            vec!["line40"],
+            "深入區塊的第 41 列拿到自己的列帶"
+        );
+        assert_eq!(
+            slice.rows[4].wrapped.as_ref().expect("block row")[0],
+            vec!["line44"],
+            "錨點的最後一行落在第 45 列"
+        );
+        assert!(
+            slice.rows[5].wrapped.as_ref().expect("block row")[0].is_empty(),
+            "文字行數用完後的列是空帶"
+        );
+
+        let far = Viewport {
+            top: 50_000,
+            ..vp(0, 8, lines)
+        };
+        let deep = derive(&ws, 50_000, 0, false, far, 100, 20, false, None);
+        assert_eq!(deep.viewport.top, 50_000);
+        assert!(deep.rows.iter().all(|row| row.height == 1));
+        assert!(
+            deep.rows
+                .iter()
+                .all(|row| row.wrapped.as_ref().expect("block row")[0].is_empty()),
+            "更深的原點仍正確落在空帶，且不掃描整個區塊列數"
+        );
+        assert_eq!(
+            row_height(&ws, deep.viewport, 50_000, false, None),
+            RowHeight::Display(1),
+            "單列查詢與切片共用同一份列高"
         );
     }
 
