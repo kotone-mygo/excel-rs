@@ -92,10 +92,13 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `MissingParent` carries only the parent it names, because the reason does.
   The startup prefix and the status line add their own framing at the edge.
   Never recover wording by stripping a prefix from an error string.
-- `AppState::apply_admitted` (and `new_untitled` for `:new` without a path) is
-  the only document swap entry; do not add path-taking open/new methods that
-  validate on their own. `Admitted::New` never reads, so applying it cannot
-  fail; a load failure can only come from `Admitted::Open`.
+- `AppState::install_document` is the only installer/swapper: startup and all
+  five swapping entries (`:e`, `:new <path>`, `:new`, recovery `r`, recovery
+  `s Enter`) go through it. `AppState::apply_admitted` remains the admission
+  funnel and may fail before `install_document`; `new_untitled` is the
+  no-path `:new` caller. Do not add path-taking open/new methods that validate
+  on their own. `Admitted::New` never reads, so applying it cannot fail; a load
+  failure can only come from `Admitted::Open`.
 - The decision table lives in `src/admission.rs` unit tests; edge wording stays
   pinned by the existing `src/cli.rs` unit tests and the `src/tests/` and
   `tests/cli.rs` seams. No new test seam is added (ADR-0015's four are

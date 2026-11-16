@@ -3,13 +3,15 @@
 //!
 //! `Document` 是「一份文件」的唯一擁有者，欄位全部私有：`app` 只能經
 //! [`Document::install`] 建構、經 [`Document::record_write`] 認領一次成功
-//! 的寫出，其餘存取都是唯讀查詢或活頁簿內容的借出。識別欄位（基準、存檔
-//! 目標、寫出慣例、揭露）沒有 setter，所以「換文件忘了換基準」是編譯錯誤，
-//! 不是安靜的漂移。
+//! 的寫出；其餘存取都是唯讀查詢或活頁簿內容的借出。識別欄位（基準、存檔
+//! 目標、寫出慣例）沒有 setter；揭露只能經
+//! [`Document::take_source_disclosure`]／[`Document::claim_content_disclosure`]
+//! 消耗或認領，成功寫出後由 [`Document::record_write`] 結算。所以「換文件
+//! 忘了換基準」是編譯錯誤，不是安靜的漂移。
 //!
 //! 揭露只存事實、不存句子（文案留在畫面層）：[`SourceDisclosure`] 屬於
-//! 文件（每份文件一次，版本由安裝時的事實定案），[`ContentKey`] 屬於內容
-//! （以內容世代與作用中工作表為鍵，一變就重新計算）。
+//! 文件（每份文件一次，版本由安裝時的事實定案），內容的揭露屬於內容
+//! （以 `content_revision` 為鍵，內容一變就重新計算；同一份內容只說一次）。
 //!
 //! 這個模組不做 I/O，也不依賴 `load`／`io`／`ui` 或讀取器的型別：`Install`
 //! 只收扁平事實。跨層只許 `app` 呼叫 `document`；`document` 只依賴 `model`、
@@ -33,28 +35,15 @@ pub(crate) enum SourceDisclosure {
     DropSourceMerges,
 }
 
-/// 內容的事實（#185）：CSV 寫出的損失是對哪一份內容算的。
-///
-/// `revision` 是內容世代；`sheet` 是將被寫出的作用中工作表。工作表切換
-/// 不換內容世代，但損失是對該表算的，所以鍵必須含它——只含世代就會靜默
-/// 寫出一張從未被揭露損失的表。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ContentKey {
-    /// 內容世代（提交、undo／redo、換文件遞增；存檔不變）。
-    pub(crate) revision: u64,
-    /// 將被寫出的作用中工作表索引。
-    pub(crate) sheet: usize,
-}
-
 /// 一次成功寫出的種類（#185）：認領時只兌現對應的那一種揭露。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Written {
+pub(crate) enum WriteKind {
     /// xlsx 家族寫出：不動寫出慣例，清掉來源的事實。
     Xlsx,
-    /// CSV 寫出：更新寫出慣例，並把內容的事實結算到剛寫出的鍵。
+    /// CSV 寫出：更新寫出慣例，並把內容的事實結算到剛寫出的內容世代。
     Csv {
-        /// 這次寫出的內容鍵。
-        content: ContentKey,
+        /// 這次寫出的內容世代。
+        revision: u64,
     },
 }
 
@@ -79,11 +68,11 @@ pub(crate) struct Document {
     unsaved: bool,
     /// 來源的事實（#185）：每份文件一次，顯示即消耗。
     source_disclosure: Option<SourceDisclosure>,
-    /// 內容的事實（#185）：已揭露的內容鍵；成功寫出後結算到剛寫出的鍵。
+    /// 內容的事實（#185）：已揭露的內容世代；成功寫出後結算到剛寫出的世代。
     ///
-    /// 永遠不回到 `None` 以外的語義：同一份內容換 csv 目標不再揭露（結算
-    /// 不是清除），內容或工作表一變才因鍵不同而重新計算。
-    content_disclosure: Option<ContentKey>,
+    /// 結算不是清除：同一份內容換 csv 目標不再揭露（US4），內容一變才因
+    /// 世代不同而重新計算。
+    content_disclosure: Option<u64>,
 }
 
 /// 安裝一份文件的扁平事實。
@@ -308,19 +297,18 @@ impl Document {
         self.source_disclosure.take()
     }
 
-    /// 這份內容（內容世代＋作用中工作表）的 CSV 損失是否還沒揭露過。
+    /// 認領這一代內容的 CSV 損失揭露：同一代只揭露一次。
     ///
-    /// 同一份內容換任何 csv 目標都算已揭露；內容或工作表一變，鍵就不同。
-    pub(crate) fn content_disclosure_needed(&self, key: ContentKey) -> bool {
-        self.content_disclosure != Some(key)
-    }
-
-    /// 記錄這次已揭露的內容鍵（尚未成功寫出也可以先記）。
-    ///
-    /// 成功寫出時再由 [`Document::record_write`] 結算到剛寫出的鍵；失敗
-    /// 不清，否則同一份內容換目標會重新揭露。
-    pub(crate) fn note_content_disclosure(&mut self, key: ContentKey) {
-        self.content_disclosure = Some(key);
+    /// 回 `true` 表示這是第一次（已記錄、可以顯示）；回 `false` 表示這一代
+    /// 已經揭露過，呼叫端不再顯示。寫出成功後由 [`Document::record_write`]
+    /// 把已揭露的世代結算到剛寫出的世代——結算不是忘掉，所以同一份內容
+    /// 換另一個 csv 目標、或再 `:w` 一次都保持安靜。
+    pub(crate) fn claim_content_disclosure(&mut self, revision: u64) -> bool {
+        if self.content_disclosure == Some(revision) {
+            return false;
+        }
+        self.content_disclosure = Some(revision);
+        true
     }
 
     /// 來源的存檔揭露（重建版）是否還在等待顯示（測試查詢）。
@@ -347,23 +335,24 @@ impl Document {
     ///
     /// 寫出前的拒絕與揭露序列不在這裡（那是存檔計畫）；失敗時呼叫端不呼
     /// 叫，所以基準與目標只在成功後才移動。`convention` 是這次寫出的慣例：
-    /// 只有 CSV 會把它變成文件的慣例，xlsx 寫出忽略慣例。`written` 決定兌現
+    /// 只有 CSV 會把它變成文件的慣例，xlsx 寫出忽略慣例。`kind` 決定兌現
     /// 哪一種揭露：xlsx 清掉來源的事實（直接 `save()` 不經顯示也需要）；
-    /// CSV 把內容的事實結算到剛寫出的鍵，**不清成 `None`**——否則同一份
-    /// 內容換下一個 csv 目標會重新揭露。兩種揭露互不消耗。
+    /// CSV 把內容的事實結算到剛寫出的內容世代，**不是清成「未揭露」**——
+    /// 結算後同一份內容換下一個 csv 目標或再寫一次都不重新揭露。兩種揭露
+    /// 互不消耗。
     pub(crate) fn record_write(
         &mut self,
         target: &Path,
         convention: WriteConvention,
-        written: Written,
+        kind: WriteKind,
     ) {
         self.baseline = commit::file_content(&self.workbook);
         self.save_target = Some(target.to_path_buf());
-        match written {
-            Written::Xlsx => self.source_disclosure = None,
-            Written::Csv { content } => {
+        match kind {
+            WriteKind::Xlsx => self.source_disclosure = None,
+            WriteKind::Csv { revision } => {
                 self.write_convention = convention;
-                self.content_disclosure = Some(content);
+                self.content_disclosure = Some(revision);
             }
         }
         self.refresh_dirty();
