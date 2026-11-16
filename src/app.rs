@@ -22,7 +22,7 @@ use crate::formula;
 use crate::model::Selection;
 use crate::model::{
     Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS,
-    MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, col_name,
+    MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, Worksheet, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
@@ -491,7 +491,8 @@ enum Repeat {
     TallerRow,
     /// 降低游標列。
     ShorterRow,
-    /// 自動適寬；`cols` 為上次作用的欄數（Normal 為 1）。
+    /// 自動適寬；`cols` 為上次記錄的目標欄數（合併擴張前；Normal 為 1、
+    /// Visual 為選取寬）。
     Autofit { cols: usize },
     /// 在游標列前／後插入一列。
     InsertRow { side: Side },
@@ -2406,44 +2407,87 @@ impl AppState {
         })
     }
 
-    /// `g=` 的目標欄：Normal 為游標欄；Visual 為正規化選取涵蓋的每一欄。
+    /// `g=` 的目標欄範圍（擴張前）：Normal 為游標欄；Visual 為正規化選取涵蓋的
+    /// 每一欄。
     ///
-    /// 量測使用 `ui::cell_text` + `ui::autofit_width`（公式取結果、CJK 佔 2 欄、
-    /// 格內換行取最長硬行），空欄回預設寬、其餘為 `max(最長顯示寬, MIN_COL_WIDTH)`。
-    /// 實際套用見 [`AppState::autofit_columns`]；重播以 `targets.len()` 記欄數。
-    fn autofit_targets(&self) -> Vec<usize> {
+    /// 量測見 [`AppState::autofit_widths`]；`.` 重播記這裡的欄數（擴張前），
+    /// 在新游標位置重新推導合併擴張（ADR-0038 修訂 #176）。
+    fn autofit_target_bounds(&self) -> (usize, usize) {
         if self.is_visual() {
             let (_, left, _, right) = self.selected_bounds();
-            (left..=right).collect()
+            (left, right)
         } else {
-            vec![self.cursor_col]
+            (self.cursor_col, self.cursor_col)
         }
     }
 
-    /// 對指定欄自動適寬（`g=` 與重播共用；所有變更合併一筆 undo）。
+    /// 對指定欄範圍自動適寬（`g=`／`:g=`／重播共用；所有變更合併一筆 undo）。
+    fn autofit_columns(&mut self, left: usize, right: usize) -> Commit {
+        let (left, widths) = Self::autofit_widths(&self.workbook.sheets[self.sheet], left, right);
+        let changed: Vec<(usize, u16)> = widths
+            .into_iter()
+            .enumerate()
+            .filter_map(|(offset, width)| {
+                let col = left + offset;
+                (self.workbook.sheets[self.sheet].col_width(col) != width).then_some((col, width))
+            })
+            .collect();
+        self.apply_autofit_widths(changed)
+    }
+
+    /// 量測目標欄範圍的目標寬：每欄基礎寬，再加上只增不減的合併約束。
     ///
-    /// 合併錨點的文字不參與量測：合併寬度不屬於單一欄，否則標題欄會被撐爆
-    /// （ADR-0038 §1）。
-    fn autofit_columns(&mut self, targets: Vec<usize>) -> Commit {
-        let mut changed: Vec<(usize, u16)> = Vec::new();
-        let sheet = &self.workbook.sheets[self.sheet];
-        let merges = sheet.merges();
-        for col in targets {
-            let max_display_width = sheet
-                .iter_cells()
-                .filter(|((row, c), _)| {
-                    *c == col && merges.iter().all(|merge| !merge.contains(*row, *c))
-                })
-                .map(|(_, cell)| crate::ui::autofit_width(&crate::ui::cell_text(cell)))
-                .max()
-                .unwrap_or(0);
-            let target_width = Self::autofit_target_width(max_display_width);
-            if self.workbook.sheets[self.sheet].col_width(col) == target_width {
+    /// 目標範圍先經 [`Worksheet::expand_columns_to_merges`] 擴張到相交合併的
+    /// 每一欄（以欄為界、與游標列無關）。基礎量測沿用 `ui::cell_text` +
+    /// `ui::autofit_width`（公式取結果、CJK 佔 2 欄、格內換行取最長硬行），
+    /// 但只看非合併格：錨點文字只透過合併約束參與，否則同一段文字會先撐寬
+    /// 錨點欄、再被分配加寬。空欄回 `DEFAULT_COL_WIDTH`，其餘為
+    /// `max(最長顯示寬, MIN_COL_WIDTH)`。
+    ///
+    /// 合併約束以錨點顯示寬為需求，依 `merges()` 的 `(top, left)` 列主序就地
+    /// 累積：區域現有欄寬和不足時，缺口 `D` 平均分攤（每欄 `+D/n`，餘數給最左
+    /// `D % n` 欄），總和剛好等於需求；已容得下就完全不動。欄寬以 `u16` 儲存，
+    /// 需求超過 `u16::MAX` 時逐欄夾取。回傳擴張後的最左欄與逐欄目標寬（索引 0
+    /// 對應回傳的最左欄）。
+    fn autofit_widths(sheet: &Worksheet, left: usize, right: usize) -> (usize, Vec<u16>) {
+        let (left, right) = sheet.expand_columns_to_merges(left, right);
+        let mut max_display_widths = vec![0usize; right - left + 1];
+        for ((row, col), cell) in sheet.iter_cells() {
+            if col < left || col > right || sheet.merge_at(row, col).is_some() {
                 continue;
             }
-            changed.push((col, target_width));
+            let slot = &mut max_display_widths[col - left];
+            *slot = (*slot).max(crate::ui::autofit_width(&crate::ui::cell_text(cell)));
         }
-        self.apply_autofit_widths(changed)
+        let mut widths: Vec<u16> = max_display_widths
+            .into_iter()
+            .map(Self::autofit_target_width)
+            .collect();
+        for merge in sheet.merges() {
+            if !merge.intersects_columns(left, right) {
+                continue;
+            }
+            let anchor = sheet.get(merge.top, merge.left);
+            let required = crate::ui::autofit_width(&crate::ui::cell_text(&anchor));
+            if required == 0 {
+                continue;
+            }
+            let first = merge.left - left;
+            let region_widths = &mut widths[first..=merge.right - left];
+            let current: usize = region_widths.iter().map(|&width| width as usize).sum();
+            if current >= required {
+                continue;
+            }
+            let deficit = required - current;
+            let cols = region_widths.len();
+            let share = deficit / cols;
+            let extra = deficit % cols;
+            for (offset, width) in region_widths.iter_mut().enumerate() {
+                let bump = share + if offset < extra { 1 } else { 0 };
+                *width = u16::try_from(*width as usize + bump).unwrap_or(u16::MAX);
+            }
+        }
+        (left, widths)
     }
 
     /// 顯示寬 → 欄寬：沒有顯示文字回預設寬，其餘取
@@ -2460,37 +2504,15 @@ impl AppState {
 
     /// `:g=`：使用範圍內每一欄自動適寬（#163）。
     ///
-    /// 單趟掃描使用範圍的已用格，把每欄最長顯示寬彙總進一個向量，再依欄序
-    /// 套用；成本 O(已用格＋欄數)，不退回逐欄掃全部格的
-    /// [`AppState::autofit_columns`]。空表沒有欄可調，狀態列回「欄寬未變」。
+    /// 與按鍵 `g=` 共用 [`AppState::autofit_widths`]：單趟掃描已用格取得每欄
+    /// 基礎寬（逐格合併歸屬沿用 `merge_at`），再套用同一條合併約束；不退回
+    /// 逐欄掃全部格。空表沒有欄可調，狀態列回「欄寬未變」。
     fn autofit_used_range(&mut self) -> Commit {
         let sheet = self.sheet;
-        let Some((top, left, bottom, right)) = self.workbook.sheets[sheet].used_range() else {
+        let Some((_, left, _, right)) = self.workbook.sheets[sheet].used_range() else {
             return self.apply_autofit_widths(Vec::new());
         };
-        // 使用範圍是已用格的涵蓋矩形：範圍內每一欄都要有 slot（含中間空欄）。
-        let mut max_display_widths = vec![0usize; right - left + 1];
-        let worksheet = &self.workbook.sheets[sheet];
-        // 合併錨點跳過（覆蓋格依不變量本來就空）：合併寬度不屬於單一欄。
-        for ((row, col), cell) in worksheet.cells_in(top, left, bottom, right) {
-            if worksheet.merge_at(row, col).is_some() {
-                continue;
-            }
-            let width = crate::ui::autofit_width(&crate::ui::cell_text(cell));
-            let slot = &mut max_display_widths[col - left];
-            *slot = (*slot).max(width);
-        }
-        let changed: Vec<(usize, u16)> = max_display_widths
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, &max_display_width)| {
-                let target_width = Self::autofit_target_width(max_display_width);
-                let col = left + offset;
-                (self.workbook.sheets[sheet].col_width(col) != target_width)
-                    .then_some((col, target_width))
-            })
-            .collect();
-        self.apply_autofit_widths(changed)
+        self.autofit_columns(left, right)
     }
 
     /// 套用已量好的一組欄寬（`g=`／`:g=`／重播共用；所有變更合併一筆 undo）。
@@ -2948,13 +2970,14 @@ impl AppState {
         self.paste_area(region, clip);
     }
 
-    /// 重播自動適寬：以當前欄起算上次作用的欄數（越界夾取）。
+    /// 重播自動適寬：以當前欄起算上次記錄的擴張前欄數（越界夾取），再由
+    /// [`AppState::autofit_columns`] 在新位置重新推導合併擴張。
     fn repeat_autofit(&mut self, cols: usize) {
         let start = self.cursor_col;
         let end = start
             .saturating_add(cols.saturating_sub(1))
             .min(MAX_COLS - 1);
-        self.autofit_columns((start..=end).collect());
+        self.autofit_columns(start, end);
     }
 
     /// 重播編輯：以當前格為目標寫入上次最終文字（公式依位址差位移），並
@@ -4587,10 +4610,14 @@ impl AppState {
             SecondKeyAction::NextSheet => self.next_sheet(),
             SecondKeyAction::PrevSheet => self.prev_sheet(),
             SecondKeyAction::AutoFit => {
-                let targets = self.autofit_targets();
-                let cols = targets.len();
-                let commit = self.autofit_columns(targets);
-                self.remember(Repeat::Autofit { cols }, commit);
+                let (left, right) = self.autofit_target_bounds();
+                let commit = self.autofit_columns(left, right);
+                self.remember(
+                    Repeat::Autofit {
+                        cols: right - left + 1,
+                    },
+                    commit,
+                );
             }
             SecondKeyAction::InsertRowBefore => {
                 let commit = self.insert_row_side(Side::Before);

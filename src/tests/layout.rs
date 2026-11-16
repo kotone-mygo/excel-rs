@@ -1462,8 +1462,8 @@ fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
         .unwrap_or_else(|| panic!("help must list g= auto-fit:\n{text}"));
     let line = compact(line);
     assert!(
-        line.contains("游標欄或選取欄依顯示文字適寬"),
-        "g= description must cover cursor column or selection:\n{text}"
+        line.contains("游標欄／選取欄依顯示文字適寬（含合併區域）"),
+        "g= description must cover cursor column, selection and merged regions:\n{text}"
     );
     assert!(
         line.contains("需Vim開啟"),
@@ -1515,4 +1515,223 @@ fn colon_g_equals_hundred_thousand_sparse_cells_stay_interactive() {
     );
     // 2026-11-12（release，本機）：三次取樣 76.4／77.9／86.7 ms；另兩次
     // 77.0／83.6 ms。含提交接縫的兩次快照、差分與一筆 undo。
+}
+
+// ---- 合併區域參與自動適寬（#176） ----
+
+/// 目標欄目前寬（作用中工作表）。
+fn widths(h: &Harness, cols: std::ops::RangeInclusive<usize>) -> Vec<u16> {
+    cols.map(|col| h.state.col_width(col)).collect()
+}
+
+/// 以使用者路徑建立合併（Visual 選取 + `M`）；游標落回錨點。
+fn merge_region(h: &mut Harness, top: usize, left: usize, bottom: usize, right: usize) {
+    select_rect(h, top, left, bottom, right);
+    h.press(KeyCode::Char('M'));
+    assert_eq!(
+        h.state.mode(),
+        Mode::Normal,
+        "M must merge and leave Visual"
+    );
+}
+
+#[test]
+fn autofit_normal_merge_anchor_expands_to_every_column_and_grows_to_fit() {
+    // A1:C1 的標題寬 40、三欄基礎寬 12/12/12；缺口 4 平均分攤，餘數給最左欄。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, &"T".repeat(40));
+    merge_region(&mut h, 0, 0, 0, 2);
+    let after_merge = h.state.undo_depth();
+
+    // 以欄為界、與游標列無關：游標在合併外的 B2，仍作用 A:C。
+    h.place_cursor(1, 1);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=2), [14, 13, 13]);
+    assert_eq!(h.state.status(), Some("自動適寬 3 欄"));
+    assert_eq!(h.state.undo_depth(), after_merge + 1);
+
+    // 第二次先回落基礎寬、再由同一條約束長回：欄寬未變、不入 undo。
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=2), [14, 13, 13]);
+    assert_eq!(h.state.status(), Some("欄寬未變"));
+    assert_eq!(h.state.undo_depth(), after_merge + 1);
+}
+
+#[test]
+fn autofit_normal_single_column_merge_sizes_the_column_from_the_anchor() {
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, &"v".repeat(20));
+    merge_region(&mut h, 0, 0, 2, 0);
+
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(h.state.col_width(0), 20);
+    assert_eq!(h.state.status(), Some("自動適寬 A → 20"));
+    assert_eq!(h.state.col_width(1), crate::model::DEFAULT_COL_WIDTH);
+}
+
+#[test]
+fn autofit_visual_expands_through_a_merge_to_unselected_columns() {
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 1, &"W".repeat(60));
+    merge_region(&mut h, 0, 1, 0, 3); // B1:D1
+
+    // 在合併外的列選 A:B：欄是量測邊界，列無關。
+    select_rect(&mut h, 1, 0, 1, 1);
+    assert_eq!(h.state.selected_bounds(), (1, 0, 1, 1));
+    press_autofit(&mut h);
+
+    // 目標擴張到 A:D；B:D 吸收缺口 60-36=24（每欄 +8），A 保持預設寬。
+    assert_eq!(widths(&h, 0..=3), [12, 20, 20, 20]);
+    assert_eq!(h.state.status(), Some("自動適寬 3 欄"));
+}
+
+#[test]
+fn autofit_merge_constraint_never_touches_a_region_that_fits() {
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "abc");
+    put_text(&mut h, 1, 0, "abcdef");
+    put_text(&mut h, 1, 1, "12");
+    merge_region(&mut h, 0, 0, 0, 2);
+
+    // 基礎寬已是 6/4/12，區域和 22 遠大於錨點寬 3：約束不得增減任何一欄。
+    h.stage_col_width(0, 6);
+    h.stage_col_width(1, 4);
+    h.stage_col_width(2, 12);
+    let undo = h.state.undo_depth();
+    h.place_cursor(1, 1);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=2), [6, 4, 12]);
+    assert_eq!(h.state.status(), Some("欄寬未變"));
+    assert_eq!(h.state.undo_depth(), undo);
+}
+
+#[test]
+fn autofit_merge_with_an_empty_anchor_changes_nothing() {
+    let mut h = Harness::new(80, 20);
+    merge_region(&mut h, 0, 0, 0, 2);
+    let undo = h.state.undo_depth();
+
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=2), [12, 12, 12]);
+    assert_eq!(h.state.status(), Some("欄寬未變"));
+    assert_eq!(h.state.undo_depth(), undo);
+}
+
+#[test]
+fn autofit_shared_merge_columns_are_processed_in_row_major_order() {
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, &"a".repeat(40));
+    merge_region(&mut h, 0, 0, 0, 2); // A1:C1
+    put_text(&mut h, 1, 2, &"b".repeat(50));
+    merge_region(&mut h, 1, 2, 1, 4); // C2:E2
+
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+
+    // 目標 A 經共用欄 C 擴張到 A:E；列主序先 A1:C1（14/13/13）再 C2:E2
+    // （C 再 +5、D/E 各 +4），就地累積。
+    assert_eq!(widths(&h, 0..=4), [14, 13, 18, 16, 16]);
+    assert_eq!(h.state.status(), Some("自動適寬 5 欄"));
+    assert!(
+        widths(&h, 0..=2).iter().sum::<u16>() >= 40,
+        "the first region must fit its anchor"
+    );
+    assert!(
+        widths(&h, 2..=4).iter().sum::<u16>() >= 50,
+        "the second region must fit its anchor"
+    );
+}
+
+#[test]
+fn autofit_expansion_follows_merges_to_the_left() {
+    // 目標 D1 先碰到 B2:D2，擴張後才碰到共用的 B/C 欄上的 A1:C1：固定點是
+    // A:D。單趟掃描若跳過「當時在左側」的 A:C，不但是錯的目標，還會讓
+    // 約束階段對 A:C 算出負的索引。
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, "a");
+    merge_region(&mut h, 0, 0, 0, 2); // A1:C1
+    put_text(&mut h, 1, 1, &"W".repeat(60));
+    merge_region(&mut h, 1, 1, 1, 3); // B2:D2
+
+    h.place_cursor(0, 3);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=3), [12, 20, 20, 20]);
+    assert_eq!(h.state.status(), Some("自動適寬 3 欄"));
+}
+
+#[test]
+fn colon_g_equals_applies_merge_constraints_across_the_used_range() {
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, &"a".repeat(40));
+    merge_region(&mut h, 0, 0, 0, 2); // A1:C1
+    put_text(&mut h, 1, 3, "xyz"); // D2 extends the used range
+
+    assert!(!type_cmd(&mut h, "g="));
+    assert_eq!(widths(&h, 0..=3), [14, 13, 13, 4]);
+    assert_eq!(h.state.status(), Some("自動適寬 4 欄"));
+}
+
+#[test]
+fn autofit_dot_records_the_pre_expansion_column_count() {
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, &"a".repeat(30));
+    merge_region(&mut h, 0, 0, 0, 1); // A1:B1 fits to 15/15
+    put_text(&mut h, 4, 3, "d");
+    put_text(&mut h, 4, 4, &"e".repeat(20));
+
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=1), [15, 15]);
+    assert_eq!(h.state.status(), Some("自動適寬 2 欄"));
+
+    // `.` 記的是擴張前的 1 欄：在 D5 只調 D，E 不跟著被吃進來。
+    h.place_cursor(4, 3);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(h.state.col_width(3), 4);
+    assert_eq!(h.state.col_width(4), crate::model::DEFAULT_COL_WIDTH);
+    assert_eq!(h.state.status(), Some("自動適寬 D → 4"));
+    assert_eq!(widths(&h, 0..=1), [15, 15], "the old span is not replayed");
+}
+
+#[test]
+fn autofit_dot_rederives_merge_expansion_at_the_new_cursor() {
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, &"a".repeat(30));
+    merge_region(&mut h, 0, 0, 0, 1); // A1:B1
+    put_text(&mut h, 3, 2, &"b".repeat(30));
+    merge_region(&mut h, 3, 2, 3, 3); // C4:D4
+
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=1), [15, 15]);
+    assert_eq!(widths(&h, 2..=3), [12, 12], "outside the target");
+
+    // 在新游標 C4 重新推導擴張（C:D），不是重播 A:B 的舊欄數。
+    h.place_cursor(3, 2);
+    h.press(KeyCode::Char('.'));
+    assert_eq!(widths(&h, 0..=1), [15, 15], "the old region is untouched");
+    assert_eq!(widths(&h, 2..=3), [15, 15]);
+    assert_eq!(h.state.status(), Some("自動適寬 2 欄"));
+}
+
+#[test]
+fn autofit_merge_widths_undo_as_one_clean_commit() {
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, &"a".repeat(40));
+    merge_region(&mut h, 0, 0, 0, 2);
+    let saved = save_baseline(&mut h);
+    let undo = h.state.undo_depth();
+
+    h.place_cursor(0, 0);
+    press_autofit(&mut h);
+    assert_eq!(widths(&h, 0..=2), [14, 13, 13]);
+    assert_eq!(h.state.undo_depth(), undo + 1, "one undo entry");
+    assert!(!h.state.is_dirty(), "column widths are view state");
+
+    h.press(KeyCode::Char('u'));
+    assert_eq!(widths(&h, 0..=2), [12, 12, 12]);
+    assert!(!h.state.is_dirty());
+    let _ = std::fs::remove_file(&saved);
 }
