@@ -369,7 +369,7 @@ fn colon_w_with_a_new_target_warns_once_then_writes() {
 }
 
 #[test]
-fn document_swap_and_force_quit_reset_the_rebuild_warning() {
+fn document_swap_resets_the_rebuild_warning() {
     let dir = TempDir::new("rebuild-reset");
     let first = write_open_xlsx(&dir, "first.xlsx");
     let second = write_open_xlsx(&dir, "second.xlsx");
@@ -398,12 +398,6 @@ fn document_swap_and_force_quit_reset_the_rebuild_warning() {
         Some(format!("已存檔 {}", fresh.display()).as_str())
     );
     assert!(fresh.exists());
-
-    // `:q!`：明示丟棄文件，警告狀態重設。
-    assert!(!type_cmd(&mut h, &format!("e {}", first.display())));
-    assert!(h.state.save_rebuild_warning_pending());
-    assert!(type_cmd(&mut h, "q!"), ":q! must quit");
-    assert!(!h.state.save_rebuild_warning_pending());
 }
 
 #[test]

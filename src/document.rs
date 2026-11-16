@@ -1,10 +1,15 @@
-//! 文件：一份文件的識別（活頁簿、作用中工作表、存檔目標、寫出慣例與基準）。
+//! 文件：一份文件的識別（活頁簿、作用中工作表、存檔目標、寫出慣例、基準與
+//! 兩種存檔揭露）。
 //!
 //! `Document` 是「一份文件」的唯一擁有者，欄位全部私有：`app` 只能經
 //! [`Document::install`] 建構、經 [`Document::record_write`] 認領一次成功
 //! 的寫出，其餘存取都是唯讀查詢或活頁簿內容的借出。識別欄位（基準、存檔
-//! 目標、寫出慣例）沒有 setter，所以「換文件忘了換基準」是編譯錯誤，不是
-//! 安靜的漂移。
+//! 目標、寫出慣例、揭露）沒有 setter，所以「換文件忘了換基準」是編譯錯誤，
+//! 不是安靜的漂移。
+//!
+//! 揭露只存事實、不存句子（文案留在畫面層）：[`SourceDisclosure`] 屬於
+//! 文件（每份文件一次，版本由安裝時的事實定案），[`ContentKey`] 屬於內容
+//! （以內容世代與作用中工作表為鍵，一變就重新計算）。
 //!
 //! 這個模組不做 I/O，也不依賴 `load`／`io`／`ui` 或讀取器的型別：`Install`
 //! 只收扁平事實。跨層只許 `app` 呼叫 `document`；`document` 只依賴 `model`、
@@ -16,8 +21,45 @@ use crate::commit;
 use crate::encoding::WriteConvention;
 use crate::model::Workbook;
 
+/// 來源的事實（#185）：這次載入的來源能力決定重建會丟掉什麼。
+///
+/// 版本在安裝時由載入端定案（xlsx 家族讀得到合併；xlsb／ods 不讀來源
+/// 合併），**不**從存檔目標推導。每份文件至多揭露一次，顯示即消耗。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceDisclosure {
+    /// 來源支援合併讀取：值、公式與合併都保留。
+    KeepMerges,
+    /// 來源不讀合併：來源的合併不保留。
+    DropSourceMerges,
+}
+
+/// 內容的事實（#185）：CSV 寫出的損失是對哪一份內容算的。
+///
+/// `revision` 是內容世代；`sheet` 是將被寫出的作用中工作表。工作表切換
+/// 不換內容世代，但損失是對該表算的，所以鍵必須含它——只含世代就會靜默
+/// 寫出一張從未被揭露損失的表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentKey {
+    /// 內容世代（提交、undo／redo、換文件遞增；存檔不變）。
+    pub(crate) revision: u64,
+    /// 將被寫出的作用中工作表索引。
+    pub(crate) sheet: usize,
+}
+
+/// 一次成功寫出的種類（#185）：認領時只兌現對應的那一種揭露。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// xlsx 家族寫出：不動寫出慣例，清掉來源的事實。
+    Xlsx,
+    /// CSV 寫出：更新寫出慣例，並把內容的事實結算到剛寫出的鍵。
+    Csv {
+        /// 這次寫出的內容鍵。
+        content: ContentKey,
+    },
+}
+
 /// 一份文件的識別：活頁簿、作用中工作表、存檔目標、寫出慣例、上次寫出時的
-/// 檔案內容（未存檔比對的基準）與由比對推導的髒快取。
+/// 檔案內容（未存檔比對的基準）、由比對推導的髒快取與兩種存檔揭露。
 ///
 /// `sheet` 跟著活頁簿走：它是活頁簿集合的索引，索引與集合分屬兩個型別就沒
 /// 有人維持 `sheet < sheets.len()`。髒快取保留是因為畫面每幀都讀
@@ -35,13 +77,20 @@ pub(crate) struct Document {
     saved_content: commit::FileContent,
     /// 目前檔案內容是否與基準不同（快取；唯一查詢是 [`Document::is_dirty`]）。
     unsaved: bool,
+    /// 來源的事實（#185）：每份文件一次，顯示即消耗。
+    source_disclosure: Option<SourceDisclosure>,
+    /// 內容的事實（#185）：已揭露的內容鍵；成功寫出後結算到剛寫出的鍵。
+    ///
+    /// 永遠不回到 `None` 以外的語義：同一份內容換 csv 目標不再揭露（結算
+    /// 不是清除），內容或工作表一變才因鍵不同而重新計算。
+    content_disclosure: Option<ContentKey>,
 }
 
 /// 安裝一份文件的扁平事實。
 ///
 /// 四個具名建構子對應四條進入文件的路徑；呼叫端只描述事實（活頁簿、目標、
-/// 慣例、基準），預設值留在建構子裡：未給基準時是活頁簿自身的投影，未給
-/// 慣例時是 UTF-8／無 BOM／LF。`Document::install` 是唯一建構子。
+/// 慣例、基準、來源的揭露），預設值留在建構子裡：未給基準時是活頁簿自身的
+/// 投影，未給慣例時是 UTF-8／無 BOM／LF。`Document::install` 是唯一建構子。
 pub(crate) enum Install {
     /// 開啟既有檔案：基準是活頁簿自身的投影。
     Opened {
@@ -51,6 +100,8 @@ pub(crate) enum Install {
         path: PathBuf,
         /// 來源的寫出慣例。
         convention: WriteConvention,
+        /// 來源的事實（版本由載入定案；CSV 為 `None`）。
+        notice: Option<SourceDisclosure>,
     },
     /// 空白新檔：基準是空白活頁簿的投影，慣例是預設值。
     Blank {
@@ -67,11 +118,13 @@ pub(crate) enum Install {
         convention: WriteConvention,
         /// 存檔目標（原路徑）。
         path: PathBuf,
+        /// 來源的事實（復原讀 xlsx autosave，固定「保留合併」）。
+        notice: Option<SourceDisclosure>,
     },
     /// 當機還原另存：基準是剛寫出的活頁簿投影。
     ///
     /// #183 的六個安裝者仍走相容接縫（另存走 `Recovered` 語意）；
-    /// #184 把另存接上這個入口。
+    /// #184 把另存接上這個入口。另存是新寫出的文件，沒有來源的揭露。
     #[allow(dead_code)]
     SavedAs {
         /// 寫出的活頁簿。
@@ -86,12 +139,18 @@ pub(crate) enum Install {
 }
 
 impl Install {
-    /// 開啟既有檔案；基準由活頁簿投影得出。
-    pub(crate) fn opened(workbook: Workbook, path: PathBuf, convention: WriteConvention) -> Self {
+    /// 開啟既有檔案；基準由活頁簿投影得出，來源的事實由載入端描述。
+    pub(crate) fn opened(
+        workbook: Workbook,
+        path: PathBuf,
+        convention: WriteConvention,
+        notice: Option<SourceDisclosure>,
+    ) -> Self {
         Self::Opened {
             workbook,
             path,
             convention,
+            notice,
         }
     }
 
@@ -100,18 +159,20 @@ impl Install {
         Self::Blank { path }
     }
 
-    /// 當機還原取回；基準與慣例由呼叫端描述。
+    /// 當機還原取回；基準、慣例與來源的事實由呼叫端描述。
     pub(crate) fn recovered(
         workbook: Workbook,
         baseline: commit::FileContent,
         convention: WriteConvention,
         path: PathBuf,
+        notice: Option<SourceDisclosure>,
     ) -> Self {
         Self::Recovered {
             workbook,
             baseline,
             convention,
             path,
+            notice,
         }
     }
 
@@ -137,32 +198,34 @@ impl Document {
     ///
     /// 這是唯一的建構子；作用中工作表一律從第 0 張起（換文件回到第一張）。
     pub(crate) fn install(install: Install) -> Self {
-        let (workbook, save_target, write_convention, saved_content) = match install {
+        let (workbook, save_target, write_convention, saved_content, notice) = match install {
             Install::Opened {
                 workbook,
                 path,
                 convention,
+                notice,
             } => {
                 let baseline = commit::file_content(&workbook);
-                (workbook, Some(path), convention, baseline)
+                (workbook, Some(path), convention, baseline, notice)
             }
             Install::Blank { path } => {
                 let workbook = Workbook::new();
                 let baseline = commit::file_content(&workbook);
-                (workbook, path, WriteConvention::default(), baseline)
+                (workbook, path, WriteConvention::default(), baseline, None)
             }
             Install::Recovered {
                 workbook,
                 baseline,
                 convention,
                 path,
-            }
-            | Install::SavedAs {
+                notice,
+            } => (workbook, Some(path), convention, baseline, notice),
+            Install::SavedAs {
                 workbook,
                 baseline,
                 convention,
                 path,
-            } => (workbook, Some(path), convention, baseline),
+            } => (workbook, Some(path), convention, baseline, None),
         };
         let mut document = Self {
             workbook,
@@ -171,6 +234,8 @@ impl Document {
             write_convention,
             saved_content,
             unsaved: false,
+            source_disclosure: notice,
+            content_disclosure: None,
         };
         document.refresh_dirty();
         document
@@ -238,6 +303,34 @@ impl Document {
         self.write_convention
     }
 
+    /// 取出並消耗來源的事實（顯示即消耗：第一次 `:w` 只警告、不寫）。
+    ///
+    /// xlsx 家族目標的路徑由畫面層決定文案；`Document` 只回事實。
+    pub(crate) fn take_source_disclosure(&mut self) -> Option<SourceDisclosure> {
+        self.source_disclosure.take()
+    }
+
+    /// 這份內容（內容世代＋作用中工作表）的 CSV 損失是否還沒揭露過。
+    ///
+    /// 同一份內容換任何 csv 目標都算已揭露；內容或工作表一變，鍵就不同。
+    pub(crate) fn content_disclosure_needed(&self, key: ContentKey) -> bool {
+        self.content_disclosure != Some(key)
+    }
+
+    /// 記錄這次已揭露的內容鍵（尚未成功寫出也可以先記）。
+    ///
+    /// 成功寫出時再由 [`Document::record_write`] 結算到剛寫出的鍵；失敗
+    /// 不清，否則同一份內容換目標會重新揭露。
+    pub(crate) fn note_content_disclosure(&mut self, key: ContentKey) {
+        self.content_disclosure = Some(key);
+    }
+
+    /// 來源的事實是否還在等待顯示（測試查詢；#186 改名）。
+    #[cfg(test)]
+    pub(crate) fn source_disclosure_pending(&self) -> bool {
+        self.source_disclosure.is_some()
+    }
+
     /// 目前檔案內容是否與基準不同（快取答案；畫面與 `:q` 都讀這個）。
     pub(crate) fn is_dirty(&self) -> bool {
         self.unsaved
@@ -251,15 +344,30 @@ impl Document {
         self.unsaved = commit::file_content(&self.workbook) != self.saved_content;
     }
 
-    /// 寫出成功後的唯一認領：更新基準、存檔目標與寫出慣例。
+    /// 寫出成功後的唯一認領：更新基準、存檔目標，並兌現這次寫出的那一種
+    /// 揭露。
     ///
     /// 寫出前的拒絕與揭露序列不在這裡（那是存檔計畫）；失敗時呼叫端不呼
     /// 叫，所以基準與目標只在成功後才移動。`convention` 是這次寫出的慣例：
-    /// xlsx 的寫出忽略慣例，呼叫端傳入目前慣例，因此等於不變。
-    pub(crate) fn record_write(&mut self, target: &Path, convention: WriteConvention) {
+    /// 只有 CSV 會把它變成文件的慣例，xlsx 寫出忽略慣例。`written` 決定兌現
+    /// 哪一種揭露：xlsx 清掉來源的事實（直接 `save()` 不經顯示也需要）；
+    /// CSV 把內容的事實結算到剛寫出的鍵，**不清成 `None`**——否則同一份
+    /// 內容換下一個 csv 目標會重新揭露。兩種揭露互不消耗。
+    pub(crate) fn record_write(
+        &mut self,
+        target: &Path,
+        convention: WriteConvention,
+        written: Written,
+    ) {
         self.saved_content = commit::file_content(&self.workbook);
         self.save_target = Some(target.to_path_buf());
-        self.write_convention = convention;
+        match written {
+            Written::Xlsx => self.source_disclosure = None,
+            Written::Csv { content } => {
+                self.write_convention = convention;
+                self.content_disclosure = Some(content);
+            }
+        }
         self.refresh_dirty();
     }
 
