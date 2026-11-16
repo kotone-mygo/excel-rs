@@ -16,7 +16,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
-use crate::document::{Document, Install};
+use crate::document::{ContentKey, Document, Install, SourceDisclosure, Written};
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::encoding::{
     EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
@@ -57,22 +57,13 @@ pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
     "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
 
 /// 一次性重建警告的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
-/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RebuildWarning {
-    /// 來源支援合併讀取：值、公式與合併都保留。
-    KeepMerges,
-    /// 來源不讀合併：來源的合併不保留。
-    DropSourceMerges,
-}
-
-impl RebuildWarning {
-    /// 顯示在狀態列的一句話（100 欄內）。
-    fn message(self) -> &'static str {
-        match self {
-            Self::KeepMerges => SAVE_REBUILD_WARNING,
-            Self::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
-        }
+/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。事實存在
+/// [`Document`]（[`SourceDisclosure`]），文案由 [`source_disclosure_message`]
+/// 對應到這裡的常數。
+fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
+    match disclosure {
+        SourceDisclosure::KeepMerges => SAVE_REBUILD_WARNING,
+        SourceDisclosure::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
     }
 }
 
@@ -82,22 +73,22 @@ impl RebuildWarning {
 /// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
 /// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本只看來源 reader 的合併
 /// 能力（[`crate::format::Format::reads_merges`]）。
-fn rebuild_warning_for(path: &Path) -> Option<RebuildWarning> {
+fn rebuild_warning_for(path: &Path) -> Option<SourceDisclosure> {
     if crate::format::Format::is_csv(path) {
         return None;
     }
     Some(if crate::format::Format::from_path(path).reads_merges() {
-        RebuildWarning::KeepMerges
+        SourceDisclosure::KeepMerges
     } else {
-        RebuildWarning::DropSourceMerges
+        SourceDisclosure::DropSourceMerges
     })
 }
 
 /// 當機復原的重建警告（#154、#169）：取回的內容存回主檔同樣會重建；復原
 /// 讀的是 xlsx autosave，合併一定讀得到，所以固定用「保留合併」版，即使
 /// 主檔格式原本不讀合併。CSV 沒有樣式可丟，不提示。
-fn recovery_rebuild_warning(path: &Path) -> Option<RebuildWarning> {
-    (!crate::format::Format::is_csv(path)).then_some(RebuildWarning::KeepMerges)
+fn recovery_rebuild_warning(path: &Path) -> Option<SourceDisclosure> {
+    (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMerges)
 }
 
 /// CSV 存檔警告（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
@@ -907,12 +898,6 @@ pub struct AppState {
     /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
     /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
     paste_unconfirmed: bool,
-    /// 一次性存檔重建警告（#165、#169）：載入時記下版本；第一次 `:w`／
-    /// `:wq` 顯示後清除，換文件時重設。版本不從存檔目標推導。
-    save_rebuild_warning: Option<RebuildWarning>,
-    /// CSV 寫出警告待確認（#166）：這次寫出會丟公式或多表時設；下一次
-    /// `:w` 直接寫出，成功後清除。
-    csv_save_warning_pending: bool,
     /// 上次自動暫存到期判定的時間（session／換文件／`:w` 成功起算，#153）。
     last_autosave_tick: SystemTime,
     /// 上次已報告的自動暫存失敗原因（同原因不重複洗版；成功後清）。
@@ -989,8 +974,6 @@ impl AppState {
             editor: None,
             range_edit: None,
             paste_unconfirmed: false,
-            save_rebuild_warning: None,
-            csv_save_warning_pending: false,
             last_autosave_tick: SystemTime::now(),
             autosave_failure_reason: None,
             autosave_unnamed_prompted: false,
@@ -1036,6 +1019,16 @@ impl AppState {
     /// 作用中工作表索引（文件維持 `sheet < sheets.len()`）。
     fn sheet(&self) -> usize {
         self.document.sheet()
+    }
+
+    /// 目前內容的 CSV 揭露鍵：內容世代＋將被寫出的作用中工作表。
+    ///
+    /// 工作表切換不換內容世代，但 CSV 損失是對這張表算的，所以鍵含它。
+    fn content_key(&self) -> ContentKey {
+        ContentKey {
+            revision: self.content_revision,
+            sheet: self.document.sheet(),
+        }
     }
 
     /// 位址空間的列數（Excel grid；ADR-0024）。
@@ -1219,7 +1212,7 @@ impl AppState {
     /// 存檔重建警告是否待顯示（測試查詢；#165、#169）。
     #[cfg(test)]
     pub fn save_rebuild_warning_pending(&self) -> bool {
-        self.save_rebuild_warning.is_some()
+        self.document.source_disclosure_pending()
     }
 
     /// Vim 開關（測試查詢）。
@@ -3891,15 +3884,17 @@ impl AppState {
         let outcome = crate::io::save_workbook_and_clear_autosave(self.workbook(), path, options)
             .map_err(|e| e.to_string())?;
         // 先寫檔成功，才認領基準、存檔目標與寫出慣例；失敗保留舊識別與髒狀態。
-        self.document.record_write(path, convention);
-        // #165、#166、#169：兩條警告路徑只在各自的目標寫成功後消耗，互不
-        // 污染。CSV 寫出不重建來源，不動 xlsx 的重建警告；xlsx 寫出成功才
-        // 代表這份文件的重建提示已用過，也不動 CSV 的確認旗標。
-        if is_csv {
-            self.csv_save_warning_pending = false;
+        let written = if is_csv {
+            Written::Csv {
+                content: self.content_key(),
+            }
         } else {
-            self.save_rebuild_warning = None;
-        }
+            Written::Xlsx
+        };
+        self.document.record_write(path, convention, written);
+        // 存檔揭露的消耗順序：#165、#169 的來源事實（xlsx）在顯示時就
+        // `.take()` 消耗，比寫出早一步；#166 的內容事實（CSV）在寫出成功後
+        // 結算到剛寫出的內容鍵。兩者互不消耗。
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
         self.autosave_failure_reason = None;
@@ -3979,17 +3974,19 @@ impl AppState {
     /// （#91）。
     ///
     /// 六個安裝者這一票仍以扁平事實呼叫這個接縫（#184 才直接傳 `Install`）；
-    /// 未存檔基準由 [`Install::opened`] 以活頁簿投影得出。換文件本身不入復
-    /// 原棧，故清空 undo／redo 與編輯階段狀態。剪貼簿、搜尋字串、vim 與自動
-    /// 換行開關不屬於文件，一律保留。
+    /// 未存檔基準由 [`Install::opened`] 以活頁簿投影得出，來源的揭露由
+    /// 載入端以 `notice` 描述。換文件本身不入復原棧，故清空 undo／redo 與
+    /// 編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，一律
+    /// 保留。
     fn replace_document(
         &mut self,
         workbook: Workbook,
         path: Option<PathBuf>,
         convention: WriteConvention,
+        notice: Option<SourceDisclosure>,
     ) {
         let install = match path {
-            Some(path) => Install::opened(workbook, path, convention),
+            Some(path) => Install::opened(workbook, path, convention, notice),
             // 無路徑的換文件只有未命名新檔：簿與慣例都是空白預設。
             None => {
                 debug_assert_eq!(workbook, Workbook::new());
@@ -4004,18 +4001,20 @@ impl AppState {
     ///
     /// 當機還原的「取回」用主檔內容當基準（主檔讀不到則用空白簿），所以
     /// 取回的內容會顯示 `[+]`、`:q` 被擋；其餘重置與 [`Self::replace_document`]
-    /// 完全相同。
+    /// 完全相同。`notice` 是來源的揭露（復原固定「保留合併」版；另存為
+    /// `None`）。
     fn replace_document_with_baseline(
         &mut self,
         workbook: Workbook,
         path: Option<PathBuf>,
         saved_content: commit::FileContent,
         convention: WriteConvention,
+        notice: Option<SourceDisclosure>,
     ) {
         // 這個變體的呼叫端都有存檔目標（取回、另存）；保持空白預設兜底。
         debug_assert!(path.is_some(), "baseline installs have a save target");
         let install = match path {
-            Some(path) => Install::recovered(workbook, saved_content, convention, path),
+            Some(path) => Install::recovered(workbook, saved_content, convention, path, notice),
             None => Install::blank(None),
         };
         self.install_document(install);
@@ -4024,14 +4023,10 @@ impl AppState {
     /// 換上已安裝的文件，並重設屬於舊文件的工作階段狀態。
     ///
     /// 文件識別（活頁簿、作用中工作表、存檔目標、寫出慣例、基準、髒快取）
-    /// 全部由 [`Document::install`] 一次換上；這裡只碰工作階段。存檔揭露這
-    /// 一票仍留在 `AppState`（#185 搬進文件），所以仍在換文件時重設生命週期。
+    /// 與兩種存檔揭露全部由 [`Document::install`] 一次換上；這裡只碰工作
+    /// 階段。
     fn install_document(&mut self, install: Install) {
         self.document = Document::install(install);
-        self.csv_save_warning_pending = false;
-        // #165、#169：換文件是新的重建警告生命週期；載入端（含復原）在
-        // 成功後重新設定版本，空白簿維持不提示。
-        self.save_rebuild_warning = None;
         // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
         self.mark_content_changed();
         // 載入一律從 A1 起（文件安裝時作用中工作表已是第 0 張）；A1 不可能
@@ -4127,16 +4122,21 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
-                let warning = rebuild_warning_for(&path);
+                let notice = rebuild_warning_for(&path);
                 let convention = loaded.write_convention.unwrap_or_default();
-                self.replace_document(loaded.workbook, Some(path), convention);
-                // #165、#169：載入成功才設；版本依來源能力定案。
-                self.save_rebuild_warning = warning;
+                self.replace_document(loaded.workbook, Some(path), convention, notice);
+                // #165、#169：揭露版本已由 `notice` 隨文件安裝定案（不從
+                // 存檔目標推導）；這裡只負責狀態列。
                 self.set_status(status);
             }
             Admitted::New(path) => {
                 let status = format!("新檔：{}", path.display());
-                self.replace_document(Workbook::new(), Some(path), WriteConvention::default());
+                self.replace_document(
+                    Workbook::new(),
+                    Some(path),
+                    WriteConvention::default(),
+                    None,
+                );
                 self.set_status(status);
             }
         }
@@ -4148,7 +4148,7 @@ impl AppState {
     /// `forced`（`:new!`）成功後清舊文件的暫存檔：強制換文件等於明示丟棄（#155）。
     pub(crate) fn new_untitled(&mut self, forced: Forced) {
         let previous = self.document.save_target().map(Path::to_path_buf);
-        self.replace_document(Workbook::new(), None, WriteConvention::default());
+        self.replace_document(Workbook::new(), None, WriteConvention::default(), None);
         self.clear_replaced_autosave(forced, previous.as_deref(), None);
         self.set_status("新檔：未命名".to_string());
     }
@@ -4274,22 +4274,25 @@ impl AppState {
     /// 顯示、這次不寫。
     ///
     /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
-    /// 修掉的消耗順序）。兩條路徑互不污染：`.xlsx` 目標用載入時定案的
-    /// 一次性重建警告（[`RebuildWarning`]）；`.csv` 目標只在這次寫出會丟
-    /// 公式、多表或作用中工作表的合併時警告，確認旗標留到該目標成功存檔
-    /// 才清。
+    /// 修掉的消耗順序）。兩種揭露互不污染，消耗順序不同：`.xlsx` 目標用
+    /// 文件記住的來源事實（[`SourceDisclosure`]），顯示即 `.take()` 消耗；
+    /// `.csv` 目標只在這次寫出會丟公式、多表或作用中工作表的合併時警告，
+    /// 以 `(內容世代, 作用中工作表)` 為鍵記下已揭露，內容或工作表一變就
+    /// 重新計算。CSV 的鍵在寫出成功後由 [`Document::record_write`] 結算到
+    /// 剛寫出的內容；顯示本身不消耗另一種揭露。
     fn take_save_warning(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
-            if self.csv_save_warning_pending {
+            let key = self.content_key();
+            if !self.document.content_disclosure_needed(key) {
                 return None;
             }
             let warning = csv_save_warning(self.workbook(), self.sheet())?;
-            self.csv_save_warning_pending = true;
+            self.document.note_content_disclosure(key);
             Some(warning)
         } else {
-            self.save_rebuild_warning
-                .take()
-                .map(|warning| warning.message().to_string())
+            self.document
+                .take_source_disclosure()
+                .map(|disclosure| source_disclosure_message(disclosure).to_string())
         }
     }
 
@@ -4406,10 +4409,6 @@ impl AppState {
                 }
             }
             "q!" => {
-                // #165、#166、#169：明示丟棄文件，兩種存檔警告的生命週期
-                // 隨文件結束。
-                self.save_rebuild_warning = None;
-                self.csv_save_warning_pending = false;
                 self.clear_current_autosave();
                 true
             }
@@ -4919,15 +4918,16 @@ impl AppState {
                         ),
                     };
                 self.recovery = None;
+                let notice = recovery_rebuild_warning(&original);
                 self.replace_document_with_baseline(
                     workbook,
                     Some(original.clone()),
                     baseline,
                     convention,
+                    notice,
                 );
                 // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
                 // xlsx autosave，合併一定在，所以固定用「保留合併」版。
-                self.save_rebuild_warning = recovery_rebuild_warning(&original);
                 // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
                 self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
                 self.set_status(recovered_status(&original));
@@ -5067,6 +5067,7 @@ impl AppState {
                     Some(target.clone()),
                     baseline,
                     convention,
+                    None,
                 );
                 // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
                 // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
