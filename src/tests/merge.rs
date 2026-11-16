@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyModifiers};
 use rust_xlsxwriter::{Format, Workbook as XlsxWorkbook};
 
-use crate::model::{DEFAULT_COL_WIDTH, MergeRect};
+use crate::model::MergeRect;
 
 use crate::test_support::*;
 use crate::vim::Mode;
@@ -92,43 +92,34 @@ fn g_and_dollar_snap_to_the_anchor_when_the_used_range_target_is_covered() {
 }
 
 #[test]
-fn autofit_columns_skips_merged_anchor_text() {
-    // 合併 A1:C1 的標題很長；`g=` 只看得到 A2 的內容，不得被標題撐爆。
-    let path = write_merge_fixture(
-        "autofit_g.xlsx",
-        &[(
-            0,
-            0,
-            0,
-            2,
-            "a very long merged title that must not widen column A",
-        )],
-        &[(1, 0, "abc")],
-    );
+fn autofit_normal_fits_a_loaded_merged_anchor_across_the_region() {
+    // 合併 A1:C1 的標題寬 53；A2 的 "abc" 給 A 欄基礎寬 4，B/C 空欄為預設 12。
+    // 缺口 25 分攤成 A +9（含餘數）、B/C 各 +8，區域和剛好 53（#176）。
+    let title = "T".repeat(53);
+    let path = write_merge_fixture("autofit_g.xlsx", &[(0, 0, 0, 2, &title)], &[(1, 0, "abc")]);
     let mut h = open_fixture(&path);
     let _ = std::fs::remove_file(&path);
 
     h.place_cursor(1, 0);
     press_autofit(&mut h);
     assert_eq!(
-        h.state.col_width(0),
-        crate::model::MIN_COL_WIDTH,
-        "the merged title must not participate in g="
+        (
+            h.state.col_width(0),
+            h.state.col_width(1),
+            h.state.col_width(2)
+        ),
+        (13, 20, 20),
+        "a loaded merge's anchor text sizes every column it spans"
     );
 }
 
 #[test]
-fn autofit_used_range_skips_merged_anchor_text() {
-    // `:g=` 掃使用範圍（含合併矩形）的每一欄；合併錨點的文字要跳過。
+fn autofit_used_range_fits_a_loaded_merged_anchor_across_the_region() {
+    // `:g=` 掃使用範圍（含合併矩形）的每一欄，套用與按鍵 `g=` 相同的約束。
+    let title = "T".repeat(53);
     let path = write_merge_fixture(
         "autofit_used.xlsx",
-        &[(
-            0,
-            0,
-            0,
-            2,
-            "a very long merged title that must not widen column A",
-        )],
+        &[(0, 0, 0, 2, &title)],
         &[(1, 0, "abc")],
     );
     let mut h = open_fixture(&path);
@@ -136,14 +127,13 @@ fn autofit_used_range_skips_merged_anchor_text() {
 
     assert!(!type_cmd(&mut h, "g="));
     assert_eq!(
-        h.state.col_width(0),
-        crate::model::MIN_COL_WIDTH,
-        ":g= measures only real cells, not merged anchors"
-    );
-    assert_eq!(
-        h.state.col_width(1),
-        DEFAULT_COL_WIDTH,
-        "the empty covered column keeps the default width"
+        (
+            h.state.col_width(0),
+            h.state.col_width(1),
+            h.state.col_width(2)
+        ),
+        (13, 20, 20),
+        ":g= applies the same merge constraint as g="
     );
 }
 

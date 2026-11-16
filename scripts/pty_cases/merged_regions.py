@@ -136,6 +136,50 @@ def case(s, check):
         screen,
     )
 
+    # Auto-fit now lets a merged anchor size the columns it spans (#176):
+    # lengthen the row anchor past the 12-column default, then fit it with `g=`.
+    long_title = "縱向標題合併適寬測試"  # 10 CJK glyphs = 20 display columns
+    s.keys("a")
+    s.type("合併適寬測試")
+    s.keys("Escape")
+    screen = s.screen()
+    check(
+        "the lengthened row anchor is clipped before g=",
+        long_title not in str(screen),
+        screen,
+    )
+    check(
+        "only the first 12 display columns of the row anchor show",
+        screen.cell("A", 3) == "縱向標題合併",
+        screen,
+    )
+
+    # The cursor column also touches the A1:C1 merge, so both merges contribute
+    # target columns: A grows to the row anchor (20) and B refits to B2's "42".
+    s.keys("g", "=")
+    screen = s.screen()
+    check(
+        "g= reports every changed column as one command",
+        "自動適寬 2 欄" in screen.status(),
+        screen,
+    )
+    check(
+        "g= shows the whole row anchor",
+        str(screen).count(long_title) == 1,
+        screen,
+    )
+    check(
+        "the fitted row anchor fills its column",
+        screen.cell("A", 3) == long_title,
+        screen,
+    )
+    for row in (4, 5, 6):
+        check(
+            f"the covered row A{row} stays blank after g=",
+            screen.cell("A", row) == "",
+            screen,
+        )
+
     # `:w` is two-step for a loaded workbook; the second one writes.
     before = _bytes(BOOK)
     s.keys(":", "w", "Enter")
@@ -152,7 +196,7 @@ def case(s, check):
     check("the saved file keeps the column merge", COLUMN_MERGE in saved, screen)
     check("the saved file keeps the row merge", ROW_MERGE in saved, screen)
     check("the saved file keeps the column anchor", "跨欄標題" in shared, screen)
-    check("the saved file keeps the row anchor", "縱向標題" in shared, screen)
+    check("the saved file keeps the row anchor", long_title in shared, screen)
     check("the covered cell B1 is not written", '<c r="B1"' not in saved, screen)
     check("the covered cell C1 is not written", '<c r="C1"' not in saved, screen)
     for row in (4, 5, 6):
@@ -175,7 +219,11 @@ def case(s, check):
     )
     check("the reopened column anchor survives", screen.cell("A", 1) == "跨欄標題", screen)
     check("the reopened column merge is still clipped", screen.cell("B", 1) == "", screen)
-    check("the reopened row anchor survives", screen.cell("A", 3) == "縱向標題", screen)
+    check(
+        "the reopened row anchor survives and is clipped to the default width",
+        screen.cell("A", 3) == "縱向標題合併" and long_title not in str(screen),
+        screen,
+    )
     check("the reopened covered rows stay blank", screen.cell("A", 4) == "", screen)
 
     s.keys("j", "j")
