@@ -638,8 +638,6 @@ struct RecoveryPending {
     error: Option<String>,
     /// 這次換文件是否為強制（`:e!`／`:new!`）；成功後才清舊文件的暫存檔（#155）。
     forced: Forced,
-    /// 舊文件的存檔目標：換文件成功後清它的暫存檔（#155）。
-    previous_target: Option<PathBuf>,
     /// `s` 之後的另存輸入列；`Some` 期間 modal 只編輯路徑（#155）。
     save_as: Option<RecoverySaveAs>,
 }
@@ -951,8 +949,10 @@ impl AppState {
             append_log_line(&format!("WARN {w}"));
         }
         // 啟動先安裝空白文件；`main` 在進終端機前套用命令列初始文件（#90），
-        // 所以這裡的基準就是這本空白活頁簿的檔案內容。
-        Self {
+        // 所以這裡的基準就是這本空白活頁簿的檔案內容。建構子也走唯一的安裝者
+        // （#184）：先建出欄位齊全的狀態，再安裝一次 `Install::blank(None)`；
+        // 第二次安裝不可觀察，只讓啟動不再是第七條沒人記得的入口。
+        let mut state = Self {
             document: Document::install(Install::blank(None)),
             cursor_row: 0,
             cursor_col: 0,
@@ -995,7 +995,9 @@ impl AppState {
             cheat_sheet_scroll: 0,
             cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
             recovery: None,
-        }
+        };
+        state.install_document(Install::blank(None), Forced::No);
+        state
     }
 
     /// 無警告的便捷建立（測試 harness 用）。
@@ -3829,26 +3831,6 @@ impl AppState {
         }
     }
 
-    /// 強制換文件（`:e!`／`:new!`）成功後清被換掉那份文件的暫存檔（#155）。
-    ///
-    /// 只在強制且舊目標不同於新目標時刪除；一般換文件不動任何暫存檔。
-    /// 同路徑 `:e!`（新舊目標相同）由 [`Self::apply_admitted`] 自己清該路徑，
-    /// 因為那是「重載同一個檔、丟棄它的暫存檔」，不是換掉舊文件。刪不掉只
-    /// 寫 log。
-    fn clear_replaced_autosave(
-        &self,
-        forced: Forced,
-        previous: Option<&Path>,
-        new_target: Option<&Path>,
-    ) {
-        if forced == Forced::Yes
-            && let Some(old) = previous
-            && Some(old) != new_target
-        {
-            self.clear_autosave_at(old);
-        }
-    }
-
     /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
     pub fn save(&mut self) -> Result<(), String> {
         let path = self
@@ -3970,62 +3952,23 @@ impl AppState {
         }
     }
 
-    /// 換文件接縫（私有）：安裝一份新文件並重設所有「屬於舊文件」的狀態
-    /// （#91）。
+    /// 唯一的文件安裝者（#184）：換上 `Document`、重設屬於舊文件的工作階段
+    /// 狀態，並在 `forced` 時清被丟棄文件的暫存檔。
     ///
-    /// 六個安裝者這一票仍以扁平事實呼叫這個接縫（#184 才直接傳 `Install`）；
-    /// 未存檔基準由 [`Install::opened`] 以活頁簿投影得出，來源的揭露由
-    /// 載入端以 `notice` 描述。換文件本身不入復原棧，故清空 undo／redo 與
-    /// 編輯階段狀態。剪貼簿、搜尋字串、vim 與自動換行開關不屬於文件，一律
-    /// 保留。
-    fn replace_document(
-        &mut self,
-        workbook: Workbook,
-        path: Option<PathBuf>,
-        convention: WriteConvention,
-        notice: Option<SourceDisclosure>,
-    ) {
-        let install = match path {
-            Some(path) => Install::opened(workbook, path, convention, notice),
-            // 無路徑的換文件只有未命名新檔：簿與慣例都是空白預設。
-            None => {
-                debug_assert_eq!(workbook, Workbook::new());
-                debug_assert_eq!(convention, WriteConvention::default());
-                Install::blank(None)
-            }
-        };
-        self.install_document(install);
-    }
-
-    /// 換文件接縫的基準變體（#154）：未存檔基準可不同於目前的簿。
+    /// 六條進入文件的路徑（啟動、`:e`、`:new <路徑>`、`:new`、當機還原取回、
+    /// 當機還原另存）都只描述事實，換文件要重設什麼只有這一處。文件識別
+    /// （活頁簿、作用中工作表、存檔目標、寫出慣例、基準、髒快取）與兩種存檔
+    /// 揭露全部由 [`Document::install`] 一次換上；這裡只碰工作階段。
     ///
-    /// 當機還原的「取回」用主檔內容當基準（主檔讀不到則用空白簿），所以
-    /// 取回的內容會顯示 `[+]`、`:q` 被擋；其餘重置與 [`Self::replace_document`]
-    /// 完全相同。`notice` 是來源的揭露（復原固定「保留合併」版；另存為
-    /// `None`）。
-    fn replace_document_with_baseline(
-        &mut self,
-        workbook: Workbook,
-        path: Option<PathBuf>,
-        saved_content: commit::FileContent,
-        convention: WriteConvention,
-        notice: Option<SourceDisclosure>,
-    ) {
-        // 這個變體的呼叫端都有存檔目標（取回、另存）；保持空白預設兜底。
-        debug_assert!(path.is_some(), "baseline installs have a save target");
-        let install = match path {
-            Some(path) => Install::recovered(workbook, saved_content, convention, path, notice),
-            None => Install::blank(None),
-        };
-        self.install_document(install);
-    }
-
-    /// 換上已安裝的文件，並重設屬於舊文件的工作階段狀態。
+    /// 換文件本身不入復原棧，故清空 undo／redo 與編輯階段狀態。剪貼簿、搜尋
+    /// 字串、vim 與自動換行開關不屬於文件，一律保留。
     ///
-    /// 文件識別（活頁簿、作用中工作表、存檔目標、寫出慣例、基準、髒快取）
-    /// 與兩種存檔揭露全部由 [`Document::install`] 一次換上；這裡只碰工作
-    /// 階段。
-    fn install_document(&mut self, install: Install) {
+    /// `forced`（`:e!`／`:new!`）是明示丟棄：只有安裝成功後才清被丟棄文件的
+    /// 暫存檔；同路徑 `:e!` 的新舊目標相同，清的就是那條路徑本身。非強制
+    /// 安裝不動任何暫存檔。呼叫端必須在載入成功之後才呼叫，失敗時這裡不會
+    /// 執行，所以目前文件與暫存檔都原封不動（#155）。
+    fn install_document(&mut self, install: Install, forced: Forced) {
+        let discarded = self.document.save_target().map(Path::to_path_buf);
         self.document = Document::install(install);
         // #162：換文件是新的內容世代；已提交查詢保留，命中集合重算。
         self.mark_content_changed();
@@ -4048,6 +3991,13 @@ impl AppState {
         self.paste_unconfirmed = false;
         self.viewport = crate::ui::viewport::Viewport::default();
         self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
+        // 強制換文件＝明示丟棄：安裝成功後才清被丟棄文件的暫存檔；刪不掉
+        // 只寫 log（#155）。
+        if forced == Forced::Yes
+            && let Some(path) = discarded
+        {
+            self.clear_autosave_at(&path);
+        }
     }
 
     /// 套用已准入的計畫（#135）；載入主檔前先做當機還原檢查（#154）。
@@ -4059,7 +4009,8 @@ impl AppState {
     /// （同路徑是 `:e!` 的既有語義，不進 modal）。
     ///
     /// `forced` 是這次換文件是否為 `:e!`／`:new!`：強制換文件等於明示丟棄，
-    /// 成功後才清舊文件（同路徑則是自己）的暫存檔；失敗不動任何檔案（#155）。
+    /// 只有 [`Self::install_document`] 在安裝成功後才清被丟棄文件（同路徑
+    /// 則是自己）的暫存檔；失敗不動任何檔案（#155）。
     pub(crate) fn apply_admitted(
         &mut self,
         admitted: Admitted,
@@ -4067,8 +4018,7 @@ impl AppState {
         forced: Forced,
     ) -> Result<(), crate::load::LoadError> {
         let target = admitted.path().to_path_buf();
-        let previous = self.document.save_target().map(Path::to_path_buf);
-        let same_target = previous.as_deref() == Some(target.as_path());
+        let same_target = self.document.save_target() == Some(target.as_path());
         if !same_target && let Some(info) = crate::io::check_recovery(&target) {
             self.recovery = Some(RecoveryPending {
                 admitted,
@@ -4076,7 +4026,6 @@ impl AppState {
                 info,
                 error: None,
                 forced,
-                previous_target: previous,
                 save_as: None,
             });
             return Ok(());
@@ -4089,26 +4038,20 @@ impl AppState {
                 append_log_line(&format!("INFO 略過暫存檔：{}", autosave.display()));
             }
         }
-        self.apply_admitted_now(admitted, encoding)?;
-        if forced == Forced::Yes && same_target {
-            // 同路徑 `:e!`：重載這條路徑，丟棄它的暫存檔（#155）。
-            self.clear_autosave_at(&target);
-        }
-        // 換到別的路徑時才清舊文件的暫存檔；刪不掉只寫 log（#155）。
-        self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
-        Ok(())
+        self.apply_admitted_now(admitted, encoding, forced)
     }
 
     /// 套用已准入的計畫：讀取既有檔或換成新檔；失敗不動目前文件。
     ///
-    /// 呼叫端負責當機還原檢查（#154）；`:e!` 同路徑與 #155 的丟棄在確定要
-    /// 載入主檔後直接走這裡，不再重查。`encoding` 是這次開啟的 CSV 檔案
-    /// 編碼（#138），只有 `Admitted::Open` 會用到。讀取器的解析細節寫 log，
-    /// 狀態列只放一級原因。
+    /// 呼叫端負責當機還原檢查（#154）；`:e!` 同路徑不進 modal，載入主檔後
+    /// 也直接走這裡。`forced` 只影響安裝成功後的暫存檔清掃（#155）。`encoding`
+    /// 是這次開啟的 CSV 檔案編碼（#138），只有 `Admitted::Open` 會用到。讀取
+    /// 器的解析細節寫 log，狀態列只放一級原因。
     fn apply_admitted_now(
         &mut self,
         admitted: Admitted,
         encoding: EncodingChoice,
+        forced: Forced,
     ) -> Result<(), crate::load::LoadError> {
         match admitted {
             Admitted::Open(path) => {
@@ -4124,19 +4067,17 @@ impl AppState {
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
                 let notice = rebuild_warning_for(&path);
                 let convention = loaded.write_convention.unwrap_or_default();
-                self.replace_document(loaded.workbook, Some(path), convention, notice);
+                self.install_document(
+                    Install::opened(loaded.workbook, path, convention, notice),
+                    forced,
+                );
                 // #165、#169：揭露版本已由 `notice` 隨文件安裝定案（不從
                 // 存檔目標推導）；這裡只負責狀態列。
                 self.set_status(status);
             }
             Admitted::New(path) => {
                 let status = format!("新檔：{}", path.display());
-                self.replace_document(
-                    Workbook::new(),
-                    Some(path),
-                    WriteConvention::default(),
-                    None,
-                );
+                self.install_document(Install::blank(Some(path)), forced);
                 self.set_status(status);
             }
         }
@@ -4147,9 +4088,7 @@ impl AppState {
     ///
     /// `forced`（`:new!`）成功後清舊文件的暫存檔：強制換文件等於明示丟棄（#155）。
     pub(crate) fn new_untitled(&mut self, forced: Forced) {
-        let previous = self.document.save_target().map(Path::to_path_buf);
-        self.replace_document(Workbook::new(), None, WriteConvention::default(), None);
-        self.clear_replaced_autosave(forced, previous.as_deref(), None);
+        self.install_document(Install::blank(None), forced);
         self.set_status("新檔：未命名".to_string());
     }
 
@@ -4897,7 +4836,6 @@ impl AppState {
         let autosave = pending.info.autosave.clone();
         let encoding = pending.encoding;
         let forced = pending.forced;
-        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
@@ -4919,17 +4857,12 @@ impl AppState {
                     };
                 self.recovery = None;
                 let notice = recovery_rebuild_warning(&original);
-                self.replace_document_with_baseline(
-                    workbook,
-                    Some(original.clone()),
-                    baseline,
-                    convention,
-                    notice,
-                );
                 // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
                 // xlsx autosave，合併一定在，所以固定用「保留合併」版。
-                // 強制換文件（`:e!`／`:new!`）成功才清舊文件的暫存檔（#155）。
-                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&original));
+                self.install_document(
+                    Install::recovered(workbook, baseline, convention, original.clone(), notice),
+                    forced,
+                );
                 self.set_status(recovered_status(&original));
             }
             Err(err) => self.fail_recovery(format!("暫存檔讀取失敗：{err}")),
@@ -4950,18 +4883,17 @@ impl AppState {
         let encoding = pending.encoding;
         let target = admitted.path().to_path_buf();
         let forced = pending.forced;
-        let previous = pending.previous_target.clone();
         // 下一次選擇先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
         }
-        match self.apply_admitted_now(admitted, encoding) {
+        // 丟棄與 `:e` 開啟同一個漏斗：安裝成功才清目標的暫存檔（覆蓋掉的
+        // 目標）；強制換文件時被丟棄文件的暫存檔由安裝自己清（#155）。
+        match self.apply_admitted_now(admitted, encoding, forced) {
             Ok(()) => {
                 self.recovery = None;
                 // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
                 self.clear_autosave_at(&target);
-                // 強制換文件成功才清舊文件的暫存檔（#155）。
-                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
             }
             Err(err) => self.fail_recovery(format!("開啟失敗：{}：{err}", target.display())),
         }
@@ -5036,7 +4968,6 @@ impl AppState {
         let original = pending.admitted.path().to_path_buf();
         let autosave = pending.info.autosave.clone();
         let forced = pending.forced;
-        let previous = pending.previous_target.clone();
         let target = PathBuf::from(text.trim());
         // 這一次選擇（含重試）先清上一次的錯誤行；失敗再寫回。
         if let Some(pending) = self.recovery.as_mut() {
@@ -5056,23 +4987,20 @@ impl AppState {
                 let baseline = commit::file_content(&workbook);
                 self.recovery = None;
                 // #166：另存 CSV 用預設寫出慣例——pending 階段還沒載入主檔，
-                // 沒有可靠的來源慣例可沿用；`r` 取回後才會從主檔取得。
+                // 沒有可靠的來源慣例可沿用；`r` 取回後才會從主檔取得。非 CSV
+                // 沿用目前文件的慣例（安裝前讀，安裝會換掉它）。
                 let convention = if crate::format::Format::is_csv(&target) {
                     WriteConvention::default()
                 } else {
                     self.document.write_convention()
                 };
-                self.replace_document_with_baseline(
-                    workbook,
-                    Some(target.clone()),
-                    baseline,
-                    convention,
-                    None,
+                self.install_document(
+                    Install::saved_as(workbook, baseline, convention, target.clone()),
+                    forced,
                 );
                 // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
-                // 內容才是最新），以及強制換文件時舊文件的暫存檔（#155）。
+                // 內容才是最新）；被丟棄文件的暫存檔由強制安裝清（#155）。
                 self.clear_autosave_at(&target);
-                self.clear_replaced_autosave(forced, previous.as_deref(), Some(&target));
                 self.set_status(format!("已另存 {}", target.display()));
             }
             Err(err) => self.fail_recovery(format!("另存失敗：{err}")),

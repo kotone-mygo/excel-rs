@@ -14,7 +14,7 @@
 //! - `autosave` — production autosave tick, cleanup moments, failure visibility.
 //! - `recovery` — crash-recovery check, modal and recover (#154).
 //! - `cmdline` — save boundary, `:help`, command line, error reporting.
-//! - `document` — save disclosures: source once per document, CSV loss per content (#185).
+//! - `document` — one install seam and save disclosures (#184, #185).
 //! - `modes` — Visual/clipboard, paste fill, vim toggle, `:set`.
 //! - `structure` — worksheet lifecycle, row/column structure.
 //! - `search` — search and case sensitivity.

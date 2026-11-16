@@ -1,5 +1,6 @@
-//! 文件（`Document`）的存檔揭露行為（#185）：只經 [`Harness`] 送命令與按鍵，
-//! 斷言可觀察的狀態與磁碟結果，不碰私有欄位或 helper。
+//! 文件（`Document`）的行為：六個安裝者收成一條安裝路徑（#184）與兩種存檔
+//! 揭露的作用域（#185）。只經 [`Harness`] 送命令與按鍵，斷言可觀察的狀態與
+//! 磁碟結果，不碰私有欄位或 helper。
 //!
 //! 兩種作用域：來源的事實（重建會丟掉讀取器沒帶進來的東西）每份文件只揭露
 //! 一次；內容的事實（CSV 只寫作用中工作表、公式變值、不保留合併）以
@@ -11,7 +12,10 @@ use std::time::{Duration, SystemTime};
 use crossterm::event::KeyCode;
 
 use crate::model::{Cell as ModelCell, Workbook};
-use crate::test_support::{Harness, TempDir, edit_commit, type_cmd, type_cmd_warns_rebuild};
+use crate::test_support::{
+    Harness, TempDir, compact, edit_commit, instant, put_text, set_mtime, type_cmd,
+    type_cmd_warns_rebuild, type_str,
+};
 
 /// 只有公式會丟的 CSV 揭露（逐字釘住使用者看到的句子）。
 const CSV_FORMULAS: &str = "CSV 只寫值，公式會變成值。再 :w 確認";
@@ -332,4 +336,389 @@ fn a_failed_write_does_not_clear_the_content_disclosure() {
     );
     assert!(good.exists());
     assert_eq!(std::fs::read(&good).expect("read csv"), b"2\n");
+}
+
+// ---- 六個安裝者（#184） ----
+
+/// 空白簿的 A1 放指定格：安裝事實的預期值，獨立於讀取器的輸出。
+fn sheet_with(text: &str) -> Workbook {
+    let mut workbook = Workbook::new();
+    workbook.sheets[0]
+        .set(0, 0, ModelCell::from_input(text))
+        .expect("fixture cell is in bounds");
+    workbook
+}
+
+/// 六條入口共用的 fixture：同一份目錄、同一批檔案。
+struct InstallFixtures {
+    /// 目錄本身（`Drop` 時清掉所有 fixture）。
+    _dir: TempDir,
+    /// `:e <xlsx>` 的既有檔（A1 `opened`）。
+    opened: PathBuf,
+    /// `:new <path>` 的存檔目標（不存在）。
+    new_path: PathBuf,
+    /// 當機還原的主檔（A1 `saved`，暫存檔較新）。
+    recovered_main: PathBuf,
+    /// 另存 Enter 的目標（不存在）。
+    save_as: PathBuf,
+    /// 五條換文件入口前那份文件的存檔目標（非強制換文件不得動它的暫存檔）。
+    previous: PathBuf,
+    /// 上一份文件的暫存檔路徑。
+    previous_autosave: PathBuf,
+}
+
+impl InstallFixtures {
+    fn new() -> Self {
+        let dir = TempDir::new("document-installs");
+        let opened = dir.join("opened.xlsx");
+        crate::io::save_workbook(&sheet_with("opened"), &opened).expect("write opened fixture");
+        let recovered_main = dir.join("report.xlsx");
+        crate::io::save_workbook(&sheet_with("saved"), &recovered_main)
+            .expect("write recovery main fixture");
+        let auto = crate::io::save_autosave(&sheet_with("recovered"), &recovered_main)
+            .expect("write recovery autosave fixture");
+        // 暫存檔比主檔新：`:e` 才進得了當機還原 modal。
+        set_mtime(&recovered_main, instant(1_000_000));
+        set_mtime(&auto, instant(1_000_001));
+        let previous = dir.join("previous.xlsx");
+        let previous_autosave = crate::io::autosave_path_for(&previous);
+        Self {
+            new_path: dir.join("draft.xlsx"),
+            save_as: dir.join("moved.xlsx"),
+            opened,
+            recovered_main,
+            previous,
+            previous_autosave,
+            _dir: dir,
+        }
+    }
+}
+
+/// 一條入口的安裝事實（`Install`）在畫面上可觀察的結果。
+struct Installed {
+    /// 安裝後的活頁簿內容。
+    workbook: Workbook,
+    /// 安裝後的存檔目標。
+    path: Option<PathBuf>,
+    /// 安裝後的未存檔狀態。
+    dirty: bool,
+    /// 安裝後是否還有來源事實待揭露。
+    disclosure: bool,
+    /// 入口設定的狀態列（啟動沒有）。
+    status: Option<String>,
+    /// 這條入口換掉了一份文件，所以剪貼簿／搜尋／開關應存活；啟動是建構，
+    /// 沒有換文件可言。
+    preserved_session: bool,
+}
+
+type InstallEntry = fn(&InstallFixtures) -> (Harness, Installed);
+
+/// 五條換文件入口共同的「換文件前」狀態：剪貼簿、搜尋字串、vim／wrap
+/// 開關、非 A1 游標、舊視窗錨點、一筆可丟棄的 redo，以及上一份文件的
+/// 暫存檔（非強制換文件不得碰它）。
+fn harness_before_install(f: &InstallFixtures) -> Harness {
+    let mut h = Harness::new(200, 24);
+    put_text(&mut h, 5, 0, "clip me");
+    h.place_cursor(5, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('y'));
+    assert!(h.state.clipboard().is_some(), "setup must fill clipboard");
+    put_text(&mut h, 4, 0, "draft");
+    h.press(KeyCode::Char('/'));
+    type_str(&mut h, "draft");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.search_query(), Some("draft"));
+    h.press(KeyCode::Char('W'));
+    assert!(h.state.wrap_enabled(), "setup must enable wrap");
+    // 乾淨的目前文件，但留一筆 redo 與非 A1 游標：換文件必須清掉它們。
+    h.stage_file_path(f.previous.clone());
+    h.state.save().expect("write the previous document");
+    assert!(!h.state.is_dirty());
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "old");
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(h.state.redo_depth(), 1);
+    assert!(!h.state.is_dirty());
+    // undo 會清目前目標的暫存檔，所以鋪排放在 undo 之後：非強制換文件
+    // 不得再動它。
+    crate::io::save_autosave(&sheet_with("stale"), &f.previous)
+        .expect("seed the previous document's autosave");
+    assert!(!type_cmd(&mut h, "set vim off"));
+    assert!(!h.state.vim_enabled(), "setup must turn vim off");
+    h.place_cursor(2, 1);
+    h.stage_viewport_anchor(3, 2);
+    h
+}
+
+/// 1. 啟動：建構子自己安裝空白文件。
+fn install_startup(_: &InstallFixtures) -> (Harness, Installed) {
+    (
+        Harness::new(200, 24),
+        Installed {
+            workbook: Workbook::new(),
+            path: None,
+            dirty: false,
+            disclosure: false,
+            status: None,
+            preserved_session: false,
+        },
+    )
+}
+
+/// 2. `:e <xlsx>` 開啟既有檔。
+fn install_opened(f: &InstallFixtures) -> (Harness, Installed) {
+    let mut h = harness_before_install(f);
+    assert!(!type_cmd(&mut h, &format!("e {}", f.opened.display())));
+    (
+        h,
+        Installed {
+            workbook: sheet_with("opened"),
+            path: Some(f.opened.clone()),
+            dirty: false,
+            disclosure: true,
+            status: Some(format!("已開啟 {}", f.opened.display())),
+            preserved_session: true,
+        },
+    )
+}
+
+/// 3. `:new <path>` 建立有存檔目標的空白檔。
+fn install_new_with_path(f: &InstallFixtures) -> (Harness, Installed) {
+    assert!(!f.new_path.exists(), "setup: the new target must not exist");
+    let mut h = harness_before_install(f);
+    assert!(!type_cmd(&mut h, &format!("new {}", f.new_path.display())));
+    (
+        h,
+        Installed {
+            workbook: Workbook::new(),
+            path: Some(f.new_path.clone()),
+            dirty: false,
+            disclosure: false,
+            status: Some(format!("新檔：{}", f.new_path.display())),
+            preserved_session: true,
+        },
+    )
+}
+
+/// 4. `:new` 建立未命名空白檔。
+fn install_new_untitled(f: &InstallFixtures) -> (Harness, Installed) {
+    let mut h = harness_before_install(f);
+    assert!(!type_cmd(&mut h, "new"));
+    (
+        h,
+        Installed {
+            workbook: Workbook::new(),
+            path: None,
+            dirty: false,
+            disclosure: false,
+            status: Some("新檔：未命名".to_string()),
+            preserved_session: true,
+        },
+    )
+}
+
+/// 5. 當機還原 `r`：取回未存檔內容，存檔目標仍是原路徑。
+fn install_recovered(f: &InstallFixtures) -> (Harness, Installed) {
+    let mut h = harness_before_install(f);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e {}", f.recovered_main.display())
+    ));
+    h.render();
+    assert!(
+        compact(&h.buffer_text()).contains("當機還原"),
+        "setup must reach the recovery modal"
+    );
+    assert!(!h.press(KeyCode::Char('r')));
+    (
+        h,
+        Installed {
+            workbook: sheet_with("recovered"),
+            path: Some(f.recovered_main.clone()),
+            dirty: true,
+            disclosure: true,
+            status: Some(format!("已取回（未存檔） {}", f.recovered_main.display())),
+            preserved_session: true,
+        },
+    )
+}
+
+/// 6. 當機還原另存 `s` Enter：寫出的內容就是乾淨的基準。
+fn install_saved_as(f: &InstallFixtures) -> (Harness, Installed) {
+    let mut h = harness_before_install(f);
+    assert!(!type_cmd(
+        &mut h,
+        &format!("e {}", f.recovered_main.display())
+    ));
+    assert!(!h.press(KeyCode::Char('s')));
+    let prefill = crate::io::recovered_path_for(&f.recovered_main);
+    for _ in 0..prefill.to_string_lossy().chars().count() {
+        h.press(KeyCode::Backspace);
+    }
+    type_str(&mut h, &f.save_as.display().to_string());
+    assert!(!h.press(KeyCode::Enter));
+    (
+        h,
+        Installed {
+            workbook: sheet_with("recovered"),
+            path: Some(f.save_as.clone()),
+            dirty: false,
+            disclosure: false,
+            status: Some(format!("已另存 {}", f.save_as.display())),
+            preserved_session: true,
+        },
+    )
+}
+
+/// 六條入口：同一份 fixture、同一組斷言。
+const INSTALL_ENTRIES: [(&str, InstallEntry); 6] = [
+    ("startup", install_startup),
+    (":e <xlsx>", install_opened),
+    (":new <path>", install_new_with_path),
+    (":new", install_new_untitled),
+    ("recovery r", install_recovered),
+    ("recovery s Enter", install_saved_as),
+];
+
+#[test]
+fn every_install_entry_lands_the_same_reset_session_and_install_facts() {
+    let fixtures = InstallFixtures::new();
+    for (name, enter) in INSTALL_ENTRIES {
+        let (mut h, expected) = enter(&fixtures);
+        assert_eq!(
+            h.state.workbook_snapshot(),
+            expected.workbook,
+            "{name}: installed workbook"
+        );
+        assert_eq!(
+            h.state.file_path(),
+            expected.path.as_deref(),
+            "{name}: save target"
+        );
+        assert_eq!(h.state.is_dirty(), expected.dirty, "{name}: dirty cache");
+        assert_eq!(
+            h.state.save_rebuild_warning_pending(),
+            expected.disclosure,
+            "{name}: source disclosure"
+        );
+        assert_eq!(h.state.active_sheet(), 0, "{name}: active sheet");
+        assert_eq!(h.state.cursor(), (0, 0), "{name}: cursor");
+        assert_eq!(h.state.undo_depth(), 0, "{name}: undo stack");
+        assert_eq!(h.state.redo_depth(), 0, "{name}: redo stack");
+        assert_eq!(
+            h.state.viewport(),
+            crate::ui::viewport::Viewport::default(),
+            "{name}: viewport resets"
+        );
+        if expected.preserved_session {
+            assert!(h.state.clipboard().is_some(), "{name}: clipboard survives");
+            assert_eq!(
+                h.state.search_query(),
+                Some("draft"),
+                "{name}: search query survives"
+            );
+            assert!(!h.state.vim_enabled(), "{name}: vim toggle survives");
+            assert!(h.state.wrap_enabled(), "{name}: wrap toggle survives");
+            assert!(
+                fixtures.previous_autosave.exists(),
+                "{name}: a non-forced install must not touch an autosave file"
+            );
+        } else {
+            assert!(h.state.clipboard().is_none(), "{name}: startup clipboard");
+            assert_eq!(h.state.search_query(), None, "{name}: startup search");
+            assert!(h.state.vim_enabled(), "{name}: startup vim default");
+            assert!(!h.state.wrap_enabled(), "{name}: startup wrap default");
+        }
+        h.render();
+        match &expected.status {
+            Some(status) => {
+                assert_eq!(h.state.status(), Some(status.as_str()), "{name}: status");
+                assert!(
+                    h.status_rows()[0].contains(status.as_str()),
+                    "{name}: status line, got {:?}",
+                    h.status_rows()[0]
+                );
+            }
+            None => assert_eq!(h.state.status(), None, "{name}: status"),
+        }
+    }
+}
+
+#[test]
+fn a_failed_forced_install_leaves_the_document_and_autosave_untouched() {
+    let dir = TempDir::new("document-install-failure");
+    let current = write_xlsx(&dir, "current.xlsx", ModelCell::from_input("current"));
+    let replacement = write_xlsx(
+        &dir,
+        "replacement.xlsx",
+        ModelCell::from_input("replacement"),
+    );
+    let unparseable = dir.join("unparseable.xlsx");
+    std::fs::write(&unparseable, b"not an xlsx").expect("write an unparseable fixture");
+
+    let mut h = Harness::new(200, 24);
+    assert!(!type_cmd(&mut h, &format!("e {}", current.display())));
+    assert!(h.state.save_rebuild_warning_pending());
+    edit_commit(&mut h, 1, 0, "edit");
+    h.autosave_tick(SystemTime::now() + Duration::from_secs(61));
+    let autosave = crate::io::autosave_path_for(&current);
+    assert!(autosave.exists(), "seed the current document's autosave");
+    let workbook = h.state.workbook_snapshot();
+    let bytes = std::fs::read(&autosave).expect("read autosave");
+    let modified = std::fs::metadata(&autosave)
+        .expect("autosave metadata")
+        .modified()
+        .expect("autosave mtime");
+
+    // 存在但解析不了的檔：載入失敗，安裝不得發生。
+    assert!(!type_cmd(&mut h, &format!("e! {}", unparseable.display())));
+    assert!(
+        h.state
+            .status()
+            .is_some_and(|status| status.contains("開啟失敗")),
+        "the load failure must surface, got: {:?}",
+        h.state.status()
+    );
+    assert_eq!(
+        h.state.workbook_snapshot(),
+        workbook,
+        "a failed install must keep the current workbook"
+    );
+    assert_eq!(
+        h.state.file_path(),
+        Some(current.as_path()),
+        "a failed install must keep the save target"
+    );
+    assert!(
+        h.state.is_dirty(),
+        "a failed install must keep the dirty answer"
+    );
+    assert!(
+        h.state.save_rebuild_warning_pending(),
+        "a failed install must keep the source disclosure"
+    );
+    assert_eq!(
+        std::fs::read(&autosave).expect("reread autosave"),
+        bytes,
+        "a failed install must not rewrite the autosave"
+    );
+    assert_eq!(
+        std::fs::metadata(&autosave)
+            .expect("autosave metadata again")
+            .modified()
+            .expect("autosave mtime again"),
+        modified,
+        "a failed install must not touch the autosave"
+    );
+
+    // 強制清掃只在安裝成功之後：成功換檔才清被丟棄文件的暫存檔。
+    assert!(!type_cmd(&mut h, &format!("e! {}", replacement.display())));
+    assert_eq!(h.state.file_path(), Some(replacement.as_path()));
+    assert!(!h.state.is_dirty());
+    assert!(
+        !autosave.exists(),
+        "a successful forced install clears the discarded document's autosave"
+    );
 }
