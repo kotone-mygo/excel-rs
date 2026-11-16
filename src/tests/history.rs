@@ -29,7 +29,7 @@ fn dirty_marker_shows_until_saved() {
         "dirty buffer must mark [+]"
     );
     let path = tmp_path("marker.xlsx");
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     assert!(!type_cmd(&mut h, "w"));
     h.render();
     assert!(

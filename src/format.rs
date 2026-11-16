@@ -164,7 +164,7 @@ impl Format {
         !Self::is_save_target(path)
     }
 
-    /// 是不是 CSV（副檔名）：編碼選項、寫出慣例與存檔警告共用的唯一判準。
+    /// 是不是 CSV（副檔名）：編碼選項、寫出慣例與存檔揭露共用的唯一判準。
     pub(crate) fn is_csv(path: &Path) -> bool {
         Self::from_path(path) == Self::Csv
     }
@@ -173,7 +173,7 @@ impl Format {
     ///
     /// xlsx 家族與未知副檔名（照 OOXML 讀）走 `XlsxSource`，讀得到合併；xls
     /// 家族在 #174 接上 calamine 已解析的 BIFF 合併；xlsb／ods 沒有 merge
-    /// API；CSV 沒有合併概念。存檔重建警告的文案只依這個能力分版，不從存檔
+    /// API；CSV 沒有合併概念。來源存檔揭露（重建版）的文案只依這個能力分版，不從存檔
     /// 目標或檔名推導——`:w <新路徑>` 不能改變載入時定案的版本（ADR-0038
     /// §4）。
     pub(crate) fn reads_merges(self) -> bool {
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn csv_is_the_only_text_format() {
-        // #165：編碼選項與存檔重建警告共用「是不是 CSV」這個判準。
+        // #165：編碼選項與來源存檔揭露（重建版）共用「是不是 CSV」這個判準。
         for path in ["a.csv", "dir/A.CSV"] {
             assert!(Format::is_csv(Path::new(path)), "{path}");
         }

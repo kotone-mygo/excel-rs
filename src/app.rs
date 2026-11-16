@@ -2,10 +2,11 @@
 //! （前快照 → 命令 → 重算 → 後快照）→ 每幀全量重繪視窗。
 //!
 //! 跨層只許 `app` 調度；`model` 不依賴兄弟；`commit` 只依賴 `model`；
-//! `document` 只依賴 `model`／`commit`／`encoding`，擁有文件的識別且不做
-//! I/O（`app → document`；不依賴 `load`／`io`／`ui`；識別只由
-//! `Document::install` 與 `Document::record_write` 改）；
-//! `editor` 位在 `ui` 之下（`app → ui → editor`），不回頭依 `app`／`ui`。
+//! `document` 位在 `app` 之下，只依賴 `model`／`commit`／`encoding`，擁有
+//! 文件的識別且不做 I/O（`app → document`；不依賴 `load`／`io`／`ui`）；
+//! 識別只由 `Install`／`Document::install` 建立、由 `Document::record_write`
+//! 認領，沒有其他 setter；`editor` 位在 `ui` 之下（`app → ui → editor`），
+//! 不回頭依 `app`／`ui`。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -45,18 +46,18 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 存檔重建警告（#165、#169、#174）：從支援合併讀取的來源（xlsx／xls
-/// 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，不寫檔、不
-/// 離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
+/// 來源的存檔揭露（重建版；#165、#169、#174）：從支援合併讀取的來源
+/// （xlsx／xls 家族與未知副檔名）載入時，第一次 `:w`／`:wq` 只顯示這句，
+/// 不寫檔、不離開；第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_REBUILD_WARNING: &str =
     "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
 
-/// 從不讀合併的來源（xlsb／ods）載入時的重建警告（#169）：來源的合併不會
+/// 來源的存檔揭露（重建版）的另一句（#169）：來源（xlsb／ods）的合併不會
 /// 被保留，其餘重建損失照列。xls 在 #174 接上合併讀取後改用保留版。
 pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
     "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
 
-/// 一次性重建警告的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
+/// 來源的存檔揭露（重建版）的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
 /// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。事實存在
 /// [`Document`]（[`SourceDisclosure`]），文案由 [`source_disclosure_message`]
 /// 對應到這裡的常數。
@@ -67,13 +68,13 @@ fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
     }
 }
 
-/// 這次從檔案載入的文件，第一次存檔要不要提示重建、提示哪一版（#165、
-/// #169）。
+/// 這次從檔案載入的文件，第一次 `:w` 要不要揭露來源的重建損失、揭露哪一
+/// 版（#165、#169）。
 ///
 /// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
 /// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本只看來源 reader 的合併
 /// 能力（[`crate::format::Format::reads_merges`]）。
-fn rebuild_warning_for(path: &Path) -> Option<SourceDisclosure> {
+fn source_disclosure_for(path: &Path) -> Option<SourceDisclosure> {
     if crate::format::Format::is_csv(path) {
         return None;
     }
@@ -84,22 +85,22 @@ fn rebuild_warning_for(path: &Path) -> Option<SourceDisclosure> {
     })
 }
 
-/// 當機復原的重建警告（#154、#169）：取回的內容存回主檔同樣會重建；復原
+/// 當機復原的來源存檔揭露（重建版；#154、#169）：取回的內容存回主檔同樣會重建；復原
 /// 讀的是 xlsx autosave，合併一定讀得到，所以固定用「保留合併」版，即使
 /// 主檔格式原本不讀合併。CSV 沒有樣式可丟，不提示。
-fn recovery_rebuild_warning(path: &Path) -> Option<SourceDisclosure> {
+fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
     (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMerges)
 }
 
-/// CSV 存檔警告（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
+/// CSV 的內容存檔揭露（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
 ///
 /// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
 /// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
-/// 存檔不警告）。
+/// 存檔不揭露）。
 ///
 /// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
 /// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
-fn csv_save_warning(workbook: &Workbook, active_sheet: usize) -> Option<String> {
+fn csv_loss_disclosure(workbook: &Workbook, active_sheet: usize) -> Option<String> {
     let sheet = workbook.sheets.get(active_sheet);
     let formulas = sheet.map_or(0, |sheet| {
         sheet
@@ -137,8 +138,8 @@ const NO_SAVE_TARGET: &str = "未指定檔名，用 :w <路徑> 存檔";
 
 /// `:w` 目標的靜態檢查（#166）：存檔格式與 `++enc` 是否適用。
 ///
-/// 命令列在顯示警告前先跑一次（被拒的目標不得消耗警告），`save_to` 再守
-/// 一次；兩處共用同一份規則與訊息框（理由＋路徑）。
+/// 命令列在取得存檔揭露前先跑一次（被拒的目標不得消耗揭露），`save_to` 再
+/// 守一次；兩處共用同一份規則與訊息框（理由＋路徑）。
 fn save_target_error(path: &Path, encoding: Option<FileEncoding>) -> Option<String> {
     if !crate::format::Format::is_save_target(path) {
         return Some(format!(
@@ -949,9 +950,10 @@ impl AppState {
             append_log_line(&format!("WARN {w}"));
         }
         // 啟動先安裝空白文件；`main` 在進終端機前套用命令列初始文件（#90），
-        // 所以這裡的基準就是這本空白活頁簿的檔案內容。建構子也走唯一的安裝者
-        // （#184）：先建出欄位齊全的狀態，再安裝一次 `Install::blank(None)`；
-        // 第二次安裝不可觀察，只讓啟動不再是第七條沒人記得的入口。
+        // 所以這裡的基準就是這本空白活頁簿的檔案內容。建構子欄位裡的
+        // `Document::install(Install::blank(None))` 只是讓狀態齊全的佔位安裝；
+        // 真正的初次安裝是下面那一行 `install_document`，與其餘五條路徑共用
+        // 同一個安裝者——啟動不是第七條沒人記得的入口。兩次空白安裝不可觀察。
         let mut state = Self {
             document: Document::install(Install::blank(None)),
             cursor_row: 0,
@@ -1111,7 +1113,7 @@ impl AppState {
 
     /// 情境 hook：設定存檔目標（測試專用；不落盤、不改未存檔基準）。
     #[cfg(test)]
-    pub fn stage_file_path(&mut self, path: impl Into<PathBuf>) {
+    pub fn stage_save_target(&mut self, path: impl Into<PathBuf>) {
         self.document.stage_save_target(path.into());
     }
 
@@ -1207,13 +1209,13 @@ impl AppState {
 
     /// 存檔目標（測試查詢；尚未指定回 `None`）。
     #[cfg(test)]
-    pub fn file_path(&self) -> Option<&std::path::Path> {
+    pub fn save_target(&self) -> Option<&std::path::Path> {
         self.document.save_target()
     }
 
-    /// 存檔重建警告是否待顯示（測試查詢；#165、#169）。
+    /// 來源的存檔揭露（重建版）是否待顯示（測試查詢；#165、#169）。
     #[cfg(test)]
-    pub fn save_rebuild_warning_pending(&self) -> bool {
+    pub fn source_disclosure_pending(&self) -> bool {
         self.document.source_disclosure_pending()
     }
 
@@ -3956,7 +3958,8 @@ impl AppState {
     /// 狀態，並在 `forced` 時清被丟棄文件的暫存檔。
     ///
     /// 六條進入文件的路徑（啟動、`:e`、`:new <路徑>`、`:new`、當機還原取回、
-    /// 當機還原另存）都只描述事實，換文件要重設什麼只有這一處。文件識別
+    /// 當機還原另存）都只描述事實，換文件要重設什麼只有這一處；啟動的空白
+    /// 文件是佔位安裝，不另算第七條入口。文件識別
     /// （活頁簿、作用中工作表、存檔目標、寫出慣例、基準、髒快取）與兩種存檔
     /// 揭露全部由 [`Document::install`] 一次換上；這裡只碰工作階段。
     ///
@@ -4065,7 +4068,7 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
-                let notice = rebuild_warning_for(&path);
+                let notice = source_disclosure_for(&path);
                 let convention = loaded.write_convention.unwrap_or_default();
                 self.install_document(
                     Install::opened(loaded.workbook, path, convention, notice),
@@ -4209,25 +4212,25 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// 這次 `:w` 要不要先顯示警告（#165、#166、#169）：回 `Some` 表示已
-    /// 顯示、這次不寫。
+    /// 這次 `:w` 要不要先顯示存檔揭露（#165、#166、#169）：回 `Some` 表示
+    /// 已顯示、這次不寫。
     ///
-    /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何提示（#166
+    /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何揭露（#166
     /// 修掉的消耗順序）。兩種揭露互不污染，消耗順序不同：`.xlsx` 目標用
     /// 文件記住的來源事實（[`SourceDisclosure`]），顯示即 `.take()` 消耗；
-    /// `.csv` 目標只在這次寫出會丟公式、多表或作用中工作表的合併時警告，
+    /// `.csv` 目標只在這次寫出會丟公式、多表或作用中工作表的合併時揭露，
     /// 以 `(內容世代, 作用中工作表)` 為鍵記下已揭露，內容或工作表一變就
     /// 重新計算。CSV 的鍵在寫出成功後由 [`Document::record_write`] 結算到
     /// 剛寫出的內容；顯示本身不消耗另一種揭露。
-    fn take_save_warning(&mut self, target: &Path) -> Option<String> {
+    fn take_save_disclosure(&mut self, target: &Path) -> Option<String> {
         if crate::format::Format::is_csv(target) {
             let key = self.content_key();
             if !self.document.content_disclosure_needed(key) {
                 return None;
             }
-            let warning = csv_save_warning(self.workbook(), self.sheet())?;
+            let disclosure = csv_loss_disclosure(self.workbook(), self.sheet())?;
             self.document.note_content_disclosure(key);
-            Some(warning)
+            Some(disclosure)
         } else {
             self.document
                 .take_source_disclosure()
@@ -4302,15 +4305,15 @@ impl AppState {
                         }
                     },
                 };
-                // 先驗目標與選項，再碰警告：被拒的存檔不得吃掉那一次提示
-                // （#165 的消耗順序，ADR-0037 順手修掉）。
+                // 先驗目標與選項，再取存檔揭露：被拒的存檔不得吃掉那一次
+                // 揭露（#165 的消耗順序，ADR-0037 順手修掉）。
                 if let Some(message) = save_target_error(&target, encoding) {
                     self.report_error(message);
                     return false;
                 }
-                // #165、#166：第一次存檔只警告、不寫也不離開；確認後才寫。
-                if let Some(warning) = self.take_save_warning(&target) {
-                    self.set_status(warning);
+                // #165、#166：第一次存檔只揭露、不寫也不離開；確認後才寫。
+                if let Some(disclosure) = self.take_save_disclosure(&target) {
+                    self.set_status(disclosure);
                     return false;
                 }
                 let result = if path.is_none() && encoding.is_none() {
@@ -4856,7 +4859,7 @@ impl AppState {
                         ),
                     };
                 self.recovery = None;
-                let notice = recovery_rebuild_warning(&original);
+                let notice = recovery_source_disclosure(&original);
                 // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
                 // xlsx autosave，合併一定在，所以固定用「保留合併」版。
                 self.install_document(

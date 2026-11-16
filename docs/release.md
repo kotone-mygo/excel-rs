@@ -54,23 +54,28 @@
 
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/smoke.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/autosave_crash_recovery.py
-      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_rebuild_warning.py
+      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_disclosure.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/merged_regions.py
 
-- [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到重建警告（文案不再說
-      合併不保留），第二次存檔，重開確認值、公式與合併都在；樣式不保留。
-      另存 `.xlsx`。
+- [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到來源的存檔揭露（重建
+      版；文案不再說合併不保留），第二次存檔，重開確認值、公式與合併都在；
+      樣式不保留。另存 `.xlsx`。
 - [ ] 手動：開一個含折行 `A1:B3` 合併的 xlsx，按 `W`：錨點文字由上方列起
       跨三列分配、用不到的下方列空白；捲到區塊中段看到對應的文字切片；
       `:w` 兩段確認後重開，版面仍一致。
 - [ ] 手動：開 xlsb／ods 來源後存成 `.xlsx`，第一次 `:w` 要看到「存檔不保留
       來源的合併…」；xls 來源與 xlsx 一樣說保留合併。
 - [ ] 手動：開含合併的 xlsx 後另存 `.csv`：第一次 `:w` 要看到含「合併」的
-      CSV 損失警告（單獨合併是「CSV 不保留合併。再 :w 確認」），第二次才
+      CSV 損失揭露（單獨合併是「CSV 不保留合併。再 :w 確認」），第二次才
       寫出；來源沒有合併時既有四句逐字不變。
 - [ ] 手動：開 `.csv`、以 Visual `M`（或 `:merge`）建立合併後 `:w` 存回
-      CSV：第一次同樣要看到「合併」損失警告，第二次才寫出；重開確認 CSV
+      CSV：第一次同樣要看到「合併」損失揭露，第二次才寫出；重開確認 CSV
       不承載合併。
+- [ ] 手動（#185）：CSV 損失揭露跟著內容重算。開一個含公式的 xlsx，
+      `:w a.csv` 第一次只出現 CSV 損失揭露、不寫檔；**先不要**按第二次，
+      改內容（新增一條公式或一個合併）再 `:w a.csv`，必須再次出現揭露
+      （不能直接寫出）。同一份內容改 `:w b.csv` 不得再揭露、直接寫出
+      b.csv；確認 a.csv 不存在、b.csv 含剛才的修改。
 - [ ] 把結果貼在 release issue 或 draft 的 comment。
 
 ## 5. Publish

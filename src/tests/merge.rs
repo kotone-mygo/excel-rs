@@ -2212,7 +2212,7 @@ fn authored_merge_survives_save_and_reopen_and_unmerge_leaves_merge_cells() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('M'));
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     assert!(
         !type_cmd(&mut h, "w"),
         "a new document saves without warning"
@@ -2243,7 +2243,7 @@ fn authored_merge_survives_save_and_reopen_and_unmerge_leaves_merge_cells() {
     // 取消合併後再存：`<mergeCells>` 消失。
     assert!(!type_cmd(&mut h, "unmerge"));
     assert!(h.state.workbook_snapshot().sheets[0].merges().is_empty());
-    type_cmd_warns_rebuild(&mut h, "w");
+    type_cmd_warns_source_disclosure(&mut h, "w");
     assert!(!type_cmd(&mut h, "w"));
     let xml = sheet_xml(&path);
     assert!(
@@ -2483,7 +2483,7 @@ fn cut_clears_the_merged_anchor_but_keeps_the_region_and_saves_it() {
 
     // 存檔：空錨點是真正的空白格，`<mergeCells>` 保留；重開仍是同一區。
     let out = tmp_path("172_cut_merge_out.xlsx");
-    h.stage_file_path(out.clone());
+    h.stage_save_target(out.clone());
     h.state.save().expect("save the cut workbook");
     let xml = sheet_xml(&out);
     assert!(

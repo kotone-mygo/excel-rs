@@ -74,7 +74,7 @@ pub(crate) struct Document {
     /// 文件的寫出慣例（CSV 有意義；新檔是 UTF-8／無 BOM／LF）。
     write_convention: WriteConvention,
     /// 上次開啟或上次成功寫出的檔案內容（未存檔比對基準）。
-    saved_content: commit::FileContent,
+    baseline: commit::FileContent,
     /// 目前檔案內容是否與基準不同（快取；唯一查詢是 [`Document::is_dirty`]）。
     unsaved: bool,
     /// 來源的事實（#185）：每份文件一次，顯示即消耗。
@@ -196,7 +196,7 @@ impl Document {
     ///
     /// 這是唯一的建構子；作用中工作表一律從第 0 張起（換文件回到第一張）。
     pub(crate) fn install(install: Install) -> Self {
-        let (workbook, save_target, write_convention, saved_content, notice) = match install {
+        let (workbook, save_target, write_convention, baseline, notice) = match install {
             Install::Opened {
                 workbook,
                 path,
@@ -230,7 +230,7 @@ impl Document {
             sheet: 0,
             save_target,
             write_convention,
-            saved_content,
+            baseline,
             unsaved: false,
             source_disclosure: notice,
             content_disclosure: None,
@@ -301,7 +301,7 @@ impl Document {
         self.write_convention
     }
 
-    /// 取出並消耗來源的事實（顯示即消耗：第一次 `:w` 只警告、不寫）。
+    /// 取出並消耗來源的事實（顯示即消耗：第一次 `:w` 只揭露、不寫）。
     ///
     /// xlsx 家族目標的路徑由畫面層決定文案；`Document` 只回事實。
     pub(crate) fn take_source_disclosure(&mut self) -> Option<SourceDisclosure> {
@@ -323,7 +323,7 @@ impl Document {
         self.content_disclosure = Some(key);
     }
 
-    /// 來源的事實是否還在等待顯示（測試查詢；#186 改名）。
+    /// 來源的存檔揭露（重建版）是否還在等待顯示（測試查詢）。
     #[cfg(test)]
     pub(crate) fn source_disclosure_pending(&self) -> bool {
         self.source_disclosure.is_some()
@@ -339,7 +339,7 @@ impl Document {
     /// 只由提交接縫的兩個分支與本模組的安裝／替換／寫出認領呼叫；其他地
     /// 方讀 [`Document::is_dirty`] 的快取答案。
     pub(crate) fn refresh_dirty(&mut self) {
-        self.unsaved = commit::file_content(&self.workbook) != self.saved_content;
+        self.unsaved = commit::file_content(&self.workbook) != self.baseline;
     }
 
     /// 寫出成功後的唯一認領：更新基準、存檔目標，並兌現這次寫出的那一種
@@ -357,7 +357,7 @@ impl Document {
         convention: WriteConvention,
         written: Written,
     ) {
-        self.saved_content = commit::file_content(&self.workbook);
+        self.baseline = commit::file_content(&self.workbook);
         self.save_target = Some(target.to_path_buf());
         match written {
             Written::Xlsx => self.source_disclosure = None,

@@ -261,7 +261,7 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `toggle_wrap`). For states a user cannot reach, use the `Harness` scenario
   hooks (`place_cursor`, `stage_cell`/`stage_cell_in`,
   `stage_col_width`/`stage_col_width_in`, `stage_viewport_anchor`,
-  `stage_file_path`, `recalc_for_test`).
+  `stage_save_target`, `recalc_for_test`).
 - Never add a public field or promote a private helper for a test. Observation
   queries are read-only crate-visible methods on `AppState`; new ones are
   test-only, and a new fact gets a named query before it gets a test. Do not

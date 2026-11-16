@@ -26,9 +26,9 @@ fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
 
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", csv.display())));
-    assert_eq!(h.state.file_path(), Some(csv.as_path()));
+    assert_eq!(h.state.save_target(), Some(csv.as_path()));
 
-    // 無參數 `:w`：寫回 CSV；沒有公式或多表，無損存檔不警告。
+    // 無參數 `:w`：寫回 CSV；沒有公式或多表，無損存檔不揭露。
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(
         h.state.status(),
@@ -47,7 +47,7 @@ fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
         h.state.status(),
         Some(format!("已存檔 {}", out_csv.display()).as_str())
     );
-    assert_eq!(h.state.file_path(), Some(out_csv.as_path()));
+    assert_eq!(h.state.save_target(), Some(out_csv.as_path()));
     assert_eq!(
         std::fs::read(&out_csv).expect("read saved csv"),
         b"a,b\n1,2\n"
@@ -72,7 +72,7 @@ fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
             target.display()
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             Some(out_csv.as_path()),
             "rejected save-as must not move the save target: {}",
             target.display()
@@ -91,7 +91,7 @@ fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
         h.state.status(),
         Some(format!("{}：{}", msg, rejected.display()).as_str())
     );
-    assert_eq!(h.state.file_path(), Some(out_csv.as_path()));
+    assert_eq!(h.state.save_target(), Some(out_csv.as_path()));
 
     // `:w <x>.xlsx`：仍可另存；成功後 `:w` 走新目標。
     assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
@@ -99,7 +99,7 @@ fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
         h.state.status(),
         Some(format!("已存檔 {}", out_xlsx.display()).as_str())
     );
-    assert_eq!(h.state.file_path(), Some(out_xlsx.as_path()));
+    assert_eq!(h.state.save_target(), Some(out_xlsx.as_path()));
     assert!(!h.state.is_dirty());
     let back = crate::io::load_workbook(&out_xlsx).expect("saved xlsx must load");
     assert_eq!(back.sheets[0].name, "data");
@@ -118,7 +118,7 @@ fn colon_w_saves_csv_targets_and_refuses_non_save_targets() {
     fresh.press(KeyCode::Esc);
     let fresh_csv = dir.join("draft.csv");
     assert!(!type_cmd(&mut fresh, &format!("w {}", fresh_csv.display())));
-    assert_eq!(fresh.state.file_path(), Some(fresh_csv.as_path()));
+    assert_eq!(fresh.state.save_target(), Some(fresh_csv.as_path()));
     assert_eq!(std::fs::read(&fresh_csv).expect("read new csv"), b"draft\n");
     cleanup_csv_fixture(&csv);
 }
@@ -143,7 +143,7 @@ fn colon_new_admits_csv_targets_and_rejects_non_save_targets() {
         h.state.status(),
         Some(format!("新檔：{}", new_csv.display()).as_str())
     );
-    assert_eq!(h.state.file_path(), Some(new_csv.as_path()));
+    assert_eq!(h.state.save_target(), Some(new_csv.as_path()));
     assert_eq!(h.state.workbook_snapshot(), crate::model::Workbook::new());
     assert!(!new_csv.exists(), ":new must not write the file");
 
@@ -168,7 +168,7 @@ fn colon_new_admits_csv_targets_and_rejects_non_save_targets() {
             target.display()
         );
         assert_eq!(
-            h.state.file_path(),
+            h.state.save_target(),
             Some(new_csv.as_path()),
             "save target must not change: {}",
             target.display()
@@ -196,7 +196,7 @@ fn colon_new_admits_csv_targets_and_rejects_non_save_targets() {
 
     // `.xlsx` 新檔不受影響。
     assert!(!type_cmd(&mut h, &format!("new {}", new_xlsx.display())));
-    assert_eq!(h.state.file_path(), Some(new_xlsx.as_path()));
+    assert_eq!(h.state.save_target(), Some(new_xlsx.as_path()));
     assert_eq!(
         h.state.status(),
         Some(format!("新檔：{}", new_xlsx.display()).as_str())
@@ -222,7 +222,7 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
     );
     // #165、#169、#174：從讀得到合併的 xls 載入的文件第一次 `:w` 只提示
     // 重建（合併保留版），第二次才寫。
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert!(out.exists(), "the second :w must write the target");
@@ -248,9 +248,9 @@ fn colon_w_writes_a_non_formula_error_cell_as_the_documented_text() {
     let _ = std::fs::remove_file(&out);
 }
 
-// ---- 存檔重建警告（#165） ----
+// ---- 來源的存檔揭露（重建版；#165） ----
 
-/// 寫一份含合併（A1:C1）與錨點值的 xlsx，供重建警告的來源能力測試開檔。
+/// 寫一份含合併（A1:C1）與錨點值的 xlsx，供來源存檔揭露（重建版）的來源能力測試開檔。
 fn write_merged_xlsx(dir: &TempDir, name: &str) -> std::path::PathBuf {
     use crate::model::MergeRect;
     let mut workbook = crate::model::Workbook::new();
@@ -263,7 +263,7 @@ fn write_merged_xlsx(dir: &TempDir, name: &str) -> std::path::PathBuf {
     path
 }
 
-/// 寫一份可開啟的 xlsx（A1 = `original`），供重建警告測試開檔。
+/// 寫一份可開啟的 xlsx（A1 = `original`），供來源存檔揭露（重建版）測試開檔。
 fn write_open_xlsx(dir: &TempDir, name: &str) -> std::path::PathBuf {
     let mut workbook = crate::model::Workbook::new();
     workbook.sheets[0]
@@ -284,7 +284,7 @@ fn first_colon_w_warns_and_second_w_writes_after_file_open() {
     edit_commit(&mut h, 0, 0, "edited");
     assert!(h.state.is_dirty());
 
-    // 第一次 `:w`：只警告，不寫檔、不離開、不動存檔目標與髒狀態。
+    // 第一次 `:w`：只揭露，不寫檔、不離開、不動存檔目標與髒狀態。
     // 這裡刻意用逐字文案（不用共用常數）釘住使用者看到的句子。
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(
@@ -300,7 +300,7 @@ fn first_colon_w_warns_and_second_w_writes_after_file_open() {
         h.state.is_dirty(),
         "the warning must not touch the baseline"
     );
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
     h.render();
     assert!(
         compact(&h.status_rows()[0]).contains("存檔保留值、公式與合併"),
@@ -328,7 +328,7 @@ fn first_colon_wq_warns_without_quitting_then_second_wq_saves_and_quits() {
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     edit_commit(&mut h, 0, 0, "edited");
 
-    type_cmd_warns_rebuild(&mut h, "wq");
+    type_cmd_warns_source_disclosure(&mut h, "wq");
     assert_eq!(
         std::fs::read(&path).expect("reread fixture"),
         bytes_before,
@@ -351,10 +351,10 @@ fn colon_w_with_a_new_target_warns_once_then_writes() {
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     edit_commit(&mut h, 0, 0, "edited");
 
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not create the new target");
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(path.as_path()),
         "the warning must not move the save target"
     );
@@ -365,11 +365,11 @@ fn colon_w_with_a_new_target_warns_once_then_writes() {
         Some(format!("已存檔 {}", out.display()).as_str())
     );
     assert!(out.exists(), "the second command must write the new target");
-    assert_eq!(h.state.file_path(), Some(out.as_path()));
+    assert_eq!(h.state.save_target(), Some(out.as_path()));
 }
 
 #[test]
-fn document_swap_resets_the_rebuild_warning() {
+fn document_swap_resets_the_source_disclosure() {
     let dir = TempDir::new("rebuild-reset");
     let first = write_open_xlsx(&dir, "first.xlsx");
     let second = write_open_xlsx(&dir, "second.xlsx");
@@ -377,20 +377,20 @@ fn document_swap_resets_the_rebuild_warning() {
 
     // `:e` 換文件：每個從檔案載入的文件各提示一次。
     assert!(!type_cmd(&mut h, &format!("e {}", first.display())));
-    assert!(h.state.save_rebuild_warning_pending());
-    type_cmd_warns_rebuild(&mut h, "w");
+    assert!(h.state.source_disclosure_pending());
+    type_cmd_warns_source_disclosure(&mut h, "w");
     assert!(!type_cmd(&mut h, &format!("e {}", second.display())));
-    assert!(h.state.save_rebuild_warning_pending());
-    type_cmd_warns_rebuild(&mut h, "w");
+    assert!(h.state.source_disclosure_pending());
+    type_cmd_warns_source_disclosure(&mut h, "w");
 
-    // `:e!` 同路徑重載也重新取得警告（強制換文件走同一個載入接縫）。
+    // `:e!` 同路徑重載也重新取得揭露（強制換文件走同一個載入接縫）。
     assert!(!type_cmd(&mut h, &format!("e! {}", second.display())));
-    assert!(h.state.save_rebuild_warning_pending());
-    type_cmd_warns_rebuild(&mut h, "w");
+    assert!(h.state.source_disclosure_pending());
+    type_cmd_warns_source_disclosure(&mut h, "w");
 
     // `:new` 空白簿：換文件後不提示，`:w` 直接寫。
     assert!(!type_cmd(&mut h, "new"));
-    assert!(!h.state.save_rebuild_warning_pending());
+    assert!(!h.state.source_disclosure_pending());
     let fresh = dir.join("fresh.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", fresh.display())));
     assert_eq!(
@@ -407,7 +407,7 @@ fn blank_new_documents_and_csv_do_not_warn_on_save() {
     let mut h = Harness::new(200, 20);
     edit_commit(&mut h, 0, 0, "draft");
     let plain = dir.join("plain.xlsx");
-    assert!(!h.state.save_rebuild_warning_pending());
+    assert!(!h.state.source_disclosure_pending());
     assert!(!type_cmd(&mut h, &format!("w {}", plain.display())));
     assert_eq!(
         h.state.status(),
@@ -415,11 +415,11 @@ fn blank_new_documents_and_csv_do_not_warn_on_save() {
     );
     assert!(plain.exists());
 
-    // `:new <路徑>`：空白簿雖有存檔目標，也不是從檔案載入，不警告。
+    // `:new <路徑>`：空白簿雖有存檔目標，也不是從檔案載入，不揭露。
     let new_path = dir.join("new.xlsx");
     let mut n = Harness::new(120, 20);
     assert!(!type_cmd(&mut n, &format!("new {}", new_path.display())));
-    assert!(!n.state.save_rebuild_warning_pending());
+    assert!(!n.state.source_disclosure_pending());
     assert!(!type_cmd(&mut n, "w"));
     assert_eq!(
         n.state.status(),
@@ -432,7 +432,7 @@ fn blank_new_documents_and_csv_do_not_warn_on_save() {
     let out = csv.parent().expect("fixture dir").join("out.xlsx");
     let mut c = Harness::new(200, 20);
     assert!(!type_cmd(&mut c, &format!("e {}", csv.display())));
-    assert!(!c.state.save_rebuild_warning_pending());
+    assert!(!c.state.source_disclosure_pending());
     assert!(!type_cmd(&mut c, &format!("w {}", out.display())));
     assert_eq!(
         c.state.status(),
@@ -443,8 +443,8 @@ fn blank_new_documents_and_csv_do_not_warn_on_save() {
 }
 
 #[test]
-fn save_rebuild_warning_wording_follows_the_source_capability() {
-    // #169、#174：重建警告依來源能力分版，不依存檔目標。xlsx 家族（含未知
+fn source_disclosure_wording_follows_the_source_capability() {
+    // #169、#174：來源存檔揭露（重建版）依來源能力分版，不依存檔目標。xlsx 家族（含未知
     // 副檔名照 OOXML 讀）與 xls 家族讀得到合併，說值、公式與合併保留；
     // xlsb／ods 沒有 merge API，說來源的合併不保留。
     const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
@@ -456,7 +456,7 @@ fn save_rebuild_warning_wording_follows_the_source_capability() {
         ("xlsb", committed_fixture("xlsb/sparse.xlsb"), DROP),
         ("ods", committed_fixture("ods/date.ods"), DROP),
     ];
-    for (label, source, warning) in cases {
+    for (label, source, wording) in cases {
         let mut h = Harness::new(240, 20);
         assert!(
             !type_cmd(&mut h, &format!("e {}", source.display())),
@@ -467,15 +467,15 @@ fn save_rebuild_warning_wording_follows_the_source_capability() {
             !type_cmd(&mut h, &format!("w {}", out.display())),
             "{label}"
         );
-        assert_eq!(h.state.status(), Some(warning), "{label} source wording");
+        assert_eq!(h.state.status(), Some(wording), "{label} source wording");
         assert!(!out.exists(), "{label}: the warning must not write");
     }
 }
 
 #[test]
-fn save_as_keeps_the_source_capability_warning_variant() {
+fn save_as_keeps_the_source_capability_disclosure_variant() {
     // #169、#174：版本在載入時定案；`:w <新路徑>` 不重新從目標推導。xlsb
-    // 來源先存 CSV（無損、不消耗重建警告）再存 `.xlsx`，仍是「來源合併不
+    // 來源先存 CSV（無損、不消耗來源存檔揭露）再存 `.xlsx`，仍是「來源合併不
     // 保留」版——xls 在 #174 之後已是保留版，不再適用這個案例。
     const DROP: &str = "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
     let dir = TempDir::new("rebuild-source-variant");
@@ -490,7 +490,7 @@ fn save_as_keeps_the_source_capability_warning_variant() {
         "a lossless CSV save must not warn"
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a CSV save must not consume the xlsx rebuild warning"
     );
     let out = dir.join("second.xlsx");
@@ -504,14 +504,14 @@ fn save_as_keeps_the_source_capability_warning_variant() {
 }
 
 #[test]
-fn save_rebuild_warning_is_not_written_to_the_log() {
+fn source_disclosure_is_not_written_to_the_log() {
     let log = LogSandbox::new();
     let dir = TempDir::new("rebuild-log");
     let path = write_open_xlsx(&dir, "book.xlsx");
     let mut h = Harness::new(200, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
 
-    type_cmd_warns_rebuild(&mut h, "w");
+    type_cmd_warns_source_disclosure(&mut h, "w");
     assert_eq!(
         log.lines_with(crate::app::SAVE_REBUILD_WARNING),
         0,
@@ -629,9 +629,9 @@ fn colon_esc_cancels_and_backspace_edits_buffer() {
     assert_eq!(h.state.cmdline_text(), "");
     // Backspace 刪字：`wq` 刪成 `w`，執行後存檔不斷手（不離開）。
     let path = tmp_path("cancel.xlsx");
-    h.stage_file_path(path.clone());
+    h.stage_save_target(path.clone());
     assert_eq!(
-        h.state.file_path(),
+        h.state.save_target(),
         Some(path.as_path()),
         "staged save target must be observable"
     );
@@ -675,7 +675,7 @@ fn colon_w_saves_and_q_guards_dirty_wq_quits() {
     assert!(type_cmd(&mut h, "q"));
     // 再改一格：`:q` 拒絕並提示，不離開。
     let mut h2 = Harness::new(80, 20);
-    h2.stage_file_path(path.clone());
+    h2.stage_save_target(path.clone());
     h2.press(KeyCode::Char('i'));
     type_str(&mut h2, "v2");
     h2.press(KeyCode::Esc);
@@ -821,7 +821,7 @@ fn user_errors_surface_in_status_and_log() {
         "io failure must surface, got: {msg2}"
     );
     // IO 失敗：`:w` 到不可寫路徑亦報錯（失敗命令走狀態列，不呼叫私有 helper）。
-    h.stage_file_path(dir.join("no-such-dir").join("x.xlsx"));
+    h.stage_save_target(dir.join("no-such-dir").join("x.xlsx"));
     assert!(!type_cmd(&mut h, "w"));
     let msg_io = h.state.status().unwrap_or_default();
     assert!(
@@ -1204,7 +1204,7 @@ fn colon_w_encoding_override_is_csv_only_and_becomes_the_document_encoding() {
         before,
         "a refused encoding must leave the file untouched"
     );
-    assert_eq!(h.state.file_path(), Some(path.as_path()));
+    assert_eq!(h.state.save_target(), Some(path.as_path()));
 
     assert!(!type_cmd(&mut h, "w ++enc=utf-8"));
     assert_eq!(
@@ -1247,8 +1247,8 @@ fn colon_w_encoding_override_is_csv_only_and_becomes_the_document_encoding() {
 
 #[test]
 fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
-    // #166 驗收（Seam 1）：CSV 警告只在這次寫出真的會丟東西時出現（公式或
-    // 多表），先警告、再 `:w` 才寫；目標被拒不得消耗警告。
+    // #166 驗收（Seam 1）：CSV 損失揭露只在這次寫出真的會丟東西時出現（公式或
+    // 多表），先揭露、再 `:w` 才寫；目標被拒不得消耗揭露。
     let dir = TempDir::new("csv-warning");
     let out = dir.join("plain.csv");
     let mut h = Harness::new(200, 24);
@@ -1261,7 +1261,7 @@ fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
     );
     assert_eq!(std::fs::read(&out).expect("read plain csv"), b"plain\n");
 
-    // 公式：值取代公式；第一次只警告、不寫。
+    // 公式：值取代公式；第一次只揭露、不寫。
     edit_commit(&mut h, 1, 0, "=1+1");
     let formula_out = dir.join("formula.csv");
     assert!(!type_cmd(&mut h, &format!("w {}", formula_out.display())));
@@ -1285,7 +1285,7 @@ fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
         "CSV never writes formula text"
     );
 
-    // 多表：只寫作用中工作表；組合警告用同一句。
+    // 多表：只寫作用中工作表；組合揭露用同一句。
     assert!(!type_cmd(&mut h, "sheetnew Extra"));
     assert_eq!(h.state.active_sheet(), 1);
     let sheets_out = dir.join("sheets.csv");
@@ -1298,7 +1298,7 @@ fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
     assert!(!type_cmd(&mut h, &format!("w {}", sheets_out.display())));
     assert_eq!(std::fs::read(&sheets_out).expect("read sheets csv"), b"");
 
-    // 兩者同時：組合句；被拒的目標不消耗警告。
+    // 兩者同時：組合句；被拒的目標不消耗揭露。
     edit_commit(&mut h, 0, 0, "=2+2");
     let both_out = dir.join("both.csv");
     let rejected = dir.join("refused.txt");
@@ -1326,11 +1326,11 @@ fn colon_w_csv_warns_only_when_the_write_loses_formulas_or_sheets() {
 
 // ---- CSV 合併損失類別（#169） ----
 
-/// 以 rust_xlsxwriter 產生 CSV 警告分類 fixture（不依賴本功能的 writer）。
+/// 以 rust_xlsxwriter 產生 CSV 損失揭露分類 fixture（不依賴本功能的 writer）。
 ///
 /// 每張表一個 `(merge, formula)`：`merge` 是 A1:C1 合併、`formula` 是 A2
 /// 公式；其餘放一格文字。第一張表是作用中工作表。
-fn write_csv_warning_fixture(
+fn write_csv_disclosure_fixture(
     dir: &TempDir,
     name: &str,
     sheets: &[(bool, bool)],
@@ -1371,7 +1371,7 @@ fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
     let dir = TempDir::new("csv-merge-warning");
 
     // 單表、只有合併。
-    let merge_only = write_csv_warning_fixture(&dir, "merge-only.xlsx", &[(true, false)]);
+    let merge_only = write_csv_disclosure_fixture(&dir, "merge-only.xlsx", &[(true, false)]);
     let mut h = Harness::new(240, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", merge_only.display())));
     let out = dir.join("merge-only.csv");
@@ -1385,7 +1385,7 @@ fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
     );
 
     // 單表、合併＋公式。
-    let merge_formula = write_csv_warning_fixture(&dir, "merge-formula.xlsx", &[(true, true)]);
+    let merge_formula = write_csv_disclosure_fixture(&dir, "merge-formula.xlsx", &[(true, true)]);
     let mut h = Harness::new(240, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", merge_formula.display())));
     let out = dir.join("merge-formula.csv");
@@ -1394,7 +1394,7 @@ fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
 
     // 兩表、作用中＝合併＋公式：三類別。
-    let all = write_csv_warning_fixture(&dir, "merge-all.xlsx", &[(true, true), (false, false)]);
+    let all = write_csv_disclosure_fixture(&dir, "merge-all.xlsx", &[(true, true), (false, false)]);
     let mut h = Harness::new(240, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", all.display())));
     let out = dir.join("all-three.csv");
@@ -1430,27 +1430,27 @@ fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
 }
 
 #[test]
-fn xlsx_and_csv_warnings_do_not_display_or_consume_each_other() {
-    // #169 / US52：CSV 目標不顯示也不消耗 xlsx 重建警告；xlsx 目標不顯示
+fn xlsx_and_csv_disclosures_do_not_display_or_consume_each_other() {
+    // #169 / US52：CSV 目標不顯示也不消耗 xlsx 來源存檔揭露；xlsx 目標不顯示
     // 也不消耗 CSV 的「再 :w 確認」。
     const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
     const CSV_ALL: &str = "CSV 只寫作用中工作表的值；其餘 1 張、公式與合併不存。再 :w 確認";
     let dir = TempDir::new("warning-non-interference");
-    let source = write_csv_warning_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
+    let source = write_csv_disclosure_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
     let mut h = Harness::new(240, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
 
-    // CSV 目標：只顯示 CSV 損失警告，不動 xlsx 重建警告。
+    // CSV 目標：只顯示 CSV 損失揭露，不動 xlsx 來源存檔揭露。
     let csv = dir.join("out.csv");
     assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
     assert_eq!(h.state.status(), Some(CSV_ALL));
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "the CSV warning must not consume the xlsx rebuild warning"
     );
 
-    // xlsx 目標：只顯示重建警告，不顯示 CSV 警告、也不消耗它的確認。
+    // xlsx 目標：只顯示來源存檔揭露，不顯示 CSV 損失揭露、也不消耗它的確認。
     let xlsx = dir.join("out.xlsx");
     assert!(!type_cmd(&mut h, &format!("w {}", xlsx.display())));
     assert_eq!(h.state.status(), Some(KEEP));
@@ -1461,7 +1461,7 @@ fn xlsx_and_csv_warnings_do_not_display_or_consume_each_other() {
         Some(format!("已存檔 {}", xlsx.display()).as_str())
     );
 
-    // 回到 CSV：先前顯示過的確認還在，直接寫、不再警告。
+    // 回到 CSV：先前顯示過的確認還在，直接寫、不再揭露。
     assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
     assert_eq!(
         h.state.status(),
@@ -1471,14 +1471,14 @@ fn xlsx_and_csv_warnings_do_not_display_or_consume_each_other() {
 }
 
 #[test]
-fn a_refused_target_consumes_neither_warning() {
-    // #169：目標被拒在兩條警告路徑之前判定，不消耗任何一次提示。
+fn a_refused_target_consumes_neither_disclosure() {
+    // #169：目標被拒在兩條揭露路徑之前判定，不消耗任何一次揭露。
     const CSV_ALL: &str = "CSV 只寫作用中工作表的值；其餘 1 張、公式與合併不存。再 :w 確認";
     let dir = TempDir::new("warning-refused-target");
-    let source = write_csv_warning_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
+    let source = write_csv_disclosure_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
     let mut h = Harness::new(240, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
 
     let refused = dir.join("refused.txt");
     assert!(!type_cmd(&mut h, &format!("w {}", refused.display())));
@@ -1495,11 +1495,11 @@ fn a_refused_target_consumes_neither_warning() {
     );
     assert!(!refused.exists());
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a refused target must not consume the rebuild warning"
     );
 
-    // CSV 警告照樣先顯示；顯示後的確認也不因被拒目標而消失。
+    // CSV 損失揭露照樣先顯示；顯示後的確認也不因被拒目標而消失。
     let csv = dir.join("out.csv");
     assert!(!type_cmd(&mut h, &format!("w {}", csv.display())));
     assert_eq!(h.state.status(), Some(CSV_ALL));
@@ -1514,7 +1514,7 @@ fn a_refused_target_consumes_neither_warning() {
 
 #[test]
 fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
-    // #166 驗收（Seam 1）：xlsx（2 表＋公式）`:w out.csv` 第一次只警告、
+    // #166 驗收（Seam 1）：xlsx（2 表＋公式）`:w out.csv` 第一次只揭露、
     // 不寫檔；第二次寫作用中工作表的值，輸出只有一表、無公式。
     use crate::model::{Cell, Formula, Value, Workbook};
     let dir = TempDir::new("csv-from-xlsx");
@@ -1575,9 +1575,9 @@ fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
 }
 
 #[test]
-fn csv_save_does_not_consume_an_xlsx_rebuild_warning() {
+fn csv_save_does_not_consume_an_xlsx_source_disclosure() {
     // #165、#166：CSV 寫出不重建來源，不能吃掉之後 `.xlsx` 存檔的一次性
-    // 重建警告。
+    // 來源存檔揭露（重建版）。
     use crate::model::{Cell, Workbook};
     let dir = TempDir::new("csv-keeps-rebuild-warning");
     let source = dir.join("book.xlsx");
@@ -1589,7 +1589,7 @@ fn csv_save_does_not_consume_an_xlsx_rebuild_warning() {
 
     let mut h = Harness::new(160, 24);
     assert!(!type_cmd(&mut h, &format!("e {}", source.display())));
-    assert!(h.state.save_rebuild_warning_pending());
+    assert!(h.state.source_disclosure_pending());
     let out_csv = dir.join("out.csv");
     assert!(!type_cmd(&mut h, &format!("w {}", out_csv.display())));
     assert_eq!(
@@ -1597,19 +1597,19 @@ fn csv_save_does_not_consume_an_xlsx_rebuild_warning() {
         Some(format!("已存檔 {}", out_csv.display()).as_str())
     );
     assert!(
-        h.state.save_rebuild_warning_pending(),
+        h.state.source_disclosure_pending(),
         "a CSV save must leave the xlsx rebuild warning pending"
     );
 
     let out_xlsx = dir.join("out.xlsx");
-    type_cmd_warns_rebuild(&mut h, &format!("w {}", out_xlsx.display()));
+    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out_xlsx.display()));
     assert!(!out_xlsx.exists(), "the rebuild warning must not write");
     assert!(!type_cmd(&mut h, &format!("w {}", out_xlsx.display())));
     assert_eq!(
         h.state.status(),
         Some(format!("已存檔 {}", out_xlsx.display()).as_str())
     );
-    assert!(!h.state.save_rebuild_warning_pending());
+    assert!(!h.state.source_disclosure_pending());
 }
 
 #[test]
