@@ -35,6 +35,8 @@ the primary worktree's `.scratch/<spec>/` (see `docs/agents/spec-workflow.md`).
 Both are gitignored.
 `/tmp` is wiped between tool calls, so a file written there is gone by the next
 step. Hand files to the user with the `present` tool when the harness has one.
+A file another session has to read is Markdown: keep the HTML for the user and
+write the twin beside it.
 
 ## Checks
 
