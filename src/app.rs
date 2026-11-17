@@ -67,11 +67,11 @@ pub(crate) const SAVE_REBUILD_WARNING_PARTIAL_MERGES: &str =
 
 /// 來源的存檔揭露（重建版）的文案（#169、#174、#190）：事實留在
 /// [`SourceDisclosure`]，句子留在畫面層。
-fn source_disclosure_message(disclosure: SourceDisclosure) -> String {
+fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
     match disclosure {
-        SourceDisclosure::KeepMerges => SAVE_REBUILD_WARNING.to_string(),
-        SourceDisclosure::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES.to_string(),
-        SourceDisclosure::PartialSourceMerges => SAVE_REBUILD_WARNING_PARTIAL_MERGES.to_string(),
+        SourceDisclosure::KeepMerges => SAVE_REBUILD_WARNING,
+        SourceDisclosure::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
+        SourceDisclosure::PartialSourceMerges => SAVE_REBUILD_WARNING_PARTIAL_MERGES,
     }
 }
 
@@ -88,18 +88,17 @@ fn source_disclosure_for(path: &Path, loaded: &crate::load::Loaded) -> Option<So
     }
     Some(match loaded.merge_support {
         MergeSupport::Unavailable => SourceDisclosure::DropSourceMerges,
-        MergeSupport::Reads if loaded.summary.merges.read_failures == 0 => {
-            SourceDisclosure::KeepMerges
-        }
+        MergeSupport::Reads if loaded.merge_read_failures() == 0 => SourceDisclosure::KeepMerges,
         MergeSupport::Reads => SourceDisclosure::PartialSourceMerges,
     })
 }
 
 /// 當機復原的來源存檔揭露（重建版；#154、#169、#190）：取回的內容存回主檔
 /// 同樣會重建。復原讀的是本程式 writer 寫出的 xlsx autosave，`<mergeCell>`
-/// ref 合法，合併一定讀得到——XML 壞掉會讓整個 autosave 讀失敗（`r` 直接
-/// 失敗），不會只掉合併；所以固定用「保留合併」版，即使主檔格式原本不讀
-/// 合併。CSV 沒有樣式可丟，不提示。
+/// ref 合法，合併一定進得了取回的活頁簿；所以固定用「保留合併」版，即使主檔
+/// 格式原本不讀合併。autosave 的合併區塊若被外部破壞，載入仍會成功（值在、
+/// 合併丟）而固定版會過度承諾——那是 ADR-0041 §4 的非範圍（復原不推導揭露）。
+/// CSV 沒有樣式可丟，不提示。
 fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
     (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMerges)
 }
@@ -4234,7 +4233,7 @@ impl AppState {
         } else {
             self.document
                 .take_source_disclosure()
-                .map(source_disclosure_message)
+                .map(|disclosure| source_disclosure_message(disclosure).to_string())
         }
     }
 
@@ -4860,8 +4859,10 @@ impl AppState {
                     };
                 self.recovery = None;
                 let notice = recovery_source_disclosure(&original);
-                // #165、#169：取回的內容存回主檔同樣會重建；復原讀的是
-                // xlsx autosave，合併一定在，所以固定用「保留合併」版。
+                // #165、#169、#190：取回的內容存回主檔同樣會重建；autosave 是本
+                // 程式 writer 寫出的，`<mergeCell>` ref 合法，所以固定用「保留
+                // 合併」版。合併區塊若被外部破壞，載入仍會成功但丟掉合併——那是
+                // ADR-0041 §4 的非範圍。
                 self.install_document(
                     Install::recovered(workbook, baseline, convention, original.clone(), notice),
                     forced,

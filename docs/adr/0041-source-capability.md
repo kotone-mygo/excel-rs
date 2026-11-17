@@ -44,7 +44,8 @@ ADR-0038 §4 的揭露版本來源。）
 ### 2. 能力隨載入結果出來，失敗計數留在摘要
 
 - `Loaded` 新增 `merge_support`；`LoadSummary.merges.read_failures` 不動，
-  `assemble` 在空表名與正常分支都填入能力。
+  `assemble` 在空表名與正常分支都填入能力。app 只透過
+  `Loaded::merge_read_failures()` 讀失敗張數，不直接拆摘要。
 - 兩者是不同種類的事實：能力是 reader 的靜態性質，`read_failures` 是這次載入的
   結果。放進同一個物件要動 `SheetLoad`、`MergeSummary`、`opened_status` 的形狀，
   換不到第二個真相的消除。
@@ -82,10 +83,13 @@ ADR-0038 §4 的揭露版本來源。）
 
 - `recovery_source_disclosure` 維持固定 `KeepMerges`；`apply_recovery` 仍回
   `Workbook`，不流出摘要。
-- 理由改寫：復原讀的是本程式 writer 寫出的 autosave，`<mergeCell>` ref 合法；
-  XML 壞掉會讓整個 autosave 讀失敗（`r` 直接失敗），不會只掉合併。「xlsx 讀得到」
-  不是理由——那正是這次要修掉的假設。
-- 若未來 `apply_recovery` 需要回傳摘要，再另開決策。
+- 理由改寫：復原讀的是本程式 writer 寫出的 autosave，`<mergeCell>` ref 合法，
+  合併一定進得了取回的活頁簿。「xlsx 讀得到」不是理由——那正是這次要修掉的
+  假設。
+- 被接受的殘餘風險：autosave 的合併區塊若被外部破壞，xlsx reader 仍會成功載入
+  值（`read_failures` 只進摘要），`apply_recovery` 拿不到摘要，固定「保留合併」
+  版就會過度承諾。復原不推導揭露是這次的非範圍；`apply_recovery` 回 `Loaded`
+  時再一起修。
 
 ### 5. 文件與詞彙
 
