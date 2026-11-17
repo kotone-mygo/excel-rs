@@ -55,8 +55,7 @@ with `grep -c '^- \[ \]'`.
 
 ## Checks
 
-Run `./scripts/check.sh` from the repo root; the pre-commit hook and CI run the
-same command. If hooks are not active in a clone, run
+The rule is in `AGENTS.md` § Checks. If hooks are not active in a clone, run
 `git config core.hooksPath .githooks`.
 
 ## Rendered-screen acceptance

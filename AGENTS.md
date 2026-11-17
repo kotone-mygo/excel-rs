@@ -33,12 +33,15 @@ step. Hand files to the user with the `present` tool when the harness has one.
 
 ## Checks
 
-Run `./scripts/check.sh` for fmt, clippy (`-D warnings`) and tests; the
-pre-commit hook and CI run the same command. Invoke cargo through
-`./scripts/cargo.sh` (`build`, `clippy`, `test`, `run`): the harness may export
-a read-only `CARGO_TARGET_DIR`, and a bare `cargo` then dies at the build lock.
-When `~/.cargo` is read-only, cargo falls back to the repo's `.cargo-home`
-(see `scripts/env.sh`).
+`./scripts/check.sh` is fmt + clippy (`-D warnings`) + tests, and the
+pre-commit hook and CI run it for you: a commit that fails it is refused with
+the output, so running it just before a commit repeats the same work. Iterate
+with `./scripts/cargo.sh test <filter>` and let the hook carry the full run;
+reach for `check.sh` itself when you need the whole answer before acting on it.
+Invoke cargo through `./scripts/cargo.sh` (`build`, `clippy`, `test`, `run`):
+the harness may export a read-only `CARGO_TARGET_DIR`, and a bare `cargo` then
+dies at the build lock. When `~/.cargo` is read-only, cargo falls back to the
+repo's `.cargo-home` (see `scripts/env.sh`).
 
 ## Release
 
