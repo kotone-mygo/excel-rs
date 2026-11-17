@@ -7,10 +7,10 @@
 //! - 讀：依副檔名分派（#124、ADR-0028）；CSV、xls 家族、xlsb、ods 與 xlsx
 //!   各有一個 source，未知副檔名照舊當 OOXML 試。分派前讀檔首判容器只是
 //!   reader 失敗後的備援選擇器，不是硬閘門（#125）。
-//! - 寫：副檔名選 writer（#166、ADR-0037）。`.xlsx` 用 rust_xlsxwriter 全新
+//! - 寫：`io::Writer` 是值（#192、ADR-0042）。`.xlsx` 用 rust_xlsxwriter 全新
 //!   寫出（值 + 公式 + 合併 + 基本樣式，Excel 可開，不原地存回）；公式結果
-//!   帶自研引擎快取值，Excel 開啟重算。`.csv` 寫作用中工作表的值，並沿用
-//!   文件的寫出慣例（編碼、BOM、換行）。
+//!   帶自研引擎快取值，Excel 開啟重算。`.csv` 寫指定的工作表值，並沿用
+//!   文件的寫出慣例（編碼、BOM、換行）。非存檔格式由 writer 自己拒絕。
 //! - autosave：每 60 秒到 `.<name>.autosave.xlsx`；正常存檔後刪除。
 //! - 當機還原：開啟時暫存檔不比主檔舊即三選（取回／丟棄／另存）。
 //! - umya 不引入（備選，ADR-0002）。
@@ -53,16 +53,26 @@ pub enum IoError {
         /// 第一個表示不了的儲存格（A1）。
         address: String,
     },
+    /// 目標不是存檔格式（#192）：writer 自己守門，任何呼叫端都不可能把活頁簿
+    /// 寫成 `.txt`。顯示 `SAVE_TARGET_REASON` 與路徑，與 `:w` 的拒絕同一句。
+    #[error("{}：{}", crate::format::SAVE_TARGET_REASON, .0.display())]
+    NotSaveTarget(PathBuf),
 }
 
-/// 存檔選項（#166）：CSV 寫作用中工作表並沿用文件的寫出慣例；xlsx 全部
-/// 工作表、忽略慣例。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct SaveOptions {
-    /// 寫哪一張工作表（CSV 只寫作用中工作表；越界時退回第一張）。
-    pub(crate) active_sheet: usize,
-    /// CSV 的寫出慣例；xlsx 忽略。
-    pub(crate) convention: WriteConvention,
+/// 存檔 writer 的選擇（#192、ADR-0042 §3）：值決定寫哪一種檔案，路徑只守住
+/// 存檔格式。CSV 寫哪一張工作表與用什麼慣例也是值的一部分，呼叫端不必再讓
+/// `io` 猜（舊的 `SaveOptions`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// 全簿 xlsx。
+    Xlsx,
+    /// 作用中工作表的值；其餘工作表、公式與合併不寫（#166、ADR-0038）。
+    Csv {
+        /// 寫哪一張工作表；越界（含空簿）明確寫空檔，不退回第一張。
+        sheet: usize,
+        /// 編碼、BOM 與換行。
+        convention: WriteConvention,
+    },
 }
 
 /// 還原三選的錯誤：讀檔走 [`crate::load::LoadError`]，寫檔／刪檔走
@@ -244,36 +254,47 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
     load_workbook_with_summary(path).map(|loaded| loaded.workbook)
 }
 
-/// 存檔（#166）：依副檔名選 writer；`.csv` 寫作用中工作表的值，其餘寫
-/// xlsx。選項省略時寫第一張工作表與預設寫出慣例（UTF-8、無 BOM、LF）。
+/// 存檔（#166、#192）：由路徑建 writer——`.csv` 用第 0 張工作表與預設寫出
+/// 慣例，`.xlsx` 寫全簿；非存檔格式拒絕。
 pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
-    save_workbook_with(workbook, path, SaveOptions::default())
+    let writer = if FileFormat::is_csv(path) {
+        Writer::Csv {
+            sheet: 0,
+            convention: WriteConvention::default(),
+        }
+    } else {
+        Writer::Xlsx
+    };
+    save_workbook_with(workbook, path, writer)
 }
 
-/// 帶選項的存檔咽喉（#166、ADR-0037）：`:w`、autosave 之外的另存與測試
-/// 都經過這裡；xlsx 與 csv 的 writer 分派只有這一份。
+/// 存檔咽喉（#166、#192）：`:w`、復原另存與測試都經過這裡；xlsx 與 csv 的
+/// writer 分派只有這一份，非存檔格式由這裡拒絕。
 pub(crate) fn save_workbook_with(
     workbook: &Workbook,
     path: &Path,
-    options: SaveOptions,
+    writer: Writer,
 ) -> Result<(), IoError> {
-    if FileFormat::is_csv(path) {
-        save_csv(workbook, path, options)
-    } else {
-        save_xlsx(workbook, path)
+    if !FileFormat::is_save_target(path) {
+        return Err(IoError::NotSaveTarget(path.to_path_buf()));
+    }
+    match writer {
+        Writer::Xlsx => save_xlsx(workbook, path),
+        Writer::Csv { sheet, convention } => save_csv(workbook, path, sheet, convention),
     }
 }
 
-/// 寫出 CSV（#166）：作用中工作表的值，套用 `options.convention`。
+/// 寫出 CSV（#166、#192）：指定工作表的值，套用 `convention`。
 ///
 /// 先在記憶體組好完整位元組再開檔：來源編碼表示不了某格時整次寫出失敗，
-/// 磁碟上的檔案原封不動。
-fn save_csv(workbook: &Workbook, path: &Path, options: SaveOptions) -> Result<(), IoError> {
-    let sheet = workbook
-        .sheets
-        .get(options.active_sheet)
-        .or_else(|| workbook.sheets.first());
-    let bytes = csv_bytes(sheet, options.convention)?;
+/// 磁碟上的檔案原封不動。索引越界不退回第一張，明確寫出空檔。
+fn save_csv(
+    workbook: &Workbook,
+    path: &Path,
+    sheet: usize,
+    convention: WriteConvention,
+) -> Result<(), IoError> {
+    let bytes = csv_bytes(workbook.sheets.get(sheet), convention)?;
     std::fs::write(path, bytes).map_err(|e| IoError::Write(e.to_string()))
 }
 
@@ -571,32 +592,6 @@ pub fn clear_autosave(original: &Path) -> Result<(), IoError> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(IoError::Write(e.to_string())),
-    }
-}
-
-/// 正常存檔的結果：主檔寫成與暫存檔清除是可分辨的兩步（#153）。
-#[derive(Debug)]
-pub enum SaveOutcome {
-    /// 主檔寫成，暫存檔已清除（或原本不存在）。
-    Complete,
-    /// 主檔寫成，但暫存檔清除失敗；只加註與寫 log，不翻轉存檔結果。
-    AutosaveClearFailed(IoError),
-}
-
-/// 正常存檔：寫主檔 + 刪 autosave。
-///
-/// 主檔寫入失敗回 [`Err`]，且**不**清暫存檔（安全網留給下一次成功存檔）。
-/// 主檔寫成後才嘗試清除該目標的暫存檔；清除失敗不判存檔失敗，回
-/// [`SaveOutcome::AutosaveClearFailed`] 讓呼叫端更新基準並加註。
-pub fn save_workbook_and_clear_autosave(
-    workbook: &Workbook,
-    path: &Path,
-    options: SaveOptions,
-) -> Result<SaveOutcome, IoError> {
-    save_workbook_with(workbook, path, options)?;
-    match clear_autosave(path) {
-        Ok(()) => Ok(SaveOutcome::Complete),
-        Err(err) => Ok(SaveOutcome::AutosaveClearFailed(err)),
     }
 }
 
@@ -1205,8 +1200,8 @@ mod tests {
         save_workbook_with(
             &loaded.workbook,
             &out,
-            SaveOptions {
-                active_sheet: 0,
+            Writer::Csv {
+                sheet: 0,
                 convention,
             },
         )
@@ -1229,8 +1224,8 @@ mod tests {
         save_workbook_with(
             &loaded.workbook,
             &out,
-            SaveOptions {
-                active_sheet: 0,
+            Writer::Csv {
+                sheet: 0,
                 convention,
             },
         )
@@ -1257,8 +1252,8 @@ mod tests {
         save_workbook_with(
             &loaded.workbook,
             &out,
-            SaveOptions {
-                active_sheet: 0,
+            Writer::Csv {
+                sheet: 0,
                 convention: convention.with_encoding(FileEncoding::Big5),
             },
         )
@@ -1291,8 +1286,8 @@ mod tests {
         let err = save_workbook_with(
             &wb,
             &target,
-            SaveOptions {
-                active_sheet: 0,
+            Writer::Csv {
+                sheet: 0,
                 convention,
             },
         )
@@ -1327,13 +1322,99 @@ mod tests {
         save_workbook_with(
             &wb,
             &out,
-            SaveOptions {
-                active_sheet: 1,
+            Writer::Csv {
+                sheet: 1,
                 convention: WriteConvention::default(),
             },
         )
         .expect("csv save must succeed");
         assert_eq!(std::fs::read(&out).unwrap(), b"two\n");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- writer 值與存檔格式守衛（#192） ----
+
+    #[test]
+    fn writer_value_selects_the_writer() {
+        // #192 / ADR-0042 §3：writer 是值，路徑只守住存檔格式；同一份簿依值
+        // 寫成 xlsx 或 CSV。
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set(0, 0, Cell::from_input("value"))
+            .expect("in-bounds cell");
+
+        let xlsx = tmp_path("writer-choice.xlsx");
+        save_workbook_with(&wb, &xlsx, Writer::Xlsx).expect("xlsx writer must write");
+        assert_eq!(load_workbook(&xlsx).expect("xlsx reopens").sheet_count(), 1);
+        let _ = std::fs::remove_file(&xlsx);
+
+        let csv = tmp_path("writer-choice.csv");
+        save_workbook_with(
+            &wb,
+            &csv,
+            Writer::Csv {
+                sheet: 0,
+                convention: WriteConvention::default(),
+            },
+        )
+        .expect("csv writer must write");
+        assert_eq!(std::fs::read(&csv).unwrap(), b"value\n");
+        let _ = std::fs::remove_file(&csv);
+    }
+
+    #[test]
+    fn writer_refuses_a_non_save_target_without_touching_disk() {
+        // #192：writer 自己守存檔格式——任何呼叫端都不可能把活頁簿寫成
+        // `.txt`；拒絕帶 `SAVE_TARGET_REASON` 與路徑。
+        let wb = Workbook::new();
+        let target = tmp_path("refused-target.txt");
+        let err = save_workbook_with(&wb, &target, Writer::Xlsx)
+            .expect_err("a non-save target must be refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{}：{}",
+                crate::format::SAVE_TARGET_REASON,
+                target.display()
+            )
+        );
+        assert!(
+            matches!(err, IoError::NotSaveTarget(ref path) if path == &target),
+            "the refusal must be typed: {err:?}"
+        );
+        assert!(!target.exists(), "a refused write must not create the file");
+    }
+
+    #[test]
+    fn save_workbook_refuses_a_non_save_target_instead_of_writing_xlsx() {
+        // #192：crate 內公開的 `save_workbook` 由路徑建 writer，也拒絕
+        // 非存檔格式（今天會把活頁簿寫進 `.txt`）。
+        let wb = Workbook::new();
+        let target = tmp_path("save-workbook-refused.txt");
+        let err = save_workbook(&wb, &target).expect_err("a non-save target must be refused");
+        assert!(
+            matches!(err, IoError::NotSaveTarget(_)),
+            "unexpected: {err:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn csv_writer_with_an_out_of_range_sheet_writes_an_empty_file() {
+        // #192：writer 不再 `or_else(first)` 猜後備表；空簿寫出空檔（只有
+        // BOM 與換行），索引錯誤不會安靜地寫錯一張表。
+        let wb = Workbook::default();
+        let out = tmp_path("empty-book.csv");
+        save_workbook_with(
+            &wb,
+            &out,
+            Writer::Csv {
+                sheet: 0,
+                convention: WriteConvention::default(),
+            },
+        )
+        .expect("an empty workbook must still write");
+        assert_eq!(std::fs::read(&out).unwrap(), b"");
         let _ = std::fs::remove_file(&out);
     }
 
@@ -2395,88 +2476,6 @@ mod tests {
         assert!(
             !tmp.exists(),
             "a failed rename must not leave `.tmp` behind"
-        );
-    }
-
-    #[test]
-    fn autosave_produced_and_cleared_after_normal_save() {
-        // Seam 3 autosave：如期產出；正常存檔後刪除，且回報完整成功。
-        let dir = TempDir::new("autosave-lifecycle");
-        let orig = dir.join("book.xlsx");
-        let mut wb = Workbook::new();
-        wb.sheets[0]
-            .set(0, 0, Cell::from_input("v1"))
-            .expect("in-bounds cell");
-        save_workbook(&wb, &orig).expect("write main file");
-        // autosave 產出。
-        let auto_p = save_autosave(&wb, &orig).expect("autosave");
-        assert_eq!(auto_p, autosave_path_for(&orig));
-        assert!(auto_p.exists(), "autosave must exist");
-        // 正常存檔後刪除。
-        let outcome = save_workbook_and_clear_autosave(&wb, &orig, SaveOptions::default())
-            .expect("normal save must succeed");
-        assert!(
-            matches!(outcome, SaveOutcome::Complete),
-            "a clean clear must report complete: {outcome:?}"
-        );
-        assert!(!auto_p.exists(), "autosave must be cleared after save");
-    }
-
-    #[test]
-    fn save_reports_autosave_clear_failure_as_partial_success() {
-        // 主檔寫成但暫存清除失敗：回報可分辨的結果，主檔仍在、暫存不動。
-        let dir = TempDir::new("save-clear-failure");
-        let orig = dir.join("book.xlsx");
-        let auto = autosave_path_for(&orig);
-        // 用非空目錄占住暫存路徑：remove_file 必然失敗，主檔寫入不受影響。
-        std::fs::create_dir_all(&auto).expect("occupy autosave path");
-        std::fs::write(auto.join("blocker"), b"x").expect("seed blocker");
-        let mut wb = Workbook::new();
-        wb.sheets[0]
-            .set(0, 0, Cell::from_input("saved"))
-            .expect("in-bounds cell");
-
-        let outcome = save_workbook_and_clear_autosave(&wb, &orig, SaveOptions::default())
-            .expect("main write must succeed");
-
-        assert!(
-            matches!(outcome, SaveOutcome::AutosaveClearFailed(_)),
-            "clear failure must be distinguishable from a failed save: {outcome:?}"
-        );
-        assert!(orig.exists(), "the main file must still be written");
-        assert!(auto.is_dir(), "the stuck autosave path must be untouched");
-        let back = load_workbook(&orig).expect("main file must be readable");
-        assert_eq!(
-            back.sheets[0].get(0, 0).value,
-            Value::Text("saved".to_string())
-        );
-    }
-
-    #[test]
-    fn failed_main_write_keeps_the_autosave() {
-        // 主檔寫失敗時不得清暫存：安全網留給下一次成功存檔或還原。
-        let dir = TempDir::new("save-main-failure");
-        let orig = dir.join("book.xlsx");
-        let mut wb = Workbook::new();
-        wb.sheets[0]
-            .set(0, 0, Cell::from_input("draft"))
-            .expect("in-bounds cell");
-        let auto = save_autosave(&wb, &orig).expect("seed autosave");
-        let before = std::fs::read(&auto).expect("read autosave");
-        // 主檔路徑被目錄占住：寫主檔必然失敗。
-        std::fs::create_dir_all(&orig).expect("occupy main path");
-
-        let err = save_workbook_and_clear_autosave(&wb, &orig, SaveOptions::default())
-            .expect_err("main write must fail when the path is a directory");
-
-        assert!(
-            matches!(err, IoError::Write(_)),
-            "unexpected error: {err:?}"
-        );
-        assert_eq!(
-            std::fs::read(&auto).expect("read autosave after failure"),
-            before,
-            "a failed main write must never delete the autosave"
         );
     }
 

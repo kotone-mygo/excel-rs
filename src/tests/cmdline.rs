@@ -343,6 +343,37 @@ fn first_colon_wq_warns_without_quitting_then_second_wq_saves_and_quits() {
 }
 
 #[test]
+fn colon_wq_on_a_csv_loss_disclosure_warns_without_quitting_then_saves_and_quits() {
+    // #192：`:wq` 只在 `Wrote` 離開。CSV 的內容揭露是 `Warned`——只顯示、
+    // 不寫也不離開；第二次 `:wq` 才寫出並離開。
+    let dir = TempDir::new("csv-wq-disclosure");
+    let out = dir.join("out.csv");
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("new {}", out.display())));
+    edit_commit(&mut h, 0, 0, "=1+1");
+    assert!(h.state.is_dirty());
+
+    assert!(
+        !type_cmd(&mut h, "wq"),
+        "the first :wq only discloses and must not quit"
+    );
+    assert_eq!(
+        h.state.status(),
+        Some("CSV 只寫值，公式會變成值。再 :w 確認")
+    );
+    assert!(!out.exists(), "the disclosure must not write the CSV");
+    assert!(h.state.is_dirty(), "the disclosure must keep the document");
+
+    assert!(type_cmd(&mut h, "wq"), "the second :wq must save and quit");
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str())
+    );
+    assert!(!h.state.is_dirty());
+    assert_eq!(std::fs::read(&out).expect("read the saved csv"), b"2\n");
+}
+
+#[test]
 fn colon_w_with_a_new_target_warns_once_then_writes() {
     let dir = TempDir::new("rebuild-saveas");
     let path = write_open_xlsx(&dir, "book.xlsx");

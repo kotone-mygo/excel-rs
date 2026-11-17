@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use crate::admission::{self, Admitted, Intent, Refusal};
 use crate::commit::{self, Commit};
 use crate::config::Config;
-use crate::document::{Document, Install, SourceDisclosure, WriteKind};
+use crate::document::{Document, Install, SourceDisclosure};
 use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::encoding::{
     EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
@@ -31,6 +31,7 @@ use crate::model::{
     MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, Worksheet, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
+use crate::save::{Loss, Prepared, SaveDisclosure, SavePlan, SaveRefusal, SaveRequest, Saved};
 use crate::selection::SelectionFootprint;
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
@@ -103,7 +104,8 @@ fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
     (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMerges)
 }
 
-/// CSV 的內容存檔揭露（#166、#169）：這次寫出真的會丟東西時回傳要顯示的一句。
+/// CSV 的內容存檔揭露文案（#166、#192）：事實由 [`Loss`] 帶進來，句子留在
+/// 畫面層。
 ///
 /// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
 /// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
@@ -111,16 +113,12 @@ fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
 ///
 /// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
 /// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
-fn csv_loss_disclosure(workbook: &Workbook, active_sheet: usize) -> Option<String> {
-    let sheet = workbook.sheets.get(active_sheet);
-    let formulas = sheet.map_or(0, |sheet| {
-        sheet
-            .iter_cells()
-            .filter(|(_, cell)| cell.is_formula())
-            .count()
-    });
-    let other_sheets = workbook.sheets.len().saturating_sub(1);
-    let merged = sheet.is_some_and(|sheet| !sheet.merges().is_empty());
+fn csv_loss_message(loss: Loss) -> Option<String> {
+    let Loss {
+        formulas,
+        other_sheets,
+        merged,
+    } = loss;
     match (formulas > 0, other_sheets > 0, merged) {
         (false, false, false) => None,
         (true, false, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
@@ -141,28 +139,29 @@ fn csv_loss_disclosure(workbook: &Workbook, active_sheet: usize) -> Option<Strin
     }
 }
 
+/// 這次揭露要顯示的一句（#192）：來源（xlsx）的三句或 CSV 的八句。
+fn save_disclosure_message(disclosure: SaveDisclosure) -> Option<String> {
+    match disclosure {
+        SaveDisclosure::Source(source) => Some(source_disclosure_message(source).to_string()),
+        SaveDisclosure::Content(loss) => csv_loss_message(loss),
+    }
+}
+
 /// `:w` 的用法列（#166）：`++enc=` 只作用於 CSV 寫出，路徑可省略。
 const WRITE_USAGE: &str = "用法：:w [++enc=<編碼>] [路徑]";
 
-/// 沒有存檔目標時 `:w` 的共用訊息（[`AppState::save`] 與命令列）。
+/// 沒有存檔目標時 `:w` 的共用訊息（[`save_refusal_message`] 與命令列）。
 const NO_SAVE_TARGET: &str = "未指定檔名，用 :w <路徑> 存檔";
 
-/// `:w` 目標的靜態檢查（#166）：存檔格式與 `++enc` 是否適用。
-///
-/// 命令列在取得存檔揭露前先跑一次（被拒的目標不得消耗揭露），`save_to` 再
-/// 守一次；兩處共用同一份規則與訊息框（理由＋路徑）。
-fn save_target_error(path: &Path, encoding: Option<FileEncoding>) -> Option<String> {
-    if !crate::format::Format::is_save_target(path) {
-        return Some(format!(
-            "{}：{}",
-            crate::format::SAVE_TARGET_REASON,
-            path.display()
-        ));
+/// 存檔拒絕的句子（#192）：三句逐字沿用既有文案，畫面層組句。
+fn save_refusal_message(refusal: SaveRefusal) -> String {
+    match refusal {
+        SaveRefusal::NoTarget => NO_SAVE_TARGET.to_string(),
+        SaveRefusal::NotSaveTarget(path) => {
+            format!("{}：{}", crate::format::SAVE_TARGET_REASON, path.display())
+        }
+        SaveRefusal::EncodingNotApplicableCsv => "編碼只適用於 CSV 檔".to_string(),
     }
-    if encoding.is_some() && !crate::format::Format::is_csv(path) {
-        return Some("編碼只適用於 CSV 檔".to_string());
-    }
-    None
 }
 
 /// `++enc=<名稱>` 選項前綴的共用解析（#138、#166）：沒有 `++` 時回
@@ -201,10 +200,29 @@ fn parse_enc_prefix<'a>(
 
 /// 解析 `:w`／`:wq` 的引數：`[++enc=<名稱>] [路徑]`（#166）；路徑可省略。
 ///
-/// 編碼是否適用於目標（只限 CSV）由 [`save_target_error`] 判定。
+/// 編碼是否適用於目標（只限 CSV）由 [`SavePlan::prepare`] 判定。
 fn parse_write_args(rest: &str) -> Result<(Option<FileEncoding>, Option<&str>), String> {
     let (encoding, path) = parse_enc_prefix(rest, WRITE_USAGE)?;
     Ok((encoding, (!path.is_empty()).then_some(path)))
+}
+
+/// `exec_save` 的結果（#192）：`:wq` 只在 `Wrote` 離開。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveEdge {
+    /// 寫出成功（`record_write` 已發生）。
+    Wrote,
+    /// 只顯示揭露，這次不寫。
+    Warned,
+    /// 被拒或寫入失敗：兩者都沒有寫出。
+    Refused,
+}
+
+/// 暫存檔清除失敗的 log 行（#153）：`clear_autosave_at` 與存檔結算共用。
+fn log_autosave_clear_failure(path: &Path, reason: &str) {
+    append_log_line(&format!(
+        "WARN 暫存檔清除失敗：{}：{reason}",
+        crate::io::autosave_path_for(path).display()
+    ));
 }
 
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
@@ -3825,82 +3843,87 @@ impl AppState {
     /// 刪除指定目標的暫存檔；缺檔視成功，失敗只寫 log（#153）。
     fn clear_autosave_at(&self, path: &Path) {
         if let Err(err) = crate::io::clear_autosave(path) {
-            append_log_line(&format!(
-                "WARN 暫存檔清除失敗：{}：{err}",
-                crate::io::autosave_path_for(path).display()
-            ));
+            log_autosave_clear_failure(path, &err.to_string());
         }
     }
 
-    /// 存檔到存檔目標（`:w` 無參數；成功後更新未存檔基準）。
-    pub fn save(&mut self) -> Result<(), String> {
-        let path = self
-            .document
-            .save_target()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| NO_SAVE_TARGET.to_string())?;
-        self.save_to(&path, None)
-    }
-
-    /// 存檔到指定路徑：`.xlsx` 與 `.csv` 是存檔格式（#166、ADR-0037）；只有
-    /// 寫出成功才把存檔目標換過去、才更新未存檔基準（ADR-0020）。
+    /// `:w`／`:wq` 的唯一存檔邊緣（#192）：請求 → 判定 → 寫出。
     ///
-    /// `encoding` 是 `:w ++enc=<編碼>` 的覆寫，只作用於 CSV：成功後成為該
-    /// 文件的編碼，BOM 與換行沿用原本的寫出慣例。
-    ///
-    /// 「主檔寫成」與「暫存檔清除」是兩步（#153）：主檔成功、清除失敗時仍
-    /// 更新基準並回報成功，只在狀態列加註 `（暫存檔清除失敗）`。
-    fn save_to(&mut self, path: &Path, encoding: Option<FileEncoding>) -> Result<(), String> {
-        if let Some(message) = save_target_error(path, encoding) {
-            return Err(message);
-        }
-        let is_csv = crate::format::Format::is_csv(path);
-        let convention = match encoding {
-            Some(encoding) => self.document.write_convention().with_encoding(encoding),
-            None => self.document.write_convention(),
-        };
-        let options = crate::io::SaveOptions {
-            active_sheet: self.document.sheet(),
-            convention,
-        };
-        let previous = self.document.save_target().map(Path::to_path_buf);
-        let outcome = crate::io::save_workbook_and_clear_autosave(self.workbook(), path, options)
-            .map_err(|e| e.to_string())?;
-        // 先寫檔成功，才認領基準、存檔目標與寫出慣例；失敗保留舊識別與髒狀態。
-        let kind = if is_csv {
-            WriteKind::Csv {
-                revision: self.content_revision,
+    /// `Wrote` 是唯一「寫出成功」的答案（`:wq` 只在這裡離開）；`Warned` 是
+    /// 只揭露；`Refused` 是拒絕或寫入失敗（兩者都沒有寫出）。
+    fn exec_save(&mut self, request: SaveRequest) -> SaveEdge {
+        match SavePlan::prepare(&mut self.document, request, self.content_revision) {
+            Prepared::Refused(refusal) => {
+                self.report_error(save_refusal_message(refusal));
+                SaveEdge::Refused
             }
-        } else {
-            WriteKind::Xlsx
-        };
-        self.document.record_write(path, convention, kind);
-        // 存檔揭露的消耗順序：#165、#169 的來源事實（xlsx）在顯示時就
-        // `.take()` 消耗，比寫出早一步；#166 的內容事實（CSV）寫出成功後
-        // 結算到剛寫出的內容世代。兩者互不消耗。
+            Prepared::Disclosed(disclosure) => {
+                // `prepare` 只會在真的會丟東西時回 Content，來源版本一定有句。
+                let message = save_disclosure_message(disclosure);
+                debug_assert!(message.is_some(), "a disclosure always has a message");
+                if let Some(message) = message {
+                    self.set_status(message);
+                }
+                SaveEdge::Warned
+            }
+            Prepared::Ready(plan) => match plan.execute(&mut self.document) {
+                Ok(saved) => {
+                    self.settle_save(saved);
+                    SaveEdge::Wrote
+                }
+                Err(err) => {
+                    self.report_error(err.to_string());
+                    SaveEdge::Refused
+                }
+            },
+        }
+    }
+
+    /// `exec_save` 存檔成功的結算（#192）：狀態列與 log 留在畫面層。
+    fn settle_save(&mut self, saved: Saved) {
+        // 舊目標的清除失敗只寫 log（#153）；新目標的失敗另外加註。
+        if let Some((old, reason)) = &saved.previous_cleanup_failed {
+            log_autosave_clear_failure(old, reason);
+        }
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
         self.autosave_failure_reason = None;
         self.autosave_unnamed_prompted = false;
-        // 存檔目標改變：舊目標的暫存檔一併清掉；刪不掉只寫 log（#153）。
-        if let Some(old) = previous
-            && old != path
-        {
-            self.clear_autosave_at(&old);
-        }
-        match outcome {
-            crate::io::SaveOutcome::Complete => {
-                self.set_status(format!("已存檔 {}", path.display()));
-            }
-            crate::io::SaveOutcome::AutosaveClearFailed(err) => {
-                append_log_line(&format!(
-                    "WARN 暫存檔清除失敗：{}：{err}",
-                    crate::io::autosave_path_for(path).display()
+        match &saved.autosave_clear_failed {
+            None => self.set_status(format!("已存檔 {}", saved.target.display())),
+            Some(reason) => {
+                log_autosave_clear_failure(&saved.target, reason);
+                self.set_status(format!(
+                    "已存檔 {}（暫存檔清除失敗）",
+                    saved.target.display()
                 ));
-                self.set_status(format!("已存檔 {}（暫存檔清除失敗）", path.display()));
             }
         }
-        Ok(())
+    }
+
+    /// 測試用的一次性存檔入口（#192）：production 的 `:w` 只剩 [`Self::exec_save`]。
+    ///
+    /// `src/tests/document.rs` 的既有 setup 呼叫 `state.save()` 且該檔是「一個
+    /// 字都不改」的行為契約，所以這裡保留一個 `#[cfg(test)]` 相容包裝；它不在
+    /// release binary 裡，也不是旁路——遇到揭露就再判定一次（等於使用者連按
+    /// 兩次 `:w`），仍然經過 `prepare`。
+    #[cfg(test)]
+    pub(crate) fn save(&mut self) -> Result<(), String> {
+        let request = SaveRequest {
+            target: None,
+            encoding: None,
+        };
+        for _ in 0..2 {
+            match self.exec_save(request.clone()) {
+                SaveEdge::Wrote => return Ok(()),
+                SaveEdge::Warned => {}
+                SaveEdge::Refused => break,
+            }
+        }
+        Err(self
+            .status_message
+            .clone()
+            .unwrap_or_else(|| "存檔被拒".to_string()))
     }
 
     /// 自動暫存 production tick（#153）。
@@ -4211,32 +4234,6 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// 這次 `:w` 要不要先顯示存檔揭露（#165、#166、#169）：回 `Some` 表示
-    /// 已顯示、這次不寫。
-    ///
-    /// 只在目標已驗證為存檔格式後呼叫：被拒的目標不得消耗任何揭露（#166
-    /// 修掉的消耗順序）。兩種揭露互不污染，消耗順序不同：`.xlsx` 目標用
-    /// 文件記住的來源事實（[`SourceDisclosure`]），顯示即 `.take()` 消耗；
-    /// `.csv` 目標只在這次寫出會丟公式、多表或作用中工作表的合併時揭露，
-    /// 以 `content_revision` 為鍵認領，內容一變就重新計算。CSV 的已揭露
-    /// 世代在寫出成功後由 [`Document::record_write`] 結算到剛寫出的內容；
-    /// 顯示本身不消耗另一種揭露。
-    fn take_save_disclosure(&mut self, target: &Path) -> Option<String> {
-        if crate::format::Format::is_csv(target) {
-            if !self
-                .document
-                .claim_content_disclosure(self.content_revision)
-            {
-                return None;
-            }
-            csv_loss_disclosure(self.workbook(), self.sheet())
-        } else {
-            self.document
-                .take_source_disclosure()
-                .map(|disclosure| source_disclosure_message(disclosure).to_string())
-        }
-    }
-
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
@@ -4294,39 +4291,13 @@ impl AppState {
                         return false;
                     }
                 };
-                let target = match path {
-                    Some(path) => PathBuf::from(path),
-                    None => match self.document.save_target().map(Path::to_path_buf) {
-                        Some(path) => path,
-                        None => {
-                            self.report_error(NO_SAVE_TARGET.to_string());
-                            return false;
-                        }
-                    },
-                };
-                // 先驗目標與選項，再取存檔揭露：被拒的存檔不得吃掉那一次
-                // 揭露（#165 的消耗順序，ADR-0037 順手修掉）。
-                if let Some(message) = save_target_error(&target, encoding) {
-                    self.report_error(message);
-                    return false;
-                }
-                // #165、#166：第一次存檔只揭露、不寫也不離開；確認後才寫。
-                if let Some(disclosure) = self.take_save_disclosure(&target) {
-                    self.set_status(disclosure);
-                    return false;
-                }
-                let result = if path.is_none() && encoding.is_none() {
-                    self.save()
-                } else {
-                    self.save_to(&target, encoding)
-                };
-                match result {
-                    Ok(()) => head == "wq",
-                    Err(e) => {
-                        self.report_error(e);
-                        false
-                    }
-                }
+                // #192：判定、揭露、寫出與拒絕全都收在 `exec_save`；`:wq`
+                // 只有在真的寫出（`Wrote`）後才離開。
+                let edge = self.exec_save(SaveRequest {
+                    target: path.map(PathBuf::from),
+                    encoding,
+                });
+                head == "wq" && edge == SaveEdge::Wrote
             }
             "merge" | "unmerge" => {
                 if rest.is_empty() {

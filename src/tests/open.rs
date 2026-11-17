@@ -13,6 +13,20 @@ use crate::vim::Mode;
 
 // ---- 檔案與命令輔助 ----
 
+/// 以 `io::save_workbook` 寫一份 xlsx，再改名成要開啟的副檔名。
+///
+/// #192：writer 只寫存檔格式（`.xlsx`／`.csv`），但唯讀格式的 fixture
+/// （`.xlsm`／`.xltx`）內容仍是 xlsx；先寫成 `.xlsx` 再改名。
+fn save_fixture_as(workbook: &Workbook, path: &std::path::Path) {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("fixture");
+    let staged = tmp_path(&format!("{name}.xlsx"));
+    crate::io::save_workbook(workbook, &staged).expect("write xlsx fixture");
+    std::fs::rename(&staged, path).expect("rename the fixture");
+}
+
 /// 以 `io::save_workbook` 產開檔 fixture：兩張表、文字值與公式原文。
 pub(super) fn write_open_fixture(name: &str) -> std::path::PathBuf {
     let mut wb = Workbook::new();
@@ -30,7 +44,7 @@ pub(super) fn write_open_fixture(name: &str) -> std::path::PathBuf {
     let mut seed = crate::formula::all_formula_seed(&wb);
     crate::formula::recalc(&mut wb, &mut seed);
     let path = tmp_path(name);
-    crate::io::save_workbook(&wb, &path).expect("write open fixture");
+    save_fixture_as(&wb, &path);
     path
 }
 
@@ -214,7 +228,7 @@ fn patched_merge_fixture(name: &str, patch: impl FnOnce(String) -> String) -> Pa
         .expect("C1");
     workbook.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
     let path = tmp_path(name);
-    crate::io::save_workbook(&workbook, &path).expect("write merge fixture");
+    save_fixture_as(&workbook, &path);
     let xml = sheet_xml(&path);
     rewrite_xlsx_part(&path, "xl/worksheets/sheet1.xml", &patch(xml));
     path
