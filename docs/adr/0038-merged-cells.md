@@ -329,8 +329,9 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
   寫出成功才消耗；驗證／面積／上限的丟棄仍只由開檔狀態列揭露，不進存檔揭露；
   CSV 目標的損失揭露不變。
 - **復原非範圍**：`recovery_source_disclosure` 仍固定用「保留合併」版；理由改寫成
-  「autosave 由本程式 writer 寫出、ref 合法；XML 壞掉是整檔讀失敗」，不再是
-  「xlsx 讀得到」。
+  「autosave 由本程式 writer 寫出、ref 合法」，不再是「xlsx 讀得到」。autosave 的
+  合併區塊若被外部破壞，載入仍會成功（值在、合併丟）而固定版會過度承諾；這是
+  ADR-0041 §4 記下的非範圍（復原不推導揭露）。
 - **文件與驗收**：README 的 blockquote 與〈已知限制〉、`docs/release.md` 的來源
   揭露手動驗收同步；新增 PTY `scripts/pty_cases/save_disclosure_degraded.py`
   （壞掉 `<mergeCells>` 的 xlsx，100×24）。

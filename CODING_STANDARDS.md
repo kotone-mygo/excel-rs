@@ -69,9 +69,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `LoadError::Sheet`) means "blank this sheet", not "fail the open"; per-sheet
   tolerance is the shell's decision.
 - A source declares its own merge capability through `merge_support` (ADR-0041).
-  Do not restate reader ability in an extension table: the save disclosure is
-  derived from the load (`Loaded.merge_support` + `read_failures`), never from
-  the path.
+  Do not restate reader ability in an extension table: the merge-disclosure
+  version is derived from the loaded document (`Loaded.merge_support` +
+  `read_failures`). Path-based `Format` checks still decide whether a rebuild
+  disclosure applies at all (CSV) and which advisory recovery starts from
+  (ADR-0041 §3–§4).
 - Non-xlsx formulas go through `load::load_formula_cell` after normalisation.
   xlsx keeps its direct `Formula::new` path (ADR-0025, ADR-0028).
 - `load` must not depend on `io` or on any format module; the dependency test
