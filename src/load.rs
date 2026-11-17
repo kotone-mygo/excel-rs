@@ -389,6 +389,14 @@ pub(crate) enum MergeSupport {
     Unavailable,
 }
 
+impl Loaded {
+    /// 這次載入的合併讀取失敗張數（#190）；存檔揭露的版本由它與
+    /// `merge_support` 一起決定。呼叫端不必深入 `summary`。
+    pub(crate) fn merge_read_failures(&self) -> usize {
+        self.summary.merges.read_failures
+    }
+}
+
 /// 格式來源：只提供表名與一次一張表的 Cells。
 ///
 /// 這是讀取接縫的介面（#130）：來源不能自己組 `Workbook`、不能套
