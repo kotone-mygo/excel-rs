@@ -23,7 +23,7 @@ file only answers *where*.
 |---|---|---|
 | `model.rs` | Workbook, worksheet, address, cell, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Value`, `MergeRect`, `MAX_MERGED_AREA` |
 | `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
-| `text.rs` | The one definition of display width and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
+| `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
 | `editor.rs` | Insert-mode buffer, text cursor, in-cell geometry. | `Editor`, `EditRow`, `Paint`, `compose`, `ApplyOutcome` |
 | `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed` |
 | `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
