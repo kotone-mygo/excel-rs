@@ -473,6 +473,58 @@ fn source_disclosure_wording_follows_the_source_capability() {
 }
 
 #[test]
+fn a_merge_read_failure_switches_the_save_disclosure_to_the_partial_wording() {
+    // #190：xlsx 讀得到合併，但這次有表讀取失敗 → 揭露不能說「保留合併」，
+    // 也不能說「不保留來源的合併」；用第三句，張數留在開檔狀態列。值仍照常
+    // 載入。
+    const PARTIAL: &str = "存檔不保留部分來源合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
+    let dir = TempDir::new("rebuild-partial-wording");
+    let path = write_merged_xlsx(&dir, "bad-merge.xlsx");
+    let xml = crate::test_support::sheet_xml(&path);
+    assert!(xml.contains("<mergeCells"), "fixture must carry a merge");
+    crate::test_support::rewrite_xlsx_part(
+        &path,
+        "xl/worksheets/sheet1.xml",
+        &xml.replace("</mergeCells>", ""),
+    );
+
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let opened = h.state.status().expect("opening sets a status");
+    assert!(
+        opened.contains("合併讀取失敗 1 張表"),
+        "opening must disclose the merge read failure: {opened}"
+    );
+
+    let out = dir.join("out.xlsx");
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(PARTIAL),
+        "the warning must follow what the load actually did"
+    );
+    assert!(!out.exists(), "the warning must not write");
+
+    assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已存檔 {}", out.display()).as_str()),
+        "the second :w must write"
+    );
+    assert!(!h.state.source_disclosure_pending());
+    let rebuilt = crate::io::load_workbook(&out).expect("the rebuilt file reloads");
+    assert!(
+        rebuilt.sheets[0].merges().is_empty(),
+        "the failed merge must not be invented"
+    );
+    assert_eq!(
+        rebuilt.sheets[0].get(0, 0).value,
+        crate::model::Value::Text("title".to_string()),
+        "the anchor value must survive the rebuild"
+    );
+}
+
+#[test]
 fn save_as_keeps_the_source_capability_disclosure_variant() {
     // #169、#174：版本在載入時定案；`:w <新路徑>` 不重新從目標推導。xlsb
     // 來源先存 CSV（無損、不消耗來源存檔揭露）再存 `.xlsx`，仍是「來源合併不

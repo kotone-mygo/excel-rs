@@ -22,7 +22,8 @@ use std::path::Path;
 use calamine::{Dimensions, Reader, Xlsx, XlsxError};
 
 use crate::load::{
-    LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, dimensions_to_merges, open_reader,
+    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_ref_to_value,
+    dimensions_to_merges, open_reader,
 };
 use crate::model::{Cell, Formula, MergeRect, Value, Worksheet};
 
@@ -42,6 +43,11 @@ impl XlsxSource {
 }
 
 impl Source for XlsxSource {
+    /// 合併：xlsx 有合併 API（ADR-0038 §2、ADR-0041）。
+    fn merge_support(&self) -> MergeSupport {
+        MergeSupport::Reads
+    }
+
     fn sheet_names(&mut self) -> Vec<String> {
         self.xl.sheet_names()
     }
@@ -227,6 +233,11 @@ mod tests {
         let mut source = XlsxSource::open(&path).expect("open xlsx source");
         let loaded = assemble(&mut source).expect("a bad merge block must not fail the open");
         let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            loaded.merge_support,
+            MergeSupport::Reads,
+            "xlsx can read merges even when this sheet's read failed"
+        );
         assert_eq!(loaded.summary.merges.read_failures, 1);
         let sheet = &loaded.workbook.sheets[0];
         assert!(sheet.merges().is_empty());

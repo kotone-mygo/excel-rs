@@ -21,7 +21,8 @@ use std::path::Path;
 use calamine::{Reader, Xlsb, XlsbError};
 
 use crate::load::{
-    LoadError, LoadSummary, SheetLoad, Source, data_ref_to_value, load_formula_cell, open_reader,
+    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_ref_to_value, load_formula_cell,
+    open_reader,
 };
 use crate::model::{Value, Worksheet};
 
@@ -87,6 +88,11 @@ impl XlsbSource {
 }
 
 impl Source for XlsbSource {
+    /// 合併：xlsb 沒有合併 API（ADR-0038 §2、ADR-0041）。
+    fn merge_support(&self) -> MergeSupport {
+        MergeSupport::Unavailable
+    }
+
     fn sheet_names(&mut self) -> Vec<String> {
         self.xl.sheet_names()
     }
@@ -118,9 +124,11 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            merge_support,
             ..
         } = crate::io::load_workbook_with_summary(&committed_fixture("xlsb/sparse.xlsb"))
             .expect("sparse.xlsb must load");
+        assert_eq!(merge_support, MergeSupport::Unavailable);
         assert!(
             wb.sheets.iter().all(|sheet| sheet.merges().is_empty()),
             "xlsb must not invent merged regions"

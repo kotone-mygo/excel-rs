@@ -368,10 +368,33 @@ pub(crate) struct Loaded {
     pub(crate) workbook: Workbook,
     /// 整份檔案的載入摘要。
     pub(crate) summary: LoadSummary,
+    /// 來源的合併讀取能力（ADR-0041）；與 [`LoadSummary`] 的
+    /// `merges.read_failures` 一起決定存檔揭露的版本。
+    pub(crate) merge_support: MergeSupport,
     /// CSV 這次用的檔案編碼與來源（#138）；非文字格式為 `None`。
     pub(crate) encoding: Option<EncodingOutcome>,
     /// 來源檔的寫出慣例（#166；編碼、BOM、換行）；非 CSV 來源為 `None`。
     pub(crate) write_convention: Option<WriteConvention>,
+}
+
+/// 來源的合併讀取能力（ADR-0041）：能力屬於 reader，不從副檔名或存檔目標
+/// 推導。`assemble` 把它放進 [`Loaded`]，存檔揭露的版本由它與
+/// [`MergeSummary::read_failures`] 一起決定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeSupport {
+    /// reader 有合併 API；這次讀不讀得到由 [`MergeSummary::read_failures`]
+    /// 另外回報。
+    Reads,
+    /// reader 沒有合併 API（xlsb／ods），或格式本身沒有合併概念（CSV）。
+    Unavailable,
+}
+
+impl Loaded {
+    /// 這次載入的合併讀取失敗張數（#190）；存檔揭露的版本由它與
+    /// `merge_support` 一起決定。呼叫端不必深入 `summary`。
+    pub(crate) fn merge_read_failures(&self) -> usize {
+        self.summary.merges.read_failures
+    }
 }
 
 /// 格式來源：只提供表名與一次一張表的 Cells。
@@ -386,6 +409,12 @@ pub(crate) trait Source {
 
     /// 讀一張表。`Err` 代表這張表讀不動，呼叫端不保留半套資料。
     fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError>;
+
+    /// 這個來源讀不讀得到合併區域（ADR-0041）。
+    ///
+    /// 必填：新 reader 必須自己回答，不能靠預設值把洞留著。xlsx／xls 讀得到，
+    /// xlsb／ods 沒有合併 API，CSV 沒有合併概念。
+    fn merge_support(&self) -> MergeSupport;
 
     /// 這次開啟實際使用的檔案編碼（#138）；容器自帶編碼的格式不適用，
     /// 預設回 `None`。CSV 是唯一會回報的來源。
@@ -406,11 +435,13 @@ pub(crate) trait Source {
 /// 仍在讀取前）。表名為空時回 `Workbook::new()`（一張 `Sheet1`），與舊
 /// loader 相同。
 pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
+    let merge_support = source.merge_support();
     let names = source.sheet_names();
     if names.is_empty() {
         return Ok(Loaded {
             workbook: Workbook::new(),
             summary: LoadSummary::default(),
+            merge_support,
             encoding: source.encoding(),
             write_convention: source.write_convention(),
         });
@@ -442,6 +473,7 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
     Ok(Loaded {
         workbook,
         summary,
+        merge_support,
         encoding: source.encoding(),
         write_convention: source.write_convention(),
     })
@@ -459,6 +491,7 @@ mod tests {
         summaries: Vec<LoadSummary>,
         cells: Vec<Vec<((usize, usize), Cell)>>,
         merges: Vec<Vec<MergeRect>>,
+        merge_support: MergeSupport,
         reads: usize,
     }
 
@@ -471,6 +504,7 @@ mod tests {
                 summaries: vec![LoadSummary::default(); count],
                 cells: vec![Vec::new(); count],
                 merges: vec![Vec::new(); count],
+                merge_support: MergeSupport::Reads,
                 reads: 0,
             }
         }
@@ -479,6 +513,10 @@ mod tests {
     impl Source for FakeSource {
         fn sheet_names(&mut self) -> Vec<String> {
             self.names.clone()
+        }
+
+        fn merge_support(&self) -> MergeSupport {
+            self.merge_support
         }
 
         fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
@@ -516,6 +554,29 @@ mod tests {
         assert_eq!(loaded.workbook.sheets.len(), 1);
         assert_eq!(loaded.workbook.sheets[0].name, "Sheet1");
         assert_eq!(loaded.summary, LoadSummary::default());
+    }
+
+    #[test]
+    fn assemble_reports_the_source_merge_support_in_both_branches() {
+        // ADR-0041：能力由來源宣告，assemble 在正常與空表名分支都放進 Loaded。
+        let mut source = FakeSource::from_names(vec!["S1".to_string()]);
+        source.merge_support = MergeSupport::Unavailable;
+        assert_eq!(
+            assemble(&mut source).expect("one sheet").merge_support,
+            MergeSupport::Unavailable
+        );
+
+        let mut empty = FakeSource::from_names(Vec::new());
+        empty.merge_support = MergeSupport::Unavailable;
+        let loaded = assemble(&mut empty).expect("an empty source must open");
+        assert_eq!(loaded.merge_support, MergeSupport::Unavailable);
+
+        let mut readable = FakeSource::from_names(vec!["S1".to_string()]);
+        assert_eq!(
+            assemble(&mut readable).expect("one sheet").merge_support,
+            MergeSupport::Reads,
+            "the fake default is Reads"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 讀取接縫：Workbook 組裝政策與格式來源分離
 
-Status: accepted（實作見 #130）
+Status: accepted（實作見 #130；來源合約於 #190 擴充，見 ADR-0041）
 
 `io` 同時是磁碟邊界與讀取分派器，而 Workbook 的組裝政策散在四處：xlsx、xls、xlsb、ods 各自做「表名單為空→`Workbook::new()`」「`> MAX_SHEETS` 拒絕」「單表讀取失敗留空表」「`LoadSummary` 累加」。xls、xlsb、ods 反過來 import `io::{IoError, LoadSummary, open_reader, load_formula_cell}`，而 `io` 又在讀取時呼叫它們：adapter 依賴呼叫它的分派器。xlsx 與 CSV 的 loader 更直接住在 `src/io.rs` 裡。
 
@@ -65,3 +65,12 @@ Status: accepted（實作見 #130）
 另存還有一個由凍結介面造成的角落：`apply_recovery(SaveAs)` 若已寫出新檔，
 卻在刪除暫存檔時失敗，app 會回報 `另存失敗`，實際上檔案已經寫出。這個失敗
 可安全重試——手動輸入的既有路徑允許覆蓋，且暫存檔仍在。
+
+## 後續（#190，2026-11-17）
+
+來源合約多一個必填方法 `merge_support()`（`MergeSupport { Reads, Unavailable }`），
+由 reader 宣告自己讀不讀得到合併；`assemble` 把它放進 `Loaded`，作為存檔揭露的
+事實來源（ADR-0041）。這是「來源只提供表名與 Cells、政策只在 `assemble`」的擴充，
+不是反轉：能力是 reader 對自己的宣告，合併的驗證／套用／上限仍只在 `assemble`；
+`Format::reads_merges` 的副檔名抄本刪除。`Loaded` 的其餘欄位、摘要合併、錯誤分類
+與依賴方向不變。

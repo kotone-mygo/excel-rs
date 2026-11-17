@@ -58,6 +58,7 @@
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/smoke.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/autosave_crash_recovery.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_disclosure.py
+      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_disclosure_degraded.py
       ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/merged_regions.py
 
 - [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到來源的存檔揭露（重建
@@ -68,6 +69,9 @@
       `:w` 兩段確認後重開，版面仍一致。
 - [ ] 手動：開 xlsb／ods 來源後存成 `.xlsx`，第一次 `:w` 要看到「存檔不保留
       來源的合併…」；xls 來源與 xlsx 一樣說保留合併。
+- [ ] 手動：開一個 `<mergeCells>` 壞掉的 xlsx，狀態列要有「合併讀取失敗 1 張表」，
+      第一次 `:w` 要看到「存檔不保留部分來源合併…」，第二次才寫出；重開確認值
+      還在、合併不在。
 - [ ] 手動：開含合併的 xlsx 後另存 `.csv`：第一次 `:w` 要看到含「合併」的
       CSV 損失揭露（單獨合併是「CSV 不保留合併。再 :w 確認」），第二次才
       寫出；來源沒有合併時既有四句逐字不變。
