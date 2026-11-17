@@ -23,7 +23,7 @@ use std::path::Path;
 use calamine::{Reader, Xls, XlsError};
 
 use crate::load::{
-    LoadError, LoadSummary, SheetLoad, Source, data_to_value, dimensions_to_merges,
+    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_to_value, dimensions_to_merges,
     load_formula_cell, open_reader,
 };
 use crate::model::{Cell, Value, Worksheet};
@@ -44,6 +44,11 @@ impl XlsSource {
 }
 
 impl Source for XlsSource {
+    /// 合併：calamine 在開檔時已解析 BIFF 的 `MERGEDCELLS`（#174、ADR-0041）。
+    fn merge_support(&self) -> MergeSupport {
+        MergeSupport::Reads
+    }
+
     fn sheet_names(&mut self) -> Vec<String> {
         self.xl.sheet_names()
     }
@@ -178,9 +183,11 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            merge_support,
             ..
         } = load_workbook_with_summary(&committed_fixture("xls/merge_cells.xls"))
             .expect("merge_cells.xls must load");
+        assert_eq!(merge_support, MergeSupport::Reads);
         assert_eq!(summary.merges.read_failures, 0);
         assert_eq!(sheet_names(&wb), ["Sheet1"]);
 

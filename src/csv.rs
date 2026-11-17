@@ -39,7 +39,7 @@ use crate::encoding::{
     self, EncodingChoice, EncodingOutcome, FileEncoding, LineEnding, WriteConvention,
 };
 use crate::format::{Container, Format as FileFormat};
-use crate::load::{CsvTruncation, LoadError, LoadSummary, SheetLoad, Source};
+use crate::load::{CsvTruncation, LoadError, LoadSummary, MergeSupport, SheetLoad, Source};
 use crate::model::{Cell, Worksheet};
 
 /// CSV 剖析上限（#116）：由呼叫端傳入，讓 production 與測試各自決定規模。
@@ -525,6 +525,11 @@ impl CsvSource {
 }
 
 impl Source for CsvSource {
+    /// 合併：CSV 沒有合併概念（ADR-0041）。
+    fn merge_support(&self) -> MergeSupport {
+        MergeSupport::Unavailable
+    }
+
     fn sheet_names(&mut self) -> Vec<String> {
         vec![self.name.clone()]
     }
@@ -606,8 +611,10 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary: LoadSummary { truncation, .. },
+            merge_support,
             ..
         } = load_csv(&path, TEST_LIMITS).expect("csv must load");
+        assert_eq!(merge_support, MergeSupport::Unavailable);
         assert!(
             truncation.rows,
             "{} rows must report row truncation",
