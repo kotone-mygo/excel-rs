@@ -64,10 +64,14 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   tolerance and summary merging — lives only in `load::assemble`. A format
   module supplies sheet names and one sheet at a time through `load::Source`;
   it must not build a `Workbook` or re-check the cap.
-- A new format is one source (`sheet_names` + `read_sheet`) and one row in the
-  `io` dispatcher. `read_sheet` returning `Err` (currently `LoadError::Sheet`)
-  means "blank this sheet", not "fail the open"; per-sheet tolerance is the
-  shell's decision.
+- A new format is one source (`sheet_names` + `read_sheet` + `merge_support`)
+  and one row in the `io` dispatcher. `read_sheet` returning `Err` (currently
+  `LoadError::Sheet`) means "blank this sheet", not "fail the open"; per-sheet
+  tolerance is the shell's decision.
+- A source declares its own merge capability through `merge_support` (ADR-0041).
+  Do not restate reader ability in an extension table: the save disclosure is
+  derived from the load (`Loaded.merge_support` + `read_failures`), never from
+  the path.
 - Non-xlsx formulas go through `load::load_formula_cell` after normalisation.
   xlsx keeps its direct `Formula::new` path (ADR-0025, ADR-0028).
 - `load` must not depend on `io` or on any format module; the dependency test
