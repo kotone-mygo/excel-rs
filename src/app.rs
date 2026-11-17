@@ -217,6 +217,14 @@ enum SaveEdge {
     Refused,
 }
 
+/// 暫存檔清除失敗的 log 行（#153）：`clear_autosave_at` 與存檔結算共用。
+fn log_autosave_clear_failure(path: &Path, reason: &str) {
+    append_log_line(&format!(
+        "WARN 暫存檔清除失敗：{}：{reason}",
+        crate::io::autosave_path_for(path).display()
+    ));
+}
+
 /// 快照：command pattern 前後快照（活頁簿 + 作用中工作表 + 游標）。
 ///
 /// 模式、選取 anchor、內部剪貼簿、自動換行與視窗不在快照裡（ADR-0013）。
@@ -3835,10 +3843,7 @@ impl AppState {
     /// 刪除指定目標的暫存檔；缺檔視成功，失敗只寫 log（#153）。
     fn clear_autosave_at(&self, path: &Path) {
         if let Err(err) = crate::io::clear_autosave(path) {
-            append_log_line(&format!(
-                "WARN 暫存檔清除失敗：{}：{err}",
-                crate::io::autosave_path_for(path).display()
-            ));
+            log_autosave_clear_failure(path, &err.to_string());
         }
     }
 
@@ -3853,7 +3858,10 @@ impl AppState {
                 SaveEdge::Refused
             }
             Prepared::Disclosed(disclosure) => {
-                if let Some(message) = save_disclosure_message(disclosure) {
+                // `prepare` 只會在真的會丟東西時回 Content，來源版本一定有句。
+                let message = save_disclosure_message(disclosure);
+                debug_assert!(message.is_some(), "a disclosure always has a message");
+                if let Some(message) = message {
                     self.set_status(message);
                 }
                 SaveEdge::Warned
@@ -3875,10 +3883,7 @@ impl AppState {
     fn settle_save(&mut self, saved: Saved) {
         // 舊目標的清除失敗只寫 log（#153）；新目標的失敗另外加註。
         if let Some((old, reason)) = &saved.previous_cleanup_failed {
-            append_log_line(&format!(
-                "WARN 暫存檔清除失敗：{}：{reason}",
-                crate::io::autosave_path_for(old).display()
-            ));
+            log_autosave_clear_failure(old, reason);
         }
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
@@ -3887,10 +3892,7 @@ impl AppState {
         match &saved.autosave_clear_failed {
             None => self.set_status(format!("已存檔 {}", saved.target.display())),
             Some(reason) => {
-                append_log_line(&format!(
-                    "WARN 暫存檔清除失敗：{}：{reason}",
-                    crate::io::autosave_path_for(&saved.target).display()
-                ));
+                log_autosave_clear_failure(&saved.target, reason);
                 self.set_status(format!(
                     "已存檔 {}（暫存檔清除失敗）",
                     saved.target.display()
@@ -3901,30 +3903,27 @@ impl AppState {
 
     /// 測試用的一次性存檔入口（#192）：production 的 `:w` 只剩 [`Self::exec_save`]。
     ///
-    /// `src/tests/document.rs` 的既有 setup 呼叫 `state.save()` 且是行為契約，
-    /// 不因這次重構改字。這個 `#[cfg(test)]` 薄包裝保留「直接寫出」的舊測試
-    /// 語意：遇到揭露就再判定一次（等於使用者連按兩次 `:w`），不繞過揭露。
+    /// `src/tests/document.rs` 的既有 setup 呼叫 `state.save()` 且該檔是「一個
+    /// 字都不改」的行為契約，所以這裡保留一個 `#[cfg(test)]` 相容包裝；它不在
+    /// release binary 裡，也不是旁路——遇到揭露就再判定一次（等於使用者連按
+    /// 兩次 `:w`），仍然經過 `prepare`。
     #[cfg(test)]
-    pub fn save(&mut self) -> Result<(), String> {
+    pub(crate) fn save(&mut self) -> Result<(), String> {
         let request = SaveRequest {
             target: None,
             encoding: None,
         };
-        match self.exec_save(request.clone()) {
-            SaveEdge::Wrote => Ok(()),
-            SaveEdge::Warned => match self.exec_save(request) {
-                SaveEdge::Wrote => Ok(()),
-                SaveEdge::Warned => Err("仍停在存檔揭露".to_string()),
-                SaveEdge::Refused => Err(self
-                    .status_message
-                    .clone()
-                    .unwrap_or_else(|| "存檔被拒".to_string())),
-            },
-            SaveEdge::Refused => Err(self
-                .status_message
-                .clone()
-                .unwrap_or_else(|| "存檔被拒".to_string())),
+        for _ in 0..2 {
+            match self.exec_save(request.clone()) {
+                SaveEdge::Wrote => return Ok(()),
+                SaveEdge::Warned => {}
+                SaveEdge::Refused => break,
+            }
         }
+        Err(self
+            .status_message
+            .clone()
+            .unwrap_or_else(|| "存檔被拒".to_string()))
     }
 
     /// 自動暫存 production tick（#153）。

@@ -200,15 +200,14 @@ impl SavePlan {
         let autosave_clear_failed = io::clear_autosave(&self.target)
             .err()
             .map(|err| err.to_string());
-        let convention = match self.writer {
-            Writer::Csv { convention, .. } => convention,
-            Writer::Xlsx => document.write_convention(),
-        };
-        let kind = match self.writer {
-            Writer::Csv { .. } => WriteKind::Csv {
-                revision: self.revision,
-            },
-            Writer::Xlsx => WriteKind::Xlsx,
+        let (convention, kind) = match self.writer {
+            Writer::Csv { convention, .. } => (
+                convention,
+                WriteKind::Csv {
+                    revision: self.revision,
+                },
+            ),
+            Writer::Xlsx => (document.write_convention(), WriteKind::Xlsx),
         };
         document.record_write(&self.target, convention, kind);
         // 存檔目標改變：舊目標的暫存檔一併清掉；刪不掉只回報給 app 寫 log。
@@ -292,8 +291,8 @@ mod tests {
     }
 
     fn seed_autosave(path: &Path) {
-        let auto = autosave(path);
-        std::fs::write(&auto, b"autosave").expect("seed autosave");
+        let auto = io::save_autosave(&Workbook::default(), path).expect("seed autosave");
+        assert_eq!(auto, autosave(path));
         assert!(auto.exists());
     }
 
