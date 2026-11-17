@@ -30,7 +30,11 @@ pub(super) fn write_open_fixture(name: &str) -> std::path::PathBuf {
     let mut seed = crate::formula::all_formula_seed(&wb);
     crate::formula::recalc(&mut wb, &mut seed);
     let path = tmp_path(name);
-    crate::io::save_workbook(&wb, &path).expect("write open fixture");
+    // 唯讀格式的 fixture 內容仍是 xlsx（#192：`save_workbook` 只寫存檔格式
+    // 副檔名）；先寫成 `.xlsx` 再改名成要開啟的副檔名。
+    let staged = tmp_path(&format!("{name}.xlsx"));
+    crate::io::save_workbook(&wb, &staged).expect("write open fixture");
+    std::fs::rename(&staged, &path).expect("rename the open fixture");
     path
 }
 
@@ -214,7 +218,10 @@ fn patched_merge_fixture(name: &str, patch: impl FnOnce(String) -> String) -> Pa
         .expect("C1");
     workbook.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
     let path = tmp_path(name);
-    crate::io::save_workbook(&workbook, &path).expect("write merge fixture");
+    // 同上：內容是 xlsx，副檔名只決定開啟路徑（#192）。
+    let staged = tmp_path(&format!("{name}.xlsx"));
+    crate::io::save_workbook(&workbook, &staged).expect("write merge fixture");
+    std::fs::rename(&staged, &path).expect("rename the merge fixture");
     let xml = sheet_xml(&path);
     rewrite_xlsx_part(&path, "xl/worksheets/sheet1.xml", &patch(xml));
     path
