@@ -19,6 +19,11 @@ Touching the prefix lifecycle: `NumericPrefix` in `src/prefix.rs`
 action enums in `src/vim.rs`. Design rationale:
 `.scratch/28-numeric-prefix/exploration.md` and #134.
 
+## Navigation
+
+`docs/agents/module-map.md` — module → job → the symbols to grep, and the
+keystroke/open/save/frame paths — before exploring `src/` by hand.
+
 ## Spec work and delegation
 
 Before spec or multi-agent work, read `docs/agents/spec-workflow.md`.

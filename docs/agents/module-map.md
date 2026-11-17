@@ -1,0 +1,102 @@
+# Module map
+
+Where things live in `src/`, so a session spends its first steps reading the
+right file instead of grepping a 5,000-line one. Symbols are names, not line
+numbers: `grep -n 'fn assemble' src/load.rs` survives a refactor, an offset
+does not. Rules about *how* to change a seam live in `CODING_STANDARDS.md`; this
+file only answers *where*.
+
+## Orchestration and input
+
+| Module | Job | Reach for |
+|---|---|---|
+| `app.rs` | `AppState`: the only orchestrator. Owns the state, the undo stack and the commit seam. | `AppState`, `handle_key`, `handle_paste`, `handle_mouse`, `commit`, `exec_command`, `exec_save`, `render_frame`, `autosave_tick`, `install_document` |
+| `main.rs` | Process entry: argv → `cli::Startup` → terminal modes → poll loop. | `main`, `run`, `run_terminal`, `run_loop` |
+| `vim.rs` | Modes, key → command translation, the help directory. | `Mode`, `NormalAction`, `SecondKeyAction`, `InsertAction`, `CmdlineAction`, `translate_normal`, `translate_second_key`, `translate_commandline`, `help_entries` |
+| `prefix.rs` | Count and second-key prefix lifecycles. | `NumericPrefix`, `CountUse`, `PendingKey` |
+| `cli.rs` | argv parsing and startup resolution. | `parse_args`, `resolve_startup`, `Invocation`, `Startup`, `UsageError` |
+| `config.rs` | Tolerant TOML config. | `Config`, `load`, `parse_tolerant`, `default_path` |
+
+## Model and editing
+
+| Module | Job | Reach for |
+|---|---|---|
+| `model.rs` | Workbook, worksheet, address, cell, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Value`, `MergeRect`, `MAX_MERGED_AREA` |
+| `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
+| `text.rs` | The one definition of display width and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
+| `editor.rs` | Insert-mode buffer, text cursor, in-cell geometry. | `Editor`, `EditRow`, `Paint`, `compose`, `ApplyOutcome` |
+| `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed` |
+| `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
+| `selection.rs` | The selection resolved to a rectangle. | `SelectionFootprint` |
+
+## Document and disk
+
+| Module | Job | Reach for |
+|---|---|---|
+| `document.rs` | The one document: identity, save target, write convention, saved baseline, disclosures. | `Document`, `Install`, `SourceDisclosure`, `WriteKind` |
+| `admission.rs` | Path + intent → executable plan or structured refusal. | `admit`, `admit_startup`, `Intent`, `Admitted`, `Refusal` |
+| `path.rs` | Effective file name and missing-parent questions. | `has_file_name`, `missing_parent` |
+| `format.rs` | Extension → format, expected container, save-target boundary. | `Format`, `Container`, `is_save_target`, `SAVE_TARGET_REASON` |
+| `save.rs` | One `:w`: decide, then write. Refusal precedes disclosure. | `SavePlan`, `prepare`, `Prepared`, `SaveRefusal`, `SaveDisclosure`, `Loss`, `Saved` |
+| `io.rs` | The disk: dispatch, sniffing, writing, autosave, recovery. | `load_workbook`, `load_workbook_with_encoding`, `save_workbook`, `Writer`, `IoError`, `autosave_path_for`, `check_recovery`, `apply_recovery` |
+| `load.rs` | Load seam: `Source` contract, assembly policy, read errors. | `Source`, `assemble`, `Loaded`, `LoadSummary`, `MergeSupport`, `load_formula_cell` |
+| `csv.rs` | CSV source: rows, field classification, truncation, write convention. | `CsvSource`, `read_rows`, `CsvRows`, `CsvLimits`, `CsvError` |
+| `encoding.rs` | Encoding labels, aliases, detection, write conventions. | `FileEncoding`, `EncodingChoice`, `WriteConvention`, `EncodingOutcome`, `detect` |
+| `xlsx.rs`, `xls.rs`, `xlsb.rs`, `ods.rs` | One `load::Source` per format. | `XlsxSource`, `XlsSource`, `XlsbSource`, `OdsSource` |
+
+## Display
+
+| Module | Job | Reach for |
+|---|---|---|
+| `ui.rs` | Frame: grid window, status line, overlays. | `draw`, `RenderState`, `cell_text`, `split_areas`, `autofit_width`, `help_total_lines` |
+| `ui/viewport.rs` | Per-frame geometry: budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `MeasurementSession` |
+| `ui/row.rs` | A visible row's final text: off-screen prefix, spill, wrap truncation. | `RowDisplay` |
+
+## Tests
+
+| Module | Job | Reach for |
+|---|---|---|
+| `test_support.rs` | `Harness`, screen and input helpers, fixtures. | `Harness`, `press`, `screen_cell`, `status_text`, `type_cmd`, `committed_fixture`, `tmp_path` |
+| `tests.rs` + `src/tests/<area>.rs` | Behaviour tests, one module per area; `// ---- name（#issue） ----` indexes the blocks. | `src/tests/open.rs`, `src/tests/merge.rs`, `src/tests/document.rs`, `src/tests/cmdline.rs` |
+
+## Paths
+
+**A keystroke** — `main::run_loop` → `AppState::handle_key` → `vim::translate_normal`
+(or `translate_second_key`, `translate_insert`, `translate_commandline` by mode) →
+the action dispatch → `AppState::commit` → `commit::stale_diff` → `formula::recalc`.
+
+**Opening a file** — `cli::parse_args` → `cli::resolve_startup` →
+`admission::admit_startup` → `AppState::apply_admitted_now` / `install_document`
+→ `io::load_workbook` → `load::assemble` + one `load::Source` → `Document`.
+
+**Saving** — `AppState::exec_command` → `exec_save` → `save::SavePlan::prepare` →
+`io::save_workbook_with` → `Document::record_write`.
+
+**Recovery** — `io::check_recovery` → `AppState`'s recovery modal →
+`io::apply_recovery` with a `RecoveryChoice`.
+
+**A frame** — `AppState::render_frame` → `draw_to` → `ui::viewport::derive` (once
+per frame) → one `ui::row::RowDisplay` → `ui::draw`.
+
+## Dependency direction
+
+`app` dispatches everything below it. `ui` → `model`/`vim`/`editor`/`text`;
+`editor` → `model`/`vim`/`text`; `document` → `model`/`commit`/`encoding`;
+`commit` → `model`; `load` → neither `io` nor a format module; `model` → `std`
+only. Each edge is pinned by a named test to grep: `load_has_no_format_dependency`,
+`model_has_no_sibling_dependency`, `commit_has_no_sibling_dependency`,
+`editor_has_no_sibling_dependency`,
+`structural_has_no_forbidden_sibling_dependency`,
+`test_support_has_no_format_dependency`.
+
+## Adding things
+
+| Task | Start at |
+|---|---|
+| A new input format | a `load::Source` impl beside the format, one row in `io`'s dispatcher, `format::Format`, `MergeSupport`, tests in `src/tests/open.rs` |
+| A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` answer (the match has no `_` arm), the dispatch and commit in `app.rs` |
+| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` |
+| A user-facing sentence | the module owning the fact (`save.rs`, `io.rs`, `admission.rs`), then the pinning test in `src/tests/` |
+| What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |
+| Save behaviour | `save.rs` (ADR-0042) and `Document::record_write` |
+| A test | `src/tests/<area>.rs` opening with `// ---- name（#issue） ----`, helpers in `test_support.rs` |
