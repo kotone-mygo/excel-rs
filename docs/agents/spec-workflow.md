@@ -12,8 +12,6 @@ outside the repo).
   `.scratch/108-range-edit/` — so the next session finds it by number.
 - The spec and its tickets stay in the issue tracker. A `SPEC.md` or `tickets/`
   copy under `.scratch/` is a snapshot; the issue wins.
-- Do not use `/tmp`: the harness may reset it between tool calls, and worktree
-  subagents do not share it.
 - Give subagents the absolute path to the primary worktree's note, e.g.
   `<primary>/.scratch/50-viewport/NOTES.md`.
 - `.scratch/<spec>/` is session scratch; do not commit it. Add it to

@@ -23,6 +23,14 @@ action enums in `src/vim.rs`. Design rationale:
 
 Before spec or multi-agent work, read `docs/agents/spec-workflow.md`.
 
+## Scratch and output files
+
+Generated output (reports, logs, diffs) goes in `target/`; per-spec notes go in
+the primary worktree's `.scratch/<spec>/` (see `docs/agents/spec-workflow.md`).
+Both are gitignored.
+`/tmp` is wiped between tool calls, so a file written there is gone by the next
+step. Hand files to the user with the `present` tool when the harness has one.
+
 ## Checks
 
 Run `./scripts/check.sh` for fmt, clippy (`-D warnings`) and tests; the
