@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{OnceCell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
 
 use ratatui::layout::Rect;
@@ -327,6 +327,13 @@ struct BlockPlan {
     blocks: Vec<Block>,
 }
 
+impl BlockPlan {
+    /// 本列是否屬於任何活動區塊（區塊列走跨列量測）。
+    fn covers_row(&self, row: usize) -> bool {
+        self.blocks.iter().any(|block| block.covers_row(row))
+    }
+}
+
 /// 量測會話的可見欄窗口：欄原點與實際繪製的右緣（不含）。
 ///
 /// 右緣是 [`painted_end`] 的語義：可見欄預算可能超出 [`MAX_COLS`]，實際繪製的
@@ -424,11 +431,10 @@ impl<'a> MeasurementSession<'a> {
     fn take_layout(&self, row: usize) -> RowLayout {
         self.ensure_measured(row);
         let plan = self.plan();
-        if plan.blocks.iter().any(|block| block.covers_row(row)) {
+        if plan.covers_row(row) {
             self.measure_block_row(row, plan);
         }
-        let mut records = self.rows.borrow_mut();
-        let record = records.get_mut(&row).expect("measured above");
+        let mut record = self.record_mut(row);
         debug_assert!(
             !record.content_driven || record.wrapped.is_some(),
             "take_layout 每會話每列只能取用一次：第 {row} 列的折行文字已交出"
@@ -442,8 +448,7 @@ impl<'a> MeasurementSession<'a> {
     /// 單列列高查詢：[`RowHeight`] 的變體判定留在量測會話裡。
     fn row_height(&self, row: usize) -> RowHeight {
         self.ensure_measured(row);
-        let records = self.rows.borrow();
-        let record = records.get(&row).expect("measured above");
+        let record = self.record(row);
         if record.content_driven {
             RowHeight::Display(record.height)
         } else {
@@ -457,6 +462,28 @@ impl<'a> MeasurementSession<'a> {
         self.wraps.get()
     }
 
+    /// 本列是否已有列量測紀錄（列帶可能尚未補上）。
+    fn is_measured(&self, row: usize) -> bool {
+        self.rows.borrow().contains_key(&row)
+    }
+
+    /// 本列的列量測紀錄；呼叫端必須先確保紀錄存在。
+    ///
+    /// 借用期間不得呼叫會再借用 `rows` 的方法（`measure`／`build_plan`／
+    /// `fill_band`）；需要跨呼叫時先取出值、放掉借用。
+    fn record(&self, row: usize) -> Ref<'_, MeasuredRow> {
+        Ref::map(self.rows.borrow(), |rows| {
+            rows.get(&row).expect("row record is measured")
+        })
+    }
+
+    /// 可變的列量測紀錄；借用紀律同 [`Self::record`]。
+    fn record_mut(&self, row: usize) -> RefMut<'_, MeasuredRow> {
+        RefMut::map(self.rows.borrow_mut(), |rows| {
+            rows.get_mut(&row).expect("row record is measured")
+        })
+    }
+
     /// 確保本列的列量測紀錄走完①②：基準折行＋基準列高（②的區塊成長由
     /// [`Self::build_plan`] 在計畫建置時併入）。
     ///
@@ -468,11 +495,11 @@ impl<'a> MeasurementSession<'a> {
     /// 也不分配。
     fn ensure_measured(&self, row: usize) {
         let plan = self.plan();
-        if plan.blocks.iter().any(|block| block.covers_row(row)) {
+        if plan.covers_row(row) {
             self.ensure_baseline(row, &plan.blocks);
             return;
         }
-        if self.rows.borrow().contains_key(&row) {
+        if self.is_measured(row) {
             return;
         }
         let measured = self.measure_row(row);
@@ -532,10 +559,7 @@ impl<'a> MeasurementSession<'a> {
     /// 呼叫端保證本列已在基準走訪（①）中建立紀錄；成長永不壓縮既有高度，
     /// 所以 `height` 只增不減（ADR-0039 §3）。
     fn add_growth(&self, row: usize, extra: usize) {
-        let mut records = self.rows.borrow_mut();
-        let record = records
-            .get_mut(&row)
-            .expect("the block walk baselines every row of the block");
+        let mut record = self.record_mut(row);
         record.height += extra;
         debug_assert!(
             record.height >= record.baseline,
@@ -583,21 +607,14 @@ impl<'a> MeasurementSession<'a> {
     /// 只取用紀錄裡的逐欄文字。`wrapped` 已被 [`Self::take_layout`] 取走時什麼
     /// 都不做（第二次取用由 `take_layout` 的 `debug_assert!` 攔下）。
     fn measure_block_row(&self, row: usize, plan: &BlockPlan) {
-        let mut per_col = match self.rows.borrow_mut().get_mut(&row) {
-            Some(record) => match record.wrapped.take() {
-                Some(per_col) => per_col,
-                None => return,
-            },
+        let mut per_col = match self.record_mut(row).wrapped.take() {
+            Some(per_col) => per_col,
             None => return,
         };
         for block in plan.blocks.iter().filter(|block| block.covers_row(row)) {
             self.fill_band(row, block, plan, &mut per_col);
         }
-        self.rows
-            .borrow_mut()
-            .get_mut(&row)
-            .expect("record taken above")
-            .wrapped = Some(per_col);
+        self.record_mut(row).wrapped = Some(per_col);
     }
 
     /// 本列目前的列高：基準（①）加上先前區塊已累積的成長（②）。
@@ -606,7 +623,7 @@ impl<'a> MeasurementSession<'a> {
     /// 對照表。顯示列高永不低於基準列高（ADR-0039 §3）。
     fn current_height(&self, row: usize, blocks: &[Block]) -> usize {
         let baseline = self.baseline_height(row, blocks);
-        let height = self.rows.borrow()[&row].height;
+        let height = self.record(row).height;
         debug_assert!(height >= baseline, "第 {row} 列的顯示列高不得低於基準列高");
         height
     }
@@ -618,7 +635,7 @@ impl<'a> MeasurementSession<'a> {
     /// 折行，`wraps` 供測試釘住次數）。
     fn baseline_columns(&self, row: usize, blocks: &[Block]) -> Vec<Vec<String>> {
         debug_assert!(
-            !self.rows.borrow().contains_key(&row),
+            !self.is_measured(row),
             "第 {row} 列的逐欄折行在一個會話內只能算一次"
         );
         #[cfg(test)]
@@ -638,7 +655,7 @@ impl<'a> MeasurementSession<'a> {
 
     /// 確保本列的基準折行與基準列高（①）已在紀錄裡；每列每會話只量一次。
     fn ensure_baseline(&self, row: usize, blocks: &[Block]) {
-        if self.rows.borrow().contains_key(&row) {
+        if self.is_measured(row) {
             return;
         }
         let per_col = self.baseline_columns(row, blocks);
@@ -662,11 +679,7 @@ impl<'a> MeasurementSession<'a> {
     /// - W 關：存量列高是地板，加上其他欄位的折行數，封頂可見行數（ADR-0009）。
     fn baseline_height(&self, row: usize, blocks: &[Block]) -> usize {
         self.ensure_baseline(row, blocks);
-        self.rows
-            .borrow()
-            .get(&row)
-            .expect("baseline ensured above")
-            .baseline
+        self.record(row).baseline
     }
 
     /// 由逐欄基準文字推基準列高（公式與 [`Self::measure_row`] 共用）；不查記憶。
@@ -2616,7 +2629,7 @@ mod tests {
     #[test]
     fn every_row_wraps_once_per_session_even_with_blocks() {
         // 10 行預算、W 開：A1:A3 與 B2:B4 共用第 2、3 列，兩塊都落在 0..9
-        // 內；第 10 列另有會折行的長鄰欄文字。查詢序列照 derive：先只掃列高
+        // 內；錨點列另有一條會折行的長鄰欄文字。查詢序列照 derive：先只掃列高
         // （origin_height_aware），再逐列 take_layout（切片）。每列的逐欄折行
         // 在一個會話內都只該發生一次。
         use crate::model::Cell;
@@ -2625,10 +2638,10 @@ mod tests {
             &[MergeRect::new(0, 0, 2, 0), MergeRect::new(1, 1, 3, 1)],
             &[(0, 0, &"A".repeat(56)), (1, 1, &"B".repeat(56))],
         );
-        ws.set(9, 2, Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUV"))
+        ws.set(0, 1, Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUV"))
             .unwrap();
 
-        let session = MeasurementSession::new(&ws, ColumnWindow::new(0, 8), 10, true, None);
+        let session = MeasurementSession::from_viewport(&ws, vp(0, 8, 10), true, None);
         for row in 0..10 {
             session.row_height(row);
         }
