@@ -270,7 +270,7 @@ fn visual_selection_does_not_clip_the_merged_anchor_text() {
     h.press(KeyCode::Char('l'));
     assert_eq!(h.state.cursor(), (0, 3), "l leaves the region for D1");
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (0, 0, 0, 3),
         "the selection covers the whole region plus D1"
     );
@@ -1028,7 +1028,7 @@ fn visual_selection_paints_the_whole_region() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('j'));
     // #171：露出的選取矩形永遠是完整區域（B1 所屬的 A1:C1）。
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
     h.render();
 
     for column in ["A", "B", "C"] {
@@ -1042,6 +1042,124 @@ fn visual_selection_paints_the_whole_region() {
         bg(&h, "B", "2"),
         ratatui::style::Color::Blue,
         "the cursor cell keeps the cursor style"
+    );
+}
+
+#[test]
+fn visual_selection_footprint_paints_chained_regions_and_names_the_same_rect() {
+    // 錨點 A1、游標 B2；合併 B2:C3 與 A3:A4 鏈式相接，足跡是 A1:C4。這是審查
+    // #2 的案例：畫面、狀態列與 `y` 必須是同一個矩形（#187）。
+    let path = write_merge_fixture(
+        "chain_footprint.xlsx",
+        &[(1, 1, 2, 2, "mid"), (2, 0, 3, 0, "tail")],
+        &[(0, 2, "c1")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    // 單格 Visual 也走同一條格式化：`A1`，不是舊的 `A1:A1`（#187）。
+    h.render();
+    let status = status_text(&h);
+    assert!(
+        status.contains("[V]") && status.contains("Sheet1!A1"),
+        "a one-cell Visual selection names the cell:\n{status}"
+    );
+    assert!(
+        !status.contains("A1:A1"),
+        "the old `A1:A1` form is gone:\n{status}"
+    );
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.cursor(), (1, 1), "the cursor stops at B2's anchor");
+    assert_eq!(
+        h.state.selection_footprint().bounds(),
+        (0, 0, 3, 2),
+        "the footprint closes over both chained regions"
+    );
+    h.render();
+
+    // 足跡的每一格都是選取色；游標所在的 B2:C3 整區是游標色。
+    for (column, row) in [
+        ("A", "1"),
+        ("B", "1"),
+        ("C", "1"),
+        ("A", "2"),
+        ("A", "3"),
+        ("A", "4"),
+        ("B", "4"),
+        ("C", "4"),
+    ] {
+        assert_eq!(
+            bg(&h, column, row),
+            ratatui::style::Color::Yellow,
+            "{column}{row} is inside the footprint"
+        );
+    }
+    for (column, row) in [("B", "2"), ("C", "2"), ("B", "3"), ("C", "3")] {
+        assert_eq!(
+            bg(&h, column, row),
+            ratatui::style::Color::Blue,
+            "{column}{row} keeps the cursor style"
+        );
+    }
+    let status = status_text(&h);
+    assert!(
+        status.contains("Sheet1!A1:C4"),
+        "status names the same footprint:\n{status}"
+    );
+
+    // `y` 複製同一個矩形（4 列 × 3 欄），包含只被邊界框圈到的 C1。
+    h.press(KeyCode::Char('y'));
+    h.render();
+    assert_eq!(
+        h.state.status(),
+        Some("已複製 4x3（不含合併）"),
+        "yank reports the footprint's exact shape"
+    );
+
+    // 貼到 D1 證明 C1 真的在剪貼簿裡：C1 的偏移 (0, 2) 落在 F1。
+    h.place_cursor(0, 3);
+    h.press(KeyCode::Char('p'));
+    assert_eq!(
+        h.state.cell_text(0, 5),
+        "c1",
+        "the bounding-box-only C1 travels in the clipboard"
+    );
+}
+
+#[test]
+fn footprint_cells_block_spill_from_a_selected_cell() {
+    // US6：塗成選取色的格不再被當成空白借欄。B1 的文字比欄寬長，C1 是鏈式
+    // 擴張才進足跡、不屬於任何合併區域的空格：收成足跡之前 C1 會承接 B1 的
+    // 溢出，現在 C1 是 active，溢出必須停在 B 欄（#187）。
+    let path = write_merge_fixture(
+        "footprint_spill.xlsx",
+        &[(1, 1, 2, 2, "mid"), (2, 0, 3, 0, "tail")],
+        &[(0, 1, "spill-into-c1")],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(
+        h.state.selection_footprint().bounds(),
+        (0, 0, 3, 2),
+        "the footprint covers the gap cell C1"
+    );
+    h.render();
+
+    let screen = h.buffer_text();
+    assert!(
+        screen.contains("spill-into"),
+        "the selected source still renders its head:\n{screen}"
+    );
+    assert_eq!(
+        cell_symbol(&h, "C", "1"),
+        " ",
+        "a footprint-only cell must not receive the spill:\n{screen}"
     );
 }
 
@@ -1222,7 +1340,7 @@ fn load_lands_on_the_anchor_and_exposes_the_whole_region() {
 
     assert_eq!(h.state.cursor(), (0, 0), "load starts on the region anchor");
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (0, 0, 2, 2),
         "the exposed selection after load is the whole region"
     );
@@ -1338,7 +1456,7 @@ fn visual_selection_expands_to_whole_regions() {
     h.press(KeyCode::Char('l'));
     assert_eq!(h.state.cursor(), (1, 1), "B2 is the region anchor");
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (0, 0, 1, 3),
         "the exposed selection grows to the whole merged region"
     );
@@ -1361,7 +1479,7 @@ fn visual_expansion_repeats_until_no_new_region_intersects() {
     h.press(KeyCode::Char('l'));
     assert_eq!(h.state.cursor(), (1, 1), "B2 is the first region anchor");
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (0, 0, 3, 2),
         "expansion must iterate to a stable union of every touched region"
     );
@@ -1419,7 +1537,7 @@ fn mouse_drag_snaps_selection_to_whole_regions() {
     assert_eq!(h.state.cursor(), (0, 0), "drag inside the region keeps A1");
     assert_eq!(h.state.selection().anchor, Some((0, 0)));
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (0, 0, 1, 2),
         "the exposed selection is the whole merged region"
     );
@@ -1429,13 +1547,13 @@ fn mouse_drag_snaps_selection_to_whole_regions() {
         crate::vim::Mode::Visual,
         "a region-sized selection must not collapse to a single cell"
     );
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
 
     // 再拖到區域外：端點落在指標格，矩形仍完整包含合併區域。
     let (ex, ey) = screen_cell(&h, "E", "4");
     left_drag(&mut h, ex, ey);
     assert_eq!(h.state.cursor(), (3, 4));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 3, 4));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 3, 4));
     left_up(&mut h, ex, ey);
     assert_eq!(h.state.mode(), crate::vim::Mode::Visual);
 }
@@ -1971,7 +2089,7 @@ fn single_cell_and_identical_region_merges_are_silent_noops() {
     assert!(h.state.is_visual(), "a no-op keeps the selection");
     h.press(KeyCode::Char('q'));
 
-    // 選取已合併的格：selected_bounds 擴張成同一區域，no-op。
+    // 選取已合併的格：selection_footprint 擴張成同一區域，no-op。
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('M'));
@@ -2427,7 +2545,7 @@ fn visual_yank_over_a_merged_region_copies_the_rectangle_without_cover_values() 
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
     h.press(KeyCode::Char('y'));
 
     assert_eq!(h.state.status(), Some("已複製 2x3（不含合併）"));
@@ -2616,7 +2734,7 @@ fn visual_paste_onto_a_merged_selection_is_refused_and_keeps_visual() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
     let before = h.state.workbook_snapshot();
     let before_clip = h.state.clipboard().cloned();
 
@@ -2629,7 +2747,7 @@ fn visual_paste_onto_a_merged_selection_is_refused_and_keeps_visual() {
         "a fixable refusal keeps the selection"
     );
     assert_eq!(h.state.selection().anchor, Some((0, 0)));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
     assert_eq!(h.state.undo_depth(), 0);
     assert_eq!(h.state.workbook_snapshot(), before);
     assert_eq!(h.state.clipboard(), before_clip.as_ref());
@@ -2650,7 +2768,7 @@ fn range_edit_previews_and_applies_only_to_merged_anchors() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
 
     h.press(KeyCode::Char('i'));
     assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
@@ -2718,7 +2836,7 @@ fn cutting_a_larger_selection_with_a_merge_never_writes_covered_cells() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 2));
     h.press(KeyCode::Char('d'));
 
     assert_eq!(h.state.status(), Some("已剪下 2x3（不含合併）"));
@@ -2766,7 +2884,7 @@ fn visual_paste_expansion_that_reaches_covered_cells_is_refused() {
     assert_eq!(h.state.status(), Some("已複製 1x3"));
     h.place_cursor(0, 0);
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 0, 0));
     let before = h.state.workbook_snapshot();
     let before_clip = h.state.clipboard().cloned();
 

@@ -64,7 +64,7 @@ fn wrap_toggle_in_visual_keeps_selection_and_mode() {
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selection().anchor, anchor);
     assert_eq!(h.state.cursor(), (1, 1));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 1));
     let msg = h.state.status().unwrap_or_default().to_string();
     assert!(msg.contains("開啟"), "status must show wrap open: {msg}");
 }
@@ -1058,7 +1058,7 @@ fn autofit_visual_fits_every_selected_column_in_one_undo() {
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('l'));
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), (0, 1, 0, 3));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 1, 0, 3));
 
     press_autofit(&mut h);
 
@@ -1110,7 +1110,7 @@ fn autofit_visual_measures_long_cells_outside_selected_rows() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.selected_bounds(), (0, 1, 0, 3));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 1, 0, 3));
 
     press_autofit(&mut h);
 
@@ -1316,7 +1316,7 @@ fn colon_g_equals_from_visual_fits_whole_used_range_not_selection() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), (0, 1, 0, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 1, 0, 2));
 
     assert!(!type_cmd(&mut h, "g="));
 
@@ -1578,7 +1578,7 @@ fn autofit_visual_expands_through_a_merge_to_unselected_columns() {
 
     // 在合併外的列選 A:B：欄是量測邊界，列無關。
     select_rect(&mut h, 1, 0, 1, 1);
-    assert_eq!(h.state.selected_bounds(), (1, 0, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (1, 0, 1, 1));
     press_autofit(&mut h);
 
     // 目標擴張到 A:D；B:D 吸收缺口 60-36=24（每欄 +8），A 保持預設寬。

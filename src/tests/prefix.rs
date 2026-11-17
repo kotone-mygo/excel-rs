@@ -79,7 +79,7 @@ fn visual_prefix_expands_selection_keeping_anchor() {
     press_digits(&mut h, "30");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A31");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 30, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 30, 0));
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -272,7 +272,7 @@ fn visual_absolute_jump_keeps_anchor_and_expands() {
     press_digits(&mut h, "290");
     h.press(KeyCode::Char('G'));
     assert_eq!(h.state.cursor_a1(), "A290");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 289, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 289, 0));
     h.render();
     let text = h.buffer_text();
     assert!(
@@ -281,13 +281,13 @@ fn visual_absolute_jump_keeps_anchor_and_expands() {
     );
     // `gg` 絕對亦擴展：退選後重進，錨點在新位不動。
     h.press(KeyCode::Char('v'));
-    assert_eq!(h.state.selected_bounds(), (289, 0, 289, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (289, 0, 289, 0));
     h.press(KeyCode::Char('v'));
     press_digits(&mut h, "10");
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor_a1(), "A10");
-    assert_eq!(h.state.selected_bounds(), (9, 0, 289, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (9, 0, 289, 0));
 }
 
 fn seed_word_row(h: &mut Harness) {
@@ -355,7 +355,7 @@ fn visual_word_prefix_keeps_anchor_and_expands() {
     press_digits(&mut h, "5");
     h.press(KeyCode::Char('w'));
     assert_eq!(h.state.cursor_a1(), "K1");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 10));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 0, 10));
     h.render();
     assert!(
         h.buffer_text().contains("Sheet1!A1:K1"),
@@ -366,7 +366,7 @@ fn visual_word_prefix_keeps_anchor_and_expands() {
     press_digits(&mut h, "5");
     h.press(KeyCode::Char('b'));
     assert_eq!(h.state.cursor_a1(), "A1");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 0, 0));
 }
 
 // ── #32 收尾：捨棄語義與生命週期（只斷言外部行為） ──
@@ -606,7 +606,7 @@ fn unmapped_and_visual_range_insert_discard_pending_without_pollution() {
     assert_eq!(vv.state.cursor_a1(), "A1");
     vv.press(KeyCode::Char('j'));
     assert_eq!(vv.state.cursor_a1(), "A2");
-    assert_eq!(vv.state.selected_bounds(), (0, 0, 1, 0));
+    assert_eq!(vv.state.selection_footprint().bounds(), (0, 0, 1, 0));
     vv.render();
     assert!(
         vv.buffer_text().contains("Sheet1!A1:A2"),
@@ -656,7 +656,7 @@ fn visual_count_then_unmapped_key_discards_count_and_keeps_selection() {
     assert_eq!(h.state.cursor_a1(), "A1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 0));
 }
 
 #[test]

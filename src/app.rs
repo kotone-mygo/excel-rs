@@ -30,6 +30,7 @@ use crate::model::{
     MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, Worksheet, col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
+use crate::selection::SelectionFootprint;
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
     CmdlineAction, Mode, NormalAction, SecondKeyAction, translate_commandline, translate_insert,
@@ -1439,7 +1440,7 @@ impl AppState {
     /// 吸附到合併錨點；前綴由輸入接縫清（#134）。
     ///
     /// 與相對移動同語意（丟棄數字前綴、不進歷史）；視窗由下一幀推導跟隨。
-    /// `selected_bounds` 仍看得到完整區域，游標本身只停錨點。
+    /// `selection_footprint` 仍看得到完整區域，游標本身只停錨點。
     pub fn move_cursor_to(&mut self, row: usize, col: usize) {
         let row = row.min(self.row_count().saturating_sub(1));
         let col = col.min(self.col_count().saturating_sub(1));
@@ -1648,32 +1649,19 @@ impl AppState {
         }
     }
 
-    /// 正規化選取範圍 `(top, left, bottom, right)`。
+    /// 選取足跡：原始選取經合併區域擴張後的矩形（#187）。
     ///
-    /// 原始範圍先正規化，再反覆併入所有與它相交的合併區域，直到不再擴張
-    /// （ADR-0038 §5）：游標與錨點都只停錨點，但矩形仍可能切過區域——例如
-    /// 選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到下一個區域。
-    /// 因此露出的選取永遠是完整區域，不會是半個合併區域（#171）。
-    pub fn selected_bounds(&self) -> (usize, usize, usize, usize) {
-        let bounds = match self.anchor {
-            Some((ar, ac)) => MergeRect::new(
-                ar.min(self.cursor_row),
-                ac.min(self.cursor_col),
-                ar.max(self.cursor_row),
-                ac.max(self.cursor_col),
-            ),
-            None => MergeRect::new(
-                self.cursor_row,
-                self.cursor_col,
-                self.cursor_row,
-                self.cursor_col,
-            ),
-        };
-        let Some(sheet) = self.workbook().sheets.get(self.sheet()) else {
-            return (bounds.top, bounds.left, bounds.bottom, bounds.right);
-        };
-        let expanded = sheet.expand_to_merges(bounds);
-        (expanded.top, expanded.left, expanded.bottom, expanded.right)
+    /// 這是「選取解析成什麼」的唯一入口：畫面、狀態列與每個以選取為目標的
+    /// 指令都讀它。原始範圍先正規化，再反覆併入所有與它相交的合併區域，
+    /// 直到不再擴張（ADR-0038 §5）：游標與錨點都只停錨點，但矩形仍可能切
+    /// 過區域——例如選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到
+    /// 下一個區域。因此足跡永遠由完整區域組成（#171）。
+    pub fn selection_footprint(&self) -> SelectionFootprint {
+        let raw = SelectionFootprint::raw(self.anchor, (self.cursor_row, self.cursor_col));
+        match self.workbook().sheets.get(self.sheet()) {
+            Some(sheet) => raw.expand(sheet),
+            None => raw,
+        }
     }
 
     /// 進入 Visual（錨點為當前格）。
@@ -1956,7 +1944,7 @@ impl AppState {
     /// 合併區域只複製錨點值（ADR-0038 §5）：選取正好是一個區域時剪貼簿是
     /// 錨點 1×1，其餘是完整矩形、覆蓋格為空；狀態列註明不含合併結構（#172）。
     pub fn yank(&mut self) {
-        let (t, l, b, r) = self.selected_bounds();
+        let (t, l, b, r) = self.selection_footprint().bounds();
         let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
         self.clipboard = Some(clip);
@@ -1974,7 +1962,7 @@ impl AppState {
     /// 合併區域的錨點被清空、區域本身保留（ADR-0038 §5）；剪貼簿幾何與
     /// [`AppState::yank`] 相同，重播也以同一組尺寸清同一塊（#172）。
     pub fn cut(&mut self) -> Commit {
-        let (t, l, b, r) = self.selected_bounds();
+        let (t, l, b, r) = self.selection_footprint().bounds();
         let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
         let (rows, cols) = (clip.rows, clip.cols);
         let committed = self.cut_with(t, l, b, r, clip, intersects_merge);
@@ -2196,7 +2184,7 @@ impl AppState {
         // 目標區域：Visual 是正規化選取；Normal 的區域尺寸就是剪貼簿本身。
         let (top, left, size) = match self.mode {
             Mode::Visual => {
-                let (t, l, b, r) = self.selected_bounds();
+                let (t, l, b, r) = self.selection_footprint().bounds();
                 (t, l, Some((b - t + 1, r - l + 1)))
             }
             _ => (self.cursor_row, self.cursor_col, None),
@@ -2410,7 +2398,7 @@ impl AppState {
     /// 在新游標位置重新推導合併擴張（ADR-0038 修訂 #176）。
     fn autofit_target_bounds(&self) -> (usize, usize) {
         if self.is_visual() {
-            let (_, left, _, right) = self.selected_bounds();
+            let (_, left, _, right) = self.selection_footprint().bounds();
             (left, right)
         } else {
             (self.cursor_col, self.cursor_col)
@@ -3202,7 +3190,7 @@ impl AppState {
     /// 矩形不保證每格都可寫：合併的覆蓋格由 [`AppState::range_edit_changes`]
     /// 跳過，進入編輯只讀作用格（錨點）的文字（#172）。
     fn enter_range_insert(&mut self, at_end: bool) {
-        let (top, left, bottom, right) = self.selected_bounds();
+        let (top, left, bottom, right) = self.selection_footprint().bounds();
         if top == bottom && left == right {
             self.exit_visual();
             self.enter_insert(at_end);
@@ -3572,7 +3560,7 @@ impl AppState {
         // `:` 從 Visual 進入時記下已擴張的選取（`:merge`／`:unmerge` 需要）；
         // 輸入本身仍照既有契約退出 Visual（#170）。
         self.cmdline_bounds = (mode == Mode::CommandLine && self.mode == Mode::Visual).then(|| {
-            let (top, left, bottom, right) = self.selected_bounds();
+            let (top, left, bottom, right) = self.selection_footprint().bounds();
             MergeRect::new(top, left, bottom, right)
         });
         if self.mode == Mode::Visual {
@@ -4519,7 +4507,7 @@ impl AppState {
                 self.paste();
             }
             Some(NormalAction::MergeSelection) => {
-                let (top, left, bottom, right) = self.selected_bounds();
+                let (top, left, bottom, right) = self.selection_footprint().bounds();
                 let commit = self.merge_bounds((top, left, bottom, right));
                 self.remember(
                     Repeat::Merge {
@@ -5154,7 +5142,7 @@ impl AppState {
     /// 出界座標夾到最近的合法可見格（#105／US9）。
     ///
     /// 端點是指標所在的絕對格：拖到合併的覆蓋格時吸附錨點，選取再經
-    /// `selected_bounds` 擴張到整區（#171）。不能走相對移動——從錨點往右／
+    /// `selection_footprint` 擴張到整區（#171）。不能走相對移動——從錨點往右／
     /// 下拖進自己的區域會觸發整區跳過，反而離開使用者指著的區域。
     fn mouse_drag(&mut self, column: u16, row: u16) {
         // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
@@ -5189,7 +5177,7 @@ impl AppState {
         if crate::ui::viewport::hit_test(&self.mouse_geometry, column, row).is_none() {
             return;
         }
-        let (top, left, bottom, right) = self.selected_bounds();
+        let (top, left, bottom, right) = self.selection_footprint().bounds();
         if top == bottom && left == right {
             self.prefix.clear();
             self.exit_visual();
@@ -5417,7 +5405,7 @@ impl AppState {
             sheet: self.sheet(),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
-            anchor: self.anchor,
+            footprint: self.selection_footprint(),
             mode: self.mode,
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
