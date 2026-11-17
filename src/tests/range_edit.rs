@@ -46,7 +46,7 @@ fn range_edit_i_prefixes_every_cell_and_commits_once() {
     assert_eq!(h.state.mode(), Mode::Insert);
     assert_eq!(h.state.status(), Some("範圍編輯 3x2"));
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (0, 0, 2, 1),
         "the Visual rectangle must survive into the edit session"
     );
@@ -176,7 +176,7 @@ fn range_edit_cancel_writes_nothing_and_keeps_selection() {
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 1));
     assert_eq!(h.state.selection().anchor, Some((0, 0)));
     assert_eq!(h.state.cursor(), (1, 1));
     assert!(h.state.editor().is_none());
@@ -436,14 +436,14 @@ fn range_edit_is_unavailable_with_vim_disabled() {
     left_click(&mut h, x0, y0);
     left_drag(&mut h, x1, y1);
     assert_eq!(h.state.mode(), Mode::Visual);
-    let bounds = h.state.selected_bounds();
+    let bounds = h.state.selection_footprint().bounds();
     let anchor = h.state.selection().anchor;
 
     h.press(KeyCode::Char('i'));
     h.press(KeyCode::Char('a'));
 
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), bounds);
+    assert_eq!(h.state.selection_footprint().bounds(), bounds);
     assert_eq!(h.state.selection().anchor, anchor);
     assert!(h.state.editor().is_none());
     assert_eq!(h.state.undo_depth(), 0);

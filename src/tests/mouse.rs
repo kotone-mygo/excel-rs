@@ -1279,7 +1279,7 @@ fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
     let (bx, by) = screen_cell(&h, "B", "1");
     left_drag(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Visual, "first drag enters Visual");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 0, 1));
     assert_eq!(
         h.state.selection().anchor,
         Some((0, 0)),
@@ -1297,7 +1297,7 @@ fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
 
     let (cx, cy) = screen_cell(&h, "C", "3");
     left_drag(&mut h, cx, cy);
-    assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 2, 2));
     h.render();
     let text = h.buffer_text();
     assert!(text.contains("[V]"), "drag must stay Visual:\n{text}");
@@ -1308,7 +1308,7 @@ fn mouse_drag_selects_range_live_and_stays_visual_after_release() {
     // 放開後仍在 Visual，選取不變；`y` 以該選取為目標。
     left_up(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual, "release keeps the range");
-    assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 2, 2));
     h.press(KeyCode::Char('y'));
     let clip = h.state.clipboard().expect("y must copy the dragged range");
     assert_eq!((clip.rows, clip.cols), (3, 3));
@@ -1345,10 +1345,10 @@ fn mouse_drag_reverse_produces_same_normalized_rectangle() {
         Some((2, 2)),
         "press cell is the anchor"
     );
-    assert_eq!(reverse.state.selected_bounds(), (0, 0, 2, 2));
+    assert_eq!(reverse.state.selection_footprint().bounds(), (0, 0, 2, 2));
     assert_eq!(
-        forward.state.selected_bounds(),
-        reverse.state.selected_bounds()
+        forward.state.selection_footprint().bounds(),
+        reverse.state.selection_footprint().bounds()
     );
 
     forward.render();
@@ -1381,10 +1381,10 @@ fn mouse_drag_outside_grid_clamps_to_nearest_visible_cell() {
     // 狀態列 y=17..19 與超界值都夾到 E14。
     left_drag(&mut h, 79, 18);
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), (1, 1, 13, 4));
+    assert_eq!(h.state.selection_footprint().bounds(), (1, 1, 13, 4));
     left_drag(&mut h, 65535, 65535);
     assert_eq!(
-        h.state.selected_bounds(),
+        h.state.selection_footprint().bounds(),
         (1, 1, 13, 4),
         "out-of-range coordinates clamp, not panic"
     );
@@ -1403,7 +1403,7 @@ fn mouse_drag_outside_grid_clamps_to_nearest_visible_cell() {
     let (bx, by) = screen_cell(&up, "B", "2");
     left_click(&mut up, bx, by);
     left_drag(&mut up, 0, 0);
-    assert_eq!(up.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(up.state.selection_footprint().bounds(), (0, 0, 1, 1));
     assert_eq!(up.state.mode(), Mode::Visual);
 }
 
@@ -1419,7 +1419,7 @@ fn mouse_drag_back_to_pressed_cell_exits_visual_on_release() {
     left_drag(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Visual);
     left_drag(&mut h, ax, ay);
-    assert_eq!(h.state.selected_bounds(), (0, 0, 0, 0));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 0, 0));
 
     left_up(&mut h, ax, ay);
     assert_eq!(h.state.mode(), Mode::Normal, "one-cell release collapses");
@@ -1441,7 +1441,7 @@ fn mouse_click_without_drag_ends_normal_without_selection() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (2, 1));
     assert_eq!(h.state.selection().anchor, None);
-    let (t, l, b, r) = h.state.selected_bounds();
+    let (t, l, b, r) = h.state.selection_footprint().bounds();
     assert_eq!((t, l, b, r), (2, 1, 2, 1));
     h.render();
     let text = h.buffer_text();
@@ -1458,7 +1458,7 @@ fn mouse_release_on_header_or_border_does_not_collapse_visual() {
     h.press(KeyCode::Char('v'));
     assert_eq!(h.state.mode(), Mode::Visual);
     let anchor = h.state.selection().anchor;
-    let bounds = h.state.selected_bounds();
+    let bounds = h.state.selection_footprint().bounds();
     h.render();
 
     for (x, y) in [(33, 1), (0, 3), (79, 3), (10, 18)] {
@@ -1466,7 +1466,11 @@ fn mouse_release_on_header_or_border_does_not_collapse_visual() {
         left_up(&mut h, x, y);
         assert_eq!(h.state.mode(), Mode::Visual, "({x},{y}) must keep Visual");
         assert_eq!(h.state.selection().anchor, anchor, "({x},{y}) anchor");
-        assert_eq!(h.state.selected_bounds(), bounds, "({x},{y}) selection");
+        assert_eq!(
+            h.state.selection_footprint().bounds(),
+            bounds,
+            "({x},{y}) selection"
+        );
     }
 
     // 對照：放開在資料格上仍會收合單格選取。
@@ -1488,7 +1492,7 @@ fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
     left_drag(&mut h, bx, by);
     left_up(&mut h, bx, by);
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 1));
 
     let (cx, cy) = screen_cell(&h, "C", "3");
     let (dx, dy) = screen_cell(&h, "D", "4");
@@ -1506,7 +1510,7 @@ fn mouse_redrag_in_visual_replaces_selection_anchored_at_new_press() {
         Some((2, 2)),
         "new press cell anchors"
     );
-    assert_eq!(h.state.selected_bounds(), (2, 2, 3, 3));
+    assert_eq!(h.state.selection_footprint().bounds(), (2, 2, 3, 3));
     left_up(&mut h, dx, dy);
     assert_eq!(h.state.mode(), Mode::Visual);
     h.render();
@@ -1608,7 +1612,7 @@ fn mouse_drag_works_with_vim_disabled() {
     left_click(&mut h, ax, ay);
     left_drag(&mut h, cx, cy);
     assert_eq!(h.state.mode(), Mode::Visual);
-    assert_eq!(h.state.selected_bounds(), (0, 0, 2, 2));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 2, 2));
     h.render();
     assert!(h.buffer_text().contains("A1:C3"));
     left_up(&mut h, cx, cy);

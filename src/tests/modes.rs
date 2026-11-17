@@ -113,7 +113,7 @@ fn visual_enter_expand_and_esc_resets() {
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor(), (1, 1));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 1));
     assert_eq!(h.state.selection().normalized_bounds(), (0, 0, 1, 1));
     h.render();
     let text = h.buffer_text();
@@ -126,7 +126,7 @@ fn visual_enter_expand_and_esc_resets() {
     h.press(KeyCode::Esc);
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
-    assert_eq!(h.state.selected_bounds(), (1, 1, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (1, 1, 1, 1));
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn visual_q_exits_selection_without_leaving_app() {
     assert_eq!(h.state.cursor_a1(), "B1");
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "B2");
-    assert_eq!(h.state.selected_bounds(), (1, 1, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (1, 1, 1, 1));
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn yank_paste_block_shifts_values_and_formula_refs() {
     h.press(KeyCode::Char('v'));
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, 1, 1));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 1, 1));
     h.press(KeyCode::Char('y'));
     // 複製後復位 Normal 無殘留。
     assert_eq!(h.state.mode(), crate::vim::Mode::Normal);
@@ -333,7 +333,10 @@ fn whole_column_yank_to_last_row_copies_with_full_geometry() {
     h.press(KeyCode::Char('v'));
     press_digits(&mut h, "1048576");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+    assert_eq!(
+        h.state.selection_footprint().bounds(),
+        (0, 0, MAX_ROWS - 1, 0)
+    );
 
     h.press(KeyCode::Char('y'));
 
@@ -364,7 +367,10 @@ fn whole_column_cut_clears_only_used_cells_to_last_row() {
     h.press(KeyCode::Char('v'));
     press_digits(&mut h, "1048576");
     h.press(KeyCode::Char('G'));
-    assert_eq!(h.state.selected_bounds(), (0, 0, MAX_ROWS - 1, 0));
+    assert_eq!(
+        h.state.selection_footprint().bounds(),
+        (0, 0, MAX_ROWS - 1, 0)
+    );
 
     h.press(KeyCode::Char('d'));
 
@@ -418,7 +424,7 @@ fn visual_paste_fills_selection_from_single_cell_clipboard() {
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.selected_bounds(), (2, 3, 4, 4));
+    assert_eq!(h.state.selection_footprint().bounds(), (2, 3, 4, 4));
     assert_eq!(
         h.state.cursor(),
         (4, 4),
@@ -622,7 +628,7 @@ fn visual_paste_size_mismatch_keeps_visual_and_writes_nothing() {
     assert_eq!(h.state.status(), Some("選取 3x2 與剪貼簿 2x2 不成倍數"));
     assert_eq!(h.state.mode(), Mode::Visual, "size error must keep Visual");
     assert_eq!(h.state.selection().anchor, Some((4, 3)));
-    assert_eq!(h.state.selected_bounds(), (4, 3, 6, 4));
+    assert_eq!(h.state.selection_footprint().bounds(), (4, 3, 6, 4));
     assert_eq!(h.state.cursor(), (6, 4), "cursor must not move");
     assert_eq!(h.state.undo_depth(), 0, "failed paste pushes no history");
     assert_eq!(h.state.last_undo_label(), None);
