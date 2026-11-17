@@ -53,6 +53,11 @@ before reporting done — while the rename or the changed approach is still in
 view. Ticking stays with the implementers; the orchestrator reads what is left
 with `grep -c '^- \[ \]'`.
 
+Tick with `./scripts/tick.py <checklist> [--section TEXT] <pattern>...`: it
+ticks the items whose marker line contains every pattern, prints what moved,
+and exits non-zero when a pattern matches nothing, so a typo cannot pass as a
+no-op. `--list` prints what is still open in scope.
+
 ## Checks
 
 The rule is in `AGENTS.md` § Checks. If hooks are not active in a clone, run
