@@ -231,6 +231,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `clamped`, shared by `row_height` and `scrolled_top`.
 - `scrolled_top` consumes the same measurement rules for scrolling and must not
   depend on `app` in reverse.
+- One row, one measurement record: `MeasurementSession.rows` holds one
+  `MeasuredRow` per row per session (baseline, display height, content-driven
+  flag, wrapped text). Do not add a second per-row cache for baselines or block
+  growth; wrapping has a single site, and a test pins one wrap per row per
+  session (#193).
 
 ## Search highlight (`src/app.rs`, `src/ui.rs`)
 
