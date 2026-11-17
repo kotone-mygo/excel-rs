@@ -194,10 +194,13 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - A borrowed continuation cell keeps its own (inactive) style. The source's
   cursor/selection style never bleeds into it; do not reintroduce a style
   backtrace over the spill source. A merged region is the exception: `draw`
-  paints the whole region (cursor/selection/hit) because the cells are one
-  structural unit, and active covered cells must still accept the anchor's own
-  spill (#167 review). The region style comes from membership, not from the
-  spill source, so the anchor's text style still never bleeds through.
+  paints the whole region (cursor/hit) because the cells are one structural
+  unit, and active covered cells must still accept the anchor's own spill
+  (#167 review). The region style comes from membership, not from the spill
+  source, so the anchor's text style still never bleeds through. The selection
+  style is not a second exception: it is the selection footprint
+  (`SelectionFootprint::contains`, #187), which already covers every merged
+  region the selection touches.
 - Row text is display text, not value text: keep `super::cell_text` as the one
   mapper. The editing cursor cell is the one override: use `Paint::head` for it
   in both the visible and the off-screen prefix paths (#133), so model text

@@ -80,3 +80,11 @@ Status: accepted
 ## 後續（#186）
 
 2026-11-16：文件所有者的收尾票把測試面的兩個名稱對齊 glossary——唯讀查詢 `file_path()` 改為 `save_target()`，情境 hook `stage_file_path` 改為 `stage_save_target`；語意（存檔目標的唯讀查詢與不落盤鋪排）不變。上方原決策保留為歷史記錄。
+
+## 後續（#187）
+
+2026-11-17：選取的觀察查詢 `selected_bounds()` 更名為 `selection_footprint()`，回傳
+`SelectionFootprint`（`MergeRect` 的 newtype）而不是 `(top, left, bottom, right)`
+tuple；`cursor()`／`cursor_a1()`／`selection()` 與其餘觀察查詢不變。改名是為了讓
+`GLOSSARY.md` 的 **選取足跡** 有對應的程式名字，語意（原始選取經合併擴張到固定點）
+不變。上方原決策保留為歷史記錄。

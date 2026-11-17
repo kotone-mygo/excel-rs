@@ -21,6 +21,7 @@ use ratatui::{
 
 use crate::editor::{CursorCell, Editor, Paint, compose};
 use crate::model::{Cell as ModelCell, MergeRect, Workbook, col_name};
+use crate::selection::SelectionFootprint;
 use crate::text::{display_width, split_at_display_width};
 use crate::vim::Mode;
 
@@ -51,8 +52,8 @@ pub struct RenderState<'a> {
     pub cursor_row: usize,
     /// 游標欄。
     pub cursor_col: usize,
-    /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
-    pub anchor: Option<(usize, usize)>,
+    /// 選取足跡（原始選取經合併區域擴張；Normal 為游標格或它所在的合併區域，#187）。
+    pub footprint: SelectionFootprint,
     /// 模式。
     pub mode: Mode,
     /// Vim 開關。
@@ -303,8 +304,6 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
 
 /// grid 與狀態列（一般畫面）；覆蓋層由 [`draw`] 在其上疊加。
 fn draw_main(frame: &mut Frame, state: &RenderState) {
-    use crate::model::Address;
-
     let area = frame.area();
     let (grid_area, status_area) = split_areas(area);
     // 防禦：越界表索引夾取（`app` 已保證有效，此處兜底不 panic）。
@@ -321,21 +320,6 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         .get(si)
         .map(|s| s.name.as_str())
         .unwrap_or("?");
-    // Visual 矩形（含錨點 + 作用格，#14）。
-    let sel: Option<(usize, usize, usize, usize)> = state.anchor.map(|(ar, ac)| {
-        (
-            ar.min(state.cursor_row),
-            ac.min(state.cursor_col),
-            ar.max(state.cursor_row),
-            ac.max(state.cursor_col),
-        )
-    });
-    let in_sel = |r: usize, c: usize| -> bool {
-        match sel {
-            Some((t, l, b, rr)) => r >= t && r <= b && c >= l && c <= rr,
-            None => false,
-        }
-    };
     // 游標所在的合併區域：整區都畫游標樣式，內容與插入游標反白留在錨點。
     let cursor_merge = sheet.merge_at(state.cursor_row, state.cursor_col);
     // 範圍編輯預覽（#110）：矩形、插入段與插入側每幀推導一次。編輯器缺席或
@@ -364,7 +348,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         sheet,
         state.slice,
         (state.cursor_row, state.cursor_col),
-        sel,
+        Some(state.footprint.bounds()),
         paint.as_ref(),
     );
     let cols = display.cols();
@@ -386,12 +370,9 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         for (text, c) in texts.into_iter().zip(cols.clone()) {
             let region = MergeRect::covering(&row_merges, r, c);
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
-            // 游標、Visual 選取與搜尋命中都塗滿整個合併矩形（ADR-0038 §6）。
+            // 游標塗滿整個合併矩形（ADR-0038 §6）；選取色由足跡決定（#187）。
             let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));
-            let selected = in_sel(r, c)
-                || region.is_some_and(|merge| {
-                    sel.is_some_and(|(t, l, b, rr)| merge.intersects(&MergeRect::new(t, l, b, rr)))
-                });
+            let selected = state.footprint.contains(r, c);
             let hit = state.is_hit(r, c)
                 || region.is_some_and(|merge| state.is_hit(merge.top, merge.left));
             let mut style = Style::default();
@@ -459,28 +440,8 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         Some(p) => format!("{p} "),
         None => String::new(),
     };
-    let cursor = match state.anchor {
-        Some((ar, ac)) => {
-            // 正規化顯示（左上:右下）以穩定斷言。
-            let (t, l, bb, rr) = (
-                ar.min(state.cursor_row),
-                ac.min(state.cursor_col),
-                ar.max(state.cursor_row),
-                ac.max(state.cursor_col),
-            );
-            let nt = Address::new(si, t, l).to_a1();
-            let nb = Address::new(si, bb, rr).to_a1();
-            format!("{sheet_name}!{nt}:{nb}")
-        }
-        None => match sheet.merge_at(state.cursor_row, state.cursor_col) {
-            // 合併是一格：位址顯示完整範圍（`A1:C1`，ADR-0038 §6）。
-            Some(merge) => format!("{sheet_name}!{}", merge.to_a1()),
-            None => {
-                let a1 = Address::new(si, state.cursor_row, state.cursor_col).to_a1();
-                format!("{sheet_name}!{a1}")
-            }
-        },
-    };
+    // 位址顯示足跡：單格 `A1`、矩形 `A1:C4`（#187；合併是一格，ADR-0038 §6）。
+    let cursor = format!("{sheet_name}!{}", state.footprint.to_a1());
     let status = format!(
         "[{}][vim:{}] {} [{}/{}]  {}{}{}",
         state.mode.short(),

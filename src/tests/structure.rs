@@ -510,7 +510,7 @@ fn visual_motions_beyond_hjkl_expand_and_vim_off_blocks_visual() {
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     assert_eq!(h.state.cursor(), (0, 5));
-    assert_eq!(h.state.selected_bounds(), (0, 5, 5, 5));
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 5, 5, 5));
     h.press(KeyCode::Esc);
     // vim 關閉時 v 不進 Visual。
     h.state.set_vim(false);

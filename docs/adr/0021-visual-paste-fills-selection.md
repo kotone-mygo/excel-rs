@@ -65,3 +65,9 @@ Status: accepted（設計定案；實作見 #100）
   既有測試沒有釘住 Visual `p`，不需改寫；Normal `p` 與終端機貼上的既有測試不動。
 - Normal `p` 的輸出完全不變；Visual `p` 的舊行為（貼在作用格、退選取）不再存在。
 - 極大選取填滿會產生與今日大範圍複製貼上同級的 undo 快照成本；不新增上限。
+
+## 後續（#187）
+
+2026-11-17：選取查詢更名——Visual 貼上區域的起點由 `selected_bounds()` 改稱
+`selection_footprint()`（回傳 `SelectionFootprint`），起點與 `R×C` 尺寸規則逐字
+不變。上方原決策保留為歷史記錄。
