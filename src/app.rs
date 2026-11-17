@@ -23,6 +23,7 @@ use crate::encoding::{
     EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
 };
 use crate::formula;
+use crate::load::MergeSupport;
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
@@ -58,37 +59,47 @@ pub(crate) const SAVE_REBUILD_WARNING: &str =
 pub(crate) const SAVE_REBUILD_WARNING_NO_SOURCE_MERGES: &str =
     "存檔不保留來源的合併；樣式、圖表、隱藏工作表也不保留。再 :w 確認";
 
-/// 來源的存檔揭露（重建版）的兩個版本（#169）：依**來源**是否讀得到合併分流，不依
-/// 存檔目標；版本在載入時定案，`:w <新路徑>` 不會改變它。事實存在
-/// [`Document`]（[`SourceDisclosure`]），文案由 [`source_disclosure_message`]
-/// 對應到這裡的常數。
-fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
+/// 來源的存檔揭露（重建版）的第三句（#190）：reader 讀得到合併，但這次有表
+/// 讀取失敗；部分來源合併不保留，其餘損失照列。張數留在開檔狀態列，文案要
+/// 放進 100 欄狀態列（ADR-0036；這句 64 欄，與既有兩句同預算）。
+pub(crate) const SAVE_REBUILD_WARNING_PARTIAL_MERGES: &str =
+    "存檔不保留部分來源合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
+
+/// 來源的存檔揭露（重建版）的文案（#169、#174、#190）：事實留在
+/// [`SourceDisclosure`]，句子留在畫面層。
+fn source_disclosure_message(disclosure: SourceDisclosure) -> String {
     match disclosure {
-        SourceDisclosure::KeepMerges => SAVE_REBUILD_WARNING,
-        SourceDisclosure::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES,
+        SourceDisclosure::KeepMerges => SAVE_REBUILD_WARNING.to_string(),
+        SourceDisclosure::DropSourceMerges => SAVE_REBUILD_WARNING_NO_SOURCE_MERGES.to_string(),
+        SourceDisclosure::PartialSourceMerges => SAVE_REBUILD_WARNING_PARTIAL_MERGES.to_string(),
     }
 }
 
 /// 這次從檔案載入的文件，第一次 `:w` 要不要揭露來源的重建損失、揭露哪一
-/// 版（#165、#169）。
+/// 版（#165、#169、#190）。
 ///
 /// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
-/// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本只看來源 reader 的合併
-/// 能力（[`crate::format::Format::reads_merges`]）。
-fn source_disclosure_for(path: &Path) -> Option<SourceDisclosure> {
+/// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本由來源能力
+/// （[`MergeSupport`]）與這次載入的 `merges.read_failures` 決定，不從副檔名
+/// 或存檔目標推導。
+fn source_disclosure_for(path: &Path, loaded: &crate::load::Loaded) -> Option<SourceDisclosure> {
     if crate::format::Format::is_csv(path) {
         return None;
     }
-    Some(if crate::format::Format::from_path(path).reads_merges() {
-        SourceDisclosure::KeepMerges
-    } else {
-        SourceDisclosure::DropSourceMerges
+    Some(match loaded.merge_support {
+        MergeSupport::Unavailable => SourceDisclosure::DropSourceMerges,
+        MergeSupport::Reads if loaded.summary.merges.read_failures == 0 => {
+            SourceDisclosure::KeepMerges
+        }
+        MergeSupport::Reads => SourceDisclosure::PartialSourceMerges,
     })
 }
 
-/// 當機復原的來源存檔揭露（重建版；#154、#169）：取回的內容存回主檔同樣會重建；復原
-/// 讀的是 xlsx autosave，合併一定讀得到，所以固定用「保留合併」版，即使
-/// 主檔格式原本不讀合併。CSV 沒有樣式可丟，不提示。
+/// 當機復原的來源存檔揭露（重建版；#154、#169、#190）：取回的內容存回主檔
+/// 同樣會重建。復原讀的是本程式 writer 寫出的 xlsx autosave，`<mergeCell>`
+/// ref 合法，合併一定讀得到——XML 壞掉會讓整個 autosave 讀失敗（`r` 直接
+/// 失敗），不會只掉合併；所以固定用「保留合併」版，即使主檔格式原本不讀
+/// 合併。CSV 沒有樣式可丟，不提示。
 fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
     (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMerges)
 }
@@ -4057,7 +4068,7 @@ impl AppState {
                         }
                     })?;
                 let status = opened_status(&path, &loaded.summary, loaded.encoding);
-                let notice = source_disclosure_for(&path);
+                let notice = source_disclosure_for(&path, &loaded);
                 let convention = loaded.write_convention.unwrap_or_default();
                 self.install_document(
                     Install::opened(loaded.workbook, path, convention, notice),
@@ -4223,7 +4234,7 @@ impl AppState {
         } else {
             self.document
                 .take_source_disclosure()
-                .map(|disclosure| source_disclosure_message(disclosure).to_string())
+                .map(source_disclosure_message)
         }
     }
 

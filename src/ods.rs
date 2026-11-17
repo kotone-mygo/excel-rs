@@ -20,7 +20,8 @@ use std::path::Path;
 use calamine::{Data, Ods, Range, Reader};
 
 use crate::load::{
-    LoadError, LoadSummary, SheetLoad, Source, data_to_value, load_formula_cell, open_reader,
+    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_to_value, load_formula_cell,
+    open_reader,
 };
 use crate::model::{Cell, Worksheet};
 
@@ -45,6 +46,11 @@ impl OdsSource {
 }
 
 impl Source for OdsSource {
+    /// 合併：ods 沒有合併 API（ADR-0038 §2、ADR-0041）。
+    fn merge_support(&self) -> MergeSupport {
+        MergeSupport::Unavailable
+    }
+
     fn sheet_names(&mut self) -> Vec<String> {
         self.ods.sheet_names()
     }
@@ -231,8 +237,10 @@ mod tests {
         let Loaded {
             workbook: wb,
             summary,
+            merge_support,
             ..
         } = load_ods(&committed_fixture("ods/date.ods")).expect("date.ods must load");
+        assert_eq!(merge_support, MergeSupport::Unavailable);
         assert!(
             wb.sheets.iter().all(|sheet| sheet.merges().is_empty()),
             "ods must not invent merged regions"

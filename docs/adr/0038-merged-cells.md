@@ -3,7 +3,8 @@
 Status: accepted（2026-11-13 定案；由 `/grill-with-docs` 的十七題設計問答收斂；
 實作見 #167。修訂 ADR-0036 的「合併往返非範圍」與 ADR-0037 的 CSV 損失
 清單。ADR-0039（2026-11-16）修訂 §6 的跨列限制、Consequences 的「多列合併
-不跨列顯示」與非範圍的 row span 一項，實作見 #177。）
+不跨列顯示」與非範圍的 row span 一項，實作見 #177。§4 的揭露版本來源與第三句
+由 ADR-0041（#190）修訂。）
 
 ## 背景
 
@@ -315,3 +316,21 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
 - **驗收**：`src/tests/merge.rs` 的鏈式案例（A1:C4 全亮、狀態列
   `Sheet1!A1:C4`、`y` 後 `已複製 4x3`）；`scripts/pty_cases/selection_footprint.py`
   在真實終端斷言同一條狀態列。
+
+## 修訂（#190，2026-11-17）
+
+- **§4 的版本來源**：「文案依來源能力分兩版」的「能力」不再是 `Format::reads_merges`
+  的副檔名表，而是 reader 宣告的 `Source::merge_support()` 加上這次載入的
+  `read_failures`（ADR-0041）。正常與 xlsb／ods 兩句逐字不變；新增第三句給
+  「reader 讀得到、但這次有表讀失敗」的情況：「存檔不保留部分來源合併；樣式、圖表、
+  隱藏工作表不保留。再 :w 確認」（64 欄；張數留在開檔狀態列的「合併讀取失敗 N 張
+  表」）。
+- **不變的部分**：版本仍在載入時定案、`:w <新路徑>` 不換版本、被拒目標不消耗、
+  寫出成功才消耗；驗證／面積／上限的丟棄仍只由開檔狀態列揭露，不進存檔揭露；
+  CSV 目標的損失揭露不變。
+- **復原非範圍**：`recovery_source_disclosure` 仍固定用「保留合併」版；理由改寫成
+  「autosave 由本程式 writer 寫出、ref 合法；XML 壞掉是整檔讀失敗」，不再是
+  「xlsx 讀得到」。
+- **文件與驗收**：README 的 blockquote 與〈已知限制〉、`docs/release.md` 的來源
+  揭露手動驗收同步；新增 PTY `scripts/pty_cases/save_disclosure_degraded.py`
+  （壞掉 `<mergeCells>` 的 xlsx，100×24）。
