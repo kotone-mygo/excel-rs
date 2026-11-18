@@ -8,6 +8,7 @@
 //! - `navigation` — cursor motion, jumps, used range, word motions, half-page.
 //! - `mouse` — clicks, wheel, follow, drag selection.
 //! - `layout` — wrap, row height, autofit.
+//! - `marks` — named marks: set, jump, structure, lifecycle, list, status tag (#195).
 //! - `merge` — merged regions: load, display, navigation, authoring, status, ranges.
 //! - `input` — Insert, multiline, formula recalc, precision, quote prefix.
 //! - `open` — multi-format open, failures, `:e`/`:new`, CSV, ODS.
@@ -36,6 +37,7 @@ mod formula_rows;
 mod history;
 mod input;
 mod layout;
+mod marks;
 mod merge;
 mod modes;
 mod mouse;

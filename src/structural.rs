@@ -79,6 +79,23 @@ impl StructuralShift {
             Axis::Row => Some(col),
         }
     }
+
+    /// 目標語意的座標映射：目標正是被刪的列／欄、或插入後越界時回 `None`。
+    ///
+    /// 與游標語意的 [`Self::map_row`]／[`Self::map_col`] 差在「刪到自己」：
+    /// 游標留在原位（格還在座標上），但書籤這種目標的不變式是「位址還在」，
+    /// 被刪就消失（ADR-0044 §5）。其他座標的規則完全相同。
+    pub fn map_target(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        let deleted = self.kind == StructuralKind::Delete
+            && match self.axis {
+                Axis::Row => row == self.at,
+                Axis::Col => col == self.at,
+            };
+        if deleted {
+            return None;
+        }
+        Some((self.map_row(row)?, self.map_col(col)?))
+    }
 }
 
 /// 套用一次結構調整：搬格與尺寸、改寫全簿參照。
@@ -1210,6 +1227,15 @@ mod tests {
         };
         assert_eq!(overflow_col.map_col(MAX_COLS - 1), None);
         assert_eq!(overflow_col.map_col(MAX_COLS - 2), Some(MAX_COLS - 2));
+
+        // 目標語意：刪到自己的列／欄就消失，其他座標沿用游標映射。
+        assert_eq!(insert_row.map_target(2, 7), Some((3, 7)));
+        assert_eq!(delete_row.map_target(2, 7), None);
+        assert_eq!(delete_row.map_target(3, 7), Some((2, 7)));
+        assert_eq!(delete_col.map_target(2, 2), None);
+        assert_eq!(delete_col.map_target(2, 1), Some((2, 1)));
+        assert_eq!(insert_col.map_target(2, 2), Some((2, 3)));
+        assert_eq!(overflow_row.map_target(MAX_ROWS - 1, 0), None);
     }
 
     #[test]

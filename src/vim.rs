@@ -91,6 +91,12 @@ pub enum NormalAction {
     FirstR,
     /// 首個 `c`（等 `i`/`o`/`d` 成欄插入/刪除，#14）。
     FirstC,
+    /// 首個 `m`（等 `{a-z}` 記下書籤，#195）。
+    FirstM,
+    /// 首個 `'`（等 `{a-z}` 跳到書籤，#195；與 [`Self::FirstBacktick`] 同義）。
+    FirstQuote,
+    /// 首個反引號（等 `{a-z}` 跳到書籤，#195；與 [`Self::FirstQuote`] 同義）。
+    FirstBacktick,
     /// `>` 加寬游標欄（#14）。
     WidenCol,
     /// `<` 收窄游標欄（#14）。
@@ -129,7 +135,12 @@ impl NormalAction {
         match self {
             Self::Move(..) | Self::WordNext | Self::WordPrev => CountUse::Repeat,
             Self::GoBottom => CountUse::Absolute,
-            Self::FirstG | Self::FirstR | Self::FirstC => CountUse::Pending,
+            Self::FirstG
+            | Self::FirstR
+            | Self::FirstC
+            | Self::FirstM
+            | Self::FirstQuote
+            | Self::FirstBacktick => CountUse::Pending,
             Self::RowStart
             | Self::RowEnd
             | Self::HalfUp
@@ -187,6 +198,10 @@ pub enum SecondKeyAction {
     InsertColAfter,
     /// `cd` 刪游標欄。
     DeleteCol,
+    /// `m{a-z}` 記下游標格的書籤（字母已由翻譯層驗證為 a–z，#195）。
+    SetMark(char),
+    /// `'{a-z}`／`` `{a-z} `` 跳回書籤（兩鍵同義；字母已驗證，#195）。
+    JumpMark(char),
 }
 
 impl SecondKeyAction {
@@ -202,7 +217,9 @@ impl SecondKeyAction {
             | Self::DeleteRow
             | Self::InsertColBefore
             | Self::InsertColAfter
-            | Self::DeleteCol => CountUse::Discard,
+            | Self::DeleteCol
+            | Self::SetMark(_)
+            | Self::JumpMark(_) => CountUse::Discard,
         }
     }
 }
@@ -384,6 +401,15 @@ pub fn translate_second_key(
             KeyCode::Char('d') | KeyCode::Char('D') => Some(SecondKeyAction::DeleteCol),
             _ => None,
         },
+        // 書籤只吃小寫 a–z；其餘走 miss 路徑（由分派層提示字母範圍，#195）。
+        PendingKey::M => match code {
+            KeyCode::Char(ch) if ch.is_ascii_lowercase() => Some(SecondKeyAction::SetMark(ch)),
+            _ => None,
+        },
+        PendingKey::Jump => match code {
+            KeyCode::Char(ch) if ch.is_ascii_lowercase() => Some(SecondKeyAction::JumpMark(ch)),
+            _ => None,
+        },
     }
 }
 
@@ -394,8 +420,8 @@ pub fn translate_second_key(
 ///   （關閉後的重開逃生口）。
 /// - `u` 復原與 `Ctrl-R` 重做（#19）：`vim_enabled` 無關，保證永遠可回。
 /// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `v` / `y` / `d` / `p`
-///   / `r` / `c` / `>` / `<` / `+` / `-` / `/` / `n` / `N` / `.`（僅 Normal）：
-///   需 `vim_enabled` 且無 `CONTROL`/`ALT`。
+///   / `r` / `c` / `m` / `'` / `` ` `` / `>` / `<` / `+` / `-` / `/` / `n` / `N`
+///   / `.`（僅 Normal）：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
 /// - Visual 裸 `q` 退出選取：`vim_enabled` 無關（逃生口，映射於閘門前）。
 /// - 非 Normal/Visual 模式：一律 `None`。
@@ -515,6 +541,10 @@ pub fn translate_normal(
         }),
         KeyCode::Char('r') => Some(NormalAction::FirstR),
         KeyCode::Char('c') => Some(NormalAction::FirstC),
+        // 書籤（#195）：`m` 記、`'` 與反引號同義跳；第二鍵在第二鍵區塊驗證。
+        KeyCode::Char('m') => Some(NormalAction::FirstM),
+        KeyCode::Char('\'') => Some(NormalAction::FirstQuote),
+        KeyCode::Char('`') => Some(NormalAction::FirstBacktick),
         KeyCode::Char('>') => Some(NormalAction::WidenCol),
         KeyCode::Char('<') => Some(NormalAction::NarrowCol),
         KeyCode::Char('+') => Some(NormalAction::TallerRow),
@@ -656,6 +686,20 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "b",
             action: "上個詞首",
             desc: "同列上個非空起點，N+w/b連跳N詞首",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "m{a-z}",
+            action: "記下書籤",
+            desc: "記下游標格位址（含工作表）；:mark 不須 Vim",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Normal 導覽",
+            key: "'{a-z}／`{a-z}",
+            action: "跳到書籤",
+            desc: "兩者同義；:mark／:marks 不須 Vim",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1032,7 +1076,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         KeybindingEntry {
             group: "全域",
             key: "q",
-            action: "關閉一覽或退出選取",
+            action: "關閉或退出選取",
             desc: "一覽內關閉 選取保留 不離開 Visual退出",
             needs_vim: false,
         },
@@ -1118,6 +1162,27 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: ":sheetmove",
             action: "移動工作表",
             desc: "<起點> <終點>；1 基",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":mark <a-z>",
+            action: "記下書籤",
+            desc: "在游標格設定字母書籤",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":delmark <a-z>",
+            action: "刪除書籤",
+            desc: "移除指定字母的書籤",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":marks",
+            action: "書籤清單",
+            desc: "列出已設定的書籤",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1326,6 +1391,40 @@ mod tests {
                     );
                 }
             }
+        }
+        // 書籤第二鍵只認小寫 a–z。
+        assert_eq!(
+            translate_second_key(K::M, KeyCode::Char('a'), m),
+            Some(S::SetMark('a'))
+        );
+        assert_eq!(
+            translate_second_key(K::M, KeyCode::Char('z'), m),
+            Some(S::SetMark('z'))
+        );
+        assert_eq!(
+            translate_second_key(K::Jump, KeyCode::Char('a'), m),
+            Some(S::JumpMark('a'))
+        );
+        for key in [K::M, K::Jump] {
+            for code in [
+                KeyCode::Char('A'),
+                KeyCode::Char('Z'),
+                KeyCode::Char('3'),
+                KeyCode::Esc,
+                KeyCode::Enter,
+                KeyCode::Left,
+            ] {
+                assert_eq!(
+                    translate_second_key(key, code, m),
+                    None,
+                    "{key:?} {code:?} must not map"
+                );
+            }
+            assert_eq!(
+                translate_second_key(key, KeyCode::Char('a'), KeyModifiers::CONTROL),
+                None,
+                "{key:?} with CONTROL must not map"
+            );
         }
         // 錯前綴或非第二鍵不認。
         for (key, code) in [
@@ -1625,6 +1724,9 @@ mod tests {
             ('p', A::Paste, A::Paste),
             ('r', A::FirstR, A::FirstR),
             ('c', A::FirstC, A::FirstC),
+            ('m', A::FirstM, A::FirstM),
+            ('\'', A::FirstQuote, A::FirstQuote),
+            ('`', A::FirstBacktick, A::FirstBacktick),
             ('>', A::WidenCol, A::WidenCol),
             ('<', A::NarrowCol, A::NarrowCol),
             ('+', A::TallerRow, A::TallerRow),
@@ -2066,6 +2168,16 @@ mod tests {
         for k in ["gg", "gt", "gT", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
             assert!(has(k), "help directory must cover second-key combo {k}");
         }
+        // 書籤鍵與命令（#195）。
+        for k in [
+            "m{a-z}",
+            "'{a-z}／`{a-z}",
+            ":mark <a-z>",
+            ":delmark <a-z>",
+            ":marks",
+        ] {
+            assert!(has(k), "help directory must cover mark entry {k}");
+        }
 
         // Normal 全變體：窮舉 match，新增變體即編譯失敗，強制補目錄。
         fn normal_covered(a: NormalAction, entries: &[KeybindingEntry]) -> bool {
@@ -2093,6 +2205,8 @@ mod tests {
                 NormalAction::MergeSelection | NormalAction::UnmergeAtCursor => has("M"),
                 NormalAction::FirstR => has("ri") && has("ro") && has("rd"),
                 NormalAction::FirstC => has("ci") && has("co") && has("cd"),
+                NormalAction::FirstM => has("m{a-z}"),
+                NormalAction::FirstQuote | NormalAction::FirstBacktick => has("'{a-z}／`{a-z}"),
                 NormalAction::WidenCol => has(">"),
                 NormalAction::NarrowCol => has("<"),
                 NormalAction::TallerRow => has("+"),
@@ -2133,6 +2247,9 @@ mod tests {
             NormalAction::UnmergeAtCursor,
             NormalAction::FirstR,
             NormalAction::FirstC,
+            NormalAction::FirstM,
+            NormalAction::FirstQuote,
+            NormalAction::FirstBacktick,
             NormalAction::WidenCol,
             NormalAction::NarrowCol,
             NormalAction::TallerRow,

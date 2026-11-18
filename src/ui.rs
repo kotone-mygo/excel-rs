@@ -97,6 +97,14 @@ pub struct RenderState<'a> {
     pub cheat_sheet_scroll: usize,
     /// 公式速查內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#85）。
     pub cheat_sheet_lines: &'a [String],
+    /// 書籤清單是否可見（`:marks` 開關，#195 全螢幕唯讀覆蓋）。
+    pub marks_visible: bool,
+    /// 書籤清單捲動偏移（行數，#195）。
+    pub marks_scroll: usize,
+    /// 書籤清單內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#195）。
+    pub marks_lines: &'a [String],
+    /// 游標格上的書籤指示（`◆a`／`◆ab`；空字串表示沒有；`app` 每幀算，#195）。
+    pub marks_here: String,
     /// 當機還原 modal（`Some` 時置中覆蓋在一般畫面上；#154）。
     pub recovery: Option<RecoveryView>,
 }
@@ -283,8 +291,8 @@ pub(crate) fn grid_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
 
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
 ///
-/// 全螢幕覆蓋（一覽／公式速查）優先且與當機還原 modal 互斥；modal 疊在
-/// 一般畫面上，只有一條畫幀路徑（#154）。
+/// 全螢幕覆蓋（一覽／公式速查／書籤清單）優先且與當機還原 modal 互斥；
+/// 三個覆蓋本身也互斥；modal 疊在一般畫面上，只有一條畫幀路徑（#154、#195）。
 pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
     if state.help_visible {
@@ -294,6 +302,11 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 公式速查覆蓋（#85）：全螢幕唯讀，不露底層 grid/狀態列。
     if state.cheat_sheet_visible {
         draw_cheat_sheet(frame, state.cheat_sheet_lines, state.cheat_sheet_scroll);
+        return;
+    }
+    // 書籤清單覆蓋（#195）：全螢幕唯讀，不露底層 grid/狀態列。
+    if state.marks_visible {
+        draw_marks(frame, state.marks_lines, state.marks_scroll);
         return;
     }
     draw_main(frame, state);
@@ -441,7 +454,12 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         None => String::new(),
     };
     // 位址顯示足跡：單格 `A1`、矩形 `A1:C4`（#187；合併是一格，ADR-0038 §6）。
-    let cursor = format!("{sheet_name}!{}", state.footprint.to_a1());
+    // #195：位址後接游標格上的書籤指示（`◆a`／`◆ab`；沒有則不插）。
+    let cursor = format!(
+        "{sheet_name}!{}{}",
+        state.footprint.to_a1(),
+        state.marks_here
+    );
     let status = format!(
         "[{}][vim:{}] {} [{}/{}]  {}{}{}",
         state.mode.short(),
@@ -673,6 +691,20 @@ pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
 
     let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.clone())).collect();
     draw_overlay(frame, CHEAT_SHEET_BLOCK_TITLE, &lines, scroll);
+}
+
+/// 書籤清單覆蓋框標題（#195）：內容行由 `app` 產生，框與標題屬渲染層。
+pub const MARKS_BLOCK_TITLE: &str = "書籤";
+
+/// 書籤清單覆蓋（#195 全螢幕唯讀）：只排版；內容行由 `app` 依字母序推導後
+/// 經 [`RenderState::marks_lines`] 傳入。行偏移夾取於
+/// `0..=overlay_max_scroll(總行, 可見)`，超界不 panic；框內最後一列固定為
+/// [`OVERLAY_FOOTER`]（#107）。
+pub fn draw_marks(frame: &mut Frame, lines: &[String], scroll: usize) {
+    use ratatui::text::Line;
+
+    let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.clone())).collect();
+    draw_overlay(frame, MARKS_BLOCK_TITLE, &lines, scroll);
 }
 
 /// 全螢幕覆蓋底部固定說明列（#107）：滑鼠手勢與交還終端機原生選取的方法。

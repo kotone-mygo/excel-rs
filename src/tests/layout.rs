@@ -118,7 +118,8 @@ fn wrap_toggle_never_touches_undo_or_dirty() {
 
 #[test]
 fn help_overlay_lists_wrap_toggle_with_vim_marker() {
-    // #34：一覽含 `W` 條目並標註需 Vim 開啟。
+    // #34：一覽含 `W` 條目並標註需 Vim 開啟。#195 的書籤條目仍讓
+    // 四欄總寬維持在 100 欄終端的 98 欄內（Vim 欄完整可見）。
     let mut h = Harness::new(100, 80);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());

@@ -386,18 +386,18 @@ fn case_insensitive_search_follows_unicode_lowercase_boundaries() {
 fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     // #122→#170：目錄 79→82 條、87→90 行。#167 review 把 M／:merge／
     // :unmerge 三列併成一列（82→80 條、90→88 行）；#194 的 `f` 填滿再加
-    // 一條（→81 條、89 行）。120×90 的可視高度（扣邊框與 footer）是 87 行，
-    // 仍不足以容納全量；捲動由 #23 承擔（可視 87＋捲動 2）。捲到底要能看到
-    // 最後一條 Alt+C。
+    // 一條（→81 條、89 行）；#195 書籤五條（→86 條、94 行）。120×90 的可視
+    // 高度（扣邊框與 footer）是 87 行，仍不足以容納全量；捲動由 #23 承擔
+    // （可視 87＋捲動 7）。捲到底要能看到最後一條 Alt+C。
     assert_eq!(
         crate::vim::help_entries().len(),
-        81,
-        "directory must have 81 entries"
+        86,
+        "directory must have 86 entries"
     );
     assert_eq!(
         crate::ui::help_total_lines(),
-        89,
-        "2 headers + 6 groups + 81 entries"
+        94,
+        "2 headers + 6 groups + 86 entries"
     );
     assert_eq!(
         crate::ui::overlay_visible_lines(90),
@@ -406,8 +406,8 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     );
     assert_eq!(
         crate::ui::help_max_scroll(crate::ui::overlay_visible_lines(90)),
-        2,
-        "the directory overflows 120x90 by two lines"
+        7,
+        "the directory overflows 120x90 by seven lines"
     );
     let alt_c: Vec<_> = crate::vim::help_entries()
         .iter()
@@ -424,7 +424,7 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     assert!(alt_c[0].needs_vim, "Alt+C needs Vim enabled");
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
-    for _ in 0..2 {
+    for _ in 0..7 {
         h.press(KeyCode::Char('j'));
     }
     h.render();

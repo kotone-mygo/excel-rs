@@ -25,6 +25,7 @@ use crate::encoding::{
 use crate::fill::{self, FillRefusal};
 use crate::formula;
 use crate::load::MergeSupport;
+use crate::marks::{MarkTarget, Marks};
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
@@ -462,6 +463,27 @@ fn parse_open_args(rest: &str) -> Result<(EncodingChoice, &str), String> {
         encoding.map_or(EncodingChoice::Auto, EncodingChoice::Explicit),
         path,
     ))
+}
+
+/// 解析書籤命令的單一字母引數（`:mark`／`:delmark`；#195）。
+///
+/// 參數必須是恰好一個小寫 `a`–`z`（前後空白寬容）；其餘回 `None`，由呼叫端
+/// 報用法。不做 `:mark a Sheet2!C5`（指定位址是獨立功能，ADR-0044 §6）。
+fn parse_mark_letter(rest: &str) -> Option<char> {
+    let mut chars = rest.trim().chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), None) if letter.is_ascii_lowercase() => Some(letter),
+        _ => None,
+    }
+}
+
+/// 書籤目標的顯示字樣 `{工作表}!{A1}`（文案屬 `app`；#195）。
+fn mark_label(target: &MarkTarget) -> String {
+    format!(
+        "{}!{}",
+        target.sheet_name,
+        Address::new(0, target.row, target.col).to_a1()
+    )
 }
 
 /// 列／欄插入的相對側（`ri`/`ro`、`ci`/`co`；ADR-0017）。
@@ -923,8 +945,11 @@ pub struct AppState {
     undo_stack: Vec<UndoEntry>,
     /// Redo 棧（undo 後可重做；新操作清空）。
     redo_stack: Vec<UndoEntry>,
-    /// 數字前綴（`1-9` 累積）與 `g`／`r`／`c` 第二鍵等待（#29、#43）。
+    /// 數字前綴（`1-9` 累積）與 `g`／`r`／`c`／`m`／`'` 第二鍵等待
+    /// （#29、#43、#195）。
     prefix: NumericPrefix,
+    /// 書籤（#195）：檢視狀態，不進快照、不寫檔；換文件清空。
+    marks: Marks,
     /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
     anchor: Option<(usize, usize)>,
     /// 進命令列前若在 Visual：已擴張的選取矩形（`:merge`／`:unmerge` 用；
@@ -983,6 +1008,13 @@ pub struct AppState {
     /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
     /// 更新；已扣上下邊框與固定 footer，#85／#107）。
     cheat_sheet_vis_lines: usize,
+    /// 書籤清單是否可見（`:marks` 開關；#195 全螢幕唯讀覆蓋）。
+    marks_visible: bool,
+    /// 書籤清單捲動偏移（行數，#195）。
+    marks_scroll: usize,
+    /// 書籤清單上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
+    /// 更新；已扣上下邊框與固定 footer，#195）。
+    marks_vis_lines: usize,
     /// 當機還原待決（`Some` 期間 modal 吃掉輸入、暫停自動暫存；#154）。
     recovery: Option<RecoveryPending>,
 }
@@ -1013,6 +1045,7 @@ impl AppState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             prefix: NumericPrefix::default(),
+            marks: Marks::default(),
             anchor: None,
             cmdline_bounds: None,
             clipboard: None,
@@ -1040,6 +1073,9 @@ impl AppState {
             cheat_sheet_visible: false,
             cheat_sheet_scroll: 0,
             cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
+            marks_visible: false,
+            marks_scroll: 0,
+            marks_vis_lines: crate::ui::overlay_visible_lines(20),
             recovery: None,
         };
         state.install_document(Install::blank(None), Forced::No);
@@ -1209,6 +1245,18 @@ impl AppState {
     #[cfg(test)]
     pub fn cheat_sheet_scroll(&self) -> usize {
         self.cheat_sheet_scroll
+    }
+
+    /// 書籤清單是否可見（測試查詢；#195）。
+    #[cfg(test)]
+    pub fn marks_visible(&self) -> bool {
+        self.marks_visible
+    }
+
+    /// 書籤清單捲動偏移（測試查詢；#195）。
+    #[cfg(test)]
+    pub fn marks_scroll(&self) -> usize {
+        self.marks_scroll
     }
 
     /// 跨幀視窗錨點（測試查詢）。
@@ -1898,6 +1946,126 @@ impl AppState {
         }
     }
 
+    /// 開啟書籤清單覆蓋（`:marks`；#195 全螢幕唯讀，捲動由頂開始）。
+    pub fn open_marks(&mut self) {
+        if self.marks_visible {
+            return;
+        }
+        self.marks_scroll = 0;
+        self.clamp_marks_scroll();
+        self.marks_visible = true;
+    }
+
+    /// 關閉書籤清單覆蓋（`Esc`／`q` 共用）：只清可見旗標，游標與模式不動。
+    pub fn close_marks(&mut self) {
+        self.marks_visible = false;
+    }
+
+    /// 書籤清單內容（依字母序 `a  Sheet2!C5`；空清單一行 `沒有書籤`；#195）。
+    ///
+    /// 不顯示格內容：值會變，清單只回答「在哪」；`app` 擁有 `Sheet!A1` 文案。
+    fn marks_lines(&self) -> Vec<String> {
+        let lines: Vec<String> = self
+            .marks
+            .iter()
+            .map(|(letter, target)| format!("{letter}  {}", mark_label(target)))
+            .collect();
+        if lines.is_empty() {
+            vec!["沒有書籤".to_string()]
+        } else {
+            lines
+        }
+    }
+
+    /// 狀態列位址尾的書籤指示（`◆a`／`◆ab`；沒有則空字串；#195）。
+    ///
+    /// 只比對目前游標格；字母依字母序，同一格可多個。
+    fn marks_here(&self) -> String {
+        let Some(sheet) = self.workbook().sheets.get(self.sheet()) else {
+            return String::new();
+        };
+        let letters = self
+            .marks
+            .letters_at(&sheet.name, self.cursor_row, self.cursor_col);
+        if letters.is_empty() {
+            String::new()
+        } else {
+            format!("◆{letters}")
+        }
+    }
+
+    /// 書籤清單最大捲動偏移（總行 - 可見，飽和 0；#195）。
+    fn marks_max_scroll(&self) -> usize {
+        crate::ui::overlay_max_scroll(self.marks_lines().len(), self.marks_vis_lines.max(1))
+    }
+
+    /// 書籤清單偏移夾取於合法範圍（縮放後重夾取，永不 panic；#195）。
+    fn clamp_marks_scroll(&mut self) {
+        let max = self.marks_max_scroll();
+        if self.marks_scroll > max {
+            self.marks_scroll = max;
+        }
+    }
+
+    /// 書籤清單逐列捲動（`delta` 正下負上，夾取不 panic；游標與模式不動）。
+    pub fn scroll_marks(&mut self, delta: isize) {
+        let max = self.marks_max_scroll();
+        self.marks_scroll = stepped_offset(self.marks_scroll, delta, max);
+    }
+
+    /// 書籤清單半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上；#195）。
+    pub fn scroll_marks_half(&mut self, dir: isize) {
+        self.scroll_marks(half_page_step(self.marks_vis_lines) * dir.signum());
+    }
+
+    /// 書籤清單開著時的按鍵（#195）：只認關閉鍵（`Esc`／`q`）與捲動鍵
+    /// （`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／`PageDown`／`PageUp`），
+    /// 其餘一律忽略，不離開、不改游標／模式／選取。
+    fn handle_marks_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        let no_ctrl_alt = !ctrl && !alt;
+        if no_ctrl_alt && matches!(code, KeyCode::Esc) {
+            self.close_marks();
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
+            self.close_marks();
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Char('j') | KeyCode::Char('J')) {
+            self.scroll_marks(1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Char('k') | KeyCode::Char('K')) {
+            self.scroll_marks(-1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Down) {
+            self.scroll_marks(1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::Up) {
+            self.scroll_marks(-1);
+            return;
+        }
+        if ctrl && !alt && matches!(code, KeyCode::Char('d') | KeyCode::Char('D')) {
+            self.scroll_marks_half(1);
+            return;
+        }
+        if ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
+            self.scroll_marks_half(-1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::PageDown) {
+            self.scroll_marks_half(1);
+            return;
+        }
+        if no_ctrl_alt && matches!(code, KeyCode::PageUp) {
+            self.scroll_marks_half(-1);
+        }
+    }
+
     /// 切換 Vim 開關（`Ctrl-Alt-O` / `:set vim on|off` 共用）。
     ///
     /// 關閉時若在 Visual 則退回 Normal（無 modal 不留選取）。
@@ -2368,6 +2536,17 @@ impl AppState {
         }
         // 結構平移後落點若被既有合併覆蓋，游標仍需停在錨點（#171）。
         self.snap_cursor_to_anchor();
+        // 書籤跟著內容平移（#195）：只動 `shift.sheet` 那張表；目標正是
+        // 被刪的列／欄就消失（`map_target` 的目標語意），插入撞上界亦消失。
+        if let Some(name) = self
+            .workbook()
+            .sheets
+            .get(shift.sheet)
+            .map(|sheet| sheet.name.clone())
+        {
+            self.marks
+                .map_sheet_targets(&name, |row, col| shift.map_target(row, col));
+        }
     }
 
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
@@ -3152,6 +3331,45 @@ impl AppState {
         self.switch_to_sheet(prev);
     }
 
+    /// 記下游標格為書籤 `letter`（`m{a-z}` 與 `:mark` 共用；#195）。
+    ///
+    /// 只記游標格：Normal／Visual 都不動選取與模式。已設定時覆寫並在狀態列
+    /// 明示（US3）。不合法的字母由呼叫端先擋（翻譯層與命令用法）。
+    fn set_mark(&mut self, letter: char) {
+        let target = MarkTarget {
+            sheet_name: self.workbook().sheets[self.sheet()].name.clone(),
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let label = mark_label(&target);
+        if self.marks.set(letter, target) {
+            self.set_status(format!("覆寫 {letter}：{label}"));
+        } else {
+            self.set_status(format!("記下 {letter}：{label}"));
+        }
+    }
+
+    /// 跳到書籤 `letter`（`'{a-z}`／`` `{a-z} `` 共用；#195）。
+    ///
+    /// 同表只移動游標（Visual 錨點不動＝延伸選取）；跨表先 `switch_to_sheet`
+    /// （已退出 Visual、吸附錨點、報「工作表 X」）再落點。目標表已不存在時
+    /// 視同未設定並移除該書籤（改名／刪表已維護，這裡是防禦）。
+    fn jump_to_mark(&mut self, letter: char) {
+        let Some(target) = self.marks.get(letter).cloned() else {
+            self.report_error(format!("書籤 {letter} 未設定"));
+            return;
+        };
+        let Some(index) = self.workbook().sheet_index(&target.sheet_name) else {
+            self.marks.clear(letter);
+            self.report_error(format!("書籤 {letter} 未設定"));
+            return;
+        };
+        if index != self.sheet() {
+            self.switch_to_sheet(index);
+        }
+        self.move_cursor_to(target.row, target.col);
+    }
+
     /// 新增工作表並切過去（名須合法唯一；超限/違規則狀態列報錯）。
     pub fn add_sheet(&mut self, name: impl Into<String>) -> Commit {
         let name_str = name.into();
@@ -3172,27 +3390,49 @@ impl AppState {
     }
 
     /// 工作表改名（接縫改寫全簿前綴；違規則報錯）。
+    ///
+    /// 成功後書籤跟著改寫目標表名（#195）：書籤記表名，改名不該讓書籤失效。
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) -> Commit {
         let new_str = new_name.into();
         let status = format!("工作表 {new_str}");
         self.commit(format!("改名工作表 {new_str}"), move |state| {
-            let outcome =
-                match structural::rename_sheet(state.document.workbook_mut(), index, new_str) {
-                    Ok(outcome) => outcome,
-                    Err(e) => {
-                        return Err(e.to_string());
-                    }
-                };
+            let old_name = state
+                .workbook()
+                .sheets
+                .get(index)
+                .map(|sheet| sheet.name.clone())
+                .unwrap_or_default();
+            let outcome = match structural::rename_sheet(
+                state.document.workbook_mut(),
+                index,
+                new_str.clone(),
+            ) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    return Err(e.to_string());
+                }
+            };
+            state.marks.rename_sheet(&old_name, &new_str);
             state.set_skipped_status(&status, outcome.skipped);
             Ok(())
         })
     }
 
     /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
+    ///
+    /// 成功後該表上的書籤一併消失（#195）：清單不列死目標。
     pub fn delete_sheet(&mut self, index: usize) -> Commit {
         self.commit(format!("刪除工作表 {}", index + 1), move |state| {
+            let removed = state
+                .workbook()
+                .sheets
+                .get(index)
+                .map(|sheet| sheet.name.clone());
             if let Err(e) = state.document.workbook_mut().remove_sheet(index) {
                 return Err(e.to_string());
+            }
+            if let Some(name) = removed {
+                state.marks.drop_sheet(&name);
             }
             let active = state.sheet();
             let new_active = if active == index {
@@ -4067,6 +4307,8 @@ impl AppState {
         self.autosave_unnamed_prompted = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        // #195：書籤跟著文件存在；換文件即清空。
+        self.marks = Marks::default();
         self.editor = None;
         self.range_edit = None;
         self.anchor = None;
@@ -4293,6 +4535,36 @@ impl AppState {
         self.move_sheet(from - 1, to - 1);
     }
 
+    /// `:mark <a-z>`（#195）：在游標格設定；不經 Vim 開關。
+    fn exec_mark(&mut self, rest: &str) {
+        match parse_mark_letter(rest) {
+            Some(letter) => self.set_mark(letter),
+            None => self.report_error("用法：:mark <a-z>".to_string()),
+        }
+    }
+
+    /// `:delmark <a-z>`（#195）：移除；未設定時報錯，不寫 log 以外狀態。
+    fn exec_delmark(&mut self, rest: &str) {
+        let Some(letter) = parse_mark_letter(rest) else {
+            self.report_error("用法：:delmark <a-z>".to_string());
+            return;
+        };
+        if self.marks.clear(letter) {
+            self.set_status(format!("已刪除書籤 {letter}"));
+        } else {
+            self.report_error(format!("書籤 {letter} 未設定"));
+        }
+    }
+
+    /// `:marks`（#195）：開唯讀書籤清單；有參數是用法錯誤。
+    fn exec_marks(&mut self, rest: &str) {
+        if rest.is_empty() {
+            self.open_marks();
+        } else {
+            self.report_error("用法：:marks（無參數）".to_string());
+        }
+    }
+
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
@@ -4400,6 +4672,7 @@ impl AppState {
                      :q 離開 | :wq [++enc=編碼] [路徑] 存檔離開 | \
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
+                     :mark <a-z>、:delmark <a-z>、:marks 書籤 | \
                      :g= 使用範圍自動適寬 | \
                      :merge 合併選取、:unmerge 取消合併、:fill 填滿選取 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
@@ -4428,6 +4701,18 @@ impl AppState {
             }
             "sheetmove" => {
                 self.exec_sheet_move(&rest);
+                false
+            }
+            "mark" => {
+                self.exec_mark(&rest);
+                false
+            }
+            "delmark" => {
+                self.exec_delmark(&rest);
+                false
+            }
+            "marks" => {
+                self.exec_marks(&rest);
                 false
             }
             "g=" => {
@@ -4582,6 +4867,10 @@ impl AppState {
             }
             Some(NormalAction::FirstR) => self.prefix.arm(PendingKey::R),
             Some(NormalAction::FirstC) => self.prefix.arm(PendingKey::C),
+            Some(NormalAction::FirstM) => self.prefix.arm(PendingKey::M),
+            Some(NormalAction::FirstQuote) | Some(NormalAction::FirstBacktick) => {
+                self.prefix.arm(PendingKey::Jump)
+            }
             Some(NormalAction::WidenCol) => {
                 let commit = self.widen_col();
                 self.remember(Repeat::WidenCol, commit);
@@ -4653,6 +4942,9 @@ impl AppState {
                 let commit = self.delete_col_at(self.cursor_col);
                 self.remember(Repeat::DeleteCol, commit);
             }
+            // 書籤是導覽：不提交、不進 undo、不動未存檔變更（#195、ADR-0044 §4）。
+            SecondKeyAction::SetMark(letter) => self.set_mark(letter),
+            SecondKeyAction::JumpMark(letter) => self.jump_to_mark(letter),
         }
     }
 
@@ -4671,6 +4963,12 @@ impl AppState {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
+        // #195 書籤清單覆蓋（`:marks` 全螢幕唯讀）：開著時只認關閉鍵與捲動鍵，
+        // 其餘鍵（含 `?`／F1／Ctrl-C 與貼上）一律忽略，不改游標／模式／選取。
+        if self.marks_visible {
+            self.handle_marks_key(code, mods);
+            return false;
+        }
         // #85 公式速查覆蓋（全螢幕唯讀）：開著時（含 Insert）只認關閉鍵
         // `Esc`/`q`/`F1` 與捲動鍵，其餘鍵一律忽略且不離開；Insert 開的
         // `Esc` 只關覆蓋、不取消編輯（模式與編輯器本就不動）。
@@ -4807,6 +5105,15 @@ impl AppState {
                     let count = self.prefix.resolve(action.count_use());
                     self.apply_second_key(action, count);
                     return false;
+                }
+                // 書籤前綴接非 a–z：提示字母範圍但不吃掉輸入（ADR-0044 §7）：
+                // 清前綴後仍讓本鍵走一般分派。數字已在前綴區塊吃掉，不會到這裡。
+                if matches!(pending, PendingKey::M | PendingKey::Jump)
+                    && !ctrl
+                    && !alt
+                    && matches!(code, KeyCode::Char(_))
+                {
+                    self.report_error("書籤字母須為 a–z".to_string());
                 }
                 // 前綴未命中第二鍵：清掉後繼續解本鍵（本鍵若為 g/r/c 會重進前綴）。
                 self.prefix.clear();
@@ -5065,7 +5372,7 @@ impl AppState {
         if self.recovery.is_some() {
             return;
         }
-        if self.help_visible || self.cheat_sheet_visible {
+        if self.help_visible || self.cheat_sheet_visible || self.marks_visible {
             return;
         }
         if self.mode == Mode::Insert {
@@ -5081,11 +5388,11 @@ impl AppState {
 
     /// 處理滑鼠事件（單一輸入接縫；`main` 只負責轉發與終端機擷取對帳，#104）。
     ///
-    /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 按鍵
-    /// 一覽 → Insert → grid。兩個覆蓋層開啟時垂直滾輪捲動覆蓋內容（一次
-    /// [`OVERLAY_WHEEL_STEP`] 行，沿用各覆蓋的夾取），點擊等其他事件一律
-    /// 不作用（不關閉、不移游標、不改捲動）；命令列／搜尋輸入與 Insert 中
-    /// 滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
+    /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 書籤
+    /// 清單 → 按鍵一覽 → Insert → grid。三個覆蓋層開啟時垂直滾輪捲動覆蓋
+    /// 內容（一次 [`OVERLAY_WHEEL_STEP`] 行，沿用各覆蓋的夾取），點擊等其他
+    /// 事件一律不作用（不關閉、不移游標、不改捲動）；命令列／搜尋輸入與
+    /// Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
     /// 放開收合單格選取；滾輪自由捲動視窗（#106，含終端機原生水平事件）。
     /// 滑鼠事件永不進 `.` 重播、不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
@@ -5113,6 +5420,12 @@ impl AppState {
         }
         // 命令列／搜尋輸入中所有滑鼠事件都不作用（US18）。
         if self.mode.is_cmd_input() {
+            return;
+        }
+        if self.marks_visible {
+            if let Some(delta) = vertical_wheel_delta(event.kind) {
+                self.scroll_open_overlay(delta);
+            }
             return;
         }
         if self.help_visible {
@@ -5154,10 +5467,12 @@ impl AppState {
         }
     }
 
-    /// 把垂直滾輪增量套到目前開啟的覆蓋層（公式速查優先於按鍵一覽）。
+    /// 把垂直滾輪增量套到目前開啟的覆蓋層（速查 → 書籤清單 → 按鍵一覽）。
     fn scroll_open_overlay(&mut self, delta: isize) {
         if self.cheat_sheet_visible {
             self.scroll_cheat_sheet(delta);
+        } else if self.marks_visible {
+            self.scroll_marks(delta);
         } else if self.help_visible {
             self.scroll_help(delta);
         }
@@ -5398,6 +5713,9 @@ impl AppState {
         // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
         self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_cheat_sheet_scroll();
+        // #195：書籤清單同一套可見行數與夾取。
+        self.marks_vis_lines = crate::ui::overlay_visible_lines(area.height);
+        self.clamp_marks_scroll();
         let grid_area = crate::ui::grid_area(area);
         let (grid_width, grid_height) = (grid_area.width, grid_area.height);
         let edit_row = self.edit_row();
@@ -5428,6 +5746,12 @@ impl AppState {
         // 真相源）；`ui` 只排版與捲動，不認識公式。
         let cheat_sheet_lines: Vec<String> = if self.cheat_sheet_visible {
             formula::cheat_sheet_lines()
+        } else {
+            Vec::new()
+        };
+        // #195：書籤清單只在可見時產生（字母序與空清單文案的真相源在 `app`）。
+        let marks_lines: Vec<String> = if self.marks_visible {
+            self.marks_lines()
         } else {
             Vec::new()
         };
@@ -5483,6 +5807,10 @@ impl AppState {
             cheat_sheet_visible: self.cheat_sheet_visible,
             cheat_sheet_scroll: self.cheat_sheet_scroll,
             cheat_sheet_lines: &cheat_sheet_lines,
+            marks_visible: self.marks_visible,
+            marks_scroll: self.marks_scroll,
+            marks_lines: &marks_lines,
+            marks_here: self.marks_here(),
             recovery,
         };
         crate::ui::draw(frame, &rs);
@@ -5499,8 +5827,10 @@ impl AppState {
         terminal: &mut ratatui::Terminal<B>,
         was_overlay: &mut bool,
     ) -> Result<(), B::Error> {
-        let overlay_visible =
-            self.help_visible || self.cheat_sheet_visible || self.recovery.is_some();
+        let overlay_visible = self.help_visible
+            || self.cheat_sheet_visible
+            || self.marks_visible
+            || self.recovery.is_some();
         if *was_overlay || overlay_visible {
             terminal.clear()?;
         }
