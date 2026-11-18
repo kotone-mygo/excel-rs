@@ -2312,13 +2312,13 @@ impl AppState {
     /// `set`；任何一格失敗由接縫回滾，不留部分結果，也不自己呼叫重算。
     /// 種子格不重寫；成功才退 Visual、回 Normal，格游標不動。拒絕在提交
     /// 接縫之前返回：狀態列＋log、不寫入、不入歷史，Visual 由呼叫端保留。
-    fn fill_selection(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
+    fn fill_selection(&mut self, bounds: (usize, usize, usize, usize)) {
         let sheet = self.sheet();
         let plan = match fill::plan(&self.workbook().sheets[sheet], bounds) {
             Ok(plan) => plan,
             Err(refusal) => {
                 self.report_error(fill_refusal_message(refusal).to_string());
-                return Commit::default();
+                return;
             }
         };
         let n = plan.cells.len();
@@ -2338,7 +2338,7 @@ impl AppState {
             state.set_skipped_status(&status, skipped);
             state.exit_visual();
             Ok(())
-        })
+        });
     }
 
     /// 命令列 `:fill`：沿用按 `:` 當下記住的選取；Normal 拒絕（#194）。
@@ -4374,7 +4374,7 @@ impl AppState {
                 if rest.is_empty() {
                     self.exec_fill(cmdline_bounds);
                 } else {
-                    self.report_error("用法：:fill（無參數）".to_string());
+                    self.report_error(format!("用法：:{head}（無參數）"));
                 }
                 false
             }

@@ -718,7 +718,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Visual 與剪貼結構",
             key: "f",
             action: "填滿",
-            desc: "由選取前端推數列；:fill 不須Vim",
+            desc: "由選取前端推數列；:fill 不須 Vim",
             needs_vim: true,
         },
         KeybindingEntry {

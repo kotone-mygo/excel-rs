@@ -60,18 +60,20 @@ pub(crate) fn plan(
     bounds: (usize, usize, usize, usize),
 ) -> Result<FillPlan, FillRefusal> {
     let (top, left, bottom, right) = bounds;
-    let axis = axis(top, left, bottom, right)?;
+    // 合併先於形狀：足跡已把區域併進選取，垂直於軸的區域會讓單欄選取變成
+    // 二維；此時「先取消合併」才是可行動的提示（US13）。
     let rect = MergeRect::new(top, left, bottom, right);
     if sheet.merges().iter().any(|merge| merge.intersects(&rect)) {
         return Err(FillRefusal::MergedRange);
     }
+    let axis = axis(top, left, bottom, right)?;
     let len = match axis {
         Axis::Down => bottom - top + 1,
         Axis::Right => right - left + 1,
     };
-    let cell_at = |index: usize| match axis {
-        Axis::Down => sheet.get(top + index, left),
-        Axis::Right => sheet.get(top, left + index),
+    let cell_at = |index: usize| {
+        let (row, col) = axis.cell(top, left, index);
+        sheet.get(row, col)
     };
     let first = cell_at(0);
     if is_empty(&first) {
@@ -121,10 +123,7 @@ pub(crate) fn plan(
     let mut rewritten = 0usize;
     let mut skipped = 0usize;
     for index in seed_count..len {
-        let (row, col) = match axis {
-            Axis::Down => (top + index, left),
-            Axis::Right => (top, left + index),
-        };
+        let (row, col) = axis.cell(top, left, index);
         let old = cell_at(index);
         if old.formula.is_some() || old.value != Value::Empty {
             rewritten += 1;
@@ -160,10 +159,7 @@ pub(crate) fn plan(
                     .map(|formula| formula.as_str())
                     .unwrap_or_default();
                 let shift = (index - index % seed_count) as isize;
-                let (drow, dcol) = match axis {
-                    Axis::Down => (shift, 0),
-                    Axis::Right => (0, shift),
-                };
+                let (drow, dcol) = axis.delta(shift);
                 match formula::shift_refs(text, drow, dcol) {
                     Some(shifted) => Cell::from_input(&shifted),
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
@@ -181,6 +177,24 @@ pub(crate) fn plan(
         rewritten,
         skipped,
     })
+}
+
+impl Axis {
+    /// 沿軸第 `index` 格的座標。
+    fn cell(self, top: usize, left: usize, index: usize) -> (usize, usize) {
+        match self {
+            Self::Down => (top + index, left),
+            Self::Right => (top, left + index),
+        }
+    }
+
+    /// 沿軸移動 `shift` 格的 `(drow, dcol)`。
+    fn delta(self, shift: isize) -> (isize, isize) {
+        match self {
+            Self::Down => (shift, 0),
+            Self::Right => (0, shift),
+        }
+    }
 }
 
 /// 種子型別：只有這三種有延伸規則。
@@ -347,6 +361,13 @@ mod tests {
             Err(FillRefusal::MergedRange),
             "a selection touching a merge must be refused"
         );
+
+        // 垂直於軸的合併會把單欄選取擴張成二維：訊息仍必須是合併，而不是
+        // 叫使用者把選取改回一欄（US13）。
+        let mut across = Worksheet::new("Sheet1");
+        across.set(0, 0, Cell::from_input("1")).unwrap();
+        across.apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(plan(&across, (0, 0, 4, 0)), Err(FillRefusal::MergedRange));
 
         let mut sheet = sheet_with(&[(0, 0, "1"), (0, 1, "2")]);
         sheet.apply_load_merges([MergeRect::new(4, 0, 5, 0)]);

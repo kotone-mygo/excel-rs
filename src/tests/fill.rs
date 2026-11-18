@@ -223,6 +223,21 @@ fn merged_selection_is_refused() {
     assert_eq!(h.state.status(), Some("填滿範圍含合併區域；先取消合併"));
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.undo_depth(), 1, "the refusal adds no history");
+
+    // 垂直於軸的合併：選取 A1:A5 但 A1:C1 已合併，足跡擴張成 A1:C5；提示
+    // 仍應是「先取消合併」，而不是叫使用者把單欄選取改成一欄。
+    let mut across = Harness::new(80, 20);
+    put_cell(&mut across, 0, 0, "1");
+    select_rect(&mut across, 0, 0, 0, 2);
+    across.press(KeyCode::Char('M'));
+    select_rect(&mut across, 0, 0, 4, 0);
+    across.press(KeyCode::Char('f'));
+    assert_eq!(
+        across.state.status(),
+        Some("填滿範圍含合併區域；先取消合併")
+    );
+    assert_eq!(across.state.mode(), Mode::Visual);
+    assert_eq!(across.state.undo_depth(), 1);
 }
 
 #[test]
@@ -382,6 +397,25 @@ fn colon_fill_works_with_vim_off_after_a_mouse_drag() {
 }
 
 #[test]
+fn colon_fill_with_arguments_reports_usage() {
+    // `:fill` 無參數：多打的參數沿用其他無參數命令的用法訊息，不寫入。
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "1");
+    select_rect(&mut h, 0, 0, 2, 0);
+
+    assert!(!type_cmd(&mut h, "fill down"));
+
+    assert_eq!(h.state.status(), Some("用法：:fill（無參數）"));
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.undo_depth(), 0);
+    assert_eq!(
+        h.state.cell_text(1, 0),
+        "",
+        "the usage error writes nothing"
+    );
+}
+
+#[test]
 fn normal_f_is_unbound() {
     let mut h = Harness::new(80, 20);
     put_cell(&mut h, 0, 0, "1");
@@ -453,7 +487,7 @@ fn help_lists_fill_and_the_colon_command() {
         "help must list 填滿:\n{text}"
     );
     assert!(
-        text.contains(&compact("由選取前端推數列；:fill 不須Vim")),
+        text.contains(&compact("由選取前端推數列；:fill 不須 Vim")),
         "help must point at :fill:\n{text}"
     );
 
