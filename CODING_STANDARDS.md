@@ -19,13 +19,14 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   command reports.
 - A failing command must leave the workbook unchanged.
 - File content is sheet names, sheet order, every cell's formula text and value,
-  and the merged-region list. Column width, row height, wrap and viewport are
-  view state and never reach the file (ADR-0013, ADR-0038).
+  and the merged-region list. Column width, row height, wrap, viewport and
+  named marks are view state and never reach the file (ADR-0013, ADR-0038,
+  ADR-0044).
 
 ## Numeric prefix (`src/prefix.rs`)
 
-- `NumericPrefix` owns the pending digits and the `g`/`r`/`c` second key
-  (`Option<PendingKey>`, so "at most one" is structural). `handle_key`
+- `NumericPrefix` owns the pending digits and the `g`/`r`/`c`/`m`/`'` second
+  key (`Option<PendingKey>`, so "at most one" is structural). `handle_key`
   accumulates, the second-key block consumes, the status line reads
   `display()`. No command, mode helper or executor reads or clears it: only
   the two input seams do — `handle_key`, and `handle_mouse` through its
