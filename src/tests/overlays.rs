@@ -225,10 +225,11 @@ fn help_overlay_toggle_is_readonly() {
 fn help_overlay_shows_six_groups_combos_and_vim_markers() {
     // #22 主切面：一覽呈現六群全量條目，含組合鍵與 Vim 標註。
     // 高終端機容納全量（捲動為 #23，小高度截斷屬預期）。
-    // 目錄現有 86 條＋6 群＋2 行標頭＝94 行（#167 review 把 M／:merge／
-    // :unmerge 併成一列；#194 再加 `f` 填滿；#195 書籤再加 5 條）。120×97
-    // 的可視高度 94 行剛好容納全量；矮窗捲動仍由 #23 承擔。
-    let mut h = Harness::new(120, 97);
+    // 目錄現有 87 條＋6 群＋2 行標頭＝95 行（#167 review 把 M／:merge／
+    // :unmerge 併成一列；#194 再加 `f` 填滿；#195 書籤再加 5 條；#197 的
+    // `s` 清空並編輯再加一條）。120×98 的可視高度 95 行剛好容納全量；矮窗
+    // 捲動仍由 #23 承擔。
+    let mut h = Harness::new(120, 98);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
@@ -622,9 +623,9 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
     );
 
     // 一覽命令區列出存檔離開與開關設定（含搜尋走訪 n/N，沿 #20 故事 14）。
-    // #167 review 目錄為 80 條（88 行）；#194 再加一條、#195 書籤五條，
-    // 共 94 行；100×97 才能容納全量（可見 94 行）。
-    let mut o = Harness::new(100, 97);
+    // #167 review 目錄為 80 條（88 行）；#194 再加一條、#195 書籤五條、
+    // #197 的 `s` 一條，共 95 行；100×98 才能容納全量（可見 95 行）。
+    let mut o = Harness::new(100, 98);
     o.press(KeyCode::Char('?'));
     assert!(o.state.help_visible());
     o.render();
@@ -656,8 +657,8 @@ fn help_overlay_columns_align_by_display_width() {
     // #26：六群全表共用欄寬，四欄左對齊右補空格，分隔符同顯示欄。
     // 以 buffer 格線（即顯示欄）量測分隔符 `|` 的 x 位置，全表一致。
     // #80 新增四個工作表命令、#170 再增三條；#194 的 `f` 後 89 行，
-    // #195 書籤再加五條（94 行），拉高終端機容納全量。
-    let mut h = Harness::new(120, 97);
+    // #195 書籤再加五條、#197 的 `s` 再加一條（95 行），拉高終端機容納全量。
+    let mut h = Harness::new(120, 98);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
@@ -721,9 +722,9 @@ fn help_overlay_narrow_truncates_without_panic_and_wide_shows_all_columns() {
     assert_eq!(nbottom, narrow.buffer_text(), "narrow bottom stable");
 
     // 寬窗：四欄完整可見。
-    // #167 review：目錄 88 行（#194 後 89 行、#195 後 94 行），矮窗看不到
-    // 命令區後段；拉高終端機容納全量。
-    let mut wide = Harness::new(120, 97);
+    // #167 review：目錄 88 行（#194 後 89 行、#195 後 94 行、#197 後 95 行），
+    // 矮窗看不到命令區後段；拉高終端機容納全量。
+    let mut wide = Harness::new(120, 98);
     wide.press(KeyCode::Char('?'));
     assert!(wide.state.help_visible());
     wide.render();

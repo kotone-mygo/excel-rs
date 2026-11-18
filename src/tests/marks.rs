@@ -1151,12 +1151,13 @@ fn marks_preview_yields_to_the_list_in_short_windows() {
     }
 }
 
-// ---- `?` 一覽與 Vim 關閉（#195） ----
+// ---- `?` 一覽與 Vim 關閉（#195／#197） ----
 
 #[test]
 fn help_directory_lists_mark_keys_and_commands() {
-    assert_eq!(crate::vim::help_entries().len(), 86);
-    assert_eq!(crate::ui::help_total_lines(), 94);
+    // #197 新增「清空並編輯」條目：目錄 86→87 條、94→95 行。
+    assert_eq!(crate::vim::help_entries().len(), 87);
+    assert_eq!(crate::ui::help_total_lines(), 95);
 
     let mut h = Harness::new(120, 100);
     h.press(KeyCode::Char('?'));

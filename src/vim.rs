@@ -67,6 +67,8 @@ pub enum NormalAction {
     EnterInsertHead,
     /// `a` 文尾進入 Insert（#13）。
     EnterInsertTail,
+    /// `s` 清空並編輯：以空編輯緩衝進入 Insert（#197；僅 Normal）。
+    ClearAndEdit,
     /// Visual 下 `i`：對選取整區做文首插入（#109；模式差異只在翻譯層）。
     RangeInsertHead,
     /// Visual 下 `a`：對選取整區做文尾插入（#109）。
@@ -147,6 +149,7 @@ impl NormalAction {
             | Self::HalfDown
             | Self::EnterInsertHead
             | Self::EnterInsertTail
+            | Self::ClearAndEdit
             | Self::RangeInsertHead
             | Self::RangeInsertTail
             | Self::EnterVisual
@@ -419,9 +422,10 @@ pub fn translate_second_key(
 /// - `:` 進命令列與 `Ctrl-Alt-O` 切換開關：`vim_enabled` 無關
 ///   （關閉後的重開逃生口）。
 /// - `u` 復原與 `Ctrl-R` 重做（#19）：`vim_enabled` 無關，保證永遠可回。
-/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `v` / `y` / `d` / `p`
-///   / `r` / `c` / `m` / `'` / `` ` `` / `>` / `<` / `+` / `-` / `/` / `n` / `N`
-///   / `.`（僅 Normal）：需 `vim_enabled` 且無 `CONTROL`/`ALT`。
+/// - `hjkl` / `g` / `G` / `0` / `$` / `w` / `b` / `i` / `a` / `s` / `v` / `y`
+///   / `d` / `p` / `r` / `c` / `m` / `'` / `` ` `` / `>` / `<` / `+` / `-` /
+///   `/` / `n` / `N` / `.`（`s` 與 `.` 僅 Normal）：需 `vim_enabled` 且無
+///   `CONTROL`/`ALT`。
 /// - `Ctrl-U` / `Ctrl-D`：需 `vim_enabled`（`CONTROL` 修飾；`ALT` 不可混）。
 /// - Visual 裸 `q` 退出選取：`vim_enabled` 無關（逃生口，映射於閘門前）。
 /// - 非 Normal/Visual 模式：一律 `None`。
@@ -430,7 +434,8 @@ pub fn translate_second_key(
 /// `q` 譯為 [`NormalAction::ExitVisual`]，`i`/`a` 譯為
 /// [`NormalAction::RangeInsertHead`]／[`NormalAction::RangeInsertTail`]；Normal
 /// 下 `v`/`V` 仍為 [`NormalAction::EnterVisual`]、`i`/`a` 仍為
-/// [`NormalAction::EnterInsertHead`]／[`NormalAction::EnterInsertTail`]。
+/// [`NormalAction::EnterInsertHead`]／[`NormalAction::EnterInsertTail`]，`s` 為
+/// [`NormalAction::ClearAndEdit`]（Visual 不綁，#197）。
 pub fn translate_normal(
     mode: Mode,
     vim_enabled: bool,
@@ -523,6 +528,8 @@ pub fn translate_normal(
         } else {
             NormalAction::EnterInsertTail
         }),
+        // `s` 清空並編輯（#197）：只綁 Normal；Visual 已有範圍編輯與剪下。
+        KeyCode::Char('s') if mode == Mode::Normal => Some(NormalAction::ClearAndEdit),
         KeyCode::Char('v') | KeyCode::Char('V') => Some(if mode == Mode::Visual {
             NormalAction::ExitVisual
         } else {
@@ -875,6 +882,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "a",
             action: "進入 Insert",
             desc: "文尾編輯（Visual 整區）",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Insert",
+            key: "s",
+            action: "清空並編輯",
+            desc: "清空此格後進 Insert；Ctrl-C 保留原內容",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -2194,6 +2208,7 @@ mod tests {
                 NormalAction::HalfDown => has("Ctrl-D"),
                 NormalAction::EnterInsertHead => has("i"),
                 NormalAction::EnterInsertTail => has("a"),
+                NormalAction::ClearAndEdit => has("s"),
                 NormalAction::RangeInsertHead => has("i"),
                 NormalAction::RangeInsertTail => has("a"),
                 NormalAction::EnterVisual => has("v"),
@@ -2235,6 +2250,7 @@ mod tests {
             NormalAction::HalfDown,
             NormalAction::EnterInsertHead,
             NormalAction::EnterInsertTail,
+            NormalAction::ClearAndEdit,
             NormalAction::RangeInsertHead,
             NormalAction::RangeInsertTail,
             NormalAction::EnterVisual,

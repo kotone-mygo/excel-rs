@@ -77,8 +77,12 @@ def case(s, check):
     check(":set case on reports 大小寫敏感：開", "大小寫敏感：開" in screen.status(), screen)
     check(":set case on leaves the cursor alone", "Sheet1!A3" in screen.status(), screen)
 
-    # 120×90 全量一覽：目錄最後的命令區條目可見。
+    # 120×90 一覽：全量 95 行超出可見 87 行；多按幾次讓夾取停到底，
+    # 才看到最後的命令區條目（不把捲動上限寫死，之後目錄再加條目也不怕）。
     s.keys("?")
+    for _ in range(40):
+        s.keys("j")
+    time.sleep(0.3)
     screen = s.screen()
     check("help overlay lists Alt+C", "Alt+C" in str(screen), screen)
     check("help overlay describes the toggle", "大小寫切換" in str(screen), screen)

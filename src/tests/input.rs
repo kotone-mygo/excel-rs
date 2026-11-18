@@ -1052,3 +1052,241 @@ fn quote_reedit_composes_with_undo_and_dot_repeat() {
         Value::Number(digits.parse::<f64>().expect("20-digit literal"))
     );
 }
+
+// ---- 清空並編輯：`s`（#197） ----
+
+#[test]
+fn s_clears_the_cell_and_esc_commits_one_undo() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "Title");
+    h.press(KeyCode::Char('s'));
+    assert_eq!(h.state.mode(), Mode::Insert, "`s` must start Insert");
+    assert_eq!(editing(&h.state).text(), "", "the buffer starts empty");
+    assert_eq!(editing(&h.state).cursor(), 0);
+    // 畫面先呈現為清空：模型的 "Title" 在確認前就不再畫在格線。
+    h.render();
+    assert!(
+        !h.buffer_text().contains("Title"),
+        "the grid must look cleared while the empty buffer is open:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 0), "Esc stays");
+    assert_eq!(h.state.value(0, 0), Value::Empty);
+    assert_eq!(h.state.cell_text(0, 0), "");
+    assert_eq!(h.state.undo_depth(), 1, "one commit, one undo");
+    assert_eq!(h.state.status(), None, "a successful commit sets no status");
+    h.render();
+    assert!(
+        !h.buffer_text().contains("Title"),
+        "the confirmed clear stays off the grid:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Char('u'));
+    assert_eq!(h.state.cell_text(0, 0), "Title");
+    h.render();
+    assert!(
+        h.buffer_text().contains("Title"),
+        "undo brings the text back to the grid:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn s_clears_a_formula_and_recalcs_dependents() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "1");
+    put_cell(&mut h, 0, 1, "=A1+1");
+    h.recalc_for_test();
+    assert_eq!(h.state.cell_text(0, 1), "2");
+
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('s'));
+    assert_eq!(editing(&h.state).text(), "", "the formula is not loaded");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.cell(0, 0).formula, None, "the formula is gone");
+    assert_eq!(h.state.value(0, 0), Value::Empty);
+    assert_eq!(
+        h.state.cell_text(0, 1),
+        "1",
+        "the dependent cell recalculates (blank A1 = 0)"
+    );
+    assert_eq!(h.state.undo_depth(), 1, "clearing the formula is one undo");
+
+    h.state.undo();
+    assert_eq!(h.state.cell_text(0, 0), "1");
+    assert_eq!(h.state.cell_text(0, 1), "2", "undo restores the recalc");
+}
+
+#[test]
+fn s_typing_lands_text_and_enter_or_tab_moves() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "old");
+    h.press(KeyCode::Char('s'));
+    type_str(&mut h, "new");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (1, 0), "Enter confirms down");
+    assert_eq!(h.state.value(0, 0), Value::Text("new".to_string()));
+    assert_eq!(h.state.undo_depth(), 1);
+
+    h.place_cursor(0, 2);
+    put_text(&mut h, 0, 2, "old");
+    h.press(KeyCode::Char('s'));
+    type_str(&mut h, "x");
+    h.press(KeyCode::Tab);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 3), "Tab confirms right");
+    assert_eq!(h.state.value(0, 2), Value::Text("x".to_string()));
+    assert_eq!(h.state.undo_depth(), 2);
+}
+
+#[test]
+fn s_ctrl_c_keeps_the_original_without_history() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "orig");
+    let dirty = h.state.is_dirty();
+    h.press(KeyCode::Char('s'));
+    type_str(&mut h, "discarded");
+    let quit = h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!quit, "Ctrl-C in Insert must not quit");
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (0, 0), "cancel stays");
+    assert_eq!(h.state.value(0, 0), Value::Text("orig".to_string()));
+    assert_eq!(h.state.undo_depth(), 0, "cancel pushes no history");
+    assert_eq!(
+        h.state.is_dirty(),
+        dirty,
+        "cancel leaves unsaved state alone"
+    );
+}
+
+#[test]
+fn s_clears_only_the_merged_anchor_and_keeps_the_region() {
+    use crate::model::{MergeRect, Value};
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "Title");
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('M'));
+    let region = MergeRect::new(0, 0, 0, 2);
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "setup must merge A1:C1"
+    );
+    assert_eq!(h.state.cursor(), (0, 0), "the cursor sits on the anchor");
+    let merged_undo = h.state.undo_depth();
+
+    h.press(KeyCode::Char('s'));
+    assert_eq!(
+        editing(&h.state).text(),
+        "",
+        "`s` starts from an empty buffer"
+    );
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.value(0, 0), Value::Empty, "the anchor is cleared");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "clearing the anchor keeps the merged region"
+    );
+    assert_eq!(
+        h.state.undo_depth(),
+        merged_undo + 1,
+        "the clear is a single extra undo"
+    );
+
+    h.state.undo();
+    assert_eq!(h.state.cell_text(0, 0), "Title");
+    assert_eq!(
+        h.state.workbook_snapshot().sheets[0].merges(),
+        &[region],
+        "undo restores the anchor value only"
+    );
+}
+
+#[test]
+fn count_prefix_is_discarded_by_s() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "old");
+    h.press(KeyCode::Char('3'));
+    assert_eq!(h.state.pending_count(), Some(3));
+    h.press(KeyCode::Char('s'));
+    assert_eq!(h.state.pending_count(), None, "`s` consumes the count");
+    assert_eq!(h.state.mode(), Mode::Insert);
+    type_str(&mut h, "x");
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.value(0, 0), Value::Text("x".to_string()));
+    assert_eq!(h.state.undo_depth(), 1, "`3s` edits once, not three times");
+    assert_eq!(h.state.cursor(), (0, 0));
+}
+
+#[test]
+fn s_is_unbound_in_visual_and_with_vim_off() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "old");
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    h.press(KeyCode::Char('s'));
+    assert_eq!(h.state.mode(), Mode::Visual, "Visual keeps `s` unbound");
+    assert_eq!(h.state.selection().anchor, Some((0, 0)));
+    assert_eq!(h.state.value(0, 0), Value::Text("old".to_string()));
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+
+    assert!(!type_cmd(&mut h, "set vim off"));
+    assert!(!h.state.vim_enabled());
+    h.press(KeyCode::Char('s'));
+    assert_eq!(h.state.mode(), Mode::Normal, "Vim off leaves `s` unbound");
+    assert_eq!(h.state.value(0, 0), Value::Text("old".to_string()));
+    assert_eq!(h.state.undo_depth(), 0);
+}
+
+#[test]
+fn s_on_an_empty_cell_and_esc_is_a_noop() {
+    use crate::model::Value;
+    let mut h = Harness::new(80, 20);
+    assert_eq!(h.state.value(0, 0), Value::Empty);
+    h.press(KeyCode::Char('s'));
+    assert_eq!(h.state.mode(), Mode::Insert);
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.value(0, 0), Value::Empty);
+    assert_eq!(
+        h.state.undo_depth(),
+        0,
+        "an unchanged cell pushes no history"
+    );
+    assert!(!h.state.is_dirty(), "a no-op leaves the document clean");
+    assert_eq!(h.state.status(), None);
+}
+
+#[test]
+fn help_directory_lists_clear_and_edit_after_i_and_a() {
+    let entries = crate::vim::help_entries();
+    let insert: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.group == "Insert")
+        .collect();
+    let keys: Vec<&str> = insert.iter().map(|entry| entry.key).collect();
+    let s = insert
+        .iter()
+        .find(|entry| entry.key == "s")
+        .expect("the Insert group must list `s`");
+    assert_eq!(s.action, "清空並編輯");
+    assert_eq!(s.desc, "清空此格後進 Insert；Ctrl-C 保留原內容");
+    assert!(s.needs_vim, "`s` needs Vim enabled");
+    let i = keys.iter().position(|key| *key == "i").expect("`i` entry");
+    let a = keys.iter().position(|key| *key == "a").expect("`a` entry");
+    let s_at = keys.iter().position(|key| *key == "s").expect("`s` entry");
+    assert!(i < a && a < s_at, "`s` follows `a` in the Insert group");
+}

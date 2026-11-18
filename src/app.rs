@@ -3619,6 +3619,17 @@ impl AppState {
         self.start_insert();
     }
 
+    /// `s` 清空並編輯（#197）：以空編輯緩衝進入 Insert。
+    ///
+    /// 模型在確認前不動；`Esc` 確認停留才提交空內容（一筆 undo），`Enter`／
+    /// `Tab` 提交緩衝文字並移動，`Ctrl-C` 取消則原內容保留。貼上專用的
+    /// [`Self::enter_insert_blank`] 語義不同，不共用。
+    fn enter_insert_cleared(&mut self) {
+        self.editor = Some(Editor::begin("", false));
+        self.paste_unconfirmed = false;
+        self.start_insert();
+    }
+
     /// 進入範圍編輯（Visual 的 `i`／`a`；#109、ADR-0023）。
     ///
     /// 單格選取（`v` 後沒移動）先退選取再走一般 Insert（Q6 退化）；多格則以
@@ -4937,6 +4948,7 @@ impl AppState {
             Some(NormalAction::HalfDown) => self.half_page_down(),
             Some(NormalAction::EnterInsertHead) => self.enter_insert(false),
             Some(NormalAction::EnterInsertTail) => self.enter_insert(true),
+            Some(NormalAction::ClearAndEdit) => self.enter_insert_cleared(),
             Some(NormalAction::RangeInsertHead) => self.enter_range_insert(false),
             Some(NormalAction::RangeInsertTail) => self.enter_range_insert(true),
             Some(NormalAction::EnterVisual) => self.enter_visual(),
