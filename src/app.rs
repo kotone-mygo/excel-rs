@@ -1008,12 +1008,17 @@ pub struct AppState {
     /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
     /// 更新；已扣上下邊框與固定 footer，#85／#107）。
     cheat_sheet_vis_lines: usize,
-    /// 書籤清單是否可見（`:marks` 開關；#195 全螢幕唯讀覆蓋）。
+    /// 書籤清單是否可見（`:marks` 開關；#195 全螢幕覆蓋、#196 可導覽）。
     marks_visible: bool,
-    /// 書籤清單捲動偏移（行數，#195）。
+    /// 書籤清單游標：字母序第 N 個已設定書籤；空清單 `None`（#196）。
+    ///
+    /// 每次開啟重置到第一個，關閉即消失；移動由按鍵推導，不持久化。
+    marks_cursor: Option<usize>,
+    /// 書籤清單捲動偏移（行數，#195）。#196 起不再由按鍵直接改：唯一寫入
+    /// 點是游標移動後的 reveal（游標保持可見的最小偏移）。
     marks_scroll: usize,
     /// 書籤清單上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
-    /// 更新；已扣上下邊框與固定 footer，#195）。
+    /// 更新；已扣上下邊框、固定 footer 與預覽列，#195／#196）。
     marks_vis_lines: usize,
     /// 當機還原待決（`Some` 期間 modal 吃掉輸入、暫停自動暫存；#154）。
     recovery: Option<RecoveryPending>,
@@ -1074,6 +1079,7 @@ impl AppState {
             cheat_sheet_scroll: 0,
             cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
             marks_visible: false,
+            marks_cursor: None,
             marks_scroll: 0,
             marks_vis_lines: crate::ui::overlay_visible_lines(20),
             recovery: None,
@@ -1251,6 +1257,12 @@ impl AppState {
     #[cfg(test)]
     pub fn marks_visible(&self) -> bool {
         self.marks_visible
+    }
+
+    /// 書籤清單游標（測試查詢；字母序索引，空清單 `None`；#196）。
+    #[cfg(test)]
+    pub fn marks_cursor(&self) -> Option<usize> {
+        self.marks_cursor
     }
 
     /// 書籤清單捲動偏移（測試查詢；#195）。
@@ -1946,24 +1958,32 @@ impl AppState {
         }
     }
 
-    /// 開啟書籤清單覆蓋（`:marks`；#195 全螢幕唯讀，捲動由頂開始）。
+    /// 開啟書籤清單覆蓋（`:marks`；#195 全螢幕覆蓋、#196 可導覽）。
+    ///
+    /// 每次開啟都落在字母序第一個書籤、視窗由頂開始；空清單沒有游標。
     pub fn open_marks(&mut self) {
         if self.marks_visible {
             return;
         }
+        self.marks_cursor = (!self.marks.is_empty()).then_some(0);
         self.marks_scroll = 0;
-        self.clamp_marks_scroll();
         self.marks_visible = true;
+        self.clamp_marks_scroll();
     }
 
-    /// 關閉書籤清單覆蓋（`Esc`／`q` 共用）：只清可見旗標，游標與模式不動。
+    /// 關閉書籤清單覆蓋（`Esc`／`q`／`Enter` 共用）：游標與捲動都消失，
+    /// 模式與格游標不動（#195／#196）。
     pub fn close_marks(&mut self) {
         self.marks_visible = false;
+        self.marks_cursor = None;
+        self.marks_scroll = 0;
     }
 
     /// 書籤清單內容（依字母序 `a  Sheet2!C5`；空清單一行 `沒有書籤`；#195）。
     ///
-    /// 不顯示格內容：值會變，清單只回答「在哪」；`app` 擁有 `Sheet!A1` 文案。
+    /// 清單列只回答「在哪」（ADR-0044 §7）；格顯示文字由
+    /// [`Self::marks_preview_text`] 提供給清單游標所指的那一列（ADR-0045）。
+    /// `app` 擁有 `Sheet!A1` 文案，`ui` 只排版與上色。
     fn marks_lines(&self) -> Vec<String> {
         let lines: Vec<String> = self
             .marks
@@ -1994,6 +2014,53 @@ impl AppState {
         }
     }
 
+    /// 書籤清單游標所指書籤的預覽文字（不含 `預覽：` 標籤；#196）。
+    ///
+    /// 每幀由活頁簿現況推導、不快取：一般格顯示值、公式格附原文、空值寫
+    /// `（空白）`、錯誤與布林照值原樣；合併覆蓋格解析錨點；目標表不存在
+    /// 回防禦文字（跳轉路徑另行清除該書籤）。`ui` 只標籤、換行與截斷。
+    fn marks_preview_text(&self) -> Option<String> {
+        let index = self.marks_cursor?;
+        let (_, target) = self.marks.nth(index)?;
+        Some(self.mark_preview(target))
+    }
+
+    /// 單一書籤目標的預覽文字（[`Self::marks_preview_text`] 的規則實作）。
+    fn mark_preview(&self, target: &MarkTarget) -> String {
+        let Some(index) = self.workbook().sheet_index(&target.sheet_name) else {
+            return "（工作表不存在）".to_string();
+        };
+        let sheet = &self.workbook().sheets[index];
+        // 合併覆蓋格顯示錨點文字，與 `move_cursor_to` 跳轉時的吸附一致。
+        let (row, col) = sheet
+            .merge_at(target.row, target.col)
+            .map(|merge| merge.anchor())
+            .unwrap_or((target.row, target.col));
+        let cell = sheet.get(row, col);
+        if cell.is_formula() {
+            let raw = cell
+                .formula
+                .as_ref()
+                .map(|formula| formula.as_str())
+                .unwrap_or_default();
+            let value = cell.value.to_string();
+            let value = if value.is_empty() {
+                "（空白）".to_string()
+            } else {
+                value
+            };
+            format!("{raw} → {value}")
+        } else {
+            // 一般格的顯示文字只有一個定義：與 grid 共用 [`crate::ui::cell_text`]。
+            let text = crate::ui::cell_text(&cell);
+            if text.is_empty() {
+                "（空白）".to_string()
+            } else {
+                text
+            }
+        }
+    }
+
     /// 書籤清單最大捲動偏移（總行 - 可見，飽和 0；#195）。
     fn marks_max_scroll(&self) -> usize {
         crate::ui::overlay_max_scroll(self.marks_lines().len(), self.marks_vis_lines.max(1))
@@ -2007,20 +2074,60 @@ impl AppState {
         }
     }
 
-    /// 書籤清單逐列捲動（`delta` 正下負上，夾取不 panic；游標與模式不動）。
-    pub fn scroll_marks(&mut self, delta: isize) {
-        let max = self.marks_max_scroll();
-        self.marks_scroll = stepped_offset(self.marks_scroll, delta, max);
+    /// 移動書籤清單游標（`delta` 正下負上，兩端夾取不繞回；#196）。
+    ///
+    /// 這是清單唯一的前後移動入口：按鍵、半頁與滾輪都走這裡；捲動偏移只由
+    /// 移動後的 reveal 推導，不另外操作。空清單沒有游標，原樣返回。
+    pub fn move_marks_cursor(&mut self, delta: isize) {
+        let Some(cursor) = self.marks_cursor else {
+            return;
+        };
+        let last = self.marks.len().saturating_sub(1);
+        self.marks_cursor = Some(stepped_offset(cursor, delta, last));
+        self.reveal_marks_cursor();
     }
 
-    /// 書籤清單半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上；#195）。
-    pub fn scroll_marks_half(&mut self, dir: isize) {
-        self.scroll_marks(half_page_step(self.marks_vis_lines) * dir.signum());
+    /// 書籤清單半頁移動（步長 `可見/2` 至少 1，`dir` 正下負上；#196）。
+    pub fn move_marks_cursor_half(&mut self, dir: isize) {
+        self.move_marks_cursor(half_page_step(self.marks_vis_lines) * dir.signum());
     }
 
-    /// 書籤清單開著時的按鍵（#195）：只認關閉鍵（`Esc`／`q`）與捲動鍵
-    /// （`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／`PageDown`／`PageUp`），
-    /// 其餘一律忽略，不離開、不改游標／模式／選取。
+    /// 把捲動偏移收到「游標保持可見」的最小值（游標之上或之下才動；#196）。
+    fn reveal_marks_cursor(&mut self) {
+        let Some(cursor) = self.marks_cursor else {
+            return;
+        };
+        let visible = self.marks_vis_lines.max(1);
+        if cursor < self.marks_scroll {
+            self.marks_scroll = cursor;
+        } else if cursor >= self.marks_scroll.saturating_add(visible) {
+            self.marks_scroll = cursor + 1 - visible;
+        }
+        self.clamp_marks_scroll();
+    }
+
+    /// `Enter`：先關清單再跳回游標所指書籤（#196）。
+    ///
+    /// 先關是必要的：跨表的「工作表 X」與未設定書籤的錯誤都寫進狀態列，
+    /// 覆蓋開著時整個狀態列被蓋掉。空清單不跳、不關、不報錯；跳轉完全重用
+    /// `'{a-z}` 的語義（不提交、不進 undo、不影響未存檔）。
+    fn activate_marks(&mut self) {
+        let Some(cursor) = self.marks_cursor else {
+            return;
+        };
+        // 游標應永遠指向存在的書籤（清單開著時書籤不會變）；真的不一致時
+        // 收掉清單，不留下沒有預覽的卡住覆蓋。
+        let Some((letter, _)) = self.marks.nth(cursor) else {
+            self.close_marks();
+            return;
+        };
+        self.close_marks();
+        self.jump_to_mark(letter);
+    }
+
+    /// 書籤清單開著時的按鍵（#195）：只認關閉鍵（`Esc`／`q`）、跳轉鍵
+    /// （`Enter`）與移動鍵（`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／
+    /// `PageDown`／`PageUp`），其餘一律忽略，不離開、不改游標／模式／選取。
     fn handle_marks_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -2033,36 +2140,40 @@ impl AppState {
             self.close_marks();
             return;
         }
+        if no_ctrl_alt && matches!(code, KeyCode::Enter) {
+            self.activate_marks();
+            return;
+        }
         if no_ctrl_alt && matches!(code, KeyCode::Char('j') | KeyCode::Char('J')) {
-            self.scroll_marks(1);
+            self.move_marks_cursor(1);
             return;
         }
         if no_ctrl_alt && matches!(code, KeyCode::Char('k') | KeyCode::Char('K')) {
-            self.scroll_marks(-1);
+            self.move_marks_cursor(-1);
             return;
         }
         if no_ctrl_alt && matches!(code, KeyCode::Down) {
-            self.scroll_marks(1);
+            self.move_marks_cursor(1);
             return;
         }
         if no_ctrl_alt && matches!(code, KeyCode::Up) {
-            self.scroll_marks(-1);
+            self.move_marks_cursor(-1);
             return;
         }
         if ctrl && !alt && matches!(code, KeyCode::Char('d') | KeyCode::Char('D')) {
-            self.scroll_marks_half(1);
+            self.move_marks_cursor_half(1);
             return;
         }
         if ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
-            self.scroll_marks_half(-1);
+            self.move_marks_cursor_half(-1);
             return;
         }
         if no_ctrl_alt && matches!(code, KeyCode::PageDown) {
-            self.scroll_marks_half(1);
+            self.move_marks_cursor_half(1);
             return;
         }
         if no_ctrl_alt && matches!(code, KeyCode::PageUp) {
-            self.scroll_marks_half(-1);
+            self.move_marks_cursor_half(-1);
         }
     }
 
@@ -4963,8 +5074,9 @@ impl AppState {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
-        // #195 書籤清單覆蓋（`:marks` 全螢幕唯讀）：開著時只認關閉鍵與捲動鍵，
-        // 其餘鍵（含 `?`／F1／Ctrl-C 與貼上）一律忽略，不改游標／模式／選取。
+        // #195／#196 書籤清單覆蓋（`:marks` 全螢幕）：開著時只認關閉鍵、
+        // `Enter` 跳轉與移動鍵，其餘鍵（含 `?`／F1／Ctrl-C 與貼上）一律
+        // 忽略，不改游標／模式／選取。
         if self.marks_visible {
             self.handle_marks_key(code, mods);
             return false;
@@ -5390,9 +5502,9 @@ impl AppState {
     ///
     /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 書籤
     /// 清單 → 按鍵一覽 → Insert → grid。三個覆蓋層開啟時垂直滾輪捲動覆蓋
-    /// 內容（一次 [`OVERLAY_WHEEL_STEP`] 行，沿用各覆蓋的夾取），點擊等其他
-    /// 事件一律不作用（不關閉、不移游標、不改捲動）；命令列／搜尋輸入與
-    /// Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
+    /// 內容（一次 [`OVERLAY_WHEEL_STEP`] 行；書籤清單是移動清單游標，其餘
+    /// 是捲動偏移），點擊等其他事件一律不作用（不關閉、不移游標、不改捲
+    /// 動）；命令列／搜尋輸入與 Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
     /// 放開收合單格選取；滾輪自由捲動視窗（#106，含終端機原生水平事件）。
     /// 滑鼠事件永不進 `.` 重播、不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
@@ -5472,7 +5584,7 @@ impl AppState {
         if self.cheat_sheet_visible {
             self.scroll_cheat_sheet(delta);
         } else if self.marks_visible {
-            self.scroll_marks(delta);
+            self.move_marks_cursor(delta);
         } else if self.help_visible {
             self.scroll_help(delta);
         }
@@ -5713,8 +5825,18 @@ impl AppState {
         // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
         self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_cheat_sheet_scroll();
-        // #195：書籤清單同一套可見行數與夾取。
-        self.marks_vis_lines = crate::ui::overlay_visible_lines(area.height);
+        // #196：預覽與可見列共用同一個 predicate；偏移只由「游標保持可見」
+        // 推導，縮放後也在這裡重算。
+        let marks_preview = if self.marks_visible {
+            self.marks_preview_text()
+        } else {
+            None
+        };
+        self.marks_vis_lines =
+            crate::ui::overlay_content_lines(area.height, marks_preview.is_some());
+        if self.marks_visible {
+            self.reveal_marks_cursor();
+        }
         self.clamp_marks_scroll();
         let grid_area = crate::ui::grid_area(area);
         let (grid_width, grid_height) = (grid_area.width, grid_area.height);
@@ -5749,7 +5871,8 @@ impl AppState {
         } else {
             Vec::new()
         };
-        // #195：書籤清單只在可見時產生（字母序與空清單文案的真相源在 `app`）。
+        // #195／#196：書籤清單只在可見時產生（字母序、空清單文案與預覽的
+        // 真相源在 `app`；`ui` 只排版、上色與截斷）。
         let marks_lines: Vec<String> = if self.marks_visible {
             self.marks_lines()
         } else {
@@ -5809,7 +5932,9 @@ impl AppState {
             cheat_sheet_lines: &cheat_sheet_lines,
             marks_visible: self.marks_visible,
             marks_scroll: self.marks_scroll,
+            marks_cursor: self.marks_cursor,
             marks_lines: &marks_lines,
+            marks_preview: marks_preview.as_deref(),
             marks_here: self.marks_here(),
             recovery,
         };

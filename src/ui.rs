@@ -97,12 +97,17 @@ pub struct RenderState<'a> {
     pub cheat_sheet_scroll: usize,
     /// 公式速查內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#85）。
     pub cheat_sheet_lines: &'a [String],
-    /// 書籤清單是否可見（`:marks` 開關，#195 全螢幕唯讀覆蓋）。
+    /// 書籤清單是否可見（`:marks` 開關，#195 全螢幕覆蓋、#196 可導覽）。
     pub marks_visible: bool,
-    /// 書籤清單捲動偏移（行數，#195）。
+    /// 書籤清單捲動偏移（行數，#195；#196 起只由游標可見性推導）。
     pub marks_scroll: usize,
+    /// 書籤清單游標（字母序索引；空清單 `None`，#196）。
+    pub marks_cursor: Option<usize>,
     /// 書籤清單內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#195）。
     pub marks_lines: &'a [String],
+    /// 書籤清單游標所指書籤的預覽文字（僅可見且有游標時由 `app` 推導；
+    /// 不含 `預覽：` 標籤，`ui` 截斷與排版，#196）。
+    pub marks_preview: Option<&'a str>,
     /// 游標格上的書籤指示（`◆a`／`◆ab`；空字串表示沒有；`app` 每幀算，#195）。
     pub marks_here: String,
     /// 當機還原 modal（`Some` 時置中覆蓋在一般畫面上；#154）。
@@ -304,9 +309,15 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
         draw_cheat_sheet(frame, state.cheat_sheet_lines, state.cheat_sheet_scroll);
         return;
     }
-    // 書籤清單覆蓋（#195）：全螢幕唯讀，不露底層 grid/狀態列。
+    // 書籤清單覆蓋（#195／#196）：全螢幕可導覽清單，不露底層 grid/狀態列。
     if state.marks_visible {
-        draw_marks(frame, state.marks_lines, state.marks_scroll);
+        draw_marks(
+            frame,
+            state.marks_lines,
+            state.marks_scroll,
+            state.marks_cursor,
+            state.marks_preview,
+        );
         return;
     }
     draw_main(frame, state);
@@ -671,7 +682,7 @@ pub fn draw_help(frame: &mut Frame, scroll: usize) {
             lines.push(help_format_row(help_cells_of(e), widths));
         }
     }
-    draw_overlay(frame, crate::vim::HELP_BLOCK_TITLE, &lines, scroll);
+    draw_overlay(frame, crate::vim::HELP_BLOCK_TITLE, &lines, scroll, None);
 }
 
 /// 按鍵綁定一覽總行數（標題 + 欄頭 + 群標題 + 條目，#23 捲動上限依據）。
@@ -690,21 +701,57 @@ pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
     use ratatui::text::Line;
 
     let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.clone())).collect();
-    draw_overlay(frame, CHEAT_SHEET_BLOCK_TITLE, &lines, scroll);
+    draw_overlay(frame, CHEAT_SHEET_BLOCK_TITLE, &lines, scroll, None);
 }
 
-/// 書籤清單覆蓋框標題（#195）：內容行由 `app` 產生，框與標題屬渲染層。
-pub const MARKS_BLOCK_TITLE: &str = "書籤";
+/// 書籤清單覆蓋框標題（#195／#196）：內容行由 `app` 產生，框與標題屬渲染層。
+pub const MARKS_BLOCK_TITLE: &str = "書籤 (j/k 移動，Enter 跳轉)";
 
-/// 書籤清單覆蓋（#195 全螢幕唯讀）：只排版；內容行由 `app` 依字母序推導後
-/// 經 [`RenderState::marks_lines`] 傳入。行偏移夾取於
-/// `0..=overlay_max_scroll(總行, 可見)`，超界不 panic；框內最後一列固定為
-/// [`OVERLAY_FOOTER`]（#107）。
-pub fn draw_marks(frame: &mut Frame, lines: &[String], scroll: usize) {
-    use ratatui::text::Line;
+/// 書籤清單預覽列標籤（#196）：預覽的是顯示文字，不是檔案內容。
+const MARKS_PREVIEW_LABEL: &str = "預覽：";
 
-    let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.clone())).collect();
-    draw_overlay(frame, MARKS_BLOCK_TITLE, &lines, scroll);
+/// 書籤清單覆蓋（#195／#196）：只排版、上色與截斷。
+///
+/// 內容行由 `app` 依字母序推導後經 [`RenderState::marks_lines`] 傳入；游標
+/// 所指列整列反白（白底黑字，行首不加記號），反白補滿框內寬。`preview` 不含
+/// 標籤，`ui` 加上 [`MARKS_PREVIEW_LABEL`]、把格內換行換成 [`BREAK_GLYPH`]
+/// 並以顯示寬截斷。行偏移夾取於 `0..=overlay_max_scroll(總行, 清單可見)`，
+/// 超界不 panic；框內最後一列固定為 [`OVERLAY_FOOTER`]（#107）。
+pub fn draw_marks(
+    frame: &mut Frame,
+    lines: &[String],
+    scroll: usize,
+    cursor: Option<usize>,
+    preview: Option<&str>,
+) {
+    use ratatui::text::{Line, Span};
+
+    let inner_width = usize::from(frame.area().width.saturating_sub(2));
+    let cursor_style = Style::default().bg(Color::White).fg(Color::Black);
+    let lines: Vec<Line> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if cursor == Some(index) {
+                let padding = inner_width.saturating_sub(display_width(line));
+                Line::from(Span::styled(
+                    format!("{line}{}", " ".repeat(padding)),
+                    cursor_style,
+                ))
+            } else {
+                Line::from(line.clone())
+            }
+        })
+        .collect();
+    let reserved =
+        preview.map(|text| format!("{MARKS_PREVIEW_LABEL}{}", text.replace('\n', BREAK_GLYPH)));
+    draw_overlay(
+        frame,
+        MARKS_BLOCK_TITLE,
+        &lines,
+        scroll,
+        reserved.as_deref(),
+    );
 }
 
 /// 全螢幕覆蓋底部固定說明列（#107）：滑鼠手勢與交還終端機原生選取的方法。
@@ -717,29 +764,46 @@ pub const OVERLAY_FOOTER: &str =
 /// 覆蓋框的固定開銷列數（上邊框 + 下邊框 + footer；#107）。
 const OVERLAY_CHROME_ROWS: u16 = 3;
 
-/// 兩個全螢幕覆蓋共用的框＋固定 footer 排版（#107）。
+/// 全螢幕覆蓋共用的框＋固定 footer 排版（#107；#196 多一列附加列）。
 ///
-/// 清底後只畫一次邊框與標題，再把框內切成內容（最後一列以外）與 footer；
-/// 內容只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩），footer 不隨
-/// `scroll` 移動。矮視窗夾取：框內沒有列時只畫邊框，不 panic。
-fn draw_overlay(frame: &mut Frame, title: &str, lines: &[ratatui::text::Line<'_>], scroll: usize) {
+/// 清底後只畫一次邊框與標題，再把框內切成內容、可選的附加列（footer 上方）
+/// 與 footer；內容只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩），
+/// footer 不隨 `scroll` 移動。附加列只用於書籤預覽，`help`／公式速查傳
+/// `None`；矮視窗時附加列讓位給清單（至少留一列），不重疊 footer。框內沒有
+/// 列時只畫邊框，不 panic。
+fn draw_overlay(
+    frame: &mut Frame,
+    title: &str,
+    lines: &[ratatui::text::Line<'_>],
+    scroll: usize,
+    reserved: Option<&str>,
+) {
     let area = frame.area();
-    let visible = overlay_visible_lines(area.height);
+    let visible = overlay_content_lines(area.height, reserved.is_some());
     let scroll = scroll.min(overlay_max_scroll(lines.len(), visible));
     // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
     frame.render_widget(Clear, area);
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    // 框內最後一列固定給 footer；其餘給內容（矮窗夾成 0，只畫邊框）。
+    // 框內最後一列固定給 footer；附加列只在扣掉 footer 後還有兩列時出現，
+    // 其餘給內容（矮窗夾成 0，只畫邊框）。
     let footer_rows = u16::from(inner.height > 0);
-    let content_height = inner.height.saturating_sub(footer_rows);
+    let body_height = inner.height.saturating_sub(footer_rows);
+    // 附加列只在 body 還有兩列時出現：清單至少留一列，不與 footer 重疊。
+    let reserved_rows = u16::from(reserved.is_some() && body_height >= 2);
+    let content_height = body_height.saturating_sub(reserved_rows);
     let content_area = Rect {
         height: content_height,
         ..inner
     };
-    let footer_area = Rect {
+    let reserved_area = Rect {
         y: inner.y + content_height,
+        height: reserved_rows,
+        ..inner
+    };
+    let footer_area = Rect {
+        y: inner.y + body_height,
         height: footer_rows,
         ..inner
     };
@@ -747,6 +811,12 @@ fn draw_overlay(frame: &mut Frame, title: &str, lines: &[ratatui::text::Line<'_>
     let view: Vec<_> = lines[scroll..end].to_vec();
     if content_area.height > 0 {
         frame.render_widget(Paragraph::new(view), content_area);
+    }
+    if reserved_area.height > 0
+        && let Some(text) = reserved
+    {
+        let text = truncate_to_display_width(text, usize::from(inner.width));
+        frame.render_widget(Paragraph::new(text), reserved_area);
     }
     if footer_area.height > 0 {
         frame.render_widget(Paragraph::new(OVERLAY_FOOTER), footer_area);
@@ -759,6 +829,36 @@ pub fn overlay_visible_lines(area_height: u16) -> usize {
     (area_height.saturating_sub(OVERLAY_CHROME_ROWS) as usize).max(1)
 }
 
+/// 覆蓋內容可見行數，並可為 footer 上方的附加列保留一列（#196）。
+///
+/// 附加列只在扣掉 footer 後還有至少兩列內容時出現（矮視窗讓給清單，清單
+/// 至少留一列）。書籤清單的預覽列與 `app` 的捲動夾取共用這一個算法。
+pub fn overlay_content_lines(area_height: u16, reserved: bool) -> usize {
+    let content = overlay_visible_lines(area_height);
+    if reserved && content >= 2 {
+        content - 1
+    } else {
+        content
+    }
+}
+
+/// 依顯示寬截斷並以 `…` 收尾（#196 預覽列用；寬字元不拆）。
+///
+/// 顯示寬仍只由 [`crate::text`] 定義；`max_width` 為 0 或放不下 `…` 時回
+/// 空字串，呼叫端只會得到不多於 `max_width` 的顯示寬。
+fn truncate_to_display_width(text: &str, max_width: usize) -> String {
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_width = display_width(ellipsis);
+    if max_width < ellipsis_width {
+        return String::new();
+    }
+    let (head, _) = split_at_display_width(text, max_width - ellipsis_width);
+    format!("{head}{ellipsis}")
+}
+
 /// 自動適寬量測（#49）：含格內換行時取最長硬行的顯示寬。
 pub fn autofit_width(text: &str) -> usize {
     hard_line_slices(text)
@@ -768,7 +868,7 @@ pub fn autofit_width(text: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// 覆蓋最大捲動偏移（總行 - 可見，飽和 0；兩個全螢幕覆蓋共用）。
+/// 覆蓋最大捲動偏移（總行 - 可見，飽和 0；全螢幕覆蓋共用）。
 pub fn overlay_max_scroll(total_lines: usize, visible: usize) -> usize {
     total_lines.saturating_sub(visible)
 }
@@ -781,6 +881,32 @@ pub fn help_max_scroll(visible: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_content_lines_reserves_a_row_only_when_a_list_row_survives() {
+        assert_eq!(overlay_content_lines(20, false), 17);
+        assert_eq!(overlay_content_lines(20, true), 16);
+        assert_eq!(
+            overlay_content_lines(5, true),
+            1,
+            "two rows leave one to the list"
+        );
+        assert_eq!(overlay_content_lines(4, true), 1, "one row is not split");
+        assert_eq!(overlay_content_lines(3, true), 1, "no inner body at all");
+    }
+
+    #[test]
+    fn truncate_to_display_width_marks_truncation_with_an_ellipsis() {
+        assert_eq!(truncate_to_display_width("abc", 5), "abc");
+        assert_eq!(truncate_to_display_width("abcdef", 5), "abcd…");
+        assert_eq!(truncate_to_display_width("中中中", 5), "中中…");
+        assert_eq!(
+            truncate_to_display_width("中", 1),
+            "…",
+            "never split a wide char"
+        );
+        assert_eq!(truncate_to_display_width("abc", 0), "");
+    }
 
     #[test]
     fn autofit_width_uses_longest_hard_line() {

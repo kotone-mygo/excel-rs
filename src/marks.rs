@@ -113,6 +113,21 @@ impl Marks {
                 .map(|target| ((b'a' + index as u8) as char, target))
         })
     }
+
+    /// 已設定的書籤數（字母序清單的列數）。
+    pub(crate) fn len(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    /// 是否沒有任何書籤（空清單沒有游標）。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    /// 字母序第 `index` 個已設定書籤（清單游標的解析；越界回 `None`）。
+    pub(crate) fn nth(&self, index: usize) -> Option<(char, &MarkTarget)> {
+        self.iter().nth(index)
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +179,11 @@ mod tests {
             marks.iter().next().map(|(_, t)| t),
             Some(&target("Sheet2", 3, 4))
         );
+        assert_eq!(marks.len(), 2);
+        assert!(!marks.is_empty());
+        assert_eq!(marks.nth(0).map(|(letter, _)| letter), Some('b'));
+        assert_eq!(marks.nth(1).map(|(letter, _)| letter), Some('z'));
+        assert_eq!(marks.nth(2), None);
     }
 
     #[test]
