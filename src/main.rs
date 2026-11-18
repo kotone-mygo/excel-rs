@@ -9,6 +9,7 @@ mod csv;
 mod document;
 mod editor;
 mod encoding;
+mod fill;
 mod format;
 mod formula;
 mod io;

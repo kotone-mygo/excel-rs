@@ -81,6 +81,8 @@ pub enum NormalAction {
     Cut,
     /// `p` 貼上（#14；Normal 對齊游標、Visual 貼滿選取；公式逐塊偏移，#101）。
     Paste,
+    /// Visual 下 `f`：以選取前端一或兩格為種子填滿其餘格（#194、ADR-0043）。
+    FillSelection,
     /// Visual 下 `M`：合併選取（#170；模式差異只在翻譯層）。
     MergeSelection,
     /// Normal 下 `M`：取消游標所在合併（#170）。
@@ -141,6 +143,7 @@ impl NormalAction {
             | Self::Yank
             | Self::Cut
             | Self::Paste
+            | Self::FillSelection
             | Self::MergeSelection
             | Self::UnmergeAtCursor
             | Self::WidenCol
@@ -502,6 +505,8 @@ pub fn translate_normal(
         KeyCode::Char('y') | KeyCode::Char('Y') => Some(NormalAction::Yank),
         KeyCode::Char('d') | KeyCode::Char('D') => Some(NormalAction::Cut),
         KeyCode::Char('p') | KeyCode::Char('P') => Some(NormalAction::Paste),
+        // `f` 只在 Visual：以選取前端推數列（#194）；Normal 保留未綁定。
+        KeyCode::Char('f') if mode == Mode::Visual => Some(NormalAction::FillSelection),
         // `M`：Visual 合併選取、Normal 取消所在合併（#170）；count 丟棄。
         KeyCode::Char('M') => Some(if mode == Mode::Visual {
             NormalAction::MergeSelection
@@ -707,6 +712,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "p",
             action: "貼上",
             desc: "Visual 貼滿選取，Normal 對齊游標",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "Visual 與剪貼結構",
+            key: "f",
+            action: "填滿",
+            desc: "由選取前端推數列；:fill 不須Vim",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -2077,6 +2089,7 @@ mod tests {
                 NormalAction::Yank => has("y"),
                 NormalAction::Cut => has("d"),
                 NormalAction::Paste => has("p"),
+                NormalAction::FillSelection => has("f"),
                 NormalAction::MergeSelection | NormalAction::UnmergeAtCursor => has("M"),
                 NormalAction::FirstR => has("ri") && has("ro") && has("rd"),
                 NormalAction::FirstC => has("ci") && has("co") && has("cd"),
@@ -2115,6 +2128,7 @@ mod tests {
             NormalAction::Yank,
             NormalAction::Cut,
             NormalAction::Paste,
+            NormalAction::FillSelection,
             NormalAction::MergeSelection,
             NormalAction::UnmergeAtCursor,
             NormalAction::FirstR,

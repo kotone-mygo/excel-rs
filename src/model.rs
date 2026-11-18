@@ -416,6 +416,58 @@ pub fn is_valid_date(s: &str) -> bool {
     day <= max_day
 }
 
+/// `date` 起算 `days` 天（可負）後的日期；起點不合法或結果超出
+/// 0000-01-01..=9999-12-31 回 `None`（#194、ADR-0043 §4）。
+///
+/// 曆法手寫、只用 `std`：`model` 不得新增外部 crate，`time` 只服務 UI 時戳。
+pub fn date_add_days(date: &str, days: i64) -> Option<String> {
+    let start = civil_days(date)?;
+    civil_date(start.checked_add(days)?)
+}
+
+/// `to − from` 的曆法天數差（#194）；任一日期不合法回 `None`。
+pub fn date_diff_days(from: &str, to: &str) -> Option<i64> {
+    civil_days(to)?.checked_sub(civil_days(from)?)
+}
+
+/// `YYYY-MM-DD` 距 1970-01-01 的天數（Howard Hinnant 的 civil-from-days 反算）；
+/// 不合法回 `None`。
+fn civil_days(date: &str) -> Option<i64> {
+    if !is_valid_date(date) {
+        return None;
+    }
+    let year: i64 = date[0..4].parse().ok()?;
+    let month: i64 = date[5..7].parse().ok()?;
+    let day: i64 = date[8..10].parse().ok()?;
+    // 三月起算的年：閏日落在年末，月份位移因此不必特判。
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// 1970-01-01 起算的天數轉回 `YYYY-MM-DD`；超出 0000..=9999 回 `None`。
+fn civil_date(days: i64) -> Option<String> {
+    let z = days.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let text = format!("{year:04}-{month:02}-{day:02}");
+    // 使用者可見的合法性仍只有一個答案：`is_valid_date`。
+    is_valid_date(&text).then_some(text)
+}
+
 /// 合併區域：一個矩形（四邊皆含、0-based）。
 ///
 /// **錨點格**是左上格，也是唯一持有內容的格；其餘**覆蓋格**恆為空。
@@ -3289,5 +3341,85 @@ mod tests {
         assert_eq!(wb.sheets[0].name, "Main");
         assert_eq!(wb.sheets[0].merges(), &[on_main]);
         assert_eq!(wb.merged_area_total(), 4);
+    }
+
+    #[test]
+    fn date_add_days_crosses_months_years_and_leap_days() {
+        // 曆法以 0000-01-01..=9999-12-31 為範圍；0000 是閏年（400 的倍數），
+        // 與 `is_valid_date` 的判定一致。
+        assert_eq!(
+            date_add_days("2026-11-18", 0).as_deref(),
+            Some("2026-11-18")
+        );
+        assert_eq!(
+            date_add_days("2026-11-18", 1).as_deref(),
+            Some("2026-11-19")
+        );
+        assert_eq!(
+            date_add_days("2024-02-28", 1).as_deref(),
+            Some("2024-02-29")
+        );
+        assert_eq!(
+            date_add_days("2023-02-28", 1).as_deref(),
+            Some("2023-03-01")
+        );
+        assert_eq!(
+            date_add_days("2024-02-29", 1).as_deref(),
+            Some("2024-03-01")
+        );
+        assert_eq!(
+            date_add_days("2026-12-31", 1).as_deref(),
+            Some("2027-01-01")
+        );
+        assert_eq!(
+            date_add_days("2026-01-01", -1).as_deref(),
+            Some("2025-12-31")
+        );
+        assert_eq!(
+            date_add_days("2026-03-01", -1).as_deref(),
+            Some("2026-02-28")
+        );
+        assert_eq!(
+            date_add_days("0000-02-28", 1).as_deref(),
+            Some("0000-02-29")
+        );
+        assert_eq!(
+            date_add_days("0000-01-01", 366).as_deref(),
+            Some("0001-01-01"),
+            "year 0000 has 366 days"
+        );
+        // 超出可表示範圍或起點不合法：整格算不出來。
+        assert_eq!(date_add_days("9999-12-31", 1), None);
+        assert_eq!(date_add_days("0000-01-01", -1), None);
+        assert_eq!(date_add_days("2026-02-30", 1), None);
+    }
+
+    #[test]
+    fn date_diff_days_is_signed_and_round_trips() {
+        assert_eq!(date_diff_days("2026-11-18", "2026-11-20"), Some(2));
+        assert_eq!(date_diff_days("2026-11-20", "2026-11-18"), Some(-2));
+        assert_eq!(
+            date_diff_days("2024-02-28", "2024-03-01"),
+            Some(2),
+            "the leap day counts as a day"
+        );
+        assert_eq!(date_diff_days("2025-02-28", "2025-03-01"), Some(1));
+        assert_eq!(date_diff_days("2026-12-31", "2027-01-01"), Some(1));
+        assert_eq!(date_diff_days("2026-11-18", "2026-11-18"), Some(0));
+        assert_eq!(date_diff_days("0000-01-01", "9999-12-31"), Some(3_652_424));
+        for (from, to) in [
+            ("0000-01-01", "0000-12-31"),
+            ("2024-02-29", "2025-02-28"),
+            ("9999-01-01", "9999-12-31"),
+        ] {
+            let days = date_diff_days(from, to).expect("valid dates differ");
+            assert_eq!(
+                date_add_days(to, -days).as_deref(),
+                Some(from),
+                "diff then add must round-trip {from}..{to}"
+            );
+        }
+        assert_eq!(date_diff_days("2026-02-30", "2026-03-01"), None);
+        assert_eq!(date_diff_days("2026-11-18", "2026-13-01"), None);
     }
 }

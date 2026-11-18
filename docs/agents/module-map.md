@@ -28,6 +28,7 @@ file only answers *where*.
 | `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed` |
 | `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
 | `selection.rs` | The selection resolved to a rectangle. | `SelectionFootprint` |
+| `fill.rs` | Fill series planning: seeds from the selection's leading cells. | `plan`, `FillPlan`, `FillRefusal` |
 
 ## Document and disk
 
@@ -82,10 +83,11 @@ per frame) → one `ui::row::RowDisplay` → `ui::draw`.
 
 `app` dispatches everything below it. `ui` → `model`/`vim`/`editor`/`text`;
 `editor` → `model`/`vim`/`text`; `document` → `model`/`commit`/`encoding`;
-`commit` → `model`; `load` → neither `io` nor a format module; `model` → `std`
-only. Each edge is pinned by a named test to grep: `load_has_no_format_dependency`,
-`model_has_no_sibling_dependency`, `commit_has_no_sibling_dependency`,
-`editor_has_no_sibling_dependency`,
+`commit` → `model`; `fill` → `model`/`formula`/`std`; `load` → neither `io`
+nor a format module; `model` → `std` only. Each edge is pinned by a named test
+to grep: `load_has_no_format_dependency`, `model_has_no_sibling_dependency`,
+`commit_has_no_sibling_dependency`, `editor_has_no_sibling_dependency`,
+`fill_has_no_forbidden_sibling_dependency`,
 `structural_has_no_forbidden_sibling_dependency`,
 `test_support_has_no_format_dependency`.
 

@@ -14,6 +14,7 @@
 //! - `autosave` — production autosave tick, cleanup moments, failure visibility.
 //! - `recovery` — crash-recovery check, modal and recover (#154).
 //! - `cmdline` — save boundary, `:help`, command line, error reporting.
+//! - `fill` — fill series from the selection's leading cells (#194).
 //! - `document` — one install seam and save disclosures (#184, #185).
 //! - `modes` — Visual/clipboard, paste fill, vim toggle, `:set`.
 //! - `structure` — worksheet lifecycle, row/column structure.
@@ -30,6 +31,7 @@
 mod autosave;
 mod cmdline;
 mod document;
+mod fill;
 mod formula_rows;
 mod history;
 mod input;

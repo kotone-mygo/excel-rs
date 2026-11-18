@@ -22,6 +22,7 @@ use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::encoding::{
     EncodingChoice, EncodingOrigin, EncodingOutcome, FileEncoding, WriteConvention,
 };
+use crate::fill::{self, FillRefusal};
 use crate::formula;
 use crate::load::MergeSupport;
 #[cfg(test)]
@@ -607,6 +608,20 @@ fn merge_status(applied: MergeApplied) -> String {
 fn unmerge_status(removed: &[MergeRect]) -> String {
     let ranges: Vec<String> = removed.iter().map(|merge| merge.to_a1()).collect();
     format!("取消合併 {}", ranges.join("、"))
+}
+
+/// 填滿的拒絕文案（#194、ADR-0043 §8）：規劃回型別化拒絕，句子留在 `app`。
+fn fill_refusal_message(refusal: FillRefusal) -> &'static str {
+    match refusal {
+        FillRefusal::NotSingleAxis => "選取要一欄或一列",
+        FillRefusal::NoTarget => "沒有可填的格",
+        FillRefusal::NoSeed => "選取開頭沒有種子",
+        FillRefusal::MixedSeeds => "種子型別不同，無法推數列",
+        FillRefusal::UnsupportedSeed => "只支援數字、日期與公式；要複製請用 y／p",
+        FillRefusal::MergedRange => "填滿範圍含合併區域；先取消合併",
+        FillRefusal::DateOutOfRange => "填滿超出日期範圍",
+        FillRefusal::NumberOutOfRange => "填滿超出數值範圍",
+    }
 }
 
 /// 單軸塊數：區域 >= 剪貼簿時須整除，較小時只貼一塊、擴張到剪貼簿尺寸。
@@ -2289,6 +2304,50 @@ impl AppState {
             state.exit_visual();
             Ok(())
         })
+    }
+
+    /// Visual `f`／`:fill` 共用（#194、ADR-0043）：規劃、提交、文案。
+    ///
+    /// 目標格在提交之前全部算好，整次填滿在**一個** `commit` 閉包裡逐格
+    /// `set`；任何一格失敗由接縫回滾，不留部分結果，也不自己呼叫重算。
+    /// 種子格不重寫；成功才退 Visual、回 Normal，格游標不動。拒絕在提交
+    /// 接縫之前返回：狀態列＋log、不寫入、不入歷史，Visual 由呼叫端保留。
+    fn fill_selection(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
+        let sheet = self.sheet();
+        let plan = match fill::plan(&self.workbook().sheets[sheet], bounds) {
+            Ok(plan) => plan,
+            Err(refusal) => {
+                self.report_error(fill_refusal_message(refusal).to_string());
+                return Commit::default();
+            }
+        };
+        let n = plan.cells.len();
+        let rewritten = plan.rewritten;
+        let skipped = plan.skipped;
+        self.commit(format!("填滿 {n} 格"), move |state| {
+            for (row, col, cell) in plan.cells {
+                state.document.workbook_mut().sheets[sheet]
+                    .set(row, col, cell)
+                    .map_err(|error| error.to_string())?;
+            }
+            // 成功才寫狀態；種子不算改寫，空的目標格也不算。
+            let mut status = format!("已填滿 {n} 格");
+            if rewritten > 0 {
+                status.push_str(&format!("；改寫 {rewritten} 格"));
+            }
+            state.set_skipped_status(&status, skipped);
+            state.exit_visual();
+            Ok(())
+        })
+    }
+
+    /// 命令列 `:fill`：沿用按 `:` 當下記住的選取；Normal 拒絕（#194）。
+    fn exec_fill(&mut self, bounds: Option<MergeRect>) {
+        let Some(bounds) = bounds else {
+            self.report_error("填滿需要選取".to_string());
+            return;
+        };
+        self.fill_selection((bounds.top, bounds.left, bounds.bottom, bounds.right));
     }
 
     /// 依接縫回傳的位移映射格游標與錨點（`unwrap_or` 原值後夾取 grid）。
@@ -4311,6 +4370,14 @@ impl AppState {
                 }
                 false
             }
+            "fill" => {
+                if rest.is_empty() {
+                    self.exec_fill(cmdline_bounds);
+                } else {
+                    self.report_error("用法：:fill（無參數）".to_string());
+                }
+                false
+            }
             "q" => {
                 if self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
@@ -4334,7 +4401,7 @@ impl AppState {
                      :new [路徑] 新檔 | \
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :g= 使用範圍自動適寬 | \
-                     :merge 合併選取、:unmerge 取消合併 | \
+                     :merge 合併選取、:unmerge 取消合併、:fill 填滿選取 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
                      Ctrl-Alt-O 切換 | :help 說明 | \
@@ -4486,6 +4553,11 @@ impl AppState {
             Some(NormalAction::Paste) => {
                 // `paste` 自己記錄貼上區域尺寸（命令本身知道；重播不再記錄）。
                 self.paste();
+            }
+            Some(NormalAction::FillSelection) => {
+                // 填滿需要選取，只在 Normal 重播的 `.` 不得記住它（ADR-0017）。
+                let (top, left, bottom, right) = self.selection_footprint().bounds();
+                self.fill_selection((top, left, bottom, right));
             }
             Some(NormalAction::MergeSelection) => {
                 let (top, left, bottom, right) = self.selection_footprint().bounds();
