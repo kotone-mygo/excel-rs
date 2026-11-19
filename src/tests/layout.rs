@@ -135,10 +135,18 @@ fn help_overlay_lists_wrap_toggle_with_vim_badge() {
             row.contains('W') && compact(&row).contains("全域折行顯示開關")
         })
         .unwrap_or_else(|| panic!("help must have a W wrap line:\n{text}"));
+    // 徽章欄在 Visual 群的說明欄之後；同群每一列共用同一欄。
+    let g_y = (0..80)
+        .find(|&y| {
+            let row = screen_row(&h, y);
+            row.contains("g=") && compact(&row).contains("自動適寬")
+        })
+        .expect("Visual group lists g=");
+    let badge_x = last_symbol_x(&h, g_y, "V").expect("g= must carry the V badge");
     assert_eq!(
-        badge_at(&h, w_y),
-        'V',
-        "the W row must carry the V badge at the right edge"
+        last_symbol_x(&h, w_y, "V"),
+        Some(badge_x),
+        "the W row must share the group's aligned badge column"
     );
 }
 // ---- 換行顯示與列高 ----

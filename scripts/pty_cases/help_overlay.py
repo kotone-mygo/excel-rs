@@ -37,7 +37,6 @@ def right_edge(line):
 
 
 def case(s, check):
-    width = s.size[0]
     screen = s.wait_ready()
     check("starts in Normal mode", "[N]" in screen.status(), screen)
 
@@ -75,45 +74,50 @@ def case(s, check):
     )
     check("footer renders", "滾輪捲動" in text, screen)
 
-    if width >= 80:
-        before = str(screen)
+    # g= is the widest description (Visual group, 14 entries down): j 12
+    # brings it into the 20 visible content rows. 80×24 hides 8 columns of it,
+    # 70×24 hides 18; scrolling 18 columns covers both (the offset clamps).
+    for _ in range(12):
+        s.keys("j")
+    screen = s.screen()
+    g_row = g_equals_row(screen)
+    check("narrow window shows the g= row", g_row is not None, screen)
+    check("narrow window marks truncation", g_row is not None and "…" in g_row, screen)
+    check(
+        "truncated tail is hidden before l",
+        g_row is not None and "Vim" not in g_row,
+        screen,
+    )
+    check(
+        "the key column stays frozen on the left",
+        g_row is not None and g_row.lstrip().startswith("│  g="),
+        screen,
+    )
+    check(
+        "the g= action stays visible while the description is truncated",
+        g_row is not None and "自動適寬" in g_row,
+        screen,
+    )
+    for _ in range(18):
         s.keys("l")
-        screen = s.screen()
-        check("wide window ignores l", str(screen) == before, screen)
-    else:
-        # g= is the widest row (Visual group, 14 entries down): j 12 brings it
-        # into the 20 visible content rows.
-        for _ in range(12):
-            s.keys("j")
-        screen = s.screen()
-        g_row = g_equals_row(screen)
-        check("narrow window shows the g= row", g_row is not None, screen)
-        check("narrow window marks truncation", g_row is not None and "…" in g_row, screen)
-        check(
-            "truncated tail is hidden before l",
-            g_row is not None and "Vim" not in g_row,
-            screen,
-        )
-        check(
-            "badge stays at the right edge of the frozen key column",
-            g_row is not None and g_row.lstrip().startswith("│  g="),
-            screen,
-        )
-        for _ in range(10):
-            s.keys("l")
-        screen = s.screen()
-        g_row = g_equals_row(screen)
-        check("l reveals the truncated tail", g_row is not None and "不須 Vim" in g_row, screen)
-        check(
-            "badge does not move with l",
-            g_row is not None and right_edge(g_row) == "V",
-            screen,
-        )
-        for _ in range(20):
-            s.keys("h")
-        screen = s.screen()
-        g_row = g_equals_row(screen)
-        check("h returns to the left edge", g_row is not None and "Vim" not in g_row, screen)
+    screen = s.screen()
+    g_row = g_equals_row(screen)
+    check("l reveals the truncated tail", g_row is not None and "不須 Vim" in g_row, screen)
+    check(
+        "the description starts right after the frozen action column",
+        g_row is not None and "自動適寬" in g_row,
+        screen,
+    )
+    check(
+        "badge does not move with l",
+        g_row is not None and right_edge(g_row) == "V",
+        screen,
+    )
+    for _ in range(20):
+        s.keys("h")
+    screen = s.screen()
+    g_row = g_equals_row(screen)
+    check("h returns to the left edge", g_row is not None and "Vim" not in g_row, screen)
 
     s.keys("g", "g")
     screen = s.screen()

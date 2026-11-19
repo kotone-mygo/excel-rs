@@ -85,7 +85,8 @@ fn help_overlay_opens_in_normal_with_legend_groups_and_vim_badge() {
         row_inner(&h, visual_y - 1).is_empty(),
         "groups must be separated by one blank row:\n{text}"
     );
-    // `V` 徽章固定在最內側一欄：hjkl 需 Vim，方向鍵開關無關。
+    // `V` 徽章在說明欄之後；80 欄時 Normal 的說明欄被夾到右緣，徽章仍
+    // 可見：hjkl 需 Vim，方向鍵開關無關。
     let hjkl_y = help_entry_row(&h, 24, "hjkl", "移動");
     assert_eq!(badge_at(&h, hjkl_y), 'V', "hjkl must carry the V badge");
     let arrow_y = help_entry_row(&h, 24, "方向鍵", "移動");
@@ -94,17 +95,36 @@ fn help_overlay_opens_in_normal_with_legend_groups_and_vim_badge() {
         ' ',
         "arrow keys are switch-independent"
     );
-    // 80×24 全部放得下：上限 0，`l` 不改變畫面。
+    // 同一群的動作與說明逐欄對齊。
+    let gg_y = help_entry_row(&h, 24, "gg", "到頂");
+    let action_x = text_x(&h, hjkl_y, "移動").expect("hjkl action");
+    assert_eq!(
+        text_x(&h, gg_y, "到頂"),
+        Some(action_x),
+        "actions must align"
+    );
+    let desc_x = text_x(&h, hjkl_y, "左下上右一格").expect("hjkl description");
+    assert_eq!(
+        text_x(&h, gg_y, "首列保持欄"),
+        Some(desc_x),
+        "descriptions must align"
+    );
+    // 80×24：Normal 藏 4 欄、Visual 藏 8 欄；`l` 只捲說明欄，動作欄不動。
     assert_eq!(h.state.help_h_offset(), 0);
-    assert_eq!(h.state.help_h_limit(), 0, "80 columns fit the widest row");
+    assert_eq!(h.state.help_h_limit(), 8, "80×24 hides the longest tails");
     let before = h.buffer_text();
     h.press(KeyCode::Char('l'));
     h.render();
-    assert_eq!(h.state.help_h_offset(), 0);
-    assert_eq!(
+    assert_eq!(h.state.help_h_offset(), 1);
+    assert_ne!(
         before,
         h.buffer_text(),
-        "l must not scroll when everything fits"
+        "l must scroll the description column"
+    );
+    assert_eq!(
+        text_x(&h, hjkl_y, "移動"),
+        Some(action_x),
+        "the action column must not move with l"
     );
 }
 #[test]
@@ -355,9 +375,13 @@ fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
     );
     // 徽章：命令區的 `Alt+C` 需 Vim；`:help` 開關無關。
     let alt_c_y = help_entry_row(&h, 116, "Alt+C", "大小寫切換");
-    assert_eq!(badge_at(&h, alt_c_y), 'V');
+    let badge_x = last_symbol_x(&h, alt_c_y, "V").expect("Alt+C must carry the V badge");
     let help_y = help_entry_row(&h, 116, ":help", "按鍵一覽");
-    assert_eq!(badge_at(&h, help_y), ' ');
+    assert_eq!(
+        symbol_at(&h, badge_x, help_y),
+        " ",
+        "switch-independent rows leave the badge column blank"
+    );
 }
 #[test]
 fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
@@ -586,7 +610,13 @@ fn help_opens_with_vim_off_and_marks_vim() {
         "help must keep the badge legend:\n{text}"
     );
     let hjkl_y = help_entry_row(&h, 24, "hjkl", "移動");
-    assert_eq!(badge_at(&h, hjkl_y), 'V');
+    let badge_x = last_symbol_x(&h, hjkl_y, "V").expect("hjkl must carry the V badge");
+    let arrow_y = help_entry_row(&h, 24, "方向鍵", "移動");
+    assert_eq!(
+        symbol_at(&h, badge_x, arrow_y),
+        " ",
+        "switch-independent rows leave the badge column blank"
+    );
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible());
     assert_eq!(h.state.mode(), Mode::Normal);
@@ -707,18 +737,20 @@ fn colon_help_opens_the_same_overlay_without_a_status_message() {
     assert!(!h.state.help_visible());
 }
 #[test]
-fn help_overlay_freezes_the_key_column_and_pins_the_badge_to_the_right_edge() {
-    // #199：`h/l` 只移文字視窗；按鍵欄與群標題不動，`V` 徽章固定在右緣。
+fn help_overlay_freezes_key_and_action_columns_while_the_description_scrolls() {
+    // #199 follow-up：`h/l` 只捲動說明欄；按鍵欄、動作欄、群標題與徽章欄
+    // 都不動，徽章固定在該群說明欄之後（70 欄時說明欄被夾到右緣）。
     let mut h = Harness::new(70, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    assert_eq!(h.state.help_h_limit(), 10);
-    // g= 列在 Visual 群：往下捲到它，尾端的「Vim」被藏在視窗之外。
+    assert_eq!(h.state.help_h_limit(), 18);
+    // g= 列在 Visual 群：往下捲到它，尾端的「Vim」被藏在說明欄之外。
     for _ in 0..12 {
         h.press(KeyCode::Char('j'));
     }
     h.render();
     let y = help_entry_row(&h, 24, "g=", "自動適寬");
+    let action_x = text_x(&h, y, "自動適寬").expect("g= action");
     let before = screen_row(&h, y);
     assert!(
         before.starts_with("│  g="),
@@ -729,16 +761,12 @@ fn help_overlay_freezes_the_key_column_and_pins_the_badge_to_the_right_edge() {
         !before.contains("Vim"),
         "the tail must be hidden: {before:?}"
     );
-    assert_eq!(
-        badge_at(&h, y),
-        'V',
-        "the badge must stay at the right edge"
-    );
-    // l 到底：尾端出現，按鍵欄與徽章都不動。
-    for _ in 0..10 {
+    assert_eq!(badge_at(&h, y), 'V', "the badge must stay aligned");
+    // l 到底：尾端出現，按鍵欄、動作欄與徽章都不動。
+    for _ in 0..18 {
         h.press(KeyCode::Char('l'));
     }
-    assert_eq!(h.state.help_h_offset(), 10);
+    assert_eq!(h.state.help_h_offset(), 18);
     h.render();
     let after = screen_row(&h, y);
     assert!(
@@ -749,6 +777,11 @@ fn help_overlay_freezes_the_key_column_and_pins_the_badge_to_the_right_edge() {
         after.contains("不須 Vim"),
         "the hidden tail must appear after l: {after:?}"
     );
+    assert_eq!(
+        text_x(&h, y, "自動適寬"),
+        Some(action_x),
+        "the action column must not move with l"
+    );
     assert_eq!(badge_at(&h, y), 'V', "the badge must not move with l");
     // 群標題不隨水平偏移移動。
     let group_y = (0..24)
@@ -756,6 +789,7 @@ fn help_overlay_freezes_the_key_column_and_pins_the_badge_to_the_right_edge() {
         .expect("Visual group header must stay on screen");
     assert!(row_inner(&h, group_y).starts_with('▍'));
 }
+
 #[test]
 fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
     // #199：窄窗 `h/l`（←/→、H/L 同義）夾在 0..=上限；寬窗上限 0，
@@ -763,7 +797,7 @@ fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
     let mut h = Harness::new(70, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    assert_eq!(h.state.help_h_limit(), 10);
+    assert_eq!(h.state.help_h_limit(), 18);
     // 12 次 j 讓 g= 列可見。
     for _ in 0..12 {
         h.press(KeyCode::Char('j'));
@@ -779,20 +813,20 @@ fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
     for _ in 0..50 {
         h.press(KeyCode::Char('l'));
     }
-    assert_eq!(h.state.help_h_offset(), 10, "l must clamp at the limit");
+    assert_eq!(h.state.help_h_offset(), 18, "l must clamp at the limit");
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.help_h_offset(), 10);
+    assert_eq!(h.state.help_h_offset(), 18);
     // h 回推；箭頭與 H/L 同義。
     h.press(KeyCode::Char('h'));
-    assert_eq!(h.state.help_h_offset(), 9);
+    assert_eq!(h.state.help_h_offset(), 17);
     h.press(KeyCode::Right);
-    assert_eq!(h.state.help_h_offset(), 10);
+    assert_eq!(h.state.help_h_offset(), 18);
     h.press(KeyCode::Left);
-    assert_eq!(h.state.help_h_offset(), 9);
+    assert_eq!(h.state.help_h_offset(), 17);
     h.press(KeyCode::Char('L'));
-    assert_eq!(h.state.help_h_offset(), 10);
+    assert_eq!(h.state.help_h_offset(), 18);
     h.press(KeyCode::Char('H'));
-    assert_eq!(h.state.help_h_offset(), 9);
+    assert_eq!(h.state.help_h_offset(), 17);
     for _ in 0..20 {
         h.press(KeyCode::Char('h'));
     }
@@ -1063,27 +1097,27 @@ fn help_overlay_reopen_resets_offsets_and_pending_g() {
 
 #[test]
 fn help_overlay_resize_reclamps_horizontal_offset() {
-    // #199：每幀依框內寬重算上限；70→80 收回 0，80→70 可再展開。
+    // #199：每幀依框內寬重算上限；70→80 重夾取，80→70 可再展開。
     let mut h = Harness::new(70, 24);
     h.press(KeyCode::Char('?'));
     h.render();
     for _ in 0..20 {
         h.press(KeyCode::Char('l'));
     }
-    assert_eq!(h.state.help_h_offset(), 10);
+    assert_eq!(h.state.help_h_offset(), 18);
     h.resize(80, 24);
     h.render();
-    assert_eq!(h.state.help_h_limit(), 0);
+    assert_eq!(h.state.help_h_limit(), 8);
     assert_eq!(
         h.state.help_h_offset(),
-        0,
-        "80 columns must reclamp to zero"
+        8,
+        "80 columns must reclamp to their own limit"
     );
     h.resize(70, 24);
     h.render();
-    assert_eq!(h.state.help_h_limit(), 10);
+    assert_eq!(h.state.help_h_limit(), 18);
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.help_h_offset(), 1);
+    assert_eq!(h.state.help_h_offset(), 9);
     assert!(!h.press(KeyCode::Esc));
     assert!(!h.state.help_visible());
 }
@@ -1118,43 +1152,141 @@ fn help_overlay_legend_folds_into_two_rows_below_sixty_eight_columns() {
 }
 
 #[test]
-fn help_overlay_has_no_truncation_at_eighty_columns() {
-    // #199：80×24（內寬 78）沒有任何列被截斷，最寬列剛好佔滿文字視窗；
-    // 逐段捲動也不出現 `…` 記號。
+fn help_overlay_aligns_columns_and_badges_per_group() {
+    // #199 follow-up：每群自成一張表——按鍵、動作、說明、徽章四欄對齊；
+    // 寬終端下說明欄取該群最寬說明，`V` 徽章緊接在說明欄之後（不再貼齊
+    // 畫面右緣），各群的欄寬互不相干。
+    let mut h = Harness::new(120, 116);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    assert_eq!(
+        h.state.help_h_limit(),
+        0,
+        "120 columns fit every description"
+    );
+    let entries = crate::vim::help_entries();
+    let group_desc = |group: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry.group == group)
+            .map(|entry| crate::text::display_width(entry.desc))
+            .max()
+            .expect("group has entries")
+    };
+
+    // Normal 導覽：hjkl 與 gg 的動作、說明起點相同，徽章同一欄。
+    let hjkl_y = help_entry_row(&h, 116, "hjkl", "移動");
+    let gg_y = help_entry_row(&h, 116, "gg", "到頂");
+    let action_x = text_x(&h, hjkl_y, "移動").expect("hjkl action");
+    assert_eq!(
+        text_x(&h, gg_y, "到頂"),
+        Some(action_x),
+        "actions must align"
+    );
+    let desc_x = text_x(&h, hjkl_y, "左下上右一格").expect("hjkl description");
+    assert_eq!(
+        text_x(&h, gg_y, "首列保持欄"),
+        Some(desc_x),
+        "descriptions must align"
+    );
+    let badge_x = last_symbol_x(&h, hjkl_y, "V").expect("hjkl badge");
+    assert_eq!(
+        usize::from(badge_x),
+        usize::from(desc_x) + group_desc("Normal 導覽") + 1,
+        "the badge column must follow the group description column"
+    );
+    assert_eq!(last_symbol_x(&h, gg_y, "V"), Some(badge_x));
+    let arrow_y = help_entry_row(&h, 116, "方向鍵", "移動");
+    assert_eq!(symbol_at(&h, badge_x, arrow_y), " ");
+
+    // Visual 群自成一張表：動作欄比 Normal 寬，徽章跟著自己的說明欄。
+    let v_y = help_entry_row(&h, 116, "v", "進入/退出 Visual");
+    let vis_action_x = text_x(&h, v_y, "進入/退出 Visual").expect("Visual action");
+    assert_ne!(
+        vis_action_x, action_x,
+        "each group sizes its own action column"
+    );
+    let m_y = help_entry_row(&h, 116, "M", "合併／取消合併");
+    assert_eq!(
+        text_x(&h, m_y, "合併／取消合併"),
+        Some(vis_action_x),
+        "Visual actions must align"
+    );
+    let vis_desc_x = text_x(&h, v_y, "錨點為當前格").expect("Visual description");
+    assert_eq!(text_x(&h, m_y, "Visual 合併選取"), Some(vis_desc_x));
+    let vis_badge_x = last_symbol_x(&h, v_y, "V").expect("Visual badge");
+    assert_eq!(
+        usize::from(vis_badge_x),
+        usize::from(vis_desc_x) + group_desc("Visual 與剪貼結構") + 1,
+        "Visual badges follow the Visual description column"
+    );
+    assert_eq!(last_symbol_x(&h, m_y, "V"), Some(vis_badge_x));
+    assert_ne!(
+        vis_badge_x, badge_x,
+        "each group keeps its own badge column"
+    );
+}
+
+#[test]
+fn help_overlay_truncates_only_the_description_column_at_eighty_columns() {
+    // #199 follow-up：80×24 下按鍵、動作與說明欄起點固定；Normal／Visual
+    // 的最長說明各藏 4／8 欄，以 `…` 收尾；`h/l` 只捲說明欄，動作欄與
+    // 徽章欄留在原欄。
     let mut h = Harness::new(80, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    for _ in 0..31 {
+    assert_eq!(h.state.help_h_limit(), 8);
+    let w_y = help_entry_row(&h, 24, "w", "下個詞首");
+    let action_x = text_x(&h, w_y, "下個詞首").expect("w action");
+    let badge_x = last_symbol_x(&h, w_y, "V").expect("w badge");
+    let row = screen_row(&h, w_y);
+    assert!(
+        row.contains('…'),
+        "the w description must truncate at 80 columns: {row:?}"
+    );
+    assert!(!row.contains("N詞首"), "the w tail must be hidden: {row:?}");
+    for _ in 0..4 {
+        h.press(KeyCode::Char('l'));
+    }
+    h.render();
+    assert_eq!(h.state.help_h_offset(), 4);
+    let row = screen_row(&h, w_y);
+    assert!(row.contains("N詞首"), "l must reveal the w tail: {row:?}");
+    assert_eq!(
+        text_x(&h, w_y, "下個詞首"),
+        Some(action_x),
+        "the action column must not move with l"
+    );
+    assert_eq!(
+        last_symbol_x(&h, w_y, "V"),
+        Some(badge_x),
+        "the badge column must not move with l"
+    );
+
+    // Visual 的 g= 說明藏 8 欄：捲到它並補滿。
+    h.press(KeyCode::Esc);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    for _ in 0..12 {
         h.press(KeyCode::Char('j'));
     }
     h.render();
-    let g_row = screen_row(&h, help_entry_row(&h, 24, "g=", "自動適寬"));
+    let g_y = help_entry_row(&h, 24, "g=", "自動適寬");
     assert!(
-        g_row.contains("不須 Vim"),
-        "the widest row must fit entirely in 78 inner columns: {g_row:?}"
+        screen_row(&h, g_y).contains('…'),
+        "the g= description must truncate at 80 columns"
     );
-    assert!(
-        !g_row.contains('…'),
-        "no edge marker at 80 columns: {g_row:?}"
-    );
-    assert_eq!(
-        crate::text::display_width(&g_row),
-        80,
-        "the widest row must exactly fill the 80-column frame"
-    );
-    h.press(KeyCode::Char('G'));
+    for _ in 0..8 {
+        h.press(KeyCode::Char('l'));
+    }
     h.render();
+    assert_eq!(h.state.help_h_offset(), 8);
     assert!(
-        !compact(&h.buffer_text()).contains('…'),
-        "the bottom of the directory must not truncate at 80 columns"
+        screen_row(&h, g_y).contains("不須 Vim"),
+        "l must reveal the g= tail: {g_row:?}",
+        g_row = screen_row(&h, g_y)
     );
-    h.press(KeyCode::Char('g'));
-    h.press(KeyCode::Char('g'));
-    h.render();
-    assert!(
-        !compact(&h.buffer_text()).contains('…'),
-        "the top of the directory must not truncate at 80 columns"
-    );
+    assert_eq!(badge_at(&h, g_y), 'V', "Visual badge stays visible");
 }
 
 // ---- 公式速查覆蓋（F1） ----

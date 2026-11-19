@@ -98,7 +98,7 @@ pub struct RenderState<'a> {
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
     pub help_scroll: usize,
-    /// 按鍵綁定一覽文字視窗水平偏移（顯示欄，#199 窄窗 `h/l`）。
+    /// 按鍵綁定一覽說明欄水平偏移（顯示欄，#199 窄窗 `h/l`）。
     pub help_h_offset: usize,
     /// 公式速查是否可見（`F1` 開關，#85 全螢幕唯讀覆蓋）。
     pub cheat_sheet_visible: bool,
@@ -676,7 +676,7 @@ const HELP_GROUP_MARK: &str = "▍";
 const HELP_INDENT: usize = 2;
 /// 一覽按鍵與動作、動作與說明之間的間隔（顯示欄）。
 const HELP_GAP: usize = 2;
-/// 一覽右緣徽章欄寬（1 個空格＋`V`；#199）。
+/// 一覽徽章欄寬（1 個空格＋`V`；緊接在說明欄之後，#199）。
 const HELP_BADGE_W: usize = 2;
 /// 一覽需 Vim 開啟的徽章（開關無關留空；#199）。
 const HELP_BADGE: &str = "V";
@@ -739,56 +739,72 @@ fn help_group_key_width(group: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// 一覽一列的文字寬（動作＋間隔＋說明；#199）。
-fn help_entry_text_width(entry: &crate::vim::KeybindingEntry) -> usize {
-    display_width(entry.action) + HELP_GAP + display_width(entry.desc)
+/// 一覽某群的動作欄寬（該群 action 的最大顯示寬；#199 每群自成一張表）。
+fn help_group_action_width(group: &str) -> usize {
+    help_group_entries(group)
+        .map(|entry| display_width(entry.action))
+        .max()
+        .unwrap_or(0)
 }
 
-/// 一覽文字視窗寬：內寬扣除縮排、按鍵欄、間隔與右緣徽章欄（#199）。
-fn help_text_window(inner_width: usize, key_width: usize) -> usize {
-    inner_width.saturating_sub(HELP_INDENT + key_width + HELP_GAP + HELP_BADGE_W)
+/// 一覽某群的說明欄寬（該群 desc 的最大顯示寬；#199）。
+fn help_group_desc_width(group: &str) -> usize {
+    help_group_entries(group)
+        .map(|entry| display_width(entry.desc))
+        .max()
+        .unwrap_or(0)
 }
 
-/// 一覽水平偏移上限（各群最寬條目超出該群文字視窗的量取最大；#199）。
+/// 一覽說明欄可用寬度：內寬扣掉縮排、按鍵欄、動作欄、兩個間隔與徽章欄。
+fn help_desc_available(inner_width: usize, key_width: usize, action_width: usize) -> usize {
+    inner_width
+        .saturating_sub(HELP_INDENT + key_width + HELP_GAP + action_width + HELP_GAP + HELP_BADGE_W)
+}
+
+/// 一覽說明欄寬：該群最寬說明與可用寬度的較小者（#199）。
 ///
-/// 全部放得下時為 0（`h/l` 不作用）；80×24 為 0、70×24 為 10。
+/// 寬終端下說明欄就是該群最寬說明，`V` 徽章欄因此緊接在說明欄之後；窄
+/// 終端下說明欄被夾成可用寬度，徽章欄留在右緣，超出的說明由 `h/l` 橫向
+/// 查看。
+fn help_desc_field(
+    inner_width: usize,
+    key_width: usize,
+    action_width: usize,
+    desc_width: usize,
+) -> usize {
+    desc_width.min(help_desc_available(inner_width, key_width, action_width))
+}
+
+/// 一覽水平偏移上限（各群說明欄超出可用寬度的量取最大；#199）。
+///
+/// 全部放得下時為 0（`h/l` 不作用）。80×24 為 8（Normal 4、Visual 8）、
+/// 70×24 為 18（Visual 18）、100×30 為 0。
 pub fn help_max_h_offset(inner_width: usize) -> usize {
     crate::vim::HELP_GROUPS
         .iter()
         .map(|group| {
-            let window = help_text_window(inner_width, help_group_key_width(group));
-            help_group_entries(group)
-                .map(|entry| help_entry_text_width(entry).saturating_sub(window))
-                .max()
-                .unwrap_or(0)
+            let desc_width = help_group_desc_width(group);
+            desc_width
+                - help_desc_field(
+                    inner_width,
+                    help_group_key_width(group),
+                    help_group_action_width(group),
+                    desc_width,
+                )
         })
         .max()
         .unwrap_or(0)
 }
 
-/// 一覽一列的文字片段（動作 Bold、說明一般；#199）。
-fn help_text_chars(entry: &crate::vim::KeybindingEntry) -> Vec<(char, Style)> {
-    let bold = Style::default().add_modifier(Modifier::BOLD);
-    let plain = Style::default();
-    let mut chars: Vec<(char, Style)> = entry.action.chars().map(|c| (c, bold)).collect();
-    chars.extend(std::iter::repeat_n(' ', HELP_GAP).map(|c| (c, plain)));
-    chars.extend(entry.desc.chars().map(|c| (c, plain)));
-    chars
-}
-
-/// 一覽文字視窗的一列（#199）：取動作＋說明在顯示欄 `offset..offset+window`
-/// 的切片並保留樣式；左右還有被藏內容時，在視窗邊緣「覆蓋」一個 Dim `…`
-/// （佔邊緣字元、不加寬），因此偏移上限就是文字寬減視窗寬。
+/// 一覽說明欄的一列（#199）：取說明在顯示欄 `offset..offset+width` 的
+/// 切片；左右還有被藏內容時，在欄位邊緣「覆蓋」一個 Dim `…`（佔邊緣字元、
+/// 不加寬），因此偏移上限就是說明寬減欄寬。
 ///
 /// 以顯示欄格線切片：寬字元跨界時整字略去、缺口補空白，直欄不會錯位。
-fn help_text_window_line(
-    entry: &crate::vim::KeybindingEntry,
-    offset: usize,
-    window: usize,
-) -> ratatui::text::Line<'static> {
+fn help_desc_line(desc: &str, offset: usize, width: usize) -> ratatui::text::Line<'static> {
     use ratatui::text::{Line, Span};
 
-    let chars = help_text_chars(entry);
+    let chars: Vec<(char, Style)> = desc.chars().map(|c| (c, Style::default())).collect();
     let total: usize = chars.iter().map(|(c, _)| char_display_width(*c)).sum();
     // 每個顯示欄一格：寬字元佔首格，續格為 `None`（轉 Span 時略過）。
     let mut grid: Vec<Option<(char, Style)>> = Vec::with_capacity(total);
@@ -798,7 +814,7 @@ fn help_text_window_line(
             grid.push(None);
         }
     }
-    let mut cells: Vec<Option<(char, Style)>> = (offset..offset + window)
+    let mut cells: Vec<Option<(char, Style)>> = (offset..offset + width)
         .map(|col| grid.get(col).copied().flatten())
         .collect();
     let dim = Style::default().add_modifier(Modifier::DIM);
@@ -812,7 +828,7 @@ fn help_text_window_line(
         }
         cells[0] = Some((HELP_ELLIPSIS.chars().next().unwrap_or('…'), dim));
     }
-    if !cells.is_empty() && offset + window < total {
+    if !cells.is_empty() && offset + width < total {
         // 右緣：標記佔用最後一格；若最後一格是寬字的續格，先清掉該寬字。
         let last = cells.len() - 1;
         if last > 0 && cells[last].is_none() {
@@ -849,12 +865,16 @@ fn help_text_window_line(
     Line::from(spans)
 }
 
-/// 一覽一列（#199）：縮排、按鍵欄（Bold）、間隔、文字視窗、右緣徽章欄。
+/// 一覽一列（#199）：縮排、按鍵欄、動作欄、說明欄與緊接的徽章欄。
+///
+/// 同一群的按鍵、動作與說明欄起點固定，說明欄補滿到該群寬度，`V` 徽章
+/// 因此逐列對齊、且緊接在說明欄之後（窄窗時說明欄被夾到右緣）。
 fn help_row_line(
     entry: &crate::vim::KeybindingEntry,
     key_width: usize,
+    action_width: usize,
     offset: usize,
-    window: usize,
+    desc_width: usize,
 ) -> ratatui::text::Line<'static> {
     use ratatui::text::{Line, Span};
 
@@ -864,7 +884,10 @@ fn help_row_line(
     spans.push(Span::styled(entry.key.to_string(), bold));
     let key_pad = key_width.saturating_sub(display_width(entry.key)) + HELP_GAP;
     spans.push(Span::raw(" ".repeat(key_pad)));
-    spans.extend(help_text_window_line(entry, offset, window).spans);
+    spans.push(Span::styled(entry.action.to_string(), bold));
+    let action_pad = action_width.saturating_sub(display_width(entry.action)) + HELP_GAP;
+    spans.push(Span::raw(" ".repeat(action_pad)));
+    spans.extend(help_desc_line(entry.desc, offset, desc_width).spans);
     let badge = if entry.needs_vim { HELP_BADGE } else { " " };
     spans.push(Span::styled(format!(" {badge}"), dim));
     Line::from(spans)
@@ -880,7 +903,7 @@ fn help_group_line(group: &str) -> ratatui::text::Line<'static> {
     )
 }
 
-/// 一覽內容行：群標題、條目與群間空行（`offset` 為文字視窗水平偏移；#199）。
+/// 一覽內容行：群標題、條目與群間空行（`offset` 為說明欄水平偏移；#199）。
 fn help_lines(inner_width: usize, offset: usize) -> Vec<ratatui::text::Line<'static>> {
     let mut lines = Vec::with_capacity(help_total_lines());
     for (index, group) in crate::vim::HELP_GROUPS.iter().enumerate() {
@@ -889,9 +912,21 @@ fn help_lines(inner_width: usize, offset: usize) -> Vec<ratatui::text::Line<'sta
         }
         lines.push(help_group_line(group));
         let key_width = help_group_key_width(group);
-        let window = help_text_window(inner_width, key_width);
+        let action_width = help_group_action_width(group);
+        let desc_width = help_desc_field(
+            inner_width,
+            key_width,
+            action_width,
+            help_group_desc_width(group),
+        );
         for entry in help_group_entries(group) {
-            lines.push(help_row_line(entry, key_width, offset, window));
+            lines.push(help_row_line(
+                entry,
+                key_width,
+                action_width,
+                offset,
+                desc_width,
+            ));
         }
     }
     lines
@@ -900,9 +935,9 @@ fn help_lines(inner_width: usize, offset: usize) -> Vec<ratatui::text::Line<'sta
 /// 按鍵綁定一覽覆蓋（#199：`:help` 與 `?` 共用的唯一說明入口）。
 ///
 /// 只排版：群序、按鍵、動作與說明全取自 [`crate::vim`] 目錄真相源，本層
-/// 只擁有每群按鍵欄寬、文字視窗、截斷、水平偏移與右緣徽章。固定圖例在
-/// 框內頂端（不隨捲動），footer 由 [`draw_overlay`] 畫；`scroll` 與
-/// `h_offset` 超界都在此夾取，永不 panic。
+/// 只擁有每群四欄寬、截斷、水平偏移與徽章。固定圖例在框內頂端（不隨
+/// 捲動），footer 由 [`draw_overlay`] 畫；`scroll` 與 `h_offset` 超界都在
+/// 此夾取，永不 panic。
 pub fn draw_help(frame: &mut Frame, scroll: usize, h_offset: usize) {
     let inner_width = overlay_inner_width(frame.area().width);
     let h_offset = h_offset.min(help_max_h_offset(inner_width));
@@ -1183,12 +1218,12 @@ mod tests {
     }
 
     #[test]
-    fn help_horizontal_limit_comes_from_each_groups_text_window() {
-        // 80×24（內寬 78）：最寬列剛好佔滿文字視窗，沒有水平偏移。
-        assert_eq!(help_max_h_offset(78), 0);
-        // 70×24（內寬 68）：最寬條目還藏著 10 欄。
-        assert_eq!(help_max_h_offset(68), 10);
-        // 100×30（內寬 98）：全部放得下。
+    fn help_horizontal_limit_comes_from_each_groups_description_column() {
+        // 80×24（內寬 78）：Normal 藏 4 欄、Visual 藏 8 欄，其餘說明放得下。
+        assert_eq!(help_max_h_offset(78), 8);
+        // 70×24（內寬 68）：Visual 的 g= 說明還藏著 18 欄。
+        assert_eq!(help_max_h_offset(68), 18);
+        // 100×30（內寬 98）：全部說明放得下，徽章緊接在各群說明欄之後。
         assert_eq!(help_max_h_offset(98), 0);
     }
 

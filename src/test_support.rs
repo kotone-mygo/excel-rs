@@ -214,6 +214,9 @@ pub(crate) fn screen_row(h: &Harness, y: u16) -> String {
 }
 
 /// 全螢幕覆蓋右緣徽章欄的字元（#199：`V` 或空白；每列以右邊框收尾）。
+///
+/// 只在說明欄被畫面寬度夾住、徽章貼齊右緣時有效；寬終端請改用
+/// [`last_symbol_x`]／[`symbol_at`] 檢查徽章欄。
 pub(crate) fn badge_at(h: &Harness, y: u16) -> char {
     let row = screen_row(h, y);
     let mut chars = row.chars().rev();
@@ -223,6 +226,47 @@ pub(crate) fn badge_at(h: &Harness, y: u16) -> char {
         "row must end at the right border: {row:?}"
     );
     chars.next().unwrap_or(' ')
+}
+
+/// 畫面第 `y` 列中符號 `symbol` 的最後一個顯示欄（跳過寬字尾格；#199）。
+pub(crate) fn last_symbol_x(h: &Harness, y: u16, symbol: &str) -> Option<u16> {
+    let buf = h.terminal.backend().buffer();
+    let mut found = None;
+    let mut x = 0;
+    while x < buf.area.width {
+        let cell = buf[(x, y)].symbol();
+        if cell == symbol {
+            found = Some(x);
+        }
+        x += crate::text::display_width(cell).max(1) as u16;
+    }
+    found
+}
+
+/// 畫面 `(x, y)` 的符號（寬字尾格為空字串；#199 徽章欄對齊斷言用）。
+pub(crate) fn symbol_at(h: &Harness, x: u16, y: u16) -> String {
+    h.terminal.backend().buffer()[(x, y)].symbol().to_string()
+}
+
+/// 畫面第 `y` 列中 `needle` 首次出現的顯示欄（跳過寬字尾格；#199 直欄
+/// 對齊斷言用）。
+pub(crate) fn text_x(h: &Harness, y: u16, needle: &str) -> Option<u16> {
+    let buf = h.terminal.backend().buffer();
+    let mut row = String::new();
+    let mut starts: Vec<(usize, u16)> = Vec::new();
+    let mut x = 0;
+    while x < buf.area.width {
+        let symbol = buf[(x, y)].symbol();
+        starts.push((row.len(), x));
+        row.push_str(symbol);
+        x += crate::text::display_width(symbol).max(1) as u16;
+    }
+    let at = row.find(needle)?;
+    starts
+        .iter()
+        .rev()
+        .find(|(start, _)| *start <= at)
+        .map(|(_, x)| *x)
 }
 
 // ---- 畫面查詢輔助 ----
