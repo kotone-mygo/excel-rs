@@ -121,6 +121,39 @@ fn freeze_does_not_block_quit_when_it_is_the_only_change() {
     );
 }
 
+#[test]
+fn help_overlay_lists_both_freeze_commands() {
+    // `:help` 與 `?` 一覽都找得到命令（#198；一覽是唯一的完整按鍵表）。
+    let entries: Vec<_> = crate::vim::help_entries()
+        .iter()
+        .filter(|entry| entry.key.starts_with(":freeze"))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        2,
+        "directory must list :freeze and :freeze off"
+    );
+    for entry in &entries {
+        assert_eq!(entry.group, "命令區");
+        assert!(!entry.needs_vim, "freeze does not need vim");
+        assert!(entry.action.contains("凍結"), "action names the feature");
+        assert!(!entry.desc.is_empty(), "each entry carries a description");
+    }
+    let mut h = Harness::new(120, 100);
+    h.press(KeyCode::Char('?'));
+    assert!(h.state.help_visible());
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains(":freeze off"),
+        "overlay must list :freeze off:\n{text}"
+    );
+    assert!(
+        compact(&text).contains(&compact("凍結窗格")),
+        "overlay must list the action"
+    );
+}
+
 // ---- 繪製：2×2 畫面與分割線（#198） ----
 
 #[test]

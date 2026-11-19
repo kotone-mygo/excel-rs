@@ -229,7 +229,7 @@ fn help_overlay_shows_six_groups_combos_and_vim_markers() {
     // :unmerge 併成一列；#194 再加 `f` 填滿；#195 書籤再加 5 條；#197 的
     // `s` 清空並編輯再加一條）。120×98 的可視高度 95 行剛好容納全量；矮窗
     // 捲動仍由 #23 承擔。
-    let mut h = Harness::new(120, 98);
+    let mut h = Harness::new(120, 100);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
@@ -624,8 +624,9 @@ fn colon_help_keeps_commands_and_points_to_overlay() {
 
     // 一覽命令區列出存檔離開與開關設定（含搜尋走訪 n/N，沿 #20 故事 14）。
     // #167 review 目錄為 80 條（88 行）；#194 再加一條、#195 書籤五條、
-    // #197 的 `s` 一條，共 95 行；100×98 才能容納全量（可見 95 行）。
-    let mut o = Harness::new(100, 98);
+    // #197 的 `s` 一條、#198 的凍結兩條，共 97 行；100×100 才能容納全量
+    // （可見 97 行）。
+    let mut o = Harness::new(100, 100);
     o.press(KeyCode::Char('?'));
     assert!(o.state.help_visible());
     o.render();
@@ -657,8 +658,9 @@ fn help_overlay_columns_align_by_display_width() {
     // #26：六群全表共用欄寬，四欄左對齊右補空格，分隔符同顯示欄。
     // 以 buffer 格線（即顯示欄）量測分隔符 `|` 的 x 位置，全表一致。
     // #80 新增四個工作表命令、#170 再增三條；#194 的 `f` 後 89 行，
-    // #195 書籤再加五條、#197 的 `s` 再加一條（95 行），拉高終端機容納全量。
-    let mut h = Harness::new(120, 98);
+    // #195 書籤再加五條、#197 的 `s` 一條、#198 凍結兩條（97 行），拉高
+    // 終端機容納全量。
+    let mut h = Harness::new(120, 100);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
@@ -722,9 +724,9 @@ fn help_overlay_narrow_truncates_without_panic_and_wide_shows_all_columns() {
     assert_eq!(nbottom, narrow.buffer_text(), "narrow bottom stable");
 
     // 寬窗：四欄完整可見。
-    // #167 review：目錄 88 行（#194 後 89 行、#195 後 94 行、#197 後 95 行），
-    // 矮窗看不到命令區後段；拉高終端機容納全量。
-    let mut wide = Harness::new(120, 98);
+    // #167 review：目錄 88 行（#194 後 89 行、#195 後 94 行、#197 後 95 行、
+    // #198 後 97 行），矮窗看不到命令區後段；拉高終端機容納全量。
+    let mut wide = Harness::new(120, 100);
     wide.press(KeyCode::Char('?'));
     assert!(wide.state.help_visible());
     wide.render();

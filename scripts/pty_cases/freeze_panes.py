@@ -129,3 +129,15 @@ def case(s, check):
     screen = s.screen()
     check("status reports the cleared freeze", "已取消凍結" in screen.status(), screen)
     check("no crossing cell after clearing", "┼" not in str(screen), screen)
+
+    # The `?` key table documents both commands (the command zone is last, so
+    # scroll to the bottom in a 24-row terminal).
+    s.type("?")
+    for _ in range(120):
+        s.keys("j")
+    screen = s.screen()
+    overlay = str(screen)
+    check("help overlay lists :freeze", ":freeze" in overlay, screen)
+    check("help overlay lists :freeze off", ":freeze off" in overlay, screen)
+    check("help overlay names the action", "凍結窗格" in overlay, screen)
+    s.keys("q")

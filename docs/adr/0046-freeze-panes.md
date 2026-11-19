@@ -26,7 +26,8 @@ calamine（`57011cf`）沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.
   `:freeze off` 清除。兩軸可獨立（游標在 B1 只凍結欄，在 A3 只凍結列）。
 - 游標在 A1 時拒絕並提示——那等於沒凍結。
 - 只做命令列，不新增按鍵、不加 config；`:freeze <列數> <欄數>` 與 `<位址>`
-  形式不做，之後是純加法。
+  形式不做，之後是純加法。`:help` 狀態列與 `?` 按鍵綁定一覽都列出
+  `:freeze`／`:freeze off`。
 - Normal／Visual 都可執行，以作用格為準；不動選取。
 
 ### 2. 儲存與生命週期：`Worksheet` 的檢視狀態，可 undo，不進檔案
@@ -100,12 +101,12 @@ calamine（`57011cf`）沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.
 
 ## 驗收（2026-11-19 實作完成）
 
-- `./scripts/check.sh` 全綠（1355 + 15 tests；`cargo clippy --all-targets -D warnings`）；
+- `./scripts/check.sh` 全綠（1356 + 15 tests；`cargo clippy --all-targets -D warnings`）；
   無凍結時既有幾何與畫面測試不改語義。
-- PTY rendered-screen case `scripts/pty_cases/freeze_panes.py`（24 checks：
+- PTY rendered-screen case `scripts/pty_cases/freeze_panes.py`（27 checks：
   分割線字元、捲動後凍結列欄不動、溢位在垂直分割線截斷、`W` 換行列高、
-  `:freeze off`），收尾以
+  `:freeze off`、`?` 一覽列出兩個凍結命令），收尾以
   `./scripts/pty_accept.py scripts/pty_cases/freeze_panes.py` 跑。
-- 行為測試 `src/tests/freeze.rs`（29）；幾何分段與命中在 `src/ui/viewport.rs`，
+- 行為測試 `src/tests/freeze.rs`（30）；幾何分段與命中在 `src/ui/viewport.rs`，
   分段溢位在 `src/ui/row.rs`，模型與提交接縫在 `src/model.rs`、`src/commit.rs`。
 - 行為清單見 #198 的 Testing Decisions 與 `.scratch/198-freeze/CHECKLIST.md`。

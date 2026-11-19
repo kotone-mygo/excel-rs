@@ -1155,9 +1155,10 @@ fn marks_preview_yields_to_the_list_in_short_windows() {
 
 #[test]
 fn help_directory_lists_mark_keys_and_commands() {
-    // #197 新增「清空並編輯」條目：目錄 86→87 條、94→95 行。
-    assert_eq!(crate::vim::help_entries().len(), 87);
-    assert_eq!(crate::ui::help_total_lines(), 95);
+    // #197 新增「清空並編輯」條目（86→87 條）；#198 再補凍結兩條，
+    // 目錄共 89 條、97 行。
+    assert_eq!(crate::vim::help_entries().len(), 89);
+    assert_eq!(crate::ui::help_total_lines(), 97);
 
     let mut h = Harness::new(120, 100);
     h.press(KeyCode::Char('?'));

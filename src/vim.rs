@@ -1201,6 +1201,20 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "命令區",
+            key: ":freeze",
+            action: "凍結窗格",
+            desc: "游標上方列與左方欄固定，:freeze off 取消",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":freeze off",
+            action: "取消凍結",
+            desc: "清除本表凍結",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
             key: ":set vim on",
             action: "開啟 Vim",
             desc: "切換開關",
