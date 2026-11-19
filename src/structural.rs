@@ -1479,6 +1479,38 @@ mod tests {
     }
 
     #[test]
+    fn apply_preserves_the_frozen_panes() {
+        // #198：`structural::apply` 就地改 `Worksheet`，凍結（含每軸各自）
+        // 不隨列／欄搬移；分割線是固定列數／欄數。
+        use crate::model::FrozenPanes;
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set_frozen(FrozenPanes::new(2, 3))
+            .expect("freeze");
+        set(&mut wb, 0, 5, 5, "x");
+        apply(&mut wb, change(0, Axis::Row, 1, StructuralKind::Insert)).expect("insert row");
+        apply(&mut wb, change(0, Axis::Col, 0, StructuralKind::Delete)).expect("delete col");
+        assert_eq!(wb.sheets[0].frozen(), FrozenPanes::new(2, 3));
+    }
+
+    #[test]
+    fn apply_refuses_a_shift_that_would_push_a_merge_across_the_split() {
+        // 凍結 2 列、合併 A1:A2 在凍結側；插在最上方會推到 A2:A3、跨線。
+        use crate::model::FrozenPanes;
+        let mut wb = Workbook::new();
+        set(&mut wb, 0, 0, 0, "anchor");
+        wb.sheets[0].apply_load_merges([crate::model::MergeRect::new(0, 0, 1, 0)]);
+        wb.sheets[0]
+            .set_frozen(FrozenPanes::new(2, 0))
+            .expect("freeze");
+        let before = wb.clone();
+        let error = apply(&mut wb, change(0, Axis::Row, 0, StructuralKind::Insert))
+            .expect_err("crossing shift must be refused");
+        assert!(matches!(error, crate::model::ModelError::FreezeCut(_)));
+        assert_eq!(wb, before, "refused shift writes nothing");
+    }
+
+    #[test]
     fn structural_has_no_forbidden_sibling_dependency() {
         let src = include_str!("structural.rs");
         for sibling in ["app", "ui", "vim", "io", "config"] {

@@ -1,9 +1,10 @@
 //! 一列在畫面上要顯示的文字：離屏前綴、溢出切片、折行截斷（ADR-0030）。
 //!
-//! `ui::draw` 每幀建一次 [`RowDisplay`]，逐列取回每個可見欄的最終文字；`draw`
-//! 只留樣式、表格與模式覆蓋（游標 paint 渲染、範圍編輯預覽）。視窗、欄寬預算、
-//! 可見行預算、顯示列高與折行文字仍由 [`crate::ui::viewport::derive`] 每幀推導
-//! （ADR-0011），本模組只做「取切片、截斷、串接」，不重算折行、不動 model。
+//! `ui::draw` 每幀建一次 [`RowDisplay`]，逐列取回每個可見欄（凍結欄 + 可捲動
+//! 欄）的最終文字；`draw` 只留樣式、表格與模式覆蓋（游標 paint 渲染、範圍編輯
+//! 預覽），並在兩段之間插入分割線欄。視窗、欄寬預算、可見行預算、顯示列高與
+//! 折行文字仍由 [`crate::ui::viewport::derive`] 每幀推導（ADR-0011），本模組只
+//! 做「取切片、截斷、串接」，不重算折行、不動 model。
 //!
 //! 依賴方向：`ui::row` 只依 `model`、`editor` 的 `Paint`、共用 `text` 與
 //! `ui::viewport` 的切片型別，不依 `app`。
@@ -32,7 +33,14 @@ pub struct RowDisplay<'a> {
     selection: Option<(usize, usize, usize, usize)>,
     /// 編輯列的 paint（僅游標列在切片內且 Insert 時為 `Some`）。
     paint: Option<&'a Paint>,
-    /// 當幀可見欄範圍（`left..min(left + cols, MAX_COLS)`）。
+    /// 實際繪製的凍結欄範圍（`0..frozen_cols`；無凍結或尾端被裁時可空）。
+    frozen_cols: Range<usize>,
+    /// 可捲動段前綴的硬邊界（設定的凍結欄數）。
+    ///
+    /// 終端太窄時凍結段可能只畫得出一部分；前綴仍不得掃進**設定的**凍結欄
+    /// （即使它們沒被畫出來），否則被裁掉的凍結格文字會漏進可捲動段（#198）。
+    frozen_floor: usize,
+    /// 當幀可捲動欄範圍（`left..min(left + cols, MAX_COLS)`）。
     cols: Range<usize>,
     /// 使用範圍左緣（只在原點不在最左時求值；#118）。
     used_left: Option<usize>,
@@ -51,6 +59,8 @@ impl<'a> RowDisplay<'a> {
         paint: Option<&'a Paint>,
     ) -> RowDisplay<'a> {
         let left = slice.viewport.left;
+        let frozen_cols = 0..slice.viewport.frozen_cols.min(MAX_COLS);
+        let frozen_floor = sheet.frozen().cols().min(MAX_COLS);
         let cols = left..painted_end(left, slice.viewport.cols);
         // #118：使用範圍左緣每幀只求一次（O(已用格)），且原點在最左時不需要。
         let used_left = if left > 0 {
@@ -64,28 +74,49 @@ impl<'a> RowDisplay<'a> {
             cursor,
             selection,
             paint,
+            frozen_cols,
+            frozen_floor,
             cols,
             used_left,
         }
     }
 
-    /// 當幀可見欄範圍（左含、右不含）；表頭、表格欄寬與列文字共用同一份。
+    /// 凍結欄範圍（左含、右不含）；與 [`Self::cols`] 串接後才能組出表頭、
+    /// 表格欄寬與列文字。
+    pub fn frozen_cols(&self) -> Range<usize> {
+        self.frozen_cols.clone()
+    }
+
+    /// 當幀可捲動欄範圍（左含、右不含）；與 [`Self::frozen_cols`] 串接後才能
+    /// 組出表頭、表格欄寬與列文字。
     pub fn cols(&self) -> Range<usize> {
         self.cols.clone()
     }
 
-    /// 切片中第 `offset` 列（自 `viewport.top` 起算）要顯示的文字。
+    /// 切片中第 `offset` 個可捲動列（自 `viewport.top` 起算）要顯示的文字。
     ///
-    /// 長度與順序對齊 [`RowDisplay::cols`]。折行列取前 `height` 行、以 `\n`
-    /// 串接；非折行列走離屏前綴＋溢出顯示。編輯游標格回傳 paint 的截斷頭
-    /// （供溢出長度計算），繪製仍由呼叫端換成 paint 的可見硬行。
+    /// 長度與順序對齊「凍結欄 + 可捲動欄」的串接；呼叫端在兩段之間插入分割
+    /// 線格。折行列取前 `height` 行、以 `\n` 串接；非折行列走離屏前綴＋溢出
+    /// 顯示。編輯游標格回傳 paint 的截斷頭（供溢出長度計算），繪製仍由呼叫端
+    /// 換成 paint 的可見硬行。
     pub fn row(&self, offset: usize) -> Vec<String> {
         let layout = &self.slice.rows[offset];
         let row = self.slice.viewport.top + offset;
+        self.texts(row, layout)
+    }
+
+    /// 凍結列（列 `offset`，自列 0 起）要顯示的文字，格式同 [`Self::row`]。
+    pub fn frozen_row(&self, offset: usize) -> Vec<String> {
+        let layout = &self.slice.frozen[offset];
+        self.texts(offset, layout)
+    }
+
+    /// 一列的最終文字（凍結欄在前、可捲動欄在後；不含分割線格）。
+    fn texts(&self, row: usize, layout: &crate::ui::viewport::RowLayout) -> Vec<String> {
         if let Some(per_col) = &layout.wrapped {
             debug_assert_eq!(
                 per_col.len(),
-                self.cols.len(),
+                self.frozen_cols.len() + self.cols.len(),
                 "wrapped row must carry one slice per visible column"
             );
             let height = layout.height;
@@ -104,17 +135,37 @@ impl<'a> RowDisplay<'a> {
         }
 
         let merges: Vec<MergeRect> = self.sheet.merges_in_row(row).collect();
+        let mut texts = self.spill_texts(row, &merges, Vec::new(), self.frozen_cols.clone());
+        // 可捲動段的前綴只往左掃到凍結欄之後，不借用凍結格（ADR-0046 §5）。
         let prefix = self.prefix(row, &merges);
+        texts.extend(self.spill_texts(row, &merges, prefix, self.cols.clone()));
+        texts
+    }
+
+    /// 一段可見欄的溢出文字：離屏前綴 + 該段可見欄，逐段各自計算、互不借用。
+    ///
+    /// `prefix` 是該段左側的離屏來源（左到右）；凍結段沒有前綴，其右緣因此
+    /// 自然截斷。一般格與合併區域的溢出阻擋規則沿用 [`spill_row_display`]。
+    fn spill_texts(
+        &self,
+        row: usize,
+        merges: &[MergeRect],
+        prefix: Vec<(String, u16, bool)>,
+        cols: Range<usize>,
+    ) -> Vec<String> {
+        if cols.is_empty() {
+            return Vec::new();
+        }
         let prefix_len = prefix.len();
-        let mut texts = Vec::with_capacity(prefix_len + self.cols.len());
-        let mut widths = Vec::with_capacity(prefix_len + self.cols.len());
-        let mut actives = Vec::with_capacity(prefix_len + self.cols.len());
+        let mut texts = Vec::with_capacity(prefix_len + cols.len());
+        let mut widths = Vec::with_capacity(prefix_len + cols.len());
+        let mut actives = Vec::with_capacity(prefix_len + cols.len());
         for (text, width, active) in prefix {
             texts.push(text);
             widths.push(width);
             actives.push(active);
         }
-        for col in self.cols.clone() {
+        for col in cols.clone() {
             // 編輯中游標格以 paint 的截斷頭參與溢出長度計算（格內捲動：不外溢），
             // 繪製時再換為 paint 的可見硬行。
             let text = self.display_text(row, col);
@@ -127,15 +178,15 @@ impl<'a> RowDisplay<'a> {
             actives.push(self.is_active(row, col));
         }
         // 前綴 + 可見欄的合併歸屬（錨點欄；一般格為 None），供溢出阻擋。
-        let first_col = self.slice.viewport.left - prefix_len;
-        let members: Vec<Option<usize>> = (first_col..self.cols.end)
-            .map(|col| MergeRect::covering(&merges, row, col).map(|merge| merge.left))
+        let first_col = cols.start - prefix_len;
+        let members: Vec<Option<usize>> = (first_col..cols.end)
+            .map(|col| MergeRect::covering(merges, row, col).map(|merge| merge.left))
             .collect();
         // 四份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
         debug_assert_eq!(texts.len(), widths.len(), "text/width arrays must align");
         debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
         debug_assert_eq!(texts.len(), members.len(), "text/region arrays must align");
-        // 前綴只是溢出輸入的前置段，不屬於可見欄輸出。
+        // 前綴只是溢出的前置段，不屬於可見欄輸出。
         spill_row_display(&texts, &widths, &actives, &members).split_off(prefix_len)
     }
 
@@ -159,14 +210,17 @@ impl<'a> RowDisplay<'a> {
     /// 欄：本列不因離屏內容進入折行，前綴整個丟棄。回傳順序為左到右。
     fn prefix(&self, row: usize, merges: &[MergeRect]) -> Vec<(String, u16, bool)> {
         let left = self.slice.viewport.left;
-        if left == 0 {
+        // 凍結欄是硬邊界：可捲動段的前綴不往左掃進凍結段（含被裁掉的
+        // 凍結欄，#198）。
+        let floor = self.frozen_floor;
+        if left <= floor {
             return Vec::new();
         }
         let mut prefix = Vec::new();
         let mut found = false;
         // #118：起點以使用範圍與作用中欄為界，不隨遠端欄號走到第 0 欄；
         // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
-        let scan_start = self.scan_start(row);
+        let scan_start = self.scan_start(row).max(floor);
         for col in (scan_start..left.min(MAX_COLS)).rev() {
             let text = self.display_text(row, col);
             let active = self.is_active(row, col);
@@ -328,7 +382,8 @@ fn same_merged_region(owner: Option<usize>, target: Option<usize>) -> bool {
 /// 之下沒有內容；游標與 Visual 選取是唯一可能落在使用範圍外的作用中欄
 /// （ADR-0008 的阻擋規則），所以左下界取三者的最小值。三者都不在 `left`
 /// 左側時回傳 `left`，呼叫端不必掃描——成本隨內容，不隨位址空間寬度
-/// （ADR-0024 的效能契約）。
+/// （ADR-0024 的效能契約）。凍結欄數由呼叫端另行夾取（[`RowDisplay::prefix`]）：
+/// 本函式只回答內容與作用中的下界。
 ///
 /// `used_left` 是 [`RowDisplay::new`] 每幀推導一次的使用範圍左緣（空表
 /// `None`）。本函式不接收工作表，因此不會逐列重掃已用格。殘餘成本誠實揭露：
@@ -363,13 +418,21 @@ mod tests {
 
     /// 單列、非折行的切片（高度 1、無折行文字）。
     fn flat(top: usize, left: usize, cols: usize, rows: usize) -> Slice {
+        flat_frozen(top, left, cols, 0, rows)
+    }
+
+    /// 單列、非折行的凍結切片（`frozen_cols` 個凍結欄 + `cols` 個可捲動欄）。
+    fn flat_frozen(top: usize, left: usize, cols: usize, frozen_cols: usize, rows: usize) -> Slice {
         Slice {
             viewport: Viewport {
                 top,
                 left,
                 lines: rows,
                 cols,
+                frozen_rows: 0,
+                frozen_cols,
             },
+            frozen: Vec::new(),
             rows: (0..rows)
                 .map(|_| RowLayout {
                     height: 1,
@@ -522,6 +585,119 @@ mod tests {
     }
 
     #[test]
+    fn frozen_right_edge_truncates_and_does_not_leak_right() {
+        // A1 超寬文字：凍結段的 A 只能溢出到同一段的 B，B 右緣硬截斷；
+        // 可捲動段 C/D 不得借用凍結格的文字（ADR-0046 §5）。
+        let mut ws = Worksheet::new("S");
+        ws.set_frozen(crate::model::FrozenPanes::new(0, 2)).unwrap();
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat_frozen(0, 2, 2, 2, 1);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec![
+                "0123456789AB".to_string(),
+                "CDEFGHIJKLMN".to_string(),
+                String::new(),
+                String::new()
+            ]
+        );
+        // 對照：同樣四欄但不凍結時，A 會一路溢出到 C、D。
+        let plain = flat(0, 0, 4, 1);
+        let spilled = RowDisplay::new(&ws, &plain, (9, 0), None, None).row(0);
+        assert_eq!(
+            spilled[2], "OPQRSTUVWXYZ",
+            "without a divider the spill goes on"
+        );
+    }
+
+    #[test]
+    fn scrollable_prefix_stops_at_the_frozen_column_edge() {
+        // C1 是隱藏的非凍結欄（left=3 之前的 C），可捲動段的 D/E 可以承接它；
+        // 凍結段 A/B 的內容不算來源。
+        let mut ws = Worksheet::new("S");
+        ws.set_frozen(crate::model::FrozenPanes::new(0, 2)).unwrap();
+        ws.set(
+            0,
+            2,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat_frozen(0, 3, 2, 2, 1);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec![
+                String::new(),
+                String::new(),
+                "CDEFGHIJKLMN".to_string(),
+                "OPQRSTUVWXYZ".to_string()
+            ],
+            "the hidden scrollable column C feeds D/E; frozen A/B stay empty"
+        );
+
+        // 同一段文字在凍結欄 A：只在凍結段內溢出，D/E 不得承接。
+        let mut frozen_source = Worksheet::new("S");
+        frozen_source
+            .set_frozen(crate::model::FrozenPanes::new(0, 2))
+            .unwrap();
+        frozen_source
+            .set(
+                0,
+                0,
+                Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            )
+            .unwrap();
+        let out = RowDisplay::new(&frozen_source, &slice, (9, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec![
+                "0123456789AB".to_string(),
+                "CDEFGHIJKLMN".to_string(),
+                String::new(),
+                String::new()
+            ]
+        );
+    }
+
+    #[test]
+    fn clipped_frozen_columns_do_not_feed_the_scrollable_prefix() {
+        // 設定凍結 A/B，但終端只畫得出 A（B 在凍結段尾端被裁、left=2）。
+        // B 的文字不得成為可捲動段 C/D 的前綴來源。
+        let mut ws = Worksheet::new("S");
+        ws.set_frozen(crate::model::FrozenPanes::new(0, 2)).unwrap();
+        ws.set(
+            0,
+            1,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat_frozen(0, 2, 2, 1, 1);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        assert_eq!(
+            out,
+            vec![String::new(), String::new(), String::new()],
+            "the clipped frozen column must not leak into C/D"
+        );
+        // 對照：可捲動段自己的離屏欄仍可當前綴（left=3 時的 C）。
+        ws.set_frozen(crate::model::FrozenPanes::NONE).unwrap();
+        ws.set(
+            0,
+            2,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat_frozen(0, 3, 2, 0, 1);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        assert_eq!(out[0], "CDEFGHIJKLMN", "hidden scrollable C still feeds D");
+    }
+
+    #[test]
     fn offscreen_editing_cursor_prefix_uses_paint_head() {
         // 游標格捲出左緣且正在編輯（#133）：離屏前綴也取 paint 截斷頭，
         // 模型原文不得從編輯格溢進可見空欄。
@@ -550,7 +726,10 @@ mod tests {
                 left: 2,
                 lines: 1,
                 cols: 3,
+                frozen_rows: 0,
+                frozen_cols: 0,
             },
+            frozen: Vec::new(),
             rows: vec![RowLayout {
                 height: 2,
                 wrapped: Some(vec![

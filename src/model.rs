@@ -468,6 +468,44 @@ fn civil_date(days: i64) -> Option<String> {
     is_valid_date(&text).then_some(text)
 }
 
+/// 凍結窗格（#198）：以固定列數／欄數把工作表分成凍結段與可捲動區。
+///
+/// 每張工作表各自記住，屬檢視狀態：不進檔案內容、不影響未存檔變更，但隨
+/// `Worksheet` 進 undo 快照。分割線是「固定列數／欄數」，結構操作不移動它。
+/// `rows == 0` 或 `cols == 0` 表示該軸沒有分割線。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrozenPanes {
+    /// 分割線以上的列數。
+    rows: usize,
+    /// 分割線以左的欄數。
+    cols: usize,
+}
+
+impl FrozenPanes {
+    /// 不凍結。
+    pub const NONE: Self = Self { rows: 0, cols: 0 };
+
+    /// 以列數、欄數建立（不驗證；寫入走 [`Worksheet::set_frozen`]）。
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Self { rows, cols }
+    }
+
+    /// 凍結列數。
+    pub fn rows(self) -> usize {
+        self.rows
+    }
+
+    /// 凍結欄數。
+    pub fn cols(self) -> usize {
+        self.cols
+    }
+
+    /// 是否兩軸都沒有分割線。
+    pub fn is_empty(self) -> bool {
+        self.rows == 0 && self.cols == 0
+    }
+}
+
 /// 合併區域：一個矩形（四邊皆含、0-based）。
 ///
 /// **錨點格**是左上格，也是唯一持有內容的格；其餘**覆蓋格**恆為空。
@@ -523,6 +561,19 @@ impl MergeRect {
     /// 是否與 `left..=right` 的欄區間相交（不看列；欄集合擴張與約束共用）。
     pub(crate) fn intersects_columns(&self, left: usize, right: usize) -> bool {
         self.left <= right && left <= self.right
+    }
+
+    /// 是否跨過凍結分割線（#198）：分割線是「固定列數／欄數」，在上方／左方
+    /// 有內容、下方／右方也有內容即跨線。
+    ///
+    /// 凍結數為 0 的軸沒有分割線，永不跨線。合併區域不得跨線，否則內容只
+    /// 存在錨點、另一段會是無意義的空白（ADR-0046 §6）。
+    pub fn crosses_freeze(&self, frozen: FrozenPanes) -> bool {
+        let rows = frozen.rows();
+        let cols = frozen.cols();
+        let crosses_rows = rows > 0 && self.top < rows && rows <= self.bottom;
+        let crosses_cols = cols > 0 && self.left < cols && cols <= self.right;
+        crosses_rows || crosses_cols
     }
 
     /// 兩矩形的聯集 bounding box（擴張吸收與選取擴張共用）。
@@ -663,6 +714,8 @@ pub struct Worksheet {
     col_widths: HashMap<usize, u16>,
     /// 列高覆寫（缺省為 [`DEFAULT_ROW_HEIGHT`]）。
     row_heights: HashMap<usize, u16>,
+    /// 凍結窗格（檢視狀態，不是檔案內容）。
+    frozen: FrozenPanes,
     /// 合併區域（不重疊、已排序；錨點唯一持有內容，ADR-0038）。
     merges: Vec<MergeRect>,
 }
@@ -675,6 +728,7 @@ impl Worksheet {
             cells: HashMap::new(),
             col_widths: HashMap::new(),
             row_heights: HashMap::new(),
+            frozen: FrozenPanes::NONE,
             merges: Vec::new(),
         }
     }
@@ -1001,6 +1055,35 @@ impl Worksheet {
         })
     }
 
+    /// 結構調整會把某個合併區域推過凍結分割線時，回傳平移後的那個區域。
+    ///
+    /// 凍結數固定、區域整區平移（[`Self::shift_merges`] 同一條規則），所以
+    /// 一次搬移就可能讓原本在同一側的區域跨線。primitive 必須在搬格前拒絕，
+    /// 維持「合併不跨分割線」的不變量（ADR-0046 §6）。
+    fn merge_shift_crossing_freeze(
+        &self,
+        axis: MergeAxis,
+        insert: bool,
+        at: usize,
+    ) -> Option<MergeRect> {
+        if self.frozen.is_empty() {
+            return None;
+        }
+        self.merges.iter().find_map(|merge| {
+            let mut shifted = *merge;
+            let (start, _) = axis.span(&shifted);
+            let delta = match (insert, start >= at) {
+                (true, true) => Some(1),
+                (false, true) => (start > at).then_some(-1),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                axis.shift(&mut shifted, delta);
+            }
+            shifted.crosses_freeze(self.frozen).then_some(shifted)
+        })
+    }
+
     /// 依結構調整平移合併區域（#173）：整區同向移動，不切開、不縮放。
     ///
     /// 插入時 `start >= at` 的區域 +1；刪除時 `start > at` 的區域 -1；其餘不
@@ -1054,6 +1137,36 @@ impl Worksheet {
             .get(&row)
             .copied()
             .unwrap_or(DEFAULT_ROW_HEIGHT)
+    }
+
+    /// 凍結窗格（列數、欄數；每張工作表各自記住，#198）。
+    pub fn frozen(&self) -> FrozenPanes {
+        self.frozen
+    }
+
+    /// 設定凍結窗格（以格游標為分割點；每軸可獨立為 0）。
+    ///
+    /// 凍結數是固定列數／欄數，不是座標：結構操作不移動分割線。至少留一列／
+    /// 一欄在可捲動區，故上限是 [`MAX_ROWS`] - 1／[`MAX_COLS`] - 1；超界回
+    /// [`ModelError::OutOfBounds`]（呼叫端傳游標座標，正常不會走到）。既有
+    /// 合併區域跨過新分割線時回 [`ModelError::FreezeCut`]（ADR-0046 §6）。
+    /// 屬檢視狀態：不進檔案內容、不影響未存檔變更，但進 undo 快照。
+    pub fn set_frozen(&mut self, frozen: FrozenPanes) -> Result<(), ModelError> {
+        if frozen.rows() >= MAX_ROWS || frozen.cols() >= MAX_COLS {
+            return Err(ModelError::OutOfBounds {
+                row: frozen.rows(),
+                col: frozen.cols(),
+            });
+        }
+        if let Some(merge) = self
+            .merges
+            .iter()
+            .find(|merge| merge.crosses_freeze(frozen))
+        {
+            return Err(ModelError::FreezeCut(*merge));
+        }
+        self.frozen = frozen;
+        Ok(())
     }
 
     /// 設欄寬（下限夾取至 [`MIN_COL_WIDTH`]，無上限，超界欄回 `Err`）。
@@ -1128,6 +1241,9 @@ impl Worksheet {
         if let Some(merge) = self.merge_cut(MergeAxis::Row, true, at) {
             return Err(ModelError::MergeCut(merge));
         }
+        if let Some(merge) = self.merge_shift_crossing_freeze(MergeAxis::Row, true, at) {
+            return Err(ModelError::FreezeCut(merge));
+        }
         if self
             .cells
             .keys()
@@ -1190,6 +1306,9 @@ impl Worksheet {
         if let Some(merge) = self.merge_cut(MergeAxis::Row, false, at) {
             return Err(ModelError::MergeCut(merge));
         }
+        if let Some(merge) = self.merge_shift_crossing_freeze(MergeAxis::Row, false, at) {
+            return Err(ModelError::FreezeCut(merge));
+        }
         let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
         let mut to_remove: Vec<(usize, usize)> = Vec::new();
         for ((r, c), cell) in self.cells.iter() {
@@ -1236,6 +1355,9 @@ impl Worksheet {
         }
         if let Some(merge) = self.merge_cut(MergeAxis::Col, true, at) {
             return Err(ModelError::MergeCut(merge));
+        }
+        if let Some(merge) = self.merge_shift_crossing_freeze(MergeAxis::Col, true, at) {
+            return Err(ModelError::FreezeCut(merge));
         }
         if self
             .cells
@@ -1293,6 +1415,9 @@ impl Worksheet {
         }
         if let Some(merge) = self.merge_cut(MergeAxis::Col, false, at) {
             return Err(ModelError::MergeCut(merge));
+        }
+        if let Some(merge) = self.merge_shift_crossing_freeze(MergeAxis::Col, false, at) {
+            return Err(ModelError::FreezeCut(merge));
         }
         let mut moved: Vec<((usize, usize), Cell)> = Vec::new();
         let mut to_remove: Vec<(usize, usize)> = Vec::new();
@@ -1550,6 +1675,11 @@ impl Workbook {
         };
         // 擴張吸收：選取與所有相交區域的聯集，重複到不再擴張（固定點）。
         let rect = worksheet.expand_to_merges(bounds);
+        // 合併不得跨過凍結分割線（#198）：既有區域都在同一側，吸收後仍同側；
+        // 新區域本身跨線才拒絕。守門放在 model，直接呼叫也不漏。
+        if rect.crosses_freeze(worksheet.frozen()) {
+            return Err(ModelError::MergeCrossesFreeze(rect));
+        }
         let absorbed: Vec<MergeRect> = worksheet
             .merges()
             .iter()
@@ -1733,6 +1863,10 @@ pub enum ModelError {
     InvalidMerge(MergeRect),
     /// 建立合併後的全簿面積會超過 [`MAX_MERGED_AREA`]（#170）。
     MergeTooLarge { area: usize },
+    /// 凍結分割線會切開合併區域，或結構調整會把合併區域推過分割線（#198）。
+    FreezeCut(MergeRect),
+    /// 新合併區域會跨過凍結分割線（#198）。
+    MergeCrossesFreeze(MergeRect),
 }
 
 impl fmt::Display for ModelError {
@@ -1753,6 +1887,12 @@ impl fmt::Display for ModelError {
             Self::InvalidMerge(merge) => write!(f, "合併區域 {} 無效", merge.to_a1()),
             Self::MergeTooLarge { area } => {
                 write!(f, "合併後總面積 {area} 格超過上限 {MAX_MERGED_AREA} 格")
+            }
+            Self::FreezeCut(merge) => {
+                write!(f, "凍結分割線會切開合併區域 {}", merge.to_a1())
+            }
+            Self::MergeCrossesFreeze(merge) => {
+                write!(f, "合併不能跨過凍結分割線：{}", merge.to_a1())
             }
         }
     }
@@ -1841,6 +1981,44 @@ mod tests {
         ws.set_col_width(200, 20).unwrap();
         ws.set_row_height(300, 5).unwrap();
         assert_eq!(ws.used_range(), None);
+    }
+
+    #[test]
+    fn frozen_panes_are_counts_bounded_to_leave_a_scrollable_cell() {
+        // #198：凍結是固定列數／欄數，每軸可獨立；至少留一列一欄可捲動，
+        // 所以上限是 grid 上限 - 1。
+        let mut ws = Worksheet::new("S");
+        assert_eq!(ws.frozen(), FrozenPanes::NONE, "預設不凍結");
+
+        ws.set_frozen(FrozenPanes::new(2, 3)).unwrap();
+        assert_eq!(ws.frozen(), FrozenPanes::new(2, 3));
+        ws.set_frozen(FrozenPanes::new(0, 3)).unwrap();
+        assert_eq!(ws.frozen(), FrozenPanes::new(0, 3), "只凍結欄");
+
+        assert!(
+            ws.set_frozen(FrozenPanes::new(MAX_ROWS, 0)).is_err(),
+            "不得吃掉整個可捲動區"
+        );
+        assert!(ws.set_frozen(FrozenPanes::new(0, MAX_COLS)).is_err());
+        ws.set_frozen(FrozenPanes::new(MAX_ROWS - 1, MAX_COLS - 1))
+            .unwrap();
+        assert_eq!(ws.frozen(), FrozenPanes::new(MAX_ROWS - 1, MAX_COLS - 1));
+
+        ws.set_frozen(FrozenPanes::NONE).unwrap();
+        assert!(ws.frozen().is_empty(), "清除");
+    }
+
+    #[test]
+    fn frozen_panes_survive_structural_changes() {
+        // #198：分割線是固定列數／欄數，不隨內容移動；結構操作只搬格與尺寸。
+        let mut ws = Worksheet::new("S");
+        ws.set(5, 5, Cell::from_input("x")).unwrap();
+        ws.set_frozen(FrozenPanes::new(2, 2)).unwrap();
+        ws.insert_row(0).unwrap();
+        ws.delete_col(0).unwrap();
+        ws.insert_col(3).unwrap();
+        ws.delete_row(0).unwrap();
+        assert_eq!(ws.frozen(), FrozenPanes::new(2, 2));
     }
 
     #[test]
@@ -2980,6 +3158,83 @@ mod tests {
             &[MergeRect::new(0, 0, 0, 2)],
             "pasting values never changes the merge structure"
         );
+    }
+
+    // ---- 凍結分割線（#198） ----
+
+    #[test]
+    fn merge_rects_report_the_split_lines_they_cross() {
+        // 合併不得跨分割線；凍結數是線的位置，0 表示該軸沒有線。
+        let rect = MergeRect::new(1, 1, 3, 3);
+        for (rows, cols) in [(0, 0), (1, 1), (1, 4), (4, 1)] {
+            assert!(
+                !rect.crosses_freeze(FrozenPanes::new(rows, cols)),
+                "rows={rows} cols={cols}"
+            );
+        }
+        for (rows, cols) in [(2, 0), (0, 2), (3, 3), (2, 2)] {
+            assert!(
+                rect.crosses_freeze(FrozenPanes::new(rows, cols)),
+                "rows={rows} cols={cols}"
+            );
+        }
+        // 線貼在區域邊緣不算跨線（整區在上／下、左／右同一側）。
+        assert!(!MergeRect::new(0, 0, 1, 1).crosses_freeze(FrozenPanes::new(2, 0)));
+        assert!(!MergeRect::new(2, 0, 3, 1).crosses_freeze(FrozenPanes::new(2, 0)));
+        assert!(!MergeRect::new(0, 2, 1, 3).crosses_freeze(FrozenPanes::new(0, 2)));
+    }
+
+    #[test]
+    fn setting_a_freeze_that_cuts_a_merge_is_refused_and_names_the_region() {
+        // 凍結在合併區域內部（列 1 落 A1:A3）時拒絕，且不改變凍結狀態。
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("anchor")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 0, 2, 0)]);
+        let error = ws.set_frozen(FrozenPanes::new(1, 0)).unwrap_err();
+        assert!(
+            matches!(&error, ModelError::FreezeCut(merge) if *merge == MergeRect::new(0, 0, 2, 0))
+        );
+        assert_eq!(error.to_string(), "凍結分割線會切開合併區域 A1:A3");
+        assert!(ws.frozen().is_empty(), "refused freeze writes nothing");
+    }
+
+    #[test]
+    fn merge_selection_cannot_cross_the_split() {
+        // #198：`merge_selection` 自己守門；跨線的選取回類型化拒絕且不留區域。
+        let mut wb = Workbook::new();
+        wb.sheets[0]
+            .set_frozen(FrozenPanes::new(2, 2))
+            .expect("freeze");
+        let error = wb
+            .merge_selection(0, MergeRect::new(1, 1, 2, 2))
+            .expect_err("crossing selection must be refused");
+        assert!(
+            matches!(error, ModelError::MergeCrossesFreeze(_)),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), "合併不能跨過凍結分割線：B2:C3");
+        assert_eq!(wb.sheets[0].merges(), &[], "refused merge writes nothing");
+        // 同一側的合併照常成立。
+        wb.merge_selection(0, MergeRect::new(2, 2, 3, 3))
+            .expect("same-side merge")
+            .expect("non-noop");
+        assert_eq!(wb.sheets[0].merges(), &[MergeRect::new(2, 2, 3, 3)]);
+    }
+
+    #[test]
+    fn structural_shifts_cannot_push_a_merge_across_the_split() {
+        // 凍結 2 列、合併 A1:A2 在凍結側；在最上方插一列會把它推到 A2:A3、
+        // 跨過分割線，因此拒絕且活頁簿不留任何改動。
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("anchor")).unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 0, 1, 0)]);
+        ws.set_frozen(FrozenPanes::new(2, 0)).unwrap();
+        let before = ws.clone();
+        let error = ws.insert_row(0).unwrap_err();
+        assert!(matches!(error, ModelError::FreezeCut(_)), "{error}");
+        assert_eq!(ws, before, "refused shift writes nothing");
+        // 插在第 2 列（凍結線之下）不影響線上的區域。
+        ws.insert_row(2).unwrap();
     }
 
     // ---- 合併區域的結構調整（#173） ----

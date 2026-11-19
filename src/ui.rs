@@ -31,11 +31,18 @@ use self::viewport::{COLUMN_SPACING, Slice};
 pub const ROW_HEADER_W: u16 = 5;
 /// 表格外框佔寬（左右 `Borders::ALL` 各 1）。
 pub const TABLE_BORDER_W: u16 = 2;
+/// 凍結分割線欄寬（#198）：垂直分割線佔一欄，水平分割線佔一列。
+pub const DIVIDER_W: u16 = 1;
 /// 固定開銷（行首欄 + 外框）。
 pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
 
 /// 硬換行佔位字形：作用格的 paint 與範圍編輯的單列預覽共用（顯示寬 1）。
 const BREAK_GLYPH: &str = "⏎";
+
+/// 凍結分割線字形（#198）：垂直線、水平線、交角。
+const VERTICAL_DIVIDER: &str = "│";
+const HORIZONTAL_DIVIDER: &str = "─";
+const CROSS_DIVIDER: &str = "┼";
 
 /// 搜尋命中格底色（#162）：深綠，避免亮綠底把終端預設前景洗淡。
 const SEARCH_HIT_BG: Color = Color::Rgb(0, 95, 0);
@@ -335,7 +342,8 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         .sheet
         .min(state.workbook.sheets.len().saturating_sub(1));
     // 視窗與列切片由 `app` 每幀推導一次（ADR-0011）；此處只畫，不重算、不夾取。
-    let top = state.slice.viewport.top;
+    let viewport = state.slice.viewport;
+    let top = viewport.top;
     let sheet = &state.workbook.sheets[si];
     let sheet_total = state.workbook.sheet_count();
     let sheet_name: &str = state
@@ -363,8 +371,12 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
 
     // 編輯列的 paint 每幀只算一次：列的溢出長度（head）與格內繪製共用同一份。
     let paint = state.editor.and_then(|editor| {
-        let offset = state.cursor_row.checked_sub(top)?;
-        let height = state.slice.rows.get(offset)?.height;
+        let height = if state.cursor_row < viewport.frozen_rows {
+            state.slice.frozen.get(state.cursor_row)?.height
+        } else {
+            let offset = state.cursor_row.checked_sub(top)?;
+            state.slice.rows.get(offset)?.height
+        };
         Some(editor.paint(sheet.col_width(state.cursor_col) as usize, height))
     });
     // 每列顯示文字由 `ui::row` 每幀推導一次（ADR-0030）；本層只做樣式與模式覆蓋。
@@ -375,23 +387,68 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         Some(state.footprint.bounds()),
         paint.as_ref(),
     );
+    let frozen_cols = display.frozen_cols();
     let cols = display.cols();
+    let has_col_divider = state.slice.has_col_divider();
+    let frozen_len = frozen_cols.len();
+    // 可見欄的串接順序：凍結欄、分割線欄、可捲動欄（2×2 由串接自然形成）。
+    let visible_cols: Vec<usize> = frozen_cols.chain(cols).collect();
 
     let mut header = vec![CellWidget::from("")];
-    for c in cols.clone() {
+    for (index, c) in visible_cols.iter().copied().enumerate() {
+        if has_col_divider && index == frozen_len {
+            header.push(CellWidget::from(VERTICAL_DIVIDER));
+        }
         header.push(CellWidget::from(col_name(c)));
     }
+    // 凍結列之後、可捲動列之前的一列：水平分割線（`─`；交角 `┼`）。
+    let divider_row = || {
+        let mut cells = vec![CellWidget::from(
+            HORIZONTAL_DIVIDER.repeat(ROW_HEADER_W as usize),
+        )];
+        for (index, c) in visible_cols.iter().copied().enumerate() {
+            if has_col_divider && index == frozen_len {
+                cells.push(CellWidget::from(CROSS_DIVIDER));
+            }
+            cells.push(CellWidget::from(
+                HORIZONTAL_DIVIDER.repeat(sheet.col_width(c) as usize),
+            ));
+        }
+        Row::new(cells).height(DIVIDER_W)
+    };
     let mut table_rows: Vec<Row> = vec![Row::new(header)];
-    for (offset, layout) in state.slice.rows.iter().enumerate() {
-        let r = top + offset;
-        let h = layout.height;
+    let frozen_rows = state.slice.frozen.len();
+    let has_row_divider = state.slice.has_row_divider();
+    let data_rows = state.slice.data_row_count();
+    for offset in 0..data_rows {
+        if has_row_divider && offset == frozen_rows {
+            table_rows.push(divider_row());
+        }
+        let Some(drawn) = state.slice.data_row(offset) else {
+            debug_assert!(false, "data_row must cover every drawn row");
+            continue;
+        };
+        let r = drawn.row;
+        let h = drawn.layout.height;
         let editing_row = state.editor.is_some() && r == state.cursor_row;
         // 顯示文字由 `ui::row` 每列推導（ADR-0030）；本層只做樣式與模式覆蓋。
-        let texts = display.row(offset);
+        let texts = if drawn.frozen {
+            display.frozen_row(offset)
+        } else {
+            display.row(offset - frozen_rows)
+        };
+        let mut cells = vec![CellWidget::from((r + 1).to_string())];
         // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
         let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
-        let mut cells = vec![CellWidget::from((r + 1).to_string())];
-        for (text, c) in texts.into_iter().zip(cols.clone()) {
+        for (index, (text, c)) in texts
+            .into_iter()
+            .zip(visible_cols.iter().copied())
+            .enumerate()
+        {
+            // 凍結欄與可捲動欄之間是垂直分割線（`│`）。
+            if index == frozen_len && has_col_divider {
+                cells.push(CellWidget::from(VERTICAL_DIVIDER));
+            }
             let region = MergeRect::covering(&row_merges, r, c);
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
             // 游標塗滿整個合併矩形（ADR-0038 §6）；選取色由足跡決定（#187）。
@@ -441,9 +498,18 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         }
         table_rows.push(Row::new(cells).height(h as u16));
     }
+    // 可捲動段沒有可見列時（極矮終端），分割線仍畫在凍結段之後。
+    if has_row_divider && frozen_rows >= data_rows {
+        table_rows.push(divider_row());
+    }
 
-    let mut widths = vec![Constraint::Length(5)];
-    widths.extend(cols.clone().map(|c| Constraint::Length(sheet.col_width(c))));
+    let mut widths = vec![Constraint::Length(ROW_HEADER_W)];
+    for (index, c) in visible_cols.iter().copied().enumerate() {
+        if has_col_divider && index == frozen_len {
+            widths.push(Constraint::Length(DIVIDER_W));
+        }
+        widths.push(Constraint::Length(sheet.col_width(c)));
+    }
     let mut table_state = TableState::default();
     // #91：標題列顯示檔名 basename；沒有存檔目標顯示「未命名」。
     let title = match &state.file_name {

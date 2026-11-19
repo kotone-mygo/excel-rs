@@ -176,10 +176,13 @@ mod tests {
             .expect("in-bounds");
         let baseline = file_content(&wb);
 
-        // 只改欄寬與列高：檔案內容不變。
+        // 只改欄寬、列高與凍結窗格：檔案內容不變（#198）。
         let mut view_only = wb.clone();
         view_only.sheets[0].set_col_width(0, 30).expect("in-bounds");
         view_only.sheets[0].set_row_height(3, 7).expect("in-bounds");
+        view_only.sheets[0]
+            .set_frozen(crate::model::FrozenPanes::new(2, 2))
+            .expect("in-bounds");
         assert_eq!(file_content(&view_only), baseline);
     }
 
@@ -461,6 +464,17 @@ mod tests {
         assert!(diff.seed(&view).is_empty(), "檢視狀態不得產生重算種子");
         assert_ne!(view, before, "檢視狀態仍是活頁簿差異");
         assert_eq!(file_content(&view), content);
+
+        // 凍結窗格單獨變更：同樣空差分（#198）。
+        let mut frozen = before.clone();
+        frozen.sheets[0]
+            .set_frozen(crate::model::FrozenPanes::new(2, 3))
+            .expect("in-bounds");
+        let diff = stale_diff(&before, &frozen);
+        assert!(diff.is_empty(), "凍結不得造成陳舊");
+        assert!(diff.seed(&frozen).is_empty(), "凍結不得產生重算種子");
+        assert_ne!(frozen, before, "凍結是活頁簿上的檢視狀態差異");
+        assert_eq!(file_content(&frozen), content, "凍結不是檔案內容");
     }
 
     #[test]

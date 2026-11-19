@@ -29,8 +29,9 @@ use crate::marks::{MarkTarget, Marks};
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, MAX_COLS,
-    MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, Worksheet, col_name,
+    Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Formula, FrozenPanes,
+    MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook, Worksheet,
+    col_name,
 };
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::save::{Loss, Prepared, SaveDisclosure, SavePlan, SaveRefusal, SaveRequest, Saved};
@@ -623,6 +624,15 @@ fn merge_status(applied: MergeApplied) -> String {
             applied.rect.to_a1(),
             applied.cleared
         )
+    }
+}
+
+/// 凍結成功的狀態文字（#198）：只列非零的軸，`FrozenPanes::NONE` 不會走到。
+fn frozen_status(frozen: FrozenPanes) -> String {
+    match (frozen.rows(), frozen.cols()) {
+        (0, cols) => format!("凍結 {cols} 欄"),
+        (rows, 0) => format!("凍結 {rows} 列"),
+        (rows, cols) => format!("凍結 {rows} 列、{cols} 欄"),
     }
 }
 
@@ -1411,6 +1421,19 @@ impl AppState {
     #[cfg(test)]
     pub fn row_height(&self, row: usize) -> u16 {
         self.workbook().sheets[self.sheet()].row_height(row)
+    }
+
+    /// 作用中工作表的凍結窗格（測試查詢；列數、欄數）。
+    #[cfg(test)]
+    pub fn frozen(&self) -> (usize, usize) {
+        let frozen = self.workbook().sheets[self.sheet()].frozen();
+        (frozen.rows(), frozen.cols())
+    }
+
+    /// 作用中工作表的合併區域數（測試查詢）。
+    #[cfg(test)]
+    pub fn merged_count(&self) -> usize {
+        self.workbook().sheets[self.sheet()].merges().len()
     }
 
     /// 情境 hook：把原始 [`crate::model::Cell`] 寫到作用中工作表的指定格。
@@ -2385,6 +2408,46 @@ impl AppState {
             state.set_status(unmerge_status(&removed));
             Ok(())
         })
+    }
+
+    /// `:freeze`／`:freeze off`（#198）：以格游標為分割點凍結列與欄。
+    ///
+    /// 分割點取吸附後的游標（覆蓋格回錨點；不動選取、不需要新按鍵）。游標在
+    /// A1 時拒絕——那等於沒凍結；分割線會切開既有合併區域時也拒絕並指出該
+    /// 區域。凍結是每張工作表各自的檢視狀態：一次提交、可 `u` 還原、不進
+    /// 檔案內容。
+    fn exec_freeze(&mut self, rest: &str) {
+        let sheet = self.sheet();
+        match rest {
+            "" => {
+                let (rows, cols) = self.snap_position(self.cursor_row, self.cursor_col);
+                if rows == 0 && cols == 0 {
+                    self.report_error("游標在 A1 時不能凍結".to_string());
+                    return;
+                }
+                let frozen = FrozenPanes::new(rows, cols);
+                let message = frozen_status(frozen);
+                // 跨線合併由 `model` 拒絕（[`crate::model::ModelError::FreezeCut`]），
+                // 提交接縫還原快照並把區域顯示在狀態列。
+                self.commit("凍結窗格", move |state| {
+                    state.document.workbook_mut().sheets[sheet]
+                        .set_frozen(frozen)
+                        .map_err(|error| error.to_string())?;
+                    state.set_status(message);
+                    Ok(())
+                });
+            }
+            "off" => {
+                self.commit("取消凍結", move |state| {
+                    state.document.workbook_mut().sheets[sheet]
+                        .set_frozen(FrozenPanes::NONE)
+                        .map_err(|error| error.to_string())?;
+                    state.set_status("已取消凍結".to_string());
+                    Ok(())
+                });
+            }
+            _ => self.report_error("用法：:freeze | :freeze off".to_string()),
+        }
     }
 
     /// 命令列 `:merge`：Visual（命令輸入前的選取）才合併；Normal 拒絕（#170）。
@@ -4752,6 +4815,10 @@ impl AppState {
                 });
                 head == "wq" && edge == SaveEdge::Wrote
             }
+            "freeze" => {
+                self.exec_freeze(&rest);
+                false
+            }
             "merge" | "unmerge" => {
                 if rest.is_empty() {
                     if head == "merge" {
@@ -4796,6 +4863,7 @@ impl AppState {
                      :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
                      :mark <a-z>、:delmark <a-z>、:marks 書籤 | \
                      :g= 使用範圍自動適寬 | \
+                     :freeze 凍結窗格、:freeze off 取消凍結 | \
                      :merge 合併選取、:unmerge 取消合併、:fill 填滿選取 | \
                      :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
                      / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
@@ -5695,12 +5763,20 @@ impl AppState {
     }
 
     /// 滾輪水平自由捲動（ADR-0022）：一次一欄，夾在合法欄範圍。
+    ///
+    /// 凍結欄是硬下界（#198）：往左捲不會把凍結欄捲走。
     fn scroll_viewport_cols(&mut self, right: bool) {
-        let left = self.viewport.left.min(MAX_COLS - 1);
+        let floor = self
+            .workbook()
+            .sheets
+            .get(self.sheet())
+            .map_or(0, |sheet| sheet.frozen().cols())
+            .min(MAX_COLS - 1);
+        let left = self.viewport.left.clamp(floor, MAX_COLS - 1);
         self.viewport.left = if right {
             (left + 1).min(MAX_COLS - 1)
         } else {
-            left.saturating_sub(1)
+            left.saturating_sub(1).max(floor)
         };
     }
 

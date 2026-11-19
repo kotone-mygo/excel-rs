@@ -8,14 +8,17 @@
 use std::cell::Cell;
 use std::cell::{OnceCell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ratatui::layout::Rect;
 
 use crate::editor::EditRow;
-use crate::model::{MAX_COLS, MAX_ROWS, MergeRect, Worksheet};
+use crate::model::{MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Worksheet};
 use crate::text::split_at_display_width;
 
-use super::{GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices};
+use super::{
+    DIVIDER_W, GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices,
+};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
@@ -23,24 +26,30 @@ pub const COLUMN_SPACING: u16 = 1;
 /// 跨幀保留的視窗與捲動錨點（[`derive`] 的輸入與輸出）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport {
-    /// 列原點。
+    /// 可捲動區的列原點（下界是凍結列數）。
     pub top: usize,
-    /// 欄原點。
+    /// 可捲動區的欄原點（下界是凍結欄數）。
     pub left: usize,
-    /// 可見行預算。
+    /// 可捲動區的可見行預算。
     pub lines: usize,
-    /// 可見欄預算。
+    /// 可捲動區的可見欄預算。
     pub cols: usize,
+    /// 實際繪製的凍結列數（凍結設定經終端高度裁切後）。
+    pub frozen_rows: usize,
+    /// 實際繪製的凍結欄數（凍結設定經終端寬度裁切後）。
+    pub frozen_cols: usize,
 }
 
 impl Default for Viewport {
-    /// 首幀前的預設預算（原點 0/0，20 行 × 8 欄）。
+    /// 首幀前的預設預算（原點 0/0，20 行 × 8 欄，無凍結）。
     fn default() -> Self {
         Self {
             top: 0,
             left: 0,
             lines: 20,
             cols: 8,
+            frozen_rows: 0,
+            frozen_cols: 0,
         }
     }
 }
@@ -85,46 +94,122 @@ pub struct RowLayout {
 pub struct Slice {
     /// 當幀視窗。
     pub viewport: Viewport,
-    /// 自 `viewport.top` 起、長度為 `min(lines, MAX_ROWS - top)` 的列。
+    /// 凍結列切片（列 0 起、長度為 `viewport.frozen_rows`）。
+    pub frozen: Vec<RowLayout>,
+    /// 自 `viewport.top` 起、長度為 `min(lines, MAX_ROWS - top)` 的可捲動列。
     pub rows: Vec<RowLayout>,
+}
+
+/// 切片中的一個繪製列：絕對列號、是否屬凍結段、該列的配置。
+#[derive(Debug, Clone, Copy)]
+pub struct VisibleRow<'a> {
+    /// 絕對列號。
+    pub row: usize,
+    /// 是否屬凍結段（`false` 表示可捲動段）。
+    pub frozen: bool,
+    /// 該列的顯示配置。
+    pub layout: &'a RowLayout,
+}
+
+impl Slice {
+    /// 是否有水平分割線列（凍結列與可捲動列之間）。
+    pub fn has_row_divider(&self) -> bool {
+        !self.frozen.is_empty()
+    }
+
+    /// 是否有垂直分割線欄（凍結欄與可捲動欄之間）。
+    pub fn has_col_divider(&self) -> bool {
+        self.viewport.frozen_cols > 0
+    }
+
+    /// 第 `offset` 個繪製列（0 起；凍結列在前、可捲動列在後）。
+    ///
+    /// 水平分割線列不在其中：它由 [`crate::ui::draw`] 產生。
+    pub fn data_row(&self, offset: usize) -> Option<VisibleRow<'_>> {
+        let frozen = self.frozen.len();
+        if offset < frozen {
+            return Some(VisibleRow {
+                row: offset,
+                frozen: true,
+                layout: self.frozen.get(offset)?,
+            });
+        }
+        let scroll_offset = offset - frozen;
+        Some(VisibleRow {
+            row: self.viewport.top + scroll_offset,
+            frozen: false,
+            layout: self.rows.get(scroll_offset)?,
+        })
+    }
+
+    /// 繪製列總數（凍結列 + 可捲動列；不含分割線列）。
+    pub fn data_row_count(&self) -> usize {
+        self.frozen.len() + self.rows.len()
+    }
 }
 
 /// 每幀命中幾何：由當幀 [`Slice`] 與 grid 區塊產出，供下一個事件使用。
 ///
 /// 與繪製同一份事實（ADR-0022）：只留命中需要的資料——grid 區塊（含邊框）、
-/// 視窗原點、各可見列高與各可見欄寬；命中函式不重算排版常數。
+/// 視窗原點、凍結數、各可見列高（凍結段與可捲動段）與各可見欄寬；命中函式
+/// 不重算排版常數。
 #[derive(Debug, Clone, Default)]
 pub struct HitGeometry {
     /// grid 區塊（含上下左右邊框，與 [`crate::ui::draw`] 同一塊）。
     grid: Rect,
-    /// 視窗列原點（切片第一列的絕對列號）。
+    /// 可捲動區的列原點（切片第一可捲動列的絕對列號）。
     top: usize,
-    /// 視窗欄原點（切片第一欄的絕對欄號）。
+    /// 可捲動區的欄原點（切片第一可捲動欄的絕對欄號）。
     left: usize,
-    /// 自 `top` 起的可見列高（顯示列高，含折行與存量列高）。
+    /// 凍結列的顯示列高（自列 0 起）。
+    frozen_row_heights: Vec<u16>,
+    /// 可捲動列的顯示列高（自 `top` 起）。
     row_heights: Vec<u16>,
-    /// 自 `left` 起的可見欄寬（與表格欄寬同一來源）。
+    /// 凍結欄的欄寬（自欄 0 起）。
+    frozen_col_widths: Vec<u16>,
+    /// 可捲動欄的欄寬（自 `left` 起）。
     col_widths: Vec<u16>,
 }
 
 impl HitGeometry {
     /// 由當幀切片與 grid 區塊建幾何：同一次推導的切片，不另算排版。
     pub fn from_slice(grid: Rect, slice: &Slice, sheet: &Worksheet) -> Self {
-        let left = slice.viewport.left;
-        let end = painted_end(left, slice.viewport.cols);
+        let viewport = slice.viewport;
+        let left = viewport.left;
+        let end = painted_end(left, viewport.cols);
         let col_widths = (left..end).map(|c| sheet.col_width(c)).collect();
         let row_heights = slice
             .rows
             .iter()
             .map(|row| u16::try_from(row.height).unwrap_or(u16::MAX))
             .collect();
+        let frozen_row_heights = slice
+            .frozen
+            .iter()
+            .map(|row| u16::try_from(row.height).unwrap_or(u16::MAX))
+            .collect();
+        let frozen_col_widths = (0..viewport.frozen_cols)
+            .map(|c| sheet.col_width(c))
+            .collect();
         Self {
             grid,
-            top: slice.viewport.top,
+            top: viewport.top,
             left,
+            frozen_row_heights,
             row_heights,
+            frozen_col_widths,
             col_widths,
         }
+    }
+
+    /// 是否有水平分割線列（凍結列與可捲動列之間）。
+    fn has_row_divider(&self) -> bool {
+        !self.frozen_row_heights.is_empty()
+    }
+
+    /// 是否有垂直分割線欄（凍結欄與可捲動欄之間）。
+    fn has_col_divider(&self) -> bool {
+        !self.frozen_col_widths.is_empty()
     }
 }
 
@@ -167,11 +252,110 @@ fn grid_bounds(geometry: &HitGeometry) -> Option<GridBounds> {
     })
 }
 
-/// 螢幕座標 → 格位址 `(列, 欄)`；標頭、邊框、欄距與空白區回 `None`。
+/// 一個畫得出的格帶：一列（垂直）或一欄（水平）在螢幕上的起點與長度。
 ///
-/// 純函式（ADR-0022）：y 由欄名列之下累加顯示列高、止於下邊框；x 由列號欄與
-/// 欄距之後累加欄寬、止於右邊框。最後一列／欄可被裁切，最後一欄右側空白忽略。
-/// 溢出顯示的文字以指標所在欄為準，不追來源格。
+/// 凍結段與可捲動段各產生自己的格帶；分割線列／欄不產生格帶（不接受命中）。
+#[derive(Debug, Clone, Copy)]
+struct CellSpan {
+    /// 絕對列號或欄號。
+    index: usize,
+    /// 螢幕上的起始座標（含）。
+    start: u16,
+    /// 長度（至少 1；被邊框裁切時縮短）。
+    extent: u16,
+}
+
+impl CellSpan {
+    /// 結束座標（不含）。
+    fn end(&self) -> u16 {
+        self.start.saturating_add(self.extent)
+    }
+
+    /// 指標是否落在這一格帶內。
+    fn contains(&self, at: u16) -> bool {
+        at >= self.start && at < self.end()
+    }
+}
+
+/// 畫得出的資料列格帶（凍結列自列 0 起、可捲動列自 `top` 起；分割線列跳過）。
+fn row_spans(geometry: &HitGeometry, bounds: &GridBounds) -> Vec<CellSpan> {
+    let mut spans = Vec::new();
+    let mut y = bounds.data_top;
+    for (offset, height) in geometry.frozen_row_heights.iter().enumerate() {
+        if y >= bounds.inner_bottom {
+            return spans;
+        }
+        let extent = (*height).max(1).min(bounds.inner_bottom - y);
+        spans.push(CellSpan {
+            index: offset,
+            start: y,
+            extent,
+        });
+        y = y.saturating_add((*height).max(1));
+    }
+    if geometry.has_row_divider() {
+        y = y.saturating_add(1);
+    }
+    for (offset, height) in geometry.row_heights.iter().enumerate() {
+        if y >= bounds.inner_bottom {
+            break;
+        }
+        let extent = (*height).max(1).min(bounds.inner_bottom - y);
+        spans.push(CellSpan {
+            index: geometry.top.saturating_add(offset),
+            start: y,
+            extent,
+        });
+        y = y.saturating_add((*height).max(1));
+    }
+    spans
+}
+
+/// 畫得出的資料欄格帶（凍結欄自欄 0 起、可捲動欄自 `left` 起；分割線欄跳過）。
+fn col_spans(geometry: &HitGeometry, bounds: &GridBounds) -> Vec<CellSpan> {
+    let mut spans = Vec::new();
+    let mut x = bounds.data_left;
+    for (offset, width) in geometry.frozen_col_widths.iter().enumerate() {
+        if x >= bounds.inner_right {
+            return spans;
+        }
+        let extent = (*width).max(1).min(bounds.inner_right - x);
+        spans.push(CellSpan {
+            index: offset,
+            start: x,
+            extent,
+        });
+        x = x
+            .saturating_add((*width).max(1))
+            .saturating_add(COLUMN_SPACING);
+    }
+    if geometry.has_col_divider() {
+        x = x
+            .saturating_add(crate::ui::DIVIDER_W)
+            .saturating_add(COLUMN_SPACING);
+    }
+    for (offset, width) in geometry.col_widths.iter().enumerate() {
+        if x >= bounds.inner_right {
+            break;
+        }
+        let extent = (*width).max(1).min(bounds.inner_right - x);
+        spans.push(CellSpan {
+            index: geometry.left.saturating_add(offset),
+            start: x,
+            extent,
+        });
+        x = x
+            .saturating_add((*width).max(1))
+            .saturating_add(COLUMN_SPACING);
+    }
+    spans
+}
+
+/// 螢幕座標 → 格位址 `(列, 欄)`；標頭、邊框、欄距、分割線與空白區回 `None`。
+///
+/// 純函式（ADR-0022）：列段與欄段各自映射——凍結段自 0 起、可捲動段自原點
+/// 起；分割線那一列／欄不是資料格，回 `None`。最後一列／欄可被裁切，最後
+/// 一欄右側空白忽略。溢出顯示的文字以指標所在欄為準，不追來源格。
 pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
     let bounds = grid_bounds(geometry)?;
     if row < bounds.data_top || row >= bounds.inner_bottom {
@@ -180,96 +364,60 @@ pub fn hit_test(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize,
     if column < bounds.data_left || column >= bounds.inner_right {
         return None;
     }
-    let mut y = bounds.data_top;
-    let mut hit_row = None;
-    for (offset, height) in geometry.row_heights.iter().enumerate() {
-        let height = (*height).max(1);
-        if row < y {
-            break;
-        }
-        if row < y.saturating_add(height) {
-            hit_row = Some(geometry.top.saturating_add(offset));
-            break;
-        }
-        y = y.saturating_add(height);
-        if y >= bounds.inner_bottom {
-            break;
-        }
-    }
-    let hit_row = hit_row?;
-    let mut x = bounds.data_left;
-    for (offset, width) in geometry.col_widths.iter().enumerate() {
-        let width = (*width).max(1);
-        if column < x {
-            break;
-        }
-        if column < x.saturating_add(width) {
-            return Some((hit_row, geometry.left.saturating_add(offset)));
-        }
-        x = x.saturating_add(width).saturating_add(COLUMN_SPACING);
-        if x >= bounds.inner_right {
-            break;
-        }
-    }
-    None
+    let hit_row = row_spans(geometry, &bounds)
+        .iter()
+        .find(|span| span.contains(row))?
+        .index;
+    let hit_col = col_spans(geometry, &bounds)
+        .iter()
+        .find(|span| span.contains(column))?
+        .index;
+    Some((hit_row, hit_col))
 }
 
 /// 螢幕座標 → 最近的合法可見格；命中時與 [`hit_test`] 相同。
 ///
 /// 供拖曳夾取（ADR-0022）：指標在資料區外（標頭、邊框、狀態列、最後一欄
-/// 右側空白、超界值）時投影到最近的可見資料格，正規化矩形因此永遠落在畫得
-/// 出的格上。沒有可見資料列／欄時回 `None`，不 panic。
+/// 右側空白、分割線、超界值）時投影到最近的可見資料格，正規化矩形因此永遠
+/// 落在畫得出的格上。分割線位置與兩側資料列／欄等距，夾到下一段的第一格。
+/// 沒有可見資料列／欄時回 `None`，不 panic。
 pub fn hit_test_clamped(geometry: &HitGeometry, column: u16, row: u16) -> Option<(usize, usize)> {
     if let Some(hit) = hit_test(geometry, column, row) {
         return Some(hit);
     }
     let bounds = grid_bounds(geometry)?;
-    if bounds.data_top >= bounds.inner_bottom
-        || bounds.data_left >= bounds.inner_right
-        || geometry.row_heights.is_empty()
-        || geometry.col_widths.is_empty()
-    {
+    if bounds.data_top >= bounds.inner_bottom || bounds.data_left >= bounds.inner_right {
         return None;
     }
-    let row_offset = nearest_visible_row(geometry, row, &bounds)?;
-    let col_offset = nearest_visible_col(geometry, column, &bounds)?;
-    Some((
-        geometry.top.saturating_add(row_offset),
-        geometry.left.saturating_add(col_offset),
-    ))
+    let rows = row_spans(geometry, &bounds);
+    let cols = col_spans(geometry, &bounds);
+    let row_index = nearest_span(&rows, row)?;
+    let col_index = nearest_span(&cols, column)?;
+    Some((row_index, col_index))
 }
 
-/// 指標列 → 最近可見列位移：資料區之上夾到第一列、之下夾到最後可見列。
-fn nearest_visible_row(geometry: &HitGeometry, row: u16, bounds: &GridBounds) -> Option<usize> {
-    let mut y = bounds.data_top;
-    for (offset, height) in geometry.row_heights.iter().enumerate() {
-        if y >= bounds.inner_bottom {
-            return offset.checked_sub(1);
+/// 指標座標 → 最近格帶的絕對索引；等距時取後面的格帶（右鄰／下鄰）。
+///
+/// 距離以格帶邊緣計算：格帶內為 0，左／上側算到起始格，右／下側算到最後一格。
+fn nearest_span(spans: &[CellSpan], at: u16) -> Option<usize> {
+    let mut best: Option<(u16, usize)> = None;
+    for span in spans {
+        let distance = if at < span.start {
+            span.start - at
+        } else if at >= span.end() {
+            at - span.end().saturating_sub(1)
+        } else {
+            0
+        };
+        match best {
+            Some((best_distance, _)) if distance <= best_distance => {
+                best = Some((distance, span.index));
+            }
+            Some(_) => {}
+            None => best = Some((distance, span.index)),
         }
-        let end = y.saturating_add((*height).max(1));
-        if row < end {
-            return Some(offset);
-        }
-        y = end;
     }
-    geometry.row_heights.len().checked_sub(1)
-}
-
-/// 指標欄 → 最近可見欄位移：左側夾到第一欄、右側空白與邊框夾到最後可見欄；
-/// 指標落在欄距時取右鄰欄（下一個間隔的最近可見格）。
-fn nearest_visible_col(geometry: &HitGeometry, column: u16, bounds: &GridBounds) -> Option<usize> {
-    let mut x = bounds.data_left;
-    for (offset, width) in geometry.col_widths.iter().enumerate() {
-        if x >= bounds.inner_right {
-            return offset.checked_sub(1);
-        }
-        let end = x.saturating_add((*width).max(1));
-        if column < end {
-            return Some(offset);
-        }
-        x = end.saturating_add(COLUMN_SPACING);
-    }
-    geometry.col_widths.len().checked_sub(1)
+    best.map(|(_, index)| index)
 }
 
 /// 一列的列量測紀錄：同一會話每列一份。
@@ -337,19 +485,55 @@ impl BlockPlan {
 /// 量測會話的可見欄窗口：欄原點與實際繪製的右緣（不含）。
 ///
 /// 右緣是 [`painted_end`] 的語義：可見欄預算可能超出 [`MAX_COLS`]，實際繪製的
-/// 欄以這裡為界。
+/// 可見欄分段：凍結欄（自 0 起）與可捲動欄（自 `left` 起）。
+///
+/// 兩段都以「實際繪製」為準：凍結段是終端寬度裁切後的欄數，可捲動段是寬度
+/// 預算塞得下的欄數。量測、折行與列帶切片走同一份分段事實（#198）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ColumnWindow {
+struct ColumnWindows {
+    /// 凍結欄數（欄 `0..frozen`）。
+    frozen: usize,
+    /// 可捲動段起點。
     left: usize,
+    /// 可捲動段終點（不含）。
     end: usize,
 }
 
-impl ColumnWindow {
-    fn new(left: usize, cols: usize) -> Self {
+impl ColumnWindows {
+    fn new(frozen: usize, left: usize, cols: usize) -> Self {
         Self {
+            frozen: frozen.min(MAX_COLS),
             left,
             end: painted_end(left, cols),
         }
+    }
+
+    /// 非空段（凍結在前、可捲動在後）。
+    fn windows(&self) -> impl Iterator<Item = Range<usize>> {
+        [0..self.frozen, self.left..self.end]
+            .into_iter()
+            .filter(|window| !window.is_empty())
+    }
+
+    /// 可見欄總數（凍結 + 可捲動）。
+    fn len(&self) -> usize {
+        self.frozen + self.end.saturating_sub(self.left)
+    }
+
+    /// 絕對欄號 → 串接後的索引（凍結段在前、可捲動段在後）。
+    fn index_of(&self, col: usize) -> Option<usize> {
+        if col < self.frozen {
+            Some(col)
+        } else if (self.left..self.end).contains(&col) {
+            Some(self.frozen + (col - self.left))
+        } else {
+            None
+        }
+    }
+
+    /// 是否與 `left..=right` 的欄區間相交（兩段各自判斷）。
+    fn intersects(&self, left: usize, right: usize) -> bool {
+        (self.frozen > 0 && left < self.frozen) || (left < self.end && self.left <= right)
     }
 }
 
@@ -370,8 +554,8 @@ struct EditOverride<'a> {
 /// 折行文字只在 [`Self::take_layout`] 取用時離開紀錄一次，列高仍留著。
 struct MeasurementSession<'a> {
     sheet: &'a Worksheet,
-    /// 可見欄窗口。
-    window: ColumnWindow,
+    /// 可見欄分段（凍結段 + 可捲動段）。
+    windows: ColumnWindows,
     /// 可見行預算（顯示列高的封頂）。
     lines: usize,
     wrap_enabled: bool,
@@ -397,7 +581,7 @@ impl<'a> MeasurementSession<'a> {
         let (left, cols, lines) = clamped(viewport);
         Self::new(
             sheet,
-            ColumnWindow::new(left, cols),
+            ColumnWindows::new(viewport.frozen_cols, left, cols),
             lines,
             wrap_enabled,
             edit,
@@ -406,14 +590,14 @@ impl<'a> MeasurementSession<'a> {
 
     fn new(
         sheet: &'a Worksheet,
-        window: ColumnWindow,
+        windows: ColumnWindows,
         lines: usize,
         wrap_enabled: bool,
         edit: Option<EditOverride<'a>>,
     ) -> Self {
         Self {
             sheet,
-            window,
+            windows,
             lines,
             wrap_enabled,
             edit,
@@ -575,9 +759,7 @@ impl<'a> MeasurementSession<'a> {
     fn active_blocks(&self) -> Vec<Block> {
         let mut blocks = Vec::new();
         for merge in self.sheet.merges() {
-            if merge.bottom <= merge.top
-                || !merge.intersects_columns(self.window.left, self.window.end - 1)
-            {
+            if merge.bottom <= merge.top || !self.windows.intersects(merge.left, merge.right) {
                 continue;
             }
             if let Some(EditOverride {
@@ -640,7 +822,7 @@ impl<'a> MeasurementSession<'a> {
         );
         #[cfg(test)]
         self.wraps.set(self.wraps.get() + 1);
-        wrapped_columns(self.sheet, row, self.window, self.edit_for(row), blocks)
+        wrapped_columns(self.sheet, row, self.windows, self.edit_for(row), blocks)
     }
 
     /// 本列的編輯緩衝覆蓋（ADR-0014）；只有編輯中的游標列有。
@@ -695,9 +877,9 @@ impl<'a> MeasurementSession<'a> {
 
     /// 單列本體：非區塊列的列量測（#49 編輯緩衝覆蓋；ADR-0004/0009 規則）。
     ///
-    /// `edit` 只供編輯中的游標列；`window` 為實際繪製欄範圍（右緣已夾至
-    /// [`MAX_COLS`]）。`wrapped` 於 `W` 開啟或含格內換行時為各可見欄折行。列高
-    /// 公式見 [`row_display_height`]。
+    /// `edit` 只供編輯中的游標列；`windows` 為實際繪製欄分段（凍結段 + 可捲動
+    /// 段，右緣已夾至 [`MAX_COLS`]）。`wrapped` 於 `W` 開啟或含格內換行時為各
+    /// 可見欄折行（凍結段在前、可捲動段在後）。列高公式見 [`row_display_height`]。
     ///
     /// - `W` 開啟：`min(各欄折行/硬行數最大值, lines)`（存量列高不參與，沿用 ADR-0004）。
     /// - `W` 關閉且含格內換行：`min(max(存量列高, 行數), lines)`；存量列高是地板，不壓縮。
@@ -709,7 +891,7 @@ impl<'a> MeasurementSession<'a> {
     fn measure_row(&self, row: usize) -> MeasuredRow {
         let stored = self.sheet.row_height(row) as usize;
         let edit = self.edit_for(row);
-        let has_hard = row_has_hard_break(self.sheet, row, self.window, edit);
+        let has_hard = row_has_hard_break(self.sheet, row, self.windows, edit);
         let content_driven = self.wrap_enabled || has_hard;
         if !content_driven {
             return MeasuredRow {
@@ -737,8 +919,16 @@ impl<'a> MeasurementSession<'a> {
     /// 起算。
     fn fill_band(&self, row: usize, block: &Block, plan: &BlockPlan, per_col: &mut [Vec<String>]) {
         let line_count = block.line_count();
-        let first = block.rect.left.max(self.window.left);
-        let last = block.rect.right.min(self.window.end - 1);
+        // 區塊不跨凍結分割線（#198）：它只落在其中一段；逐段取交集。
+        let segments: Vec<(usize, usize)> = self
+            .windows
+            .windows()
+            .filter_map(|window| {
+                let first = block.rect.left.max(window.start);
+                let last = block.rect.right.min(window.end.saturating_sub(1));
+                (first <= last).then_some((first, last))
+            })
+            .collect();
         let mut start = 0usize;
         for above in block.rect.top..row {
             if start >= line_count {
@@ -748,20 +938,28 @@ impl<'a> MeasurementSession<'a> {
         }
         if start >= line_count {
             // 帶起點已達 L：空帶，區塊欄位沒有文字行。
-            for col in first..=last {
-                per_col[col - self.window.left] = Vec::new();
+            for (first, last) in segments {
+                for col in first..=last {
+                    if let Some(index) = self.windows.index_of(col) {
+                        per_col[index] = Vec::new();
+                    }
+                }
             }
             return;
         }
         let end = (start + self.current_height(row, &plan.blocks)).min(line_count);
         let lines = &block.lines[start..end];
-        let offset: usize = (block.rect.left..first)
-            .map(|col| self.sheet.col_width(col) as usize)
-            .sum();
-        for (col, slices) in
-            (first..=last).zip(column_slices(self.sheet, lines, first, last, offset))
-        {
-            per_col[col - self.window.left] = slices;
+        for (first, last) in segments {
+            let offset: usize = (block.rect.left..first)
+                .map(|col| self.sheet.col_width(col) as usize)
+                .sum();
+            for (col, slices) in
+                (first..=last).zip(column_slices(self.sheet, lines, first, last, offset))
+            {
+                if let Some(index) = self.windows.index_of(col) {
+                    per_col[index] = slices;
+                }
+            }
         }
     }
 }
@@ -781,19 +979,28 @@ pub(super) fn painted_end(left: usize, cols: usize) -> usize {
     (left + cols).min(MAX_COLS)
 }
 
-/// 由 grid 寬 + 左欄 + 各欄實際欄寬推可視欄數（寬度預算制）。
+/// 由 grid 寬 + 左欄 + 各欄實際欄寬推可視欄數（寬度預算制；無凍結的對照入口）。
 ///
-/// 從 `left` 起累加 `col_width(c)+COLUMN_SPACING`，`5 + 2 + Σ(w+spacing) ≤ grid_width`
-/// 為止；至少 1 欄（再寬也保證游標欄本身可見），上界到 `MAX_COLS`。
+/// 等於 [`fit_cols`] 套上扣掉外框與列號欄後的寬度預算；保留這個簽名給既有
+/// 幾何測試與「沒有凍結欄」的對照。
+#[cfg(test)]
 fn visible_cols_for_sheet(grid_width: u16, left: usize, sheet: &Worksheet) -> usize {
+    fit_cols(grid_width.saturating_sub(GRID_OVERHEAD_W), left, sheet)
+}
+
+/// 由可捲動段的寬度預算推塞得下的欄數（至少 1 欄）。
+///
+/// 從 `left` 起累加 `col_width(c)+COLUMN_SPACING`，總和 ≤ `budget` 為止；
+/// 至少 1 欄（再窄也保證游標欄本身可見），上界到 [`MAX_COLS`]。
+fn fit_cols(budget: u16, left: usize, sheet: &Worksheet) -> usize {
     if left >= MAX_COLS {
         return 1;
     }
-    let mut used: u16 = GRID_OVERHEAD_W;
+    let mut used: u16 = 0;
     let mut count: usize = 0;
     for c in left..MAX_COLS {
         let cost = col_draw_cost(sheet.col_width(c));
-        if used.saturating_add(cost) <= grid_width {
+        if used.saturating_add(cost) <= budget {
             used = used.saturating_add(cost);
             count += 1;
         } else {
@@ -803,16 +1010,79 @@ fn visible_cols_for_sheet(grid_width: u16, left: usize, sheet: &Worksheet) -> us
     count.max(1)
 }
 
+/// 凍結段的寬度預算：回傳（實際凍結欄數、可捲動段剩餘寬度）。
+///
+/// 凍結欄優先但不得吃掉可捲動區：至少留一欄（以最窄欄成本估算；真正欄寬
+/// 更寬時由 [`fit_cols`] 的單欄下限保證它仍可見），分割線欄另計。空間不足
+/// 時從凍結段尾端裁切（#198）。
+fn frozen_cols_budget(budget: u16, sheet: &Worksheet, configured: usize) -> (usize, u16) {
+    let configured = configured.min(MAX_COLS);
+    if configured == 0 {
+        return (0, budget);
+    }
+    let divider = col_draw_cost(DIVIDER_W);
+    let scroll_min = col_draw_cost(MIN_COL_WIDTH);
+    let mut used: u16 = 0;
+    let mut count: usize = 0;
+    for c in 0..configured {
+        let cost = col_draw_cost(sheet.col_width(c));
+        let needed = used.saturating_add(cost).saturating_add(divider);
+        if needed.saturating_add(scroll_min) <= budget {
+            used = used.saturating_add(cost);
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    if count == 0 {
+        (0, budget)
+    } else {
+        (count, budget.saturating_sub(used).saturating_sub(divider))
+    }
+}
+
+/// 凍結列／可捲動列的行預算：凍結段優先、可捲動區至少 1 列，空間不足時從
+/// 凍結段尾端裁切（#198）。
+///
+/// 回傳（凍結段的**顯示行**預算、可捲動區行預算）。凍結段的行預算等於凍結
+/// 列數：列高預設 1，W 換行或存量列高可以更高，超過的部分在 [`derive`] 依序
+/// 裁掉，可捲動區永遠留得到它的一行。水平分割線另佔一列；凍結段被裁到 0 時
+/// 不畫分割線，整個預算都給可捲動區。
+fn frozen_rows_budget(available: usize, configured: usize) -> (usize, usize) {
+    let available = available.max(1);
+    let configured = configured.min(MAX_ROWS - 1);
+    if configured == 0 || available < 3 {
+        return (0, available);
+    }
+    let frozen = configured.min(available - 2);
+    (frozen, available - frozen - 1)
+}
+
 /// 由游標欄反向長出視窗，回傳仍塞得下的最左原點（游標整欄可見）。
 ///
-/// 與 [`visible_cols_for_sheet`] 同一寬度預算，但從游標欄往左累加，成本隨
-/// 可見欄數而非欄號——遠端游標不再逐欄右移試預算（舊迴圈最多 [`MAX_COLS`]
-/// 次）。結果等於「保留最多左側脈絡」的最小原點；單欄永遠可見
-/// （`visible_cols_for_sheet` 的 `count.max(1)`）。
+/// 與 [`fit_cols`] 同一寬度預算，但從游標欄往左累加，成本隨可見欄數而非欄
+/// 號——遠端游標不再逐欄右移試預算（舊迴圈最多 [`MAX_COLS`] 次）。結果等於
+/// 「保留最多左側脈絡」的最小原點；單欄永遠可見（[`fit_cols`] 的
+/// `count.max(1)`）。`floor` 是凍結欄數：反向累加不跨進凍結段。
+#[cfg(test)]
 fn window_left_for_cursor(grid_width: u16, cursor_col: usize, sheet: &Worksheet) -> usize {
-    let mut budget = grid_width.saturating_sub(GRID_OVERHEAD_W);
+    window_left_for_cursor_with_floor(
+        grid_width.saturating_sub(GRID_OVERHEAD_W),
+        cursor_col,
+        sheet,
+        0,
+    )
+}
+
+fn window_left_for_cursor_with_floor(
+    budget: u16,
+    cursor_col: usize,
+    sheet: &Worksheet,
+    floor: usize,
+) -> usize {
+    let mut budget = budget;
     let mut left = cursor_col;
-    for c in (0..=cursor_col).rev() {
+    for c in (floor.min(cursor_col)..=cursor_col).rev() {
         let cost = col_draw_cost(sheet.col_width(c));
         if cost > budget {
             break;
@@ -828,23 +1098,25 @@ fn window_left_for_cursor(grid_width: u16, cursor_col: usize, sheet: &Worksheet)
 /// - `cursor_col < left` → 直接跳到 `cursor_col`。
 /// - `cursor_col` 在 `[left, left+count(left))` 外 → `left` 右移到仍塞得下
 ///   游標的最小原點（[`window_left_for_cursor`]，不逐欄掃描位址空間）。
-/// - 收窄/加寬未擠掉游標時 `left` 不動，右側由 `visible_cols_for_sheet` 動態補欄/擠欄。
+/// - 收窄/加寬未擠掉游標時 `left` 不動，右側由 [`fit_cols`] 動態補欄/擠欄。
+/// - `frozen` 是可捲動段的欄下界：游標在原點左側時也不回到凍結欄。
 fn left_for_sheet(
-    grid_width: u16,
+    budget: u16,
     cursor_col: usize,
     current_left: usize,
     sheet: &Worksheet,
+    frozen: usize,
 ) -> usize {
-    let left = current_left.min(cursor_col);
+    let left = current_left.min(cursor_col).max(frozen);
     if cursor_col < left {
-        return cursor_col;
+        return cursor_col.max(frozen);
     }
     // 現有原點已塞得下游標：維持左錨定（不震盪）。
-    if cursor_col < left.saturating_add(visible_cols_for_sheet(grid_width, left, sheet)) {
+    if cursor_col < left.saturating_add(fit_cols(budget, left, sheet)) {
         return left;
     }
     // 右緣超出：直接由游標欄反向累加，取仍塞得下的最左原點。
-    window_left_for_cursor(grid_width, cursor_col, sheet)
+    window_left_for_cursor_with_floor(budget, cursor_col, sheet, frozen)
         .max(left)
         .min(cursor_col.min(MAX_COLS.saturating_sub(1)))
 }
@@ -853,16 +1125,18 @@ fn left_for_sheet(
 fn row_has_hard_break(
     sheet: &Worksheet,
     row: usize,
-    window: ColumnWindow,
+    windows: ColumnWindows,
     edit: Option<&EditRow>,
 ) -> bool {
-    (window.left..window.end).any(|c| {
-        if let Some(edit) = edit
-            && c == edit.col
-        {
-            return edit.lines.len() > 1;
-        }
-        cell_text(&sheet.get(row, c)).contains('\n')
+    windows.windows().any(|window| {
+        (window.start..window.end).any(|c| {
+            if let Some(edit) = edit
+                && c == edit.col
+            {
+                return edit.lines.len() > 1;
+            }
+            cell_text(&sheet.get(row, c)).contains('\n')
+        })
     })
 }
 
@@ -964,11 +1238,33 @@ fn column_slices(
 fn wrapped_columns(
     sheet: &Worksheet,
     row: usize,
-    window: ColumnWindow,
+    windows: ColumnWindows,
     edit: Option<&EditRow>,
     blocks: &[Block],
 ) -> Vec<Vec<String>> {
-    let (left, end) = (window.left, window.end);
+    let mut per_col = Vec::with_capacity(windows.len());
+    for window in windows.windows() {
+        per_col.extend(wrapped_columns_in(
+            sheet,
+            row,
+            window.start,
+            window.end,
+            edit,
+            blocks,
+        ));
+    }
+    per_col
+}
+
+/// 單一段的逐欄折行文字（[`wrapped_columns`] 的兩段共用本體）。
+fn wrapped_columns_in(
+    sheet: &Worksheet,
+    row: usize,
+    left: usize,
+    end: usize,
+    edit: Option<&EditRow>,
+    blocks: &[Block],
+) -> Vec<Vec<String>> {
     let merges = content_merges(sheet, row, blocks);
     if merges.is_empty() {
         return (left..end)
@@ -1049,6 +1345,15 @@ pub fn row_height(
     wrap_enabled: bool,
     edit: Option<&EditRow>,
 ) -> RowHeight {
+    // 凍結列以凍結段的行預算封頂，與 [`derive`] 的凍結量測同一條規則。
+    let viewport = if row < sheet.frozen().rows() && viewport.frozen_rows > 0 {
+        Viewport {
+            lines: viewport.frozen_rows,
+            ..viewport
+        }
+    } else {
+        viewport
+    };
     MeasurementSession::from_viewport(
         sheet,
         viewport,
@@ -1072,7 +1377,9 @@ pub fn scrolled_top(
     down: bool,
 ) -> usize {
     let session = MeasurementSession::from_viewport(sheet, prev, wrap_enabled, None);
-    let mut top = prev.top.min(MAX_ROWS - 1);
+    // 分割線是捲動硬下界（#198）：往左／往上捲不會把凍結列捲走。
+    let floor = sheet.frozen().rows().min(MAX_ROWS - 2);
+    let mut top = prev.top.min(MAX_ROWS - 1).max(floor);
     let mut covered = 0usize;
     if down {
         while covered < step_lines && top + 1 < MAX_ROWS {
@@ -1080,7 +1387,7 @@ pub fn scrolled_top(
             top += 1;
         }
     } else {
-        while covered < step_lines && top > 0 {
+        while covered < step_lines && top > floor {
             top -= 1;
             covered = covered.saturating_add(session.row_height(top).height());
         }
@@ -1113,57 +1420,106 @@ pub fn derive(
     wrap_enabled: bool,
     edit: Option<&EditRow>,
 ) -> Slice {
-    let lines = visible_lines(grid_height).max(1);
-    // 跟隨時追逐游標；自由捲動時沿用上一個原點，只夾回合法範圍（ADR-0022）。
-    let left = if follow {
-        left_for_sheet(grid_width, cursor_col, prev.left, sheet)
+    let available = visible_lines(grid_height).max(1);
+    let frozen_rows_total = sheet.frozen().rows().min(MAX_ROWS - 1);
+    let frozen_cols_total = sheet.frozen().cols().min(MAX_COLS - 1);
+    // 凍結優先、可捲動區至少 1 列／1 欄；空間不足時裁凍結段尾端（#198）。
+    let (frozen_rows, scroll_lines) = frozen_rows_budget(available, frozen_rows_total);
+    let budget = grid_width.saturating_sub(GRID_OVERHEAD_W);
+    let (frozen_cols, scroll_budget) = frozen_cols_budget(budget, sheet, frozen_cols_total);
+    // 原點是可捲動區原點：下界是凍結數（即使凍結段被裁到 0 也不回到 0，
+    // 終端變大時才不會與凍結段重疊）。
+    let prev_left = prev.left.min(MAX_COLS - 1).max(frozen_cols_total);
+    // 跟隨時分軸：游標在凍結欄時水平原點不動，其餘照舊追逐（ADR-0046 §4）。
+    let left = if follow && cursor_col >= frozen_cols_total {
+        left_for_sheet(
+            scroll_budget,
+            cursor_col,
+            prev_left,
+            sheet,
+            frozen_cols_total,
+        )
     } else {
-        prev.left.min(MAX_COLS - 1)
+        prev_left
     };
-    let cols = visible_cols_for_sheet(grid_width, left, sheet).max(1);
-    // 每幀一份量測會話：列量測紀錄、編輯列覆蓋與可見欄窗口都在這裡，高度感知
+    let cols = fit_cols(scroll_budget, left, sheet).max(1);
+    let windows = ColumnWindows::new(frozen_cols, left, cols);
+    let edit_override = edit.map(|edit| EditOverride {
+        row: cursor_row,
+        edit,
+    });
+    let prev_top = prev.top.min(MAX_ROWS - 1).max(frozen_rows_total);
+    // 每幀一份量測會話：列量測紀錄、編輯列覆蓋與可見欄分段都在這裡，高度感知
     // 原點與切片共用同一份結果。
-    let session = MeasurementSession::new(
-        sheet,
-        ColumnWindow::new(left, cols),
-        lines,
-        wrap_enabled,
-        edit.map(|edit| EditOverride {
-            row: cursor_row,
-            edit,
-        }),
-    );
-    let top = if follow {
-        origin_height_aware(cursor_row, prev.top, lines, |row| {
-            session.row_height(row).height()
+    let scroll_session =
+        MeasurementSession::new(sheet, windows, scroll_lines, wrap_enabled, edit_override);
+    let top = if follow && cursor_row >= frozen_rows_total {
+        origin_height_aware(cursor_row, prev_top, scroll_lines, |row| {
+            scroll_session.row_height(row).height()
         })
+        .max(frozen_rows_total)
     } else {
-        prev.top.min(MAX_ROWS - 1)
+        prev_top
     };
-    let end_row = (top + lines).min(MAX_ROWS);
-    let rows: Vec<RowLayout> = (top..end_row).map(|row| session.take_layout(row)).collect();
+    let end_row = (top + scroll_lines).min(MAX_ROWS);
+    let rows: Vec<RowLayout> = (top..end_row)
+        .map(|row| scroll_session.take_layout(row))
+        .collect();
+    // 凍結段依序吃自己的顯示行預算：列高（W 換行或存量列高）超過剩餘行數時
+    // 由尾端裁切，可捲動區的那一行不被凍結段吃掉（#198）。
+    let mut frozen = Vec::new();
+    if frozen_rows > 0 {
+        let frozen_session =
+            MeasurementSession::new(sheet, windows, frozen_rows, wrap_enabled, edit_override);
+        let mut remaining = frozen_rows;
+        for row in 0..frozen_rows {
+            if remaining == 0 {
+                break;
+            }
+            let layout = frozen_session.take_layout(row);
+            let height = layout.height.min(remaining);
+            remaining -= height;
+            frozen.push(RowLayout {
+                height,
+                wrapped: layout.wrapped,
+            });
+        }
+    }
+    // `frozen_rows` 自此是實際畫得出的凍結列數（尾端可能被裁）。
+    let frozen_rows = frozen.len();
     let viewport = Viewport {
         top,
         left,
-        lines,
+        lines: scroll_lines,
         cols,
+        frozen_rows,
+        frozen_cols,
     };
     // ADR-0005／ADR-0011 的可見性不變式只在跟隨時成立：自由捲動（含水平）
-    // 刻意讓游標離開畫面，不可以斷言游標可見。
+    // 刻意讓游標離開畫面，不可以斷言游標可見。游標在凍結段時該軸不動；
+    // 凍結段被裁切時游標可以不在畫面上（狀態列仍顯示位址，#198）。
     if follow {
-        debug_assert!(
-            left <= cursor_col && cursor_col < left + cols,
-            "格游標欄必須在可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
-        );
-        debug_assert!(
-            {
-                let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
-                cursor_row_visible(top, cursor_row, &heights, lines)
-            },
-            "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={lines}"
-        );
+        if cursor_col >= frozen_cols_total {
+            debug_assert!(
+                left <= cursor_col && cursor_col < left + cols,
+                "格游標欄必須在可捲動區的可見欄預算內：left={left}, cols={cols}, cursor_col={cursor_col}"
+            );
+        }
+        if cursor_row >= frozen_rows_total {
+            debug_assert!(
+                {
+                    let heights: Vec<usize> = rows.iter().map(|r| r.height).collect();
+                    cursor_row_visible(top, cursor_row, &heights, scroll_lines)
+                },
+                "格游標列必須完整可見（超過 lines 時置頂裁剪，ADR-0005）：top={top}, cursor_row={cursor_row}, lines={scroll_lines}"
+            );
+        }
     }
-    Slice { viewport, rows }
+    Slice {
+        viewport,
+        frozen,
+        rows,
+    }
 }
 
 /// 視窗原點（列）：高度感知，保證游標列整列可見（ADR-0005）。
@@ -1298,6 +1654,8 @@ mod tests {
             left,
             cols,
             lines,
+            frozen_rows: 0,
+            frozen_cols: 0,
         }
     }
 
@@ -1313,7 +1671,9 @@ mod tests {
             grid,
             top,
             left,
+            frozen_row_heights: Vec::new(),
             row_heights: row_heights.to_vec(),
+            frozen_col_widths: Vec::new(),
             col_widths: col_widths.to_vec(),
         }
     }
@@ -1677,7 +2037,7 @@ mod tests {
         assert!(row_has_hard_break(
             &ws,
             3,
-            ColumnWindow::new(0, 8),
+            ColumnWindows::new(0, 0, 8),
             Some(&edit)
         ));
     }
@@ -1701,6 +2061,36 @@ mod tests {
         assert_eq!(
             row_height(&ws, vp(0, 8, 10), 0, true, Some(&edit)).display_height(),
             Some(6)
+        );
+    }
+
+    #[test]
+    fn row_height_of_a_frozen_row_uses_the_frozen_pane_cap() {
+        // 同一列在凍結段裡以凍結段高度封頂；可捲動段的查詢仍用行預算。
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        for row in [0, 5] {
+            ws.set(
+                row,
+                0,
+                Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            )
+            .unwrap();
+        }
+        ws.set_frozen(crate::model::FrozenPanes::new(2, 0)).unwrap();
+        let frozen = Viewport {
+            frozen_rows: 2,
+            ..vp(0, 8, 10)
+        };
+        assert_eq!(
+            row_height(&ws, frozen, 0, true, None).height(),
+            2,
+            "frozen pane caps the wrapped height"
+        );
+        assert_eq!(
+            row_height(&ws, frozen, 5, true, None).height(),
+            3,
+            "scrollable rows keep the line budget"
         );
     }
 
@@ -1952,18 +2342,24 @@ mod tests {
                 left: 0,
                 lines: 1,
                 cols: 1,
+                frozen_rows: 0,
+                frozen_cols: 0,
             },
             Viewport {
                 top: 7,
                 left: 4,
                 lines: 20,
                 cols: 8,
+                frozen_rows: 0,
+                frozen_cols: 0,
             },
             Viewport {
                 top: MAX_ROWS - 2,
                 left: 0,
                 lines: 20,
                 cols: 8,
+                frozen_rows: 0,
+                frozen_cols: 0,
             },
             // 超界原點：自由捲動只夾回合法範圍。
             Viewport {
@@ -1971,6 +2367,8 @@ mod tests {
                 left: MAX_COLS,
                 lines: 20,
                 cols: 8,
+                frozen_rows: 0,
+                frozen_cols: 0,
             },
         ];
         let contents = [
@@ -2131,6 +2529,178 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 合成分段命中幾何（凍結列／欄 + 分割線 + 可捲動段）。
+    fn synthetic_frozen(
+        grid: Rect,
+        top: usize,
+        left: usize,
+        frozen_row_heights: &[u16],
+        row_heights: &[u16],
+        frozen_col_widths: &[u16],
+        col_widths: &[u16],
+    ) -> HitGeometry {
+        HitGeometry {
+            grid,
+            top,
+            left,
+            frozen_row_heights: frozen_row_heights.to_vec(),
+            row_heights: row_heights.to_vec(),
+            frozen_col_widths: frozen_col_widths.to_vec(),
+            col_widths: col_widths.to_vec(),
+        }
+    }
+
+    #[test]
+    fn hit_test_maps_both_segments_and_ignores_the_divider_cells() {
+        // 凍結列 0,1（y=2,3）、分割線列 y=4、可捲動列自 top=5 起（y=5..）；
+        // 凍結欄 A,B（x=7..18, 20..31）、分割線欄 x=33、可捲動欄自 left=9 起（x=35..）。
+        let g = synthetic_frozen(
+            Rect::new(0, 0, 80, 20),
+            5,
+            9,
+            &[1, 1],
+            &[1; 12],
+            &[12, 12],
+            &[12, 12],
+        );
+        assert_eq!(hit_test(&g, 7, 2), Some((0, 0)), "first frozen row/column");
+        assert_eq!(hit_test(&g, 20, 3), Some((1, 1)), "frozen row 2 / column B");
+        assert_eq!(hit_test(&g, 7, 4), None, "horizontal divider row");
+        assert_eq!(hit_test(&g, 33, 2), None, "vertical divider column");
+        assert_eq!(hit_test(&g, 33, 4), None, "divider crossing cell");
+        assert_eq!(
+            hit_test(&g, 7, 5),
+            Some((5, 0)),
+            "scrollable row with frozen A"
+        );
+        assert_eq!(
+            hit_test(&g, 35, 3),
+            Some((1, 9)),
+            "scrollable column with frozen row"
+        );
+        assert_eq!(hit_test(&g, 35, 5), Some((5, 9)), "scrollable corner");
+        assert_eq!(
+            hit_test(&g, 32, 5),
+            None,
+            "spacing before the divider column"
+        );
+    }
+
+    #[test]
+    fn hit_test_clamped_on_a_divider_snaps_to_a_real_cell() {
+        let g = synthetic_frozen(
+            Rect::new(0, 0, 80, 20),
+            5,
+            9,
+            &[1, 1],
+            &[1; 12],
+            &[12, 12],
+            &[12, 12],
+        );
+        // 分割線與兩側等距：取後面的格（可捲動首列／首欄）。
+        assert_eq!(hit_test_clamped(&g, 33, 4), Some((5, 9)));
+        // 凍結末欄右側的欄距：右鄰是分割線，仍夾回凍結末欄。
+        assert_eq!(hit_test_clamped(&g, 32, 4), Some((5, 1)));
+        // 拖曳到凍結段內仍可命中；拖到畫面上方夾到凍結首列。
+        assert_eq!(hit_test_clamped(&g, 20, 3), Some((1, 1)));
+        assert_eq!(hit_test_clamped(&g, 7, 0), Some((0, 0)));
+        // 拖到右側空白夾到最後可捲動欄（左=9，僅兩個可見欄：9、10）。
+        assert_eq!(hit_test_clamped(&g, 70, 2), Some((0, 10)));
+    }
+
+    #[test]
+    fn derive_reports_frozen_counts_and_keeps_the_scroll_origin_past_the_split() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        for row in 0..40 {
+            ws.set(row, 0, Cell::from_input(&format!("r{row}")))
+                .unwrap();
+        }
+        ws.set_frozen(crate::model::FrozenPanes::new(2, 2)).unwrap();
+        let slice = derive(&ws, 30, 10, true, Viewport::default(), 80, 20, false, None);
+        let viewport = slice.viewport;
+        assert_eq!((viewport.frozen_rows, viewport.frozen_cols), (2, 2));
+        assert!(
+            viewport.top >= 2,
+            "scroll origin must stay past frozen rows"
+        );
+        assert!(
+            viewport.left >= 2,
+            "scroll origin must stay past frozen columns"
+        );
+        assert_eq!(slice.frozen.len(), 2);
+        let first = slice.data_row(0).expect("first drawn row");
+        assert_eq!((first.row, first.frozen), (0, true));
+        assert_eq!(
+            slice.rows.len(),
+            viewport.lines,
+            "scrollable pane keeps its line budget"
+        );
+        // 跟隨游標，但游標在凍結段時該軸不動。
+        let a = derive(&ws, 1, 1, true, Viewport::default(), 80, 20, false, None);
+        let b = derive(&ws, 1, 1, true, a.viewport, 80, 20, false, None);
+        assert_eq!(a.viewport.top, b.viewport.top);
+        assert_eq!(a.viewport.left, b.viewport.left);
+        // 游標進入可捲動段：兩個原點都追逐。
+        let c = derive(&ws, 35, 30, true, b.viewport, 80, 20, false, None);
+        assert!(c.viewport.top > b.viewport.top, "scroll rows follow");
+        assert!(c.viewport.left > b.viewport.left, "scroll columns follow");
+        assert_eq!(slice.viewport.lines, c.viewport.lines);
+    }
+
+    #[test]
+    fn freeze_budget_clips_the_frozen_segment_before_the_scrollable_pane() {
+        // 可見行 1：凍結段裁到 0（沒有空間放分割線與一列可捲動區）。
+        assert_eq!(frozen_rows_budget(1, 3), (0, 1));
+        assert_eq!(frozen_rows_budget(2, 3), (0, 2));
+        assert_eq!(frozen_rows_budget(3, 3), (1, 1));
+        assert_eq!(frozen_rows_budget(14, 2), (2, 11));
+        assert_eq!(
+            frozen_rows_budget(14, 100),
+            (12, 1),
+            "scrollable pane keeps one row"
+        );
+
+        // 欄：每個凍結欄 + 分割線 + 一欄可捲動的最小成本。
+        let ws = Worksheet::new("S");
+        let full = col_draw_cost(ws.col_width(0));
+        assert_eq!(frozen_cols_budget(0, &ws, 2), (0, 0), "nothing fits");
+        let one = full + col_draw_cost(DIVIDER_W) + col_draw_cost(MIN_COL_WIDTH);
+        assert_eq!(
+            frozen_cols_budget(one, &ws, 2),
+            (1, col_draw_cost(MIN_COL_WIDTH))
+        );
+        assert_eq!(
+            frozen_cols_budget(one - 1, &ws, 2),
+            (0, one - 1),
+            "frozen segment is clipped first"
+        );
+        assert_eq!(
+            frozen_cols_budget(one + full, &ws, 5),
+            (2, col_draw_cost(MIN_COL_WIDTH)),
+            "frozen columns fill but leave the scrollable pane one column"
+        );
+    }
+
+    #[test]
+    fn scrolled_top_never_enters_the_frozen_rows() {
+        let ws = {
+            let mut ws = Worksheet::new("S");
+            ws.set_frozen(crate::model::FrozenPanes::new(5, 0)).unwrap();
+            ws
+        };
+        let prev = vp(0, 8, 20);
+        assert_eq!(
+            scrolled_top(&ws, prev, false, 3, false),
+            5,
+            "wheel up stops at the split line"
+        );
+        assert_eq!(scrolled_top(&ws, prev, false, 3, true), 8);
+        // 已經在冷凍段之下才正常往回捲。
+        let lower = Viewport { top: 12, ..prev };
+        assert_eq!(scrolled_top(&ws, lower, false, 3, false), 9);
     }
 
     #[test]
