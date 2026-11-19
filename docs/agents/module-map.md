@@ -10,7 +10,7 @@ file only answers *where*.
 
 | Module | Job | Reach for |
 |---|---|---|
-| `app.rs` | `AppState`: the only orchestrator. Owns the state, the undo stack and the commit seam. | `AppState`, `handle_key`, `handle_paste`, `handle_mouse`, `commit`, `exec_command`, `exec_save`, `render_frame`, `autosave_tick`, `install_document` |
+| `app.rs` | `AppState`: the only orchestrator. Owns the state, the undo stack and the commit seam. | `AppState`, `handle_key`, `handle_paste`, `handle_mouse`, `commit`, `exec_command`, `exec_freeze`, `exec_save`, `render_frame`, `autosave_tick`, `install_document` |
 | `main.rs` | Process entry: argv → `cli::Startup` → terminal modes → poll loop. | `main`, `run`, `run_terminal`, `run_loop` |
 | `vim.rs` | Modes, key → command translation, the help directory. | `Mode`, `NormalAction`, `SecondKeyAction`, `InsertAction`, `CmdlineAction`, `translate_normal`, `translate_second_key`, `translate_commandline`, `help_entries` |
 | `prefix.rs` | Count and second-key prefix lifecycles. | `NumericPrefix`, `CountUse`, `PendingKey` |
@@ -21,7 +21,7 @@ file only answers *where*.
 
 | Module | Job | Reach for |
 |---|---|---|
-| `model.rs` | Workbook, worksheet, address, cell, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Value`, `MergeRect`, `MAX_MERGED_AREA` |
+| `model.rs` | Workbook, worksheet, address, cell, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
 | `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
 | `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
 | `editor.rs` | Insert-mode buffer, text cursor, in-cell geometry. | `Editor`, `EditRow`, `Paint`, `compose`, `ApplyOutcome` |
@@ -51,8 +51,8 @@ file only answers *where*.
 | Module | Job | Reach for |
 |---|---|---|
 | `ui.rs` | Frame: grid window, status line, overlays. | `draw`, `RenderState`, `cell_text`, `split_areas`, `autofit_width`, `help_total_lines` |
-| `ui/viewport.rs` | Per-frame geometry: budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `MeasurementSession` |
-| `ui/row.rs` | A visible row's final text: off-screen prefix, spill, wrap truncation. | `RowDisplay` |
+| `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_rows_budget`, `frozen_cols_budget` |
+| `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. | `RowDisplay`, `frozen_row`, `spill_texts` |
 
 ## Tests
 

@@ -191,10 +191,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   as spill input. `draw` owns styles, the table and the mode overlays (cursor
   paint, range preview); it must not scan the sheet for prefixes, call the
   spill algorithm, or index `layout.wrapped` itself (ADR-0030).
-- One `RowDisplay` per frame. `cols()` is the single visible-column range for
-  the header, the table constraints and the row texts; `used_left` is derived
-  once and only when the viewport origin is not zero (`used_range()` is
-  O(used cells), #118).
+- One `RowDisplay` per frame. `frozen_cols()` is the frozen visible range and
+  `cols()` the scrollable one; together, with the divider column that `draw`
+  inserts between them, they compose the header, the table constraints and the
+  row texts (#198). `used_left` is derived once and only when the viewport
+  origin is not zero (`used_range()` is O(used cells), #118).
 - `spill_row_display` and `spill_scan_start` are private to the module and
   their unit tests live next to them. `draw` passes the editor `Paint` in once
   per frame; `ui::row` must not depend on `app` or on `Editor`.
