@@ -292,7 +292,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 
 - Keep `help_entries()` `key` values stable; only amend `desc`. Renaming a
   key breaks `help_directory_covers_*` in `src/vim.rs` and the overlay counts
-  in `src/ui.rs`.
+  in `src/ui.rs`. The one recorded exception is #199, whose spec merged
+  `:set vim on`／`:set vim off` into `:set vim` (ADR-0047 §3); a further merge
+  needs the same explicit spec decision.
 
 ## Glossary
 

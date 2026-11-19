@@ -477,8 +477,8 @@ fn dot_reports_nothing_to_repeat_after_a_first_fill() {
 
 #[test]
 fn help_lists_fill_and_the_colon_command() {
-    // US25：一覽的 Visual 群有 `f`，`:help` 摘要列出 `:fill`。
-    let mut listed = Harness::new(120, 95);
+    // US25／#199：一覽的 Visual 群有 `f`，並以 `:fill` 指引命令列。
+    let mut listed = Harness::new(120, 116);
     listed.press(KeyCode::Char('?'));
     listed.render();
     let text = compact(&listed.buffer_text());
@@ -491,11 +491,14 @@ fn help_lists_fill_and_the_colon_command() {
         "help must point at :fill:\n{text}"
     );
 
-    let mut summary = Harness::new(80, 20);
+    // `:help` 開同一個一覽，不產生狀態列摘要。
+    let mut summary = Harness::new(120, 116);
     assert!(!type_cmd(&mut summary, "help"));
-    let status = summary.state.status().unwrap_or_default();
+    assert!(summary.state.help_visible());
+    assert_eq!(summary.state.status(), None);
+    summary.render();
     assert!(
-        status.contains(":fill"),
-        "`:help` must list :fill: {status}"
+        compact(&summary.buffer_text()).contains(&compact("由選取前端推數列；:fill 不須 Vim")),
+        ":help must open the same directory"
     );
 }

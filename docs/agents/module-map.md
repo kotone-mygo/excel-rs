@@ -50,7 +50,7 @@ file only answers *where*.
 
 | Module | Job | Reach for |
 |---|---|---|
-| `ui.rs` | Frame: grid window, status line, overlays. | `draw`, `RenderState`, `cell_text`, `split_areas`, `autofit_width`, `help_total_lines` |
+| `ui.rs` | Frame: grid window, status line, overlays. | `draw`, `RenderState`, `cell_text`, `split_areas`, `autofit_width`, `help_total_lines`, `help_content_lines`, `help_h_limit` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_rows_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. | `RowDisplay`, `frozen_row`, `spill_texts` |
 

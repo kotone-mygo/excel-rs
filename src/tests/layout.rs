@@ -117,31 +117,30 @@ fn wrap_toggle_never_touches_undo_or_dirty() {
 }
 
 #[test]
-fn help_overlay_lists_wrap_toggle_with_vim_marker() {
-    // #34：一覽含 `W` 條目並標註需 Vim 開啟。#195 的書籤條目仍讓
-    // 四欄總寬維持在 100 欄終端的 98 欄內（Vim 欄完整可見）。
+fn help_overlay_lists_wrap_toggle_with_vim_badge() {
+    // #34／#199：一覽含 `W` 條目，右緣 `V` 徽章表示需 Vim 開啟。
     let mut h = Harness::new(100, 80);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let text = h.buffer_text();
-    assert!(text.contains('W'), "help must list W entry:\n{text}");
+    assert!(text.contains('W'), "help must list the W entry:\n{text}");
     assert!(
-        text.contains("全域折行顯示開關") || compact(&text).contains("全域折行顯示開關"),
+        compact(&text).contains("全域折行顯示開關"),
         "help W entry must describe wrap toggle:\n{text}"
     );
-    // `W` 行須同行標註需 Vim 開啟（逐行去空白後比對，沿既有手法）。
-    let w_line = text.lines().find(|l| {
-        let c = compact(l);
-        c.contains('W') && c.contains("全域折行顯示開關")
-    });
-    let line = w_line.unwrap_or_else(|| panic!("help must have W wrap line:\n{text}"));
-    assert!(
-        compact(line).contains("需Vim開啟"),
-        "help W line must mark 需 Vim 開啟:\n{line}"
+    let w_y = (0..80)
+        .find(|&y| {
+            let row = screen_row(&h, y);
+            row.contains('W') && compact(&row).contains("全域折行顯示開關")
+        })
+        .unwrap_or_else(|| panic!("help must have a W wrap line:\n{text}"));
+    assert_eq!(
+        badge_at(&h, w_y),
+        'V',
+        "the W row must carry the V badge at the right edge"
     );
 }
-
 // ---- 換行顯示與列高 ----
 
 #[test]
@@ -1463,12 +1462,16 @@ fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
         .unwrap_or_else(|| panic!("help must list g= auto-fit:\n{text}"));
     let line = compact(line);
     assert!(
-        line.contains("游標欄／選取欄依顯示文字適寬（含合併區域）"),
+        line.contains(&compact("游標欄／選取欄依顯示文字量（含合併）")),
         "g= description must cover cursor column, selection and merged regions:\n{text}"
     );
     assert!(
-        line.contains("需Vim開啟"),
-        "g= must be marked Vim-required:\n{text}"
+        line.contains(&compact(":g= 使用範圍、不須 Vim")),
+        "g= must name the :g= range form:\n{text}"
+    );
+    assert!(
+        line.contains('V'),
+        "g= must be marked Vim-required by the right-edge badge:\n{text}"
     );
 }
 

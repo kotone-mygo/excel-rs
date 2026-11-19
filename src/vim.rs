@@ -584,28 +584,22 @@ pub fn translate_move(
     }
 }
 
-/// 按鍵綁定一覽文案常數（#22 真相源：渲染層只排版，不擁有文案）。
+/// 按鍵綁定一覽框標題（#199：`:help` 與 `?` 共用同一個全螢幕覆蓋）。
 ///
 /// 用語統一為 `Keybinding（按鍵綁定）`（見 GLOSSARY）；`快捷鍵` 僅口語別名。
 /// 轉譯語義仍以 `translate_*` 為準，本目錄只擁有顯示文案。
-pub const HELP_TITLE: &str = "按鍵綁定一覽 (Esc/?/q 關閉)";
-/// 三欄標頭 + Vim 標註欄（沿 #21 `|` 分隔供畫面斷言）。
-pub const HELP_COLUMNS: &str = "按鍵 | 動作 | 說明 | Vim";
-/// 覆蓋框標題。
-pub const HELP_BLOCK_TITLE: &str = "按鍵綁定";
-/// 六群順序（#22 全量分群）。
-pub const HELP_GROUPS: [&str; 6] = [
+pub const HELP_TITLE: &str = "按鍵綁定一覽（Esc/?/q 關閉；gg/G 首尾）";
+/// 八群順序（#199 全量分群；群標題由渲染層加 `▍`）。
+pub const HELP_GROUPS: [&str; 8] = [
     "Normal 導覽",
     "Visual 與剪貼結構",
     "Insert",
     "命令列與搜尋輸入",
     "全域",
+    "一覽內",
     "命令區",
+    "當機還原（提示時）",
 ];
-/// Vim 標註：需 Vim 開啟。
-pub const VIM_REQUIRED: &str = "需 Vim 開啟";
-/// Vim 標註：開關無關。
-pub const VIM_ANY: &str = "開關無關";
 
 /// 按鍵綁定一覽條目（#20 真相源方向：集中定義，渲染層只排版）。
 ///
@@ -613,7 +607,7 @@ pub const VIM_ANY: &str = "開關無關";
 /// 轉譯語義仍以 `translate_*` 為準，本目錄只擁有顯示文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeybindingEntry {
-    /// 分群（限 [`HELP_GROUPS`] 六群之一）。
+    /// 分群（限 [`HELP_GROUPS`] 八群之一）。
     pub group: &'static str,
     /// 按鍵標籤（如 `hjkl`、`gg`、`Ctrl-D`；組合鍵以兩鍵序列呈現）。
     pub key: &'static str,
@@ -625,18 +619,7 @@ pub struct KeybindingEntry {
     pub needs_vim: bool,
 }
 
-impl KeybindingEntry {
-    /// Vim 標註文案（`需 Vim 開啟` / `開關無關`）。
-    pub fn vim_label(&self) -> &'static str {
-        if self.needs_vim {
-            VIM_REQUIRED
-        } else {
-            VIM_ANY
-        }
-    }
-}
-
-/// 集中式按鍵綁定目錄（#22 全量六群真相源；渲染層只排版）。
+/// 集中式按鍵綁定目錄（#199 全量八群真相源；渲染層只排版）。
 pub fn help_entries() -> &'static [KeybindingEntry] {
     &[
         KeybindingEntry {
@@ -839,7 +822,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Visual 與剪貼結構",
             key: "g=",
             action: "自動適寬",
-            desc: "游標欄／選取欄依顯示文字適寬（含合併區域）",
+            desc: "游標欄／選取欄依顯示文字量（含合併）；:g= 使用範圍、不須 Vim",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -1070,7 +1053,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "全域",
             key: "?",
             action: "按鍵綁定一覽",
-            desc: "開啟或關閉覆蓋 Visual 選取保留",
+            desc: "開／關覆蓋；同 :help；Visual 選取保留",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1109,10 +1092,38 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             needs_vim: false,
         },
         KeybindingEntry {
+            group: "一覽內",
+            key: "j／k",
+            action: "捲動",
+            desc: "上下移一列（↑／↓ 同義）",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "一覽內",
+            key: "h／l",
+            action: "橫向",
+            desc: "左右移一欄（←／→ 同義；僅超寬時作用）",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "一覽內",
+            key: "Ctrl-D／U",
+            action: "半頁",
+            desc: "上下半頁（PgUp／PgDn 同義）",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "一覽內",
+            key: "gg／G",
+            action: "首尾",
+            desc: "跳到頁首／頁尾",
+            needs_vim: false,
+        },
+        KeybindingEntry {
             group: "命令區",
             key: ":w [路徑]",
             action: "存檔",
-            desc: "落盤清未存檔旗",
+            desc: "落盤清未存檔旗；++enc=編碼 指定 CSV 編碼",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1147,7 +1158,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "命令區",
             key: ":wq [路徑]",
             action: "存檔離開",
-            desc: "存檔後離開",
+            desc: "存檔後離開；++enc=編碼 同 :w",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1215,23 +1226,30 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "命令區",
-            key: ":set vim on",
-            action: "開啟 Vim",
-            desc: "切換開關",
+            key: ":set vim",
+            action: "Vim 開關",
+            desc: "on／off；Ctrl-Alt-O 亦可切換",
             needs_vim: false,
         },
         KeybindingEntry {
             group: "命令區",
-            key: ":set vim off",
-            action: "關閉 Vim",
-            desc: "切換開關",
+            key: ":set mouse",
+            action: "滑鼠開關",
+            desc: "on／off；關閉後點擊與滾輪失效",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":set case",
+            action: "搜尋大小寫",
+            desc: "on／off；Alt+C 亦可切換",
             needs_vim: false,
         },
         KeybindingEntry {
             group: "命令區",
             key: ":help",
-            action: "命令提示",
-            desc: "狀態列說明",
+            action: "按鍵一覽",
+            desc: "同 ?；開覆蓋",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1261,6 +1279,27 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             action: "大小寫切換",
             desc: "搜尋比對大小寫敏感開關",
             needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "當機還原（提示時）",
+            key: "r",
+            action: "取回",
+            desc: "提示時：暫存檔內容成為目前文件",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "當機還原（提示時）",
+            key: "d",
+            action: "丟棄",
+            desc: "提示時：開主檔，成功才刪暫存檔",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "當機還原（提示時）",
+            key: "s",
+            action: "另存",
+            desc: "提示時：預填 <原名>.recovered.xlsx",
+            needs_vim: false,
         },
     ]
 }
@@ -2181,12 +2220,43 @@ mod tests {
         let entries = help_entries();
         let has = |key: &str| entries.iter().any(|e| e.key == key);
 
-        // 六群全量（#22 分群名即真相源）。
+        // 八群全量（#199 分群名即真相源；順序由 `HELP_GROUPS` 決定）。
         for g in HELP_GROUPS {
             assert!(
                 entries.iter().any(|e| e.group == g),
                 "help directory must contain group {g}"
             );
+        }
+        assert_eq!(entries.len(), 97, "#199 目錄共 97 條");
+        let counts: Vec<usize> = HELP_GROUPS
+            .iter()
+            .map(|g| entries.iter().filter(|e| e.group == *g).count())
+            .collect();
+        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 23, 3]);
+        // 「一覽內」與「當機還原（提示時）」的新條目（#199）。
+        for k in ["j／k", "h／l", "Ctrl-D／U", "gg／G"] {
+            assert!(has(k), "help directory must contain overlay key {k}");
+            assert!(
+                entries
+                    .iter()
+                    .find(|e| e.key == k)
+                    .is_some_and(|e| e.group == "一覽內" && !e.needs_vim),
+                "overlay key {k} belongs to 一覽內 and is switch-independent"
+            );
+        }
+        for k in ["r", "d", "s"] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.group == "當機還原（提示時）" && e.key == k && !e.needs_vim),
+                "help directory must contain recovery key {k}"
+            );
+        }
+        // `:set vim on`／`:set vim off` 併成一列（#199）。
+        assert!(has(":set vim"), "help directory must merge :set vim forms");
+        assert!(!has(":set vim on") && !has(":set vim off"));
+        for k in [":set mouse", ":set case", ":help"] {
+            assert!(has(k), "help directory must contain command {k}");
         }
         // 組合鍵以兩鍵序列呈現（#22 驗收：gg/gt/ri/ro/rd/ci/co/cd）。
         for k in ["gg", "gt", "g=", "ri", "ro", "rd", "ci", "co", "cd"] {
@@ -2373,7 +2443,8 @@ mod tests {
             );
         }
 
-        // 每條皆標 Vim 開啟或開關無關（兩種標註皆須出現）。
+        // 每條皆標 Vim 開啟或開關無關（兩種標註皆須出現）；徽章由渲染層
+        // 依 `needs_vim` 畫 `V`（#199）。
         assert!(
             entries.iter().any(|e| e.needs_vim),
             "directory must contain 需 Vim 開啟 entries"
@@ -2382,12 +2453,5 @@ mod tests {
             entries.iter().any(|e| !e.needs_vim),
             "directory must contain 開關無關 entries"
         );
-        for e in entries {
-            let label = e.vim_label();
-            assert!(
-                label == VIM_REQUIRED || label == VIM_ANY,
-                "vim label must be 需 Vim 開啟 or 開關無關, got {label}"
-            );
-        }
     }
 }

@@ -260,7 +260,7 @@ excel-rs — 終端機試算表（Vim 風格操控）
   -h, --help         顯示此說明
   -V, --version      顯示版本
 
-在 app 內輸入 :help 查看指令摘要；支援格式見本說明。
+在 app 內按 ? 或輸入 :help 查看按鍵綁定一覽；支援格式見本說明。
 ";
 
 #[cfg(test)]
@@ -373,8 +373,8 @@ mod tests {
 
     #[test]
     fn help_states_the_xlsx_only_save_rule() {
-        // #129：`-h` 列齊全部支援副檔名並說只有 .xlsx 能存；`:help` 也把
-        // 同一份清單放在狀態列開頭（見 src/tests.rs）。
+        // #129：`-h` 列齊全部支援副檔名並說只有 .xlsx 能存；app 內的一覽
+        // 只用共用的 `SAVE_TARGET_REASON` 圖例（#199），完整清單留在 `-h`。
         assert!(
             HELP.contains(crate::format::SAVE_TARGET_REASON),
             "HELP must carry the shared save-target reason: {HELP}"

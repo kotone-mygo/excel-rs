@@ -73,15 +73,21 @@ fn colon_set_usage_error_names_vim_and_mouse() {
 
 #[test]
 fn colon_help_mentions_mouse_setting() {
-    // #104：`:help` 文字補上 `:set mouse`，且既有 `:set vim` 不消失。
-    let mut h = Harness::new(80, 20);
+    // #104／#199：`:help` 開的一覽列出 `:set mouse`，且 `:set vim` 不消失。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":set mouse", ":set vim", ":set"] {
-        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
+    h.render();
+    let text = compact(&h.buffer_text());
+    for want in [":setmouse", ":setvim", "滑鼠開關", "Vim開關"] {
+        assert!(
+            text.contains(want),
+            ":help must mention {want}:\n{}",
+            h.buffer_text()
+        );
     }
 }
-
 #[test]
 fn appstate_new_respects_disabled_mouse_config() {
     // #104：`[mouse] enabled = false` 讓啟動就沒有擷取（具名查詢可觀察）。

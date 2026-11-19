@@ -2411,10 +2411,8 @@ fn over_cap_merge_is_refused_before_the_commit_and_writes_nothing() {
 
 #[test]
 fn help_directory_and_colon_help_list_the_merge_actions() {
-    // #170：`M`（Normal/Visual 共用）與 `:merge`／`:unmerge` 都在目錄。
-    // #167 review：為了 120×90 的一覽預算，三列併成一列——`M` 的說明帶出
-    // 兩個命令（ADR-0027 的後續記錄新預算 80 條／88 行），命令列仍不受
-    // Vim 開關影響；`:help` 狀態列也提到。
+    // #170／#199：`M`（Normal/Visual 共用）與 `:merge`／`:unmerge` 都在
+    // 目錄；`M` 一列帶出兩個命令，`:help` 開同一個一覽。
     let entries = crate::vim::help_entries();
     let m: Vec<_> = entries.iter().filter(|entry| entry.key == "M").collect();
     assert_eq!(m.len(), 1, "directory must have exactly one M entry");
@@ -2433,7 +2431,7 @@ fn help_directory_and_colon_help_list_the_merge_actions() {
         );
     }
 
-    let mut h = Harness::new(120, 95);
+    let mut h = Harness::new(120, 116);
     h.press(KeyCode::Char('?'));
     h.render();
     let text = h.buffer_text();
@@ -2443,23 +2441,25 @@ fn help_directory_and_colon_help_list_the_merge_actions() {
             "help overlay must list {want}:\n{text}"
         );
     }
-    // CJK 字寬讓 buffer 逐格含空白；去空白後比對整列文案。
-    let compact: String = text.chars().filter(|c| *c != ' ').collect();
+    let compact_text = compact(&text);
     for want in ["合併／取消合併", "Visual合併選取"] {
         assert!(
-            compact.contains(want),
+            compact_text.contains(want),
             "help overlay must list {want}:\n{text}"
         );
     }
     h.press(KeyCode::Char('q'));
 
+    // `:help` 開同一個一覽，狀態列不多訊息。
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
+    assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
+    h.render();
+    let text = compact(&h.buffer_text());
     for want in [":merge", ":unmerge"] {
-        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+        assert!(text.contains(want), ":help must mention {want}:\n{text}");
     }
 }
-
 #[test]
 fn dot_replay_absorbs_a_touched_region_at_the_current_cell() {
     let mut h = Harness::new(80, 20);

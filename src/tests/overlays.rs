@@ -9,59 +9,141 @@ use crate::vim::Mode;
 
 // ---- 按鍵一覽覆蓋（?） ----
 
+/// 一覽畫面列的框內文字（去左右邊框與空白；群間空行斷言用）。
+fn row_inner(h: &Harness, y: u16) -> String {
+    screen_row(h, y)
+        .trim_start_matches('│')
+        .trim_end_matches('│')
+        .trim()
+        .to_string()
+}
+
+/// 一覽內容列中，同時含 `key` 與 `action` 的畫面列（找不到即失敗）。
+fn help_entry_row(h: &Harness, height: u16, key: &str, action: &str) -> u16 {
+    (0..height)
+        .find(|&y| {
+            let row = screen_row(h, y);
+            row.contains(key) && row.contains(action)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "help row {key}／{action} must be on screen:\n{}",
+                h.buffer_text()
+            )
+        })
+}
+
 #[test]
-fn help_overlay_opens_in_normal_with_header_and_nav_entries() {
-    // #21：Normal 下 `?` 開啟一覽，畫面含三欄標頭與 hjkl/gg/G。
-    let mut h = Harness::new(80, 20);
+fn help_overlay_opens_in_normal_with_legend_groups_and_vim_badge() {
+    // #199 主切面：80×24 開一覽，框標題、固定圖例、第一群與右緣 `V` 徽章
+    // 全部看得見；沒有舊四欄標頭，寬度足夠時 `h/l` 不作用。
+    let mut h = Harness::new(80, 24);
     assert!(!h.state.help_visible());
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible(), "Normal ? must open help overlay");
+    assert!(h.state.help_visible(), "Normal ? must open the overlay");
     h.render();
     let text = h.buffer_text();
-    let compact: String = text.chars().filter(|c| *c != ' ').collect();
-    for want in ["按鍵", "動作", "說明"] {
+    let compact_text = compact(&text);
+    // 框標題（畫在邊框上，不是內容列）。
+    assert!(
+        compact_text.contains(&compact(crate::vim::HELP_TITLE)),
+        "help must render its frame title:\n{text}"
+    );
+    // 固定圖例：存檔規則＋自動暫存＋徽章說明。
+    for want in [
+        crate::format::SAVE_TARGET_REASON,
+        "自動暫存每 60 秒",
+        "V＝需 Vim，空白＝開關無關",
+    ] {
         assert!(
-            compact.contains(want),
-            "help must show header {want}:\n{text}"
+            compact_text.contains(&compact(want)),
+            "help legend must carry {want}:\n{text}"
         );
     }
-    assert!(text.contains("hjkl"), "help must list hjkl:\n{text}");
-    assert!(text.contains("gg"), "help must list gg:\n{text}");
-    assert!(text.contains('G'), "help must list G:\n{text}");
+    // 第一群與它的條目。
     assert!(
-        text.contains('|'),
-        "help must render three-col separator |:\n{text}"
+        compact_text.contains(&compact("▍ Normal 導覽")),
+        "help must label the first group:\n{text}"
     );
-    // 全螢幕覆蓋：底層狀態列標記被遮住。
+    for key in ["hjkl", "gg", "G"] {
+        assert!(text.contains(key), "help must list {key}:\n{text}");
+    }
+    // 舊四欄標頭與 ASCII 分隔符都不見了。
     assert!(
-        !text.contains("[N]") && !text.contains("[V]"),
-        "help must cover grid status line:\n{text}"
+        !compact_text.contains("按鍵動作說明"),
+        "the old column header must be gone:\n{text}"
     );
-}
-
-#[test]
-fn help_overlay_documents_explicit_encoding_on_the_e_entry() {
-    // #138／#140：`?` 一覽的 `:e [路徑]` 條目 key 保持穩定（CODING_STANDARDS
-    // Help directory），desc 要說得出 CSV 可用 `++enc=編碼`。
-    let mut h = Harness::new(200, 80);
-    h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert!(
+        !text.contains('|'),
+        "help must not draw ASCII column separators:\n{text}"
+    );
+    // 群間空一行：Normal 條目之後、Visual 群標題之前。
+    let visual_y = (0..24)
+        .find(|&y| row_inner(&h, y).contains("Visual 與剪貼結構"))
+        .expect("Visual group header must be on screen");
+    assert!(
+        row_inner(&h, visual_y - 1).is_empty(),
+        "groups must be separated by one blank row:\n{text}"
+    );
+    // `V` 徽章固定在最內側一欄：hjkl 需 Vim，方向鍵開關無關。
+    let hjkl_y = help_entry_row(&h, 24, "hjkl", "移動");
+    assert_eq!(badge_at(&h, hjkl_y), 'V', "hjkl must carry the V badge");
+    let arrow_y = help_entry_row(&h, 24, "方向鍵", "移動");
+    assert_eq!(
+        badge_at(&h, arrow_y),
+        ' ',
+        "arrow keys are switch-independent"
+    );
+    // 80×24 全部放得下：上限 0，`l` 不改變畫面。
+    assert_eq!(h.state.help_h_offset(), 0);
+    assert_eq!(h.state.help_h_limit(), 0, "80 columns fit the widest row");
+    let before = h.buffer_text();
+    h.press(KeyCode::Char('l'));
     h.render();
-    let text = h.buffer_text();
-    let entry = text
-        .lines()
-        .find(|line| compact(line).contains(":e[路徑]"))
-        .unwrap_or_else(|| panic!("help overlay must list the :e entry:\n{text}"));
-    assert!(
-        compact(entry).contains("++enc=編碼"),
-        "the :e entry must mention ++enc= for CSV:\n{entry}"
-    );
-    assert!(
-        compact(entry).contains(":e!強制"),
-        "the :e entry must keep the :e! forcing hint:\n{entry}"
+    assert_eq!(h.state.help_h_offset(), 0);
+    assert_eq!(
+        before,
+        h.buffer_text(),
+        "l must not scroll when everything fits"
     );
 }
+#[test]
+fn help_overlay_documents_explicit_encoding_on_w_and_wq_entries() {
+    // #138／#140／#199：`:e`、`:w`、`:wq` 都說得出 `++enc=編碼`；`:e` 的
+    // key 保持穩定（CODING_STANDARDS Help directory）。
+    let entries = crate::vim::help_entries();
+    for key in [":e [路徑]", ":w [路徑]", ":wq [路徑]"] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap_or_else(|| panic!("directory must list {key}"));
+        assert!(
+            entry.desc.contains("++enc=編碼"),
+            "{key} must mention ++enc= for CSV: {:?}",
+            entry.desc
+        );
+    }
+    let e = entries
+        .iter()
+        .find(|entry| entry.key == ":e [路徑]")
+        .unwrap();
+    assert!(
+        e.desc.contains(":e! 強制"),
+        "the :e! forcing hint must stay"
+    );
 
+    let mut h = Harness::new(120, 116);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    let text = compact(&h.buffer_text());
+    for key in [":e[路徑]", ":w[路徑]", ":wq[路徑]"] {
+        assert!(
+            text.contains(key),
+            "help overlay must list {key}:\n{}",
+            h.buffer_text()
+        );
+    }
+}
 #[test]
 fn help_overlay_close_clears_first_frame_without_remnants() {
     // #74：關閉說明覆蓋後的第一幀須與主迴圈同策全量重繪；舊 harness 只在
@@ -94,12 +176,10 @@ fn help_overlay_close_clears_first_frame_without_remnants() {
         baseline.buffer_text(),
         "first frame after closing help must be fully repainted:\n{text}"
     );
-    for remnant in [crate::vim::HELP_TITLE, crate::vim::VIM_REQUIRED] {
-        assert!(
-            !compact_text.contains(&compact(remnant)),
-            "first frame after closing help must not keep {remnant:?}:\n{text}"
-        );
-    }
+    assert!(
+        !compact_text.contains(&compact(crate::vim::HELP_TITLE)),
+        "first frame after closing help must not keep the title:\n{text}"
+    );
     assert!(
         !text.contains("hjkl"),
         "first frame after closing help must not keep help entries:\n{text}"
@@ -222,81 +302,88 @@ fn help_overlay_toggle_is_readonly() {
 }
 
 #[test]
-fn help_overlay_shows_six_groups_combos_and_vim_markers() {
-    // #22 主切面：一覽呈現六群全量條目，含組合鍵與 Vim 標註。
-    // 高終端機容納全量（捲動為 #23，小高度截斷屬預期）。
-    // 目錄現有 87 條＋6 群＋2 行標頭＝95 行（#167 review 把 M／:merge／
-    // :unmerge 併成一列；#194 再加 `f` 填滿；#195 書籤再加 5 條；#197 的
-    // `s` 清空並編輯再加一條）。120×98 的可視高度 95 行剛好容納全量；矮窗
-    // 捲動仍由 #23 承擔。
-    let mut h = Harness::new(120, 100);
+fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
+    // #199：#199 主切面之二：八群全量、群序、組合鍵、右緣 `V` 徽章與群間
+    // 空行；120×116 的內容預算剛好容納 112 列（8 群＋97 條＋7 空行）。
+    let mut h = Harness::new(120, 116);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let text = h.buffer_text();
-    let compact: String = text.chars().filter(|c| *c != ' ').collect();
-    // 三欄標頭（沿 #21 手法，去空白後比對寬字元）。
-    for want in ["按鍵", "動作", "說明"] {
+    let compact_text = compact(&text);
+    assert_eq!(crate::vim::help_entries().len(), 97);
+    assert_eq!(crate::ui::help_total_lines(), 112);
+    let mut last = None;
+    for group in crate::vim::HELP_GROUPS {
+        let needle = compact(&format!("▍ {group}"));
+        let at = compact_text
+            .find(&needle)
+            .unwrap_or_else(|| panic!("help must show group {group}:\n{text}"));
+        if let Some(previous) = last {
+            assert!(
+                at > previous,
+                "groups must follow HELP_GROUPS order:\n{text}"
+            );
+        }
+        last = Some(at);
+    }
+    // 群間空行恰好 7 個，且不連續。
+    let blanks: Vec<u16> = (2..114).filter(|&y| row_inner(&h, y).is_empty()).collect();
+    assert_eq!(
+        blanks.len(),
+        7,
+        "one blank row between eight groups:\n{text}"
+    );
+    assert!(
+        blanks.windows(2).all(|pair| pair[1] - pair[0] > 1),
+        "group separators must be single rows:\n{text}"
+    );
+    // 組合鍵。
+    for key in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
+        assert!(text.contains(key), "help must list combo {key}:\n{text}");
+    }
+    // 命令區代表條目與最後的當機還原群（全量可見、沒有截斷）。
+    for want in [":w [路徑]", ":help", "set vim", "/", "recovered.xlsx"] {
         assert!(
-            compact.contains(want),
-            "help must show header {want}:\n{text}"
+            compact_text.contains(&compact(want)),
+            "help must list {want}:\n{text}"
         );
     }
-    // 六群標題全量。
-    for g in [
-        "Normal 導覽",
-        "Visual 與剪貼結構",
-        "Insert",
-        "命令列與搜尋輸入",
-        "全域",
-        "命令區",
-    ] {
-        let nospace: String = g.chars().filter(|c| *c != ' ').collect();
-        assert!(
-            text.contains(g) || compact.contains(nospace.as_str()),
-            "help must show group {g}:\n{text}"
-        );
-    }
-    // 組合鍵兩鍵序列。
-    for k in ["gg", "gt", "ri", "ro", "rd", "ci", "co", "cd"] {
-        assert!(text.contains(k), "help must list combo {k}:\n{text}");
-    }
-    // Vim 標註代表字串（兩種皆須出現；寬字元佔 2 欄，去空白後比對）。
     assert!(
-        text.contains("需 Vim") || compact.contains("需Vim"),
-        "help must mark 需 Vim 開啟:\n{text}"
+        !compact_text.contains('…'),
+        "80/120-column windows must not truncate:\n{text}"
     );
-    assert!(
-        compact.contains("開關無關"),
-        "help must mark 開關無關:\n{text}"
-    );
-    // 命令區代表條目。
-    for k in [":w", ":q", ":wq", "set vim", "/"] {
-        assert!(text.contains(k), "help command zone must list {k}:\n{text}");
-    }
-    assert!(
-        text.contains('|'),
-        "help must render col separator |:\n{text}"
-    );
+    // 徽章：命令區的 `Alt+C` 需 Vim；`:help` 開關無關。
+    let alt_c_y = help_entry_row(&h, 116, "Alt+C", "大小寫切換");
+    assert_eq!(badge_at(&h, alt_c_y), 'V');
+    let help_y = help_entry_row(&h, 116, ":help", "按鍵一覽");
+    assert_eq!(badge_at(&h, help_y), ' ');
 }
-
 #[test]
 fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
-    // #23：小高度下 j/k/↑/↓ 改變可見條目，頂底超界夾取不 panic。
+    // #23：小高度下 j/k/↑/↓ 改變可見條目，頂底超界夾取不 panic；圖例與
+    // footer 不隨捲動移動（#199）。
     let mut h = Harness::new(80, 10);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let top_text = h.buffer_text();
-    // 同偏移重繪必須穩定（除錯用：若此斷言失敗，渲染層有殘留）。
+    let legend_y = (0..10)
+        .find(|&y| screen_row(&h, y).contains("自動暫存"))
+        .expect("fixed legend must render");
+    // 同偏移重繪必須穩定。
     h.render();
     assert_eq!(top_text, h.buffer_text(), "double render must be stable");
     assert!(top_text.contains("hjkl"), "top must show hjkl:\n{top_text}");
-    // j 下滾一列，畫面必變。
+    // j 下滾一列，畫面必變；圖例不動。
     h.press(KeyCode::Char('j'));
     h.render();
     let scrolled = h.buffer_text();
     assert_ne!(top_text, scrolled, "j must change visible help entries");
+    assert!(
+        screen_row(&h, legend_y).contains("自動暫存"),
+        "the fixed legend must not scroll"
+    );
     // k 回頂。
     h.press(KeyCode::Char('k'));
     h.render();
@@ -315,14 +402,14 @@ fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
     }
     h.render();
     assert_eq!(top_text, h.buffer_text(), "top clamp must stay");
-    // 底部超界夾取不 panic，到底顯示命令區。
+    // 底部超界夾取不 panic，到底顯示當機還原群的最後一條。
     for _ in 0..200 {
         h.press(KeyCode::Char('j'));
     }
     h.render();
     let bottom = h.buffer_text();
     assert!(
-        compact(&bottom).contains("上個命中"),
+        compact(&bottom).contains("recovered.xlsx"),
         "bottom must show the last help entry:\n{bottom}"
     );
     h.press(KeyCode::Char('j'));
@@ -330,14 +417,17 @@ fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
     h.render();
     assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay");
 }
-
 #[test]
 fn help_overlay_half_page_and_resize_reclamps() {
-    // #23：半頁鍵翻半頁，縮放視窗後重夾取不 panic。
+    // #23：半頁鍵翻半頁，縮放視窗後重夾取不 panic；#199 的圖例預算也跟著
+    // 重算。
     let mut h = Harness::new(80, 12);
     h.press(KeyCode::Char('?'));
     h.render();
     let top = h.buffer_text();
+    // 80×12：內容 8 列 → 半頁 4 列。
+    let step = crate::ui::help_content_lines(12, 78) / 2;
+    assert_eq!(step, 4);
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     h.render();
     let half = h.buffer_text();
@@ -350,25 +440,27 @@ fn help_overlay_half_page_and_resize_reclamps() {
         h.press(KeyCode::Char('j'));
     }
     h.render();
-    assert!(compact(&h.buffer_text()).contains("上個命中"));
+    assert!(compact(&h.buffer_text()).contains("recovered.xlsx"));
     h.resize(80, 30);
     h.render();
     let enlarged = h.buffer_text();
     assert!(
-        enlarged.contains('|'),
+        compact(&enlarged).contains("當機還原（提示時）"),
         "enlarged help must render:\n{enlarged}"
     );
     // 再縮小：仍可捲且不 panic。
     h.resize(80, 10);
     h.render();
     let shrunk = h.buffer_text();
-    assert!(shrunk.contains('|'), "shrunk help must render:\n{shrunk}");
+    assert!(
+        compact(&shrunk).contains("滾輪捲動"),
+        "shrunk help must keep its fixed footer:\n{shrunk}"
+    );
     for _ in 0..5 {
         h.press(KeyCode::Char('k'));
     }
     h.render();
 }
-
 #[test]
 fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     // #23：捲動不改簿/游標/選取，關閉後原位返回。
@@ -477,10 +569,9 @@ fn help_mode_semantics_insert_cmdline_question_is_text() {
 
 #[test]
 fn help_opens_with_vim_off_and_marks_vim() {
-    // #24：Vim 關閉時 Normal / Visual 按 `?` 仍可開啟，且 Vim 標註正確。
-    // #26：對齊後表格總顯示寬約九十格，80 欄窄窗右側截斷為已知取捨；
-    // 標註可見性改以容納全寬的視窗斷言（窄窗不斷言另見 #27）。
-    let mut h = Harness::new(100, 20);
+    // #24／#199：Vim 關閉時 Normal / Visual 按 `?` 仍可開啟；徽章圖例仍
+    // 說明 `V`，需 Vim 的條目照常帶徽章。
+    let mut h = Harness::new(100, 24);
     h.state.set_vim(false);
     assert!(!h.state.vim_enabled());
     assert_eq!(h.state.mode(), Mode::Normal);
@@ -488,16 +579,14 @@ fn help_opens_with_vim_off_and_marks_vim() {
     assert!(h.state.help_visible(), "vim off Normal ? must open help");
     h.render();
     let text = h.buffer_text();
-    let compact: String = text.chars().filter(|c| *c != ' ').collect();
+    let compact_text = compact(&text);
     assert!(text.contains("hjkl"), "help must list hjkl:\n{text}");
     assert!(
-        text.contains("需 Vim") || compact.contains("需Vim"),
-        "help must mark 需 Vim 開啟:\n{text}"
+        compact_text.contains(&compact("V＝需 Vim，空白＝開關無關")),
+        "help must keep the badge legend:\n{text}"
     );
-    assert!(
-        compact.contains("開關無關"),
-        "help must mark 開關無關:\n{text}"
-    );
+    let hjkl_y = help_entry_row(&h, 24, "hjkl", "移動");
+    assert_eq!(badge_at(&h, hjkl_y), 'V');
     h.press(KeyCode::Esc);
     assert!(!h.state.help_visible());
     assert_eq!(h.state.mode(), Mode::Normal);
@@ -520,12 +609,7 @@ fn help_opens_with_vim_off_and_marks_vim() {
     );
     r.press(KeyCode::Esc);
     assert!(!r.state.help_visible());
-
-    // Vim 關閉 + Visual 不可達：`set_vim(false)` 會退出 Visual，且 Vim 關閉後
-    // `v` 不再進 Visual。此狀態沒有使用者路徑，依 #76 約定不鋪排、不新增 hook；
-    // Vim-off 的標註已由上方 Normal 路徑的全寬視窗斷言釘住。
 }
-
 #[test]
 fn help_visual_selection_return_is_preserved_and_documented() {
     // #24：Visual 下開關一覽的選取返回語義確定（保留）且有測試鎖定，
@@ -590,176 +674,164 @@ fn help_visual_selection_return_is_preserved_and_documented() {
 }
 
 #[test]
-fn colon_help_keeps_commands_and_points_to_overlay() {
-    // #24：`:help` 仍含原命令字串並新增 `?` 指引；一覽含命令區。
-    let mut h = Harness::new(80, 20);
+fn colon_help_opens_the_same_overlay_without_a_status_message() {
+    // #199：`:help` 是 `?` 的別名，開同一個全螢幕一覽、不產生狀態列訊息；
+    // 帶參數是用法錯誤，`:help <關鍵字>` 留給未來。
+    let mut h = Harness::new(80, 24);
+    h.place_cursor(3, 2);
     assert!(!type_cmd(&mut h, "help"));
+    assert!(h.state.help_visible(), ":help must open the overlay");
     assert_eq!(h.state.mode(), Mode::Normal);
-    let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":w", ":e", ":q", ":wq", ":help", "set vim", "/"] {
-        assert!(msg.contains(want), "help must mention {want}, got: {msg}");
-    }
-    assert!(
-        msg.contains('?'),
-        "help must point to ? overlay, got: {msg}"
-    );
-    let compact: String = msg.chars().filter(|c| *c != ' ').collect();
-    assert!(
-        compact.contains("按鍵綁定"),
-        "help must name 按鍵綁定一覽, got: {msg}"
-    );
-    assert!(
-        msg.contains(crate::format::SAVE_TARGET_REASON),
-        "help must carry the save-target rule, got: {msg}"
-    );
+    assert_eq!(h.state.status(), None, ":help must not write a status line");
     h.render();
     let text = h.buffer_text();
-    let compact: String = text.chars().filter(|c| *c != ' ').collect();
-    // #129：格式清單放在訊息開頭，80 欄的狀態列就看得到前段；
-    // 完整命令清單、存檔規則與 `?` 指引已在 `state.status()` 斷言。
     assert!(
-        compact.contains("xlsx/…/csv"),
-        "help must render the format list in the status bar:\n{text}"
+        compact(&text).contains(&compact(crate::vim::HELP_TITLE)),
+        "the ? overlay and :help must be the same screen:\n{text}"
     );
-
-    // 一覽命令區列出存檔離開與開關設定（含搜尋走訪 n/N，沿 #20 故事 14）。
-    // #167 review 目錄為 80 條（88 行）；#194 再加一條、#195 書籤五條、
-    // #197 的 `s` 一條、#198 的凍結兩條，共 97 行；100×100 才能容納全量
-    // （可見 97 行）。
-    let mut o = Harness::new(100, 100);
-    o.press(KeyCode::Char('?'));
-    assert!(o.state.help_visible());
-    o.render();
-    let otext = o.buffer_text();
-    for want in [":w", ":e", ":q", ":wq", "set vim", "/"] {
-        assert!(
-            otext.contains(want),
-            "help overlay command zone must list {want}:\n{otext}"
-        );
-    }
-    // 開檔條目以動作名斷言，避免只靠 `:e` 子字串。
-    let ocompact: String = otext.chars().filter(|c| *c != ' ').collect();
-    assert!(
-        ocompact.contains("開啟檔案"),
-        "help overlay command zone must list :e open action:\n{otext}"
-    );
-    // 搜尋走訪 n/N 以動作名斷言（單字母含则太弱，易誤過）。
-    let ocompact: String = otext.chars().filter(|c| *c != ' ').collect();
-    for want in ["下個命中", "上個命中"] {
-        assert!(
-            ocompact.contains(want),
-            "help overlay command zone must list {want}:\n{otext}"
-        );
-    }
+    // Esc 回原游標／模式，且沒有殘留訊息。
+    h.press(KeyCode::Esc);
+    assert!(!h.state.help_visible());
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), (3, 2));
+    assert_eq!(h.state.status(), None);
+    // 參數是用法錯誤：不開覆蓋、狀態列報用法。
+    assert!(!type_cmd(&mut h, "help x"));
+    assert!(!h.state.help_visible());
+    assert_eq!(h.state.status(), Some("用法：:help"));
+    // Vim 關閉時仍可開（逃生口語義）。
+    h.state.set_vim(false);
+    assert!(!type_cmd(&mut h, "help"));
+    assert!(h.state.help_visible(), ":help must work with vim off");
+    h.press(KeyCode::Esc);
+    assert!(!h.state.help_visible());
 }
-
 #[test]
-fn help_overlay_columns_align_by_display_width() {
-    // #26：六群全表共用欄寬，四欄左對齊右補空格，分隔符同顯示欄。
-    // 以 buffer 格線（即顯示欄）量測分隔符 `|` 的 x 位置，全表一致。
-    // #80 新增四個工作表命令、#170 再增三條；#194 的 `f` 後 89 行，
-    // #195 書籤再加五條、#197 的 `s` 一條、#198 凍結兩條（97 行），拉高
-    // 終端機容納全量。
-    let mut h = Harness::new(120, 100);
+fn help_overlay_freezes_the_key_column_and_pins_the_badge_to_the_right_edge() {
+    // #199：`h/l` 只移文字視窗；按鍵欄與群標題不動，`V` 徽章固定在右緣。
+    let mut h = Harness::new(70, 24);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
     h.render();
-    let text = h.buffer_text();
-    // 雙重繪穩定（沿 #23 手法）。
-    h.render();
-    assert_eq!(text, h.buffer_text(), "help double render must be stable");
-    let sep_rows: Vec<Vec<u16>> = h.pipe_columns();
-    for (y, xs) in sep_rows.iter().enumerate() {
-        assert_eq!(xs.len(), 3, "each content row has 3 separators (y={y})");
+    assert_eq!(h.state.help_h_limit(), 10);
+    // g= 列在 Visual 群：往下捲到它，尾端的「Vim」被藏在視窗之外。
+    for _ in 0..12 {
+        h.press(KeyCode::Char('j'));
     }
-    // 內容列：標頭 1 + 全部條目（群標題與一覽標題為獨立行，不含 `|`）。
+    h.render();
+    let y = help_entry_row(&h, 24, "g=", "自動適寬");
+    let before = screen_row(&h, y);
+    assert!(
+        before.starts_with("│  g="),
+        "the key column must stay at the left edge: {before:?}"
+    );
+    assert!(before.contains('…'), "narrow window must mark truncation");
+    assert!(
+        !before.contains("Vim"),
+        "the tail must be hidden: {before:?}"
+    );
     assert_eq!(
-        sep_rows.len(),
-        1 + crate::vim::help_entries().len(),
-        "header + entries must each render one |-row:\n{text}"
+        badge_at(&h, y),
+        'V',
+        "the badge must stay at the right edge"
     );
-    for row in &sep_rows[1..] {
-        assert_eq!(
-            row, &sep_rows[0],
-            "separator display columns must align:\n{text}"
-        );
+    // l 到底：尾端出現，按鍵欄與徽章都不動。
+    for _ in 0..10 {
+        h.press(KeyCode::Char('l'));
     }
-    // 標頭文字正對其直欄（去空白後仍含四欄名，沿既有手法）。
-    let compact: String = compact(&text);
-    for want in ["按鍵", "動作", "說明", "Vim"] {
-        assert!(compact.contains(want), "header must name {want}:\n{text}");
-    }
+    assert_eq!(h.state.help_h_offset(), 10);
+    h.render();
+    let after = screen_row(&h, y);
+    assert!(
+        after.starts_with("│  g="),
+        "the key column must not move horizontally: {after:?}"
+    );
+    assert!(
+        after.contains("不須 Vim"),
+        "the hidden tail must appear after l: {after:?}"
+    );
+    assert_eq!(badge_at(&h, y), 'V', "the badge must not move with l");
+    // 群標題不隨水平偏移移動。
+    let group_y = (0..24)
+        .find(|&y| row_inner(&h, y).contains("Visual 與剪貼結構"))
+        .expect("Visual group header must stay on screen");
+    assert!(row_inner(&h, group_y).starts_with('▍'));
 }
-
 #[test]
-fn help_overlay_narrow_truncates_without_panic_and_wide_shows_all_columns() {
-    // #27：對齊後總顯示寬約九十格，窄窗右截斷不 panic，寬窗四欄全見。
-    // 水平不換行不新增捲動，依賴 ratatui 既有截斷。
-    let mut narrow = Harness::new(80, 20);
-    narrow.press(KeyCode::Char('?'));
-    assert!(narrow.state.help_visible());
-    narrow.render();
-    let ntop = narrow.buffer_text();
-    narrow.render();
-    assert_eq!(ntop, narrow.buffer_text(), "narrow double render stable");
-    assert!(ntop.contains("hjkl"), "narrow must keep left cols:\n{ntop}");
-    assert!(ntop.contains('|'), "narrow must keep separators:\n{ntop}");
-    // 右截斷：Vim 標註欄在窄窗頂部不可見（寬窗對照見下）。
-    let ncompact: String = compact(&ntop);
-    assert!(
-        !ncompact.contains("開關無關"),
-        "narrow must truncate right Vim column:\n{ntop}"
-    );
-    // 窄窗仍可捲到底（描述欄可見即算可用），不 panic。
-    for _ in 0..200 {
-        narrow.press(KeyCode::Char('j'));
+fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
+    // #199：窄窗 `h/l`（←/→、H/L 同義）夾在 0..=上限；寬窗上限 0，
+    // `l` 不作用；偏移只動文字視窗。
+    let mut h = Harness::new(70, 24);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    assert_eq!(h.state.help_h_limit(), 10);
+    // 12 次 j 讓 g= 列可見。
+    for _ in 0..12 {
+        h.press(KeyCode::Char('j'));
     }
-    narrow.render();
-    let nbottom = narrow.buffer_text();
-    assert!(
-        nbottom.contains(":wq"),
-        "narrow bottom must show :wq:\n{nbottom}"
+    h.render();
+    let y = help_entry_row(&h, 24, "g=", "自動適寬");
+    let top = h.buffer_text();
+    // l 一次一欄；夾取。
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.help_h_offset(), 1);
+    h.render();
+    assert_ne!(top, h.buffer_text(), "l must move the text window");
+    for _ in 0..50 {
+        h.press(KeyCode::Char('l'));
+    }
+    assert_eq!(h.state.help_h_offset(), 10, "l must clamp at the limit");
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.help_h_offset(), 10);
+    // h 回推；箭頭與 H/L 同義。
+    h.press(KeyCode::Char('h'));
+    assert_eq!(h.state.help_h_offset(), 9);
+    h.press(KeyCode::Right);
+    assert_eq!(h.state.help_h_offset(), 10);
+    h.press(KeyCode::Left);
+    assert_eq!(h.state.help_h_offset(), 9);
+    h.press(KeyCode::Char('L'));
+    assert_eq!(h.state.help_h_offset(), 10);
+    h.press(KeyCode::Char('H'));
+    assert_eq!(h.state.help_h_offset(), 9);
+    for _ in 0..20 {
+        h.press(KeyCode::Char('h'));
+    }
+    assert_eq!(h.state.help_h_offset(), 0);
+    h.render();
+    assert_eq!(
+        top,
+        h.buffer_text(),
+        "h back to the left edge restores the screen"
     );
-    narrow.render();
-    assert_eq!(nbottom, narrow.buffer_text(), "narrow bottom stable");
+    assert!(
+        !screen_row(&h, y).contains("Vim"),
+        "the tail must be hidden again at offset zero"
+    );
 
-    // 寬窗：四欄完整可見。
-    // #167 review：目錄 88 行（#194 後 89 行、#195 後 94 行、#197 後 95 行、
-    // #198 後 97 行），矮窗看不到命令區後段；拉高終端機容納全量。
-    let mut wide = Harness::new(120, 100);
+    // 寬窗：全部放得下，`l` 不作用。
+    let mut wide = Harness::new(100, 30);
     wide.press(KeyCode::Char('?'));
-    assert!(wide.state.help_visible());
     wide.render();
-    let wtext = wide.buffer_text();
+    assert_eq!(wide.state.help_h_limit(), 0);
+    let before = wide.buffer_text();
+    wide.press(KeyCode::Char('l'));
+    wide.press(KeyCode::Right);
     wide.render();
-    assert_eq!(wtext, wide.buffer_text(), "wide double render stable");
-    let wcompact: String = compact(&wtext);
-    for want in ["按鍵", "動作", "說明", "Vim"] {
-        assert!(
-            wcompact.contains(want),
-            "wide must show header {want}:\n{wtext}"
-        );
-    }
-    assert!(
-        wcompact.contains("開關無關"),
-        "wide must show Vim markers:\n{wtext}"
+    assert_eq!(wide.state.help_h_offset(), 0);
+    assert_eq!(
+        before,
+        wide.buffer_text(),
+        "wide window must ignore horizontal scrolling"
     );
-    assert!(wtext.contains(":wq"), "wide must show :wq:\n{wtext}");
-
-    // 截斷對照：窄窗每內容列分隔符少於寬窗（不 hardcode 欄寬）。
-    let npipes: Vec<usize> = narrow.pipe_columns().iter().map(|r| r.len()).collect();
-    let wpipes: Vec<usize> = wide.pipe_columns().iter().map(|r| r.len()).collect();
-    assert!(!npipes.is_empty() && !wpipes.is_empty());
-    assert!(
-        npipes.iter().all(|&n| n < wpipes[0]),
-        "narrow rows must show fewer separators than wide:\n{ntop}"
-    );
+    // 100×30 的群序與內容仍正確。
+    let text = compact(&wide.buffer_text());
+    assert!(text.contains(&compact("▍ Normal 導覽")));
+    assert!(!text.contains(&compact("按鍵動作說明")));
 }
-
 #[test]
 fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
-    // #27：矮窗下對齊表仍可捲到頂到底並夾取，重繪穩定，resize 重夾取合法；
-    // 一覽唯讀，關閉後游標與選取不變（既有 return 語義）。
+    // #27／#199：矮窗下仍可捲到頂到底並夾取，重繪穩定，resize 重夾取合法；
+    // 一覽唯讀，關閉後游標與選取不變。
     let mut h = Harness::new(80, 10);
     h.press(KeyCode::Char('i'));
     type_str(&mut h, "x");
@@ -791,7 +863,7 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     h.render();
     let bottom = h.buffer_text();
     assert!(
-        compact(&bottom).contains("上個命中"),
+        compact(&bottom).contains("recovered.xlsx"),
         "short bottom must show the last help entry:\n{bottom}"
     );
     h.render();
@@ -810,12 +882,14 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     h.render();
     let max2 = h.state.help_scroll_limit();
     assert!(h.state.help_scroll() <= max2);
-    assert!(h.buffer_text().contains('|'));
+    assert!(
+        compact(&h.buffer_text()).contains("滾輪捲動"),
+        "help must keep its fixed footer after resize"
+    );
     h.resize(80, 10);
     h.render();
     let max3 = h.state.help_scroll_limit();
     assert!(h.state.help_scroll() <= max3);
-    assert!(h.buffer_text().contains('|'));
     assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.workbook_snapshot(), wb);
     assert_eq!(h.state.active_sheet(), sheet);
@@ -844,6 +918,243 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     assert_eq!(v.state.mode(), Mode::Visual);
     assert_eq!(v.state.cursor(), cursor);
     assert_eq!(v.state.selection().anchor, anchor);
+}
+#[test]
+fn help_overlay_narrowest_window_keeps_the_frame_and_does_not_panic() {
+    // #199：極窄窗（文字視窗被夾成 0 欄）仍畫邊框與 footer、不 panic；
+    // `h/l` 永遠在 `0..=上限` 內。
+    for width in [12u16, 18, 20, 21, 23, 30] {
+        let mut h = Harness::new(width, 12);
+        h.press(KeyCode::Char('?'));
+        h.render();
+        assert!(h.state.help_visible(), "{width}: overlay must open");
+        let text = h.buffer_text();
+        assert!(
+            text.contains('┌') && text.contains('└'),
+            "{width}: frame must render:\n{text}"
+        );
+        assert!(
+            compact(&text).contains("點擊"),
+            "{width}: footer must render:\n{text}"
+        );
+        assert!(h.state.help_h_offset() <= h.state.help_h_limit());
+        // 逐欄右移並重繪：一覽內每個群的文字視窗寬度不同，偏移會落在
+        // 寬字元中間或 1 欄視窗（#199 review 回歸鎖，曾在此 panic）。
+        for _ in 0..3 {
+            h.press(KeyCode::Char('l'));
+            assert!(h.state.help_h_offset() <= h.state.help_h_limit());
+            h.render();
+        }
+        h.press(KeyCode::Char('h'));
+        h.press(KeyCode::Esc);
+        assert!(!h.state.help_visible());
+    }
+}
+
+#[test]
+fn help_overlay_gg_and_g_jump_to_top_and_bottom() {
+    // #199：`gg` 到頂、`G` 到底；`g` 待續只在下一鍵是 `g` 時到頂，其餘鍵
+    // 清待續後照常處理；數字前綴在一覽內仍不累積。
+    let mut h = Harness::new(80, 24);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    assert_eq!(h.state.help_scroll(), 0);
+    h.press(KeyCode::Char('G'));
+    h.render();
+    assert_eq!(h.state.help_scroll(), h.state.help_scroll_limit());
+    let bottom = h.buffer_text();
+    assert!(
+        compact(&bottom).contains("recovered.xlsx"),
+        "G must land on the last entry:\n{bottom}"
+    );
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('g'));
+    h.render();
+    assert_eq!(h.state.help_scroll(), 0);
+    assert!(
+        h.buffer_text().contains("hjkl"),
+        "gg must return to the first entry"
+    );
+    // `g` 後按 `j` 仍只捲一列（待續清掉、照常處理）。
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.help_scroll(), 1);
+    // `g` 後按 `q` 關閉（待續清掉、q 照常關閉）。
+    h.press(KeyCode::Char('g'));
+    assert!(
+        !h.press(KeyCode::Char('q')),
+        "q must not quit the main loop"
+    );
+    assert!(!h.state.help_visible());
+    // 數字前綴無效：`3` 被吞掉，`j` 只捲一列。
+    h.press(KeyCode::Char('?'));
+    h.render();
+    h.press(KeyCode::Char('3'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.help_scroll(), 1, "digits must not prefix scrolling");
+    h.press(KeyCode::Esc);
+}
+
+#[test]
+fn colon_help_from_visual_returns_normal_because_the_command_line_exits_visual() {
+    // #199 的「`:help` 與 `?` 同語義」以覆蓋本身為準；進入命令列時依
+    // #170 的既有契約退出 Visual，因此 `:help` 的返回模式是 Normal。
+    // 這個測試把兩個入口的差別釘成決策，而不是讓它漂移。
+    let mut h = Harness::new(80, 24);
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    let cursor = h.state.cursor();
+    assert!(!type_cmd(&mut h, "help"));
+    assert!(h.state.help_visible());
+    assert_eq!(
+        h.state.mode(),
+        Mode::Normal,
+        "the command line leaves Visual (#170)"
+    );
+    h.press(KeyCode::Esc);
+    assert!(!h.state.help_visible());
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.cursor(), cursor);
+    assert_eq!(
+        h.state.selection().anchor,
+        None,
+        "the command line ended the selection"
+    );
+}
+
+#[test]
+fn help_overlay_reopen_resets_offsets_and_pending_g() {
+    // #199：開一覽時垂直／水平偏移與 `g` 待續歸零；關閉清掉 `g` 待續。
+    let mut h = Harness::new(70, 24);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    for _ in 0..10 {
+        h.press(KeyCode::Char('l'));
+    }
+    h.press(KeyCode::Char('j'));
+    h.press(KeyCode::Char('j'));
+    assert_eq!(h.state.help_h_offset(), 10);
+    assert_eq!(h.state.help_scroll(), 2);
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Esc);
+    // 關閉時 `g` 待續清掉：重開後第一個 `j` 只捲一列。
+    h.press(KeyCode::Char('?'));
+    assert_eq!(
+        h.state.help_h_offset(),
+        0,
+        "reopen resets the horizontal offset"
+    );
+    assert_eq!(
+        h.state.help_scroll(),
+        0,
+        "reopen resets the vertical offset"
+    );
+    h.render();
+    h.press(KeyCode::Char('j'));
+    assert_eq!(
+        h.state.help_scroll(),
+        1,
+        "a stale g must not survive closing"
+    );
+    h.press(KeyCode::Esc);
+    assert!(!h.state.help_visible());
+}
+
+#[test]
+fn help_overlay_resize_reclamps_horizontal_offset() {
+    // #199：每幀依框內寬重算上限；70→80 收回 0，80→70 可再展開。
+    let mut h = Harness::new(70, 24);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    for _ in 0..20 {
+        h.press(KeyCode::Char('l'));
+    }
+    assert_eq!(h.state.help_h_offset(), 10);
+    h.resize(80, 24);
+    h.render();
+    assert_eq!(h.state.help_h_limit(), 0);
+    assert_eq!(
+        h.state.help_h_offset(),
+        0,
+        "80 columns must reclamp to zero"
+    );
+    h.resize(70, 24);
+    h.render();
+    assert_eq!(h.state.help_h_limit(), 10);
+    h.press(KeyCode::Char('l'));
+    assert_eq!(h.state.help_h_offset(), 1);
+    assert!(!h.press(KeyCode::Esc));
+    assert!(!h.state.help_visible());
+}
+
+#[test]
+fn help_overlay_legend_folds_into_two_rows_below_sixty_eight_columns() {
+    // #199：圖例 68 欄；內寬 68（70 欄終端）仍一列，更窄折成兩列，且
+    // 內容可見列數同步少一列。
+    let mut narrow = Harness::new(60, 24);
+    narrow.press(KeyCode::Char('?'));
+    narrow.render();
+    let save_y = (0..24)
+        .find(|&y| screen_row(&narrow, y).contains(crate::format::SAVE_TARGET_REASON))
+        .expect("save rule legend must render");
+    let badge_y = (0..24)
+        .find(|&y| screen_row(&narrow, y).contains("空白＝開關無關"))
+        .expect("badge legend must render");
+    assert_eq!(
+        badge_y,
+        save_y + 1,
+        "narrow windows fold the legend into two rows"
+    );
+    assert_eq!(
+        crate::ui::help_content_lines(24, 58),
+        19,
+        "two legend rows take one more content row"
+    );
+
+    // 內寬 68（70 欄終端）剛好放得下一列圖例，67 欄才折。
+    assert_eq!(crate::ui::help_content_lines(24, 68), 20);
+    assert_eq!(crate::ui::help_content_lines(24, 67), 19);
+}
+
+#[test]
+fn help_overlay_has_no_truncation_at_eighty_columns() {
+    // #199：80×24（內寬 78）沒有任何列被截斷，最寬列剛好佔滿文字視窗；
+    // 逐段捲動也不出現 `…` 記號。
+    let mut h = Harness::new(80, 24);
+    h.press(KeyCode::Char('?'));
+    h.render();
+    for _ in 0..31 {
+        h.press(KeyCode::Char('j'));
+    }
+    h.render();
+    let g_row = screen_row(&h, help_entry_row(&h, 24, "g=", "自動適寬"));
+    assert!(
+        g_row.contains("不須 Vim"),
+        "the widest row must fit entirely in 78 inner columns: {g_row:?}"
+    );
+    assert!(
+        !g_row.contains('…'),
+        "no edge marker at 80 columns: {g_row:?}"
+    );
+    assert_eq!(
+        crate::text::display_width(&g_row),
+        80,
+        "the widest row must exactly fill the 80-column frame"
+    );
+    h.press(KeyCode::Char('G'));
+    h.render();
+    assert!(
+        !compact(&h.buffer_text()).contains('…'),
+        "the bottom of the directory must not truncate at 80 columns"
+    );
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('g'));
+    h.render();
+    assert!(
+        !compact(&h.buffer_text()).contains('…'),
+        "the top of the directory must not truncate at 80 columns"
+    );
 }
 
 // ---- 公式速查覆蓋（F1） ----
@@ -1324,8 +1635,7 @@ fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
 
 #[test]
 fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
-    // #85：按鍵綁定一覽的全域群補上恰好一條 `F1` 公式速查條目（文案不
-    // 撐開欄寬；總行數與對齊由既有測試自動跟著目錄長度走）。
+    // #85：#199 的一覽在全域群保留恰好一條 `F1` 公式速查條目。
     let f1: Vec<_> = crate::vim::help_entries()
         .iter()
         .filter(|entry| entry.key == "F1")
@@ -1339,14 +1649,14 @@ fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
         f1[0].desc
     );
 
-    let mut h = Harness::new(120, 90);
+    let mut h = Harness::new(120, 116);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let text = h.buffer_text();
     let c = compact(&text);
     assert!(
-        c.contains(&compact("F1 | 公式速查")),
+        c.contains(&compact("F1 公式速查")),
         "help overlay must list the F1 公式速查 entry:\n{text}"
     );
     assert!(

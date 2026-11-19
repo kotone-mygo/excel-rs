@@ -650,8 +650,9 @@ fn overlay_footer_is_fixed_on_last_inner_row_for_both_overlays() {
 
 #[test]
 fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
-    // #107：可見內容列 = 高 - 3（上下邊框 + footer），捲動上限同步扣掉
-    // footer；預算以畫面量到的內容列為獨立基準，不重算實作公式。
+    // #107／#199：一覽可見內容列 = 高 - 3（上下邊框 + footer）- 1（固定
+    // 圖例於 80 欄的一列），捲動上限同步扣掉；預算以畫面量到的內容列為
+    // 獨立基準，不重算實作公式。
     for height in [8u16, 10, 20, 40] {
         let mut h = Harness::new(80, height);
         h.press(KeyCode::Char('?'));
@@ -664,16 +665,24 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
             height - 2,
             "footer must occupy the last inner row at height {height}"
         );
-        let content_rows = usize::from(footer_y - 1);
+        let header_y = (0..height)
+            .find(|&y| screen_row(&h, y).contains("Normal 導覽"))
+            .unwrap_or_else(|| panic!("first group must render at height {height}"));
+        let content_rows = usize::from(footer_y - header_y);
         assert_eq!(
             content_rows,
-            usize::from(height) - 3,
-            "content rows must subtract both borders and the footer"
+            usize::from(height) - 4,
+            "content rows must subtract both borders, the one-row legend and the footer"
+        );
+        assert_eq!(
+            content_rows,
+            crate::ui::help_content_lines(height, crate::ui::overlay_inner_width(80)),
+            "rendered content rows must match the scroll budget"
         );
         assert_eq!(
             h.state.help_scroll_limit(),
             crate::ui::help_total_lines() - content_rows,
-            "scroll limit must use the footer-reduced budget at height {height}"
+            "scroll limit must use the legend/footer-reduced budget at height {height}"
         );
     }
 
@@ -706,8 +715,8 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
     c.render();
     assert_eq!(bottom, c.buffer_text(), "bottom clamp must stay stable");
 
-    // 半頁步長也吃同一份預算：80×10 內容 7 列 → Ctrl-D 捲 3 列（不是舊的
-    // 8/2＝4）。兩個覆蓋共用 `draw_to` 更新的可見行數。
+    // 半頁步長也吃同一份預算：80×10 內容 6 列 → Ctrl-D 捲 3 列。一覽與
+    // 公式速查共用 `draw_to` 更新的可見行數。
     let mut half = Harness::new(80, 10);
     half.press(KeyCode::Char('?'));
     half.render();

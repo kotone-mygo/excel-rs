@@ -184,22 +184,6 @@ impl Harness {
             .map(|y| row_text(buf, y))
             .collect()
     }
-
-    /// 每列 `|` 的顯示欄位置（#26 直欄對齊斷言共用；隱藏 `backend().buffer()` 鏈）。
-    pub fn pipe_columns(&self) -> Vec<Vec<u16>> {
-        let buf = self.terminal.backend().buffer();
-        let area = buf.area;
-        let mut out = Vec::new();
-        for y in 0..area.height {
-            let xs: Vec<u16> = (0..area.width)
-                .filter(|&x| buf[(x, y)].symbol() == "|")
-                .collect();
-            if !xs.is_empty() {
-                out.push(xs);
-            }
-        }
-        out
-    }
 }
 
 /// 測試輔助：Insert 模式必擁有編輯器。
@@ -227,6 +211,18 @@ pub(crate) fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
 /// 畫面第 `y` 列的顯示文字（`row_text` 的 harness 便利入口）。
 pub(crate) fn screen_row(h: &Harness, y: u16) -> String {
     row_text(h.terminal.backend().buffer(), y)
+}
+
+/// 全螢幕覆蓋右緣徽章欄的字元（#199：`V` 或空白；每列以右邊框收尾）。
+pub(crate) fn badge_at(h: &Harness, y: u16) -> char {
+    let row = screen_row(h, y);
+    let mut chars = row.chars().rev();
+    assert_eq!(
+        chars.next(),
+        Some('│'),
+        "row must end at the right border: {row:?}"
+    );
+    chars.next().unwrap_or(' ')
 }
 
 // ---- 畫面查詢輔助 ----

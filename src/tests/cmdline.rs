@@ -606,99 +606,75 @@ fn source_disclosure_is_not_written_to_the_log() {
 // ---- 說明文字（#129） ----
 
 #[test]
-fn colon_help_says_xlsx_and_csv_can_be_saved() {
-    // #129、#166（Seam 2）：`:help` 是一行狀態列，開頭是省略的格式清單與
-    // 共用的存檔規則；100 欄的狀態列前段就看得到兩者（完整清單在 `-h`）。
-    const PREFIX: &str = "xlsx/…/csv";
-    let message_prefix = format!("{PREFIX}；{}", crate::format::SAVE_TARGET_REASON);
-    let status_prefix = format!("[N][vim:on] Sheet1!A1 [1/1]  {message_prefix}");
-    assert!(
-        crate::text::display_width(&status_prefix) <= 100,
-        "the format list and save rule must fit a 100-column status line, got width {}",
-        crate::text::display_width(&status_prefix)
-    );
-
-    let mut h = Harness::new(100, 30);
-    assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    assert!(
-        msg.starts_with(&message_prefix),
-        ":help must start with the format list and the save rule, got: {msg}"
-    );
-    for extension in ["xlsx", "csv"] {
+fn colon_help_opens_the_overlay_with_the_save_rule_legend() {
+    // #129／#199：存檔規則由一覽的固定圖例承擔；`:help` 不再寫狀態列。
+    // 圖例第一段直接取自 `format::SAVE_TARGET_REASON`，80 欄也看得到。
+    for width in [80u16, 100] {
+        let mut h = Harness::new(width, 30);
+        assert!(!type_cmd(&mut h, "help"));
+        assert!(h.state.help_visible(), "the overlay must open");
+        assert_eq!(h.state.status(), None, ":help must not write a status line");
+        h.render();
+        let text = h.buffer_text();
         assert!(
-            msg.contains(extension),
-            ":help must name the {extension} extension, got: {msg}"
+            compact(&text).contains(&compact(crate::format::SAVE_TARGET_REASON)),
+            "{width}: the fixed legend must carry the save rule:\n{text}"
+        );
+        for extension in ["xlsx", "csv"] {
+            assert!(
+                text.contains(extension),
+                "{width}: the legend must name the {extension} extension:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("不可寫回"),
+            "{width}: the overlay must drop the CSV-only note:\n{text}"
         );
     }
-    assert!(
-        msg.contains(crate::format::SAVE_TARGET_REASON),
-        ":help must carry the shared save-target reason, got: {msg}"
-    );
-    assert!(!msg.contains('\n'), ":help must stay a single status line");
-    assert!(
-        !msg.contains("不可寫回"),
-        ":help must drop the CSV-only note, got: {msg}"
-    );
-    h.render();
-    let rendered = &h.status_rows()[0];
-    assert!(
-        rendered.contains(crate::format::SAVE_TARGET_REASON),
-        ":help must render the save-target rule in 100 columns, got: {rendered}"
-    );
 }
-
 // ---- 說明文字：CSV 編碼（#140） ----
 
 #[test]
-fn colon_help_mentions_the_encoding_option() {
-    // #140：`:help` 的 :e 條目顯示 `++enc=`；完整編碼清單留在 -h（狀態列
-    // 只有一行、會被截斷，測試只釘住這一段）。
-    let mut h = Harness::new(200, 20);
+fn colon_help_overlay_lists_the_encoding_forms() {
+    // #140／#199：`:help` 開的一覽把 `++enc=` 寫進 :e／:w／:wq 條目。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    assert!(
-        msg.contains(":e [++enc=編碼] [路徑]"),
-        ":help must show the ++enc= form, got: {msg}"
-    );
-    assert!(
-        !msg.contains(":e [路徑]"),
-        ":help must replace the old :e form, got: {msg}"
-    );
+    h.render();
+    let text = compact(&h.buffer_text());
+    for key in [":e[路徑]", ":w[路徑]", ":wq[路徑]"] {
+        assert!(
+            text.contains(key),
+            ":help overlay must list {key}:\n{}",
+            h.buffer_text()
+        );
+    }
+    assert!(text.contains("++enc=編碼"), "the encoding form must show");
+    assert!(text.contains(":e!強制"), "the :e! forcing hint must stay");
 }
-
 // ---- 說明文字：自動暫存與還原三選（#156） ----
 
 #[test]
-fn colon_help_explains_autosave_and_the_three_recovery_choices() {
-    // #156：`:help` 要說明自動暫存存在，以及當機還原的取回／丟棄／另存。
-    let mut h = Harness::new(240, 20);
+fn colon_help_explains_autosave_and_recovery_in_the_overlay() {
+    // #156／#199：自動暫存與當機還原三選（r／d／s）都在一覽裡；`:help`
+    // 不再有狀態列摘要。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    assert!(
-        msg.contains("自動暫存"),
-        ":help must name autosave, got: {msg}"
-    );
-    assert!(
-        msg.contains("暫存檔"),
-        ":help must name the autosave file, got: {msg}"
-    );
-    assert!(
-        msg.contains("當機還原"),
-        ":help must name crash recovery, got: {msg}"
-    );
-    assert!(
-        msg.contains("不比主檔舊"),
-        ":help must state the autosave-not-older rule, got: {msg}"
-    );
-    for want in ["r 取回", "d 丟棄", "s 另存"] {
+    h.render();
+    let text = compact(&h.buffer_text());
+    for want in [
+        "自動暫存每 60 秒",
+        "當機還原（提示時）",
+        "提示時：暫存檔內容成為目前文件",
+        "提示時：開主檔，成功才刪暫存檔",
+        "提示時：預填 <原名>.recovered.xlsx",
+    ] {
         assert!(
-            msg.contains(want),
-            ":help must describe the recovery choice {want}, got: {msg}"
+            text.contains(&compact(want)),
+            ":help overlay must carry {want}:\n{}",
+            h.buffer_text()
         );
     }
 }
-
 // ---- 命令列輸入與 :w／:q ----
 
 #[test]
@@ -850,29 +826,31 @@ fn colon_w_failed_save_keeps_the_error_status() {
 }
 
 #[test]
-fn colon_help_lists_commands_in_status() {
-    let mut h = Harness::new(80, 20);
+fn colon_help_overlay_lists_commands() {
+    // #199：`:help` 開的一覽列出命令區代表條目，並說明 `:g=` 的作用範圍。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    assert_eq!(h.state.mode(), Mode::Normal);
-    let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":w", ":e", ":q", ":wq", ":help", "set vim", "/", ":g="] {
-        assert!(msg.contains(want), "help must mention {want}, got: {msg}");
-    }
-    assert!(
-        msg.contains("使用範圍自動適寬"),
-        "help must describe :g= scope, got: {msg}"
-    );
+    assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
     h.render();
-    let text = h.buffer_text();
-    let compact: String = text.chars().filter(|c| *c != ' ').collect();
-    // #129：狀態列只截斷、不換行；80 欄看得到開頭的格式清單前段，
-    // 完整命令清單已在 `state.status()` 斷言。
-    assert!(
-        compact.contains("xlsx/…/csv"),
-        "help must render the format list in the status bar:\n{text}"
-    );
+    let text = compact(&h.buffer_text());
+    for want in [
+        ":w[路徑]",
+        ":e[路徑]",
+        ":q",
+        ":wq[路徑]",
+        ":help",
+        ":setvim",
+        "/",
+        ":g=使用範圍、不須Vim",
+    ] {
+        assert!(
+            text.contains(want),
+            ":help overlay must mention {want}:\n{}",
+            h.buffer_text()
+        );
+    }
 }
-
 // ---- 錯誤回報（狀態列與日誌） ----
 
 #[test]

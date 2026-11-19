@@ -353,16 +353,12 @@ fn colon_sheetmove_noop_and_bad_arguments_leave_history_unchanged() {
 }
 
 #[test]
-fn colon_sheet_commands_appear_in_help_overlay_and_status() {
-    // 高終端機容納全量條目（#91 新增 :e 後再高一行，避免捲動裁切）。
-    let mut h = Harness::new(120, 90);
+fn colon_sheet_commands_appear_in_help_overlay() {
+    // #80／#199：工作表命令在 `:help` 開的一覽裡，`?` 也顯示同一份目錄。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":sheetnew", ":sheetrename", ":sheetdelete", ":sheetmove"] {
-        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
-    }
-    h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
     h.render();
     let text = compact(&h.buffer_text());
     for want in [":sheetnew", ":sheetrename", ":sheetdelete", ":sheetmove"] {
@@ -378,7 +374,6 @@ fn colon_sheet_commands_appear_in_help_overlay_and_status() {
         );
     }
 }
-
 // ---- 插入／刪除列與欄 ----
 
 #[test]

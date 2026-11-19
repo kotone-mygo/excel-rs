@@ -3294,13 +3294,11 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
 
 #[test]
 fn colon_new_appears_in_help_and_overlay() {
-    // #92：`:help` 字串與 `?` 一覽的命令區都列出 `:new`。
-    let mut h = Harness::new(120, 90);
+    // #92／#199：`:help` 與 `?` 都開同一份目錄，命令區列出 `:new`。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    assert!(msg.contains(":new"), ":help must mention :new, got: {msg}");
-    h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
     h.render();
     let text = h.buffer_text();
     let flat = compact(&text);
@@ -3311,7 +3309,6 @@ fn colon_new_appears_in_help_and_overlay() {
         );
     }
 }
-
 // ---- ODS 開啟與公式（#128） ----
 
 #[test]

@@ -84,19 +84,21 @@ fn freeze_usage_error_is_reported() {
 
 #[test]
 fn help_mentions_the_freeze_command() {
-    let mut h = Harness::new(80, 20);
-    type_cmd(&mut h, "help");
-    let status = h.state.status().unwrap_or_default();
-    assert!(
-        status.contains(":freeze"),
-        "help must list :freeze: {status}"
-    );
-    assert!(
-        status.contains(":freeze off"),
-        "help must list :freeze off: {status}"
-    );
+    // #198／#199：`:help` 開的一覽列 `:freeze` 與 `:freeze off`。
+    let mut h = Harness::new(120, 116);
+    assert!(!type_cmd(&mut h, "help"));
+    assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
+    h.render();
+    let text = compact(&h.buffer_text());
+    for want in [":freeze", ":freeze off"] {
+        assert!(
+            text.contains(&compact(want)),
+            "help must list {want}:\n{}",
+            h.buffer_text()
+        );
+    }
 }
-
 #[test]
 fn freeze_works_with_vim_disabled() {
     // #198 US24：`:freeze` 走命令列，不需要 Vim 按鍵。
@@ -139,7 +141,7 @@ fn help_overlay_lists_both_freeze_commands() {
         assert!(entry.action.contains("凍結"), "action names the feature");
         assert!(!entry.desc.is_empty(), "each entry carries a description");
     }
-    let mut h = Harness::new(120, 100);
+    let mut h = Harness::new(120, 116);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();

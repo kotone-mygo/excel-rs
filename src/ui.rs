@@ -22,7 +22,7 @@ use ratatui::{
 use crate::editor::{CursorCell, Editor, Paint, compose};
 use crate::model::{Cell as ModelCell, MergeRect, Workbook, col_name};
 use crate::selection::SelectionFootprint;
-use crate::text::{display_width, split_at_display_width};
+use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
 
 use self::viewport::{COLUMN_SPACING, Slice};
@@ -94,10 +94,12 @@ pub struct RenderState<'a> {
     pub unsaved: bool,
     /// 存檔目標的檔名（basename；`None` 表示未命名，標題列用，#91）。
     pub file_name: Option<String>,
-    /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
+    /// 按鍵綁定一覽是否可見（`?`／`:help` 開關，#21 全螢幕唯讀覆蓋）。
     pub help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
     pub help_scroll: usize,
+    /// 按鍵綁定一覽文字視窗水平偏移（顯示欄，#199 窄窗 `h/l`）。
+    pub help_h_offset: usize,
     /// 公式速查是否可見（`F1` 開關，#85 全螢幕唯讀覆蓋）。
     pub cheat_sheet_visible: bool,
     /// 公式速查捲動偏移（行數，#85）。
@@ -308,7 +310,7 @@ pub(crate) fn grid_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
 pub fn draw(frame: &mut Frame, state: &RenderState) {
     // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
     if state.help_visible {
-        draw_help(frame, state.help_scroll);
+        draw_help(frame, state.help_scroll, state.help_h_offset);
         return;
     }
     // 公式速查覆蓋（#85）：全螢幕唯讀，不露底層 grid/狀態列。
@@ -666,94 +668,259 @@ fn format_at_offset(at: SystemTime, offset: time::UtcOffset) -> String {
     )
 }
 
-/// 左對齊右補空格至目標顯示寬（#26 直欄對齊；寬度經共用 `text` 量測）。
-fn help_pad_to(s: &str, width: usize) -> String {
-    let w = display_width(s);
-    if w >= width {
-        s.to_string()
+// ---- 按鍵綁定一覽（#21／#199） ----
+
+/// 一覽群標題記號（Cyan／Bold，置於群名前；#199）。
+const HELP_GROUP_MARK: &str = "▍";
+/// 一覽條目列縮排（顯示欄）。
+const HELP_INDENT: usize = 2;
+/// 一覽按鍵與動作、動作與說明之間的間隔（顯示欄）。
+const HELP_GAP: usize = 2;
+/// 一覽右緣徽章欄寬（1 個空格＋`V`；#199）。
+const HELP_BADGE_W: usize = 2;
+/// 一覽需 Vim 開啟的徽章（開關無關留空；#199）。
+const HELP_BADGE: &str = "V";
+/// 一覽截斷與被藏內容的邊緣記號（#199）。
+const HELP_ELLIPSIS: &str = "…";
+/// 一覽固定圖例的自動暫存段（存檔規則段取自 [`crate::format`]；#199）。
+const HELP_LEGEND_AUTOSAVE: &str = "自動暫存每 60 秒";
+/// 一覽固定圖例的徽章段（#199）。
+const HELP_LEGEND_BADGE: &str = "V＝需 Vim，空白＝開關無關";
+
+/// 一覽固定圖例全文（三段以全形 `｜` 分隔；68 欄；#199）。
+fn help_legend() -> String {
+    format!(
+        "{}｜{}｜{}",
+        crate::format::SAVE_TARGET_REASON,
+        HELP_LEGEND_AUTOSAVE,
+        HELP_LEGEND_BADGE
+    )
+}
+
+/// 一覽固定圖例列數（內寬放得下 68 欄圖例時 1 列，否則折成 2 列；#199）。
+fn help_legend_rows(inner_width: usize) -> usize {
+    usize::from(display_width(&help_legend()) > inner_width) + 1
+}
+
+/// 一覽固定圖例（Dim；內寬不足 68 欄時在最後一段前折成兩列，更窄時逐列
+/// 截斷；#199）。
+fn help_legend_lines(inner_width: usize) -> Vec<ratatui::text::Line<'static>> {
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let full = help_legend();
+    let lines: Vec<String> = if help_legend_rows(inner_width) == 1 {
+        vec![full]
     } else {
-        format!("{s}{}", " ".repeat(width - w))
-    }
-}
-
-/// #26 四欄一列（按鍵、動作、說明、Vim 標註）：`cells[i]` 與 `widths[i]`
-/// 同序綑綁，以 `zip` 同步走訪避免平行索引錯位。
-type HelpCells<'a> = [&'a str; 4];
-
-/// 條目轉四欄（目錄真相源仍在 `vim`，本層只取文案排版）。
-fn help_cells_of(e: &crate::vim::KeybindingEntry) -> HelpCells<'_> {
-    [e.key, e.action, e.desc, e.vim_label()]
-}
-
-/// 全域欄寬＝六群全部條目與標頭列的四欄最大顯示寬（執行期計算，#26）。
-fn help_max_widths(header: HelpCells<'_>, entries: &[crate::vim::KeybindingEntry]) -> [usize; 4] {
-    let mut widths = [0usize; 4];
-    for row in std::iter::once(header).chain(entries.iter().map(help_cells_of)) {
-        for (cell, w) in row.iter().zip(widths.iter_mut()) {
-            *w = (*w).max(display_width(cell));
+        // 折在最後一個全形分隔符：存檔規則＋自動暫存一列、徽章說明一列。
+        match full.rsplit_once('｜') {
+            Some((head, tail)) => vec![head.to_string(), tail.to_string()],
+            None => vec![full],
         }
-    }
-    widths
-}
-
-/// 四欄左對齊右補空格後以 `" | "` 連接（樣式不變，#26）。
-fn help_format_row(cells: HelpCells<'_>, widths: [usize; 4]) -> ratatui::text::Line<'static> {
-    let padded: Vec<String> = cells
-        .into_iter()
-        .zip(widths)
-        .map(|(c, w)| help_pad_to(c, w))
-        .collect();
-    ratatui::text::Line::from(padded.join(" | "))
-}
-
-/// 按鍵綁定一覽覆蓋（#22 全量六群，唯讀；#23 矮視窗捲動）。
-///
-/// 只排版：標題、分群順序、欄標頭與每列文案全取自
-/// [`crate::vim`] 目錄真相源（`HELP_*` 常數 + [`crate::vim::help_entries`]），
-/// 本層不擁有按鍵文案；`|` 分隔供畫面斷言。
-/// `scroll` 為行偏移，夾取於 `0..=help_max_scroll(visible)`，超界不 panic。
-/// 框內最後一列固定為 [`OVERLAY_FOOTER`]（#107），不隨 `scroll` 移動。
-///
-/// #26：四欄（按鍵、動作、說明、Vim 標註）在六群全表範圍內共用同一組
-/// 最大顯示寬（含標頭列），左對齊右補空格；群標題維持獨立行。
-pub fn draw_help(frame: &mut Frame, scroll: usize) {
-    use ratatui::text::Line;
-
-    let entries = crate::vim::help_entries();
-    // #26：標頭拆自 `HELP_COLUMNS` 常數（必為四欄）；`debug_assert` 鎖定，
-    // release 回退原文行以永不 panic，總行數語義不變（由 `help_total_lines` 計算）。
-    // 回退僅防常數漂移（未曾發生）：仍佔一行，內容為原文不斷言對齊，避免靜默錯位。
-    let header_parts: Vec<&str> = crate::vim::HELP_COLUMNS.split(" | ").collect();
-    debug_assert!(
-        header_parts.len() == 4,
-        "HELP_COLUMNS must split into 4 columns"
-    );
-    let header: Option<HelpCells<'_>> = header_parts.try_into().ok();
-    // 全域欄寬：標頭（解析成功時）+ 六群全部條目；回退時空標頭寬為零，
-    // 等價於僅條目取最大（空字串不影響 `max`），渲染行仍佔一行。
-    let widths = match header {
-        Some(h) => help_max_widths(h, entries),
-        None => help_max_widths(["", "", "", ""], entries),
     };
-
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(crate::vim::HELP_TITLE));
-    match header {
-        Some(h) => lines.push(help_format_row(h, widths)),
-        None => lines.push(Line::from(crate::vim::HELP_COLUMNS)),
-    }
-    for group in crate::vim::HELP_GROUPS {
-        lines.push(Line::from(group));
-        for e in entries.iter().filter(|e| e.group == group) {
-            lines.push(help_format_row(help_cells_of(e), widths));
-        }
-    }
-    draw_overlay(frame, crate::vim::HELP_BLOCK_TITLE, &lines, scroll, None);
+    lines
+        .into_iter()
+        .map(|line| ratatui::text::Line::styled(truncate_to_display_width(&line, inner_width), dim))
+        .collect()
 }
 
-/// 按鍵綁定一覽總行數（標題 + 欄頭 + 群標題 + 條目，#23 捲動上限依據）。
+/// 一覽某群的條目（目錄真相源在 `vim`；渲染層只取文案，#199）。
+fn help_group_entries(
+    group: &str,
+) -> impl Iterator<Item = &'static crate::vim::KeybindingEntry> + '_ {
+    crate::vim::help_entries()
+        .iter()
+        .filter(move |entry| entry.group == group)
+}
+
+/// 一覽每群的按鍵欄寬（該群 key 的最大顯示寬；#199 每群自適應）。
+fn help_group_key_width(group: &str) -> usize {
+    help_group_entries(group)
+        .map(|entry| display_width(entry.key))
+        .max()
+        .unwrap_or(0)
+}
+
+/// 一覽一列的文字寬（動作＋間隔＋說明；#199）。
+fn help_entry_text_width(entry: &crate::vim::KeybindingEntry) -> usize {
+    display_width(entry.action) + HELP_GAP + display_width(entry.desc)
+}
+
+/// 一覽文字視窗寬：內寬扣除縮排、按鍵欄、間隔與右緣徽章欄（#199）。
+fn help_text_window(inner_width: usize, key_width: usize) -> usize {
+    inner_width.saturating_sub(HELP_INDENT + key_width + HELP_GAP + HELP_BADGE_W)
+}
+
+/// 一覽水平偏移上限（各群最寬條目超出該群文字視窗的量取最大；#199）。
+///
+/// 全部放得下時為 0（`h/l` 不作用）；80×24 為 0、70×24 為 10。
+pub fn help_max_h_offset(inner_width: usize) -> usize {
+    crate::vim::HELP_GROUPS
+        .iter()
+        .map(|group| {
+            let window = help_text_window(inner_width, help_group_key_width(group));
+            help_group_entries(group)
+                .map(|entry| help_entry_text_width(entry).saturating_sub(window))
+                .max()
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// 一覽一列的文字片段（動作 Bold、說明一般；#199）。
+fn help_text_chars(entry: &crate::vim::KeybindingEntry) -> Vec<(char, Style)> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let plain = Style::default();
+    let mut chars: Vec<(char, Style)> = entry.action.chars().map(|c| (c, bold)).collect();
+    chars.extend(std::iter::repeat_n(' ', HELP_GAP).map(|c| (c, plain)));
+    chars.extend(entry.desc.chars().map(|c| (c, plain)));
+    chars
+}
+
+/// 一覽文字視窗的一列（#199）：取動作＋說明在顯示欄 `offset..offset+window`
+/// 的切片並保留樣式；左右還有被藏內容時，在視窗邊緣「覆蓋」一個 Dim `…`
+/// （佔邊緣字元、不加寬），因此偏移上限就是文字寬減視窗寬。
+///
+/// 以顯示欄格線切片：寬字元跨界時整字略去、缺口補空白，直欄不會錯位。
+fn help_text_window_line(
+    entry: &crate::vim::KeybindingEntry,
+    offset: usize,
+    window: usize,
+) -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+
+    let chars = help_text_chars(entry);
+    let total: usize = chars.iter().map(|(c, _)| char_display_width(*c)).sum();
+    // 每個顯示欄一格：寬字元佔首格，續格為 `None`（轉 Span 時略過）。
+    let mut grid: Vec<Option<(char, Style)>> = Vec::with_capacity(total);
+    for (c, style) in &chars {
+        grid.push(Some((*c, *style)));
+        for _ in 1..char_display_width(*c) {
+            grid.push(None);
+        }
+    }
+    let mut cells: Vec<Option<(char, Style)>> = (offset..offset + window)
+        .map(|col| grid.get(col).copied().flatten())
+        .collect();
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    if offset > 0 && !cells.is_empty() {
+        // 左緣：標記佔用第一格；若原字是寬字，續格留白（只有一格時略過）。
+        let wide = grid
+            .get(offset)
+            .is_some_and(|cell| cell.is_some_and(|(c, _)| char_display_width(c) > 1));
+        if wide && cells.len() > 1 {
+            cells[1] = Some((' ', Style::default()));
+        }
+        cells[0] = Some((HELP_ELLIPSIS.chars().next().unwrap_or('…'), dim));
+    }
+    if !cells.is_empty() && offset + window < total {
+        // 右緣：標記佔用最後一格；若最後一格是寬字的續格，先清掉該寬字。
+        let last = cells.len() - 1;
+        if last > 0 && cells[last].is_none() {
+            cells[last - 1] = Some((' ', Style::default()));
+        }
+        cells[last] = Some((HELP_ELLIPSIS.chars().next().unwrap_or('…'), dim));
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut text = String::new();
+    let mut current: Option<Style> = None;
+    let mut col = 0usize;
+    while col < cells.len() {
+        let (c, style) = match cells[col] {
+            Some((c, style)) => (c, style),
+            // 視窗邊緣切到寬字的一半：留白維持欄寬。
+            None => (' ', Style::default()),
+        };
+        if current.is_some_and(|running| running != style) {
+            spans.push(Span::styled(
+                std::mem::take(&mut text),
+                current.unwrap_or_default(),
+            ));
+            current = Some(style);
+        } else if current.is_none() {
+            current = Some(style);
+        }
+        text.push(c);
+        col += char_display_width(c).max(1);
+    }
+    if let Some(style) = current {
+        spans.push(Span::styled(text, style));
+    }
+    Line::from(spans)
+}
+
+/// 一覽一列（#199）：縮排、按鍵欄（Bold）、間隔、文字視窗、右緣徽章欄。
+fn help_row_line(
+    entry: &crate::vim::KeybindingEntry,
+    key_width: usize,
+    offset: usize,
+    window: usize,
+) -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let mut spans = vec![Span::raw(" ".repeat(HELP_INDENT))];
+    spans.push(Span::styled(entry.key.to_string(), bold));
+    let key_pad = key_width.saturating_sub(display_width(entry.key)) + HELP_GAP;
+    spans.push(Span::raw(" ".repeat(key_pad)));
+    spans.extend(help_text_window_line(entry, offset, window).spans);
+    let badge = if entry.needs_vim { HELP_BADGE } else { " " };
+    spans.push(Span::styled(format!(" {badge}"), dim));
+    Line::from(spans)
+}
+
+/// 一覽群標題（`▍ 群名`；Cyan／Bold；#199）。
+fn help_group_line(group: &str) -> ratatui::text::Line<'static> {
+    ratatui::text::Line::styled(
+        format!("{HELP_GROUP_MARK} {group}"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+/// 一覽內容行：群標題、條目與群間空行（`offset` 為文字視窗水平偏移；#199）。
+fn help_lines(inner_width: usize, offset: usize) -> Vec<ratatui::text::Line<'static>> {
+    let mut lines = Vec::with_capacity(help_total_lines());
+    for (index, group) in crate::vim::HELP_GROUPS.iter().enumerate() {
+        if index > 0 {
+            lines.push(ratatui::text::Line::default());
+        }
+        lines.push(help_group_line(group));
+        let key_width = help_group_key_width(group);
+        let window = help_text_window(inner_width, key_width);
+        for entry in help_group_entries(group) {
+            lines.push(help_row_line(entry, key_width, offset, window));
+        }
+    }
+    lines
+}
+
+/// 按鍵綁定一覽覆蓋（#199：`:help` 與 `?` 共用的唯一說明入口）。
+///
+/// 只排版：群序、按鍵、動作與說明全取自 [`crate::vim`] 目錄真相源，本層
+/// 只擁有每群按鍵欄寬、文字視窗、截斷、水平偏移與右緣徽章。固定圖例在
+/// 框內頂端（不隨捲動），footer 由 [`draw_overlay`] 畫；`scroll` 與
+/// `h_offset` 超界都在此夾取，永不 panic。
+pub fn draw_help(frame: &mut Frame, scroll: usize, h_offset: usize) {
+    let inner_width = overlay_inner_width(frame.area().width);
+    let h_offset = h_offset.min(help_max_h_offset(inner_width));
+    let header = help_legend_lines(inner_width);
+    let lines = help_lines(inner_width, h_offset);
+    draw_overlay(frame, crate::vim::HELP_TITLE, &lines, scroll, &header, None);
+}
+
+/// 按鍵綁定一覽總行數（群標題＋條目＋群間空行；圖例與 footer 不計，#199）。
 pub fn help_total_lines() -> usize {
-    2 + crate::vim::HELP_GROUPS.len() + crate::vim::help_entries().len()
+    let groups = crate::vim::HELP_GROUPS.len();
+    groups + crate::vim::help_entries().len() + groups.saturating_sub(1)
+}
+
+/// 一覽內容可見行數（扣固定圖例與 footer，至少 1；`app` 與 [`draw_help`]
+/// 共用同一個純函式，畫出來的列數與捲動上限因此一致，#199）。
+pub fn help_content_lines(area_height: u16, inner_width: usize) -> usize {
+    overlay_content_lines(area_height, help_legend_rows(inner_width), false)
 }
 
 /// 公式速查覆蓋框標題（#85）：內容行由公式模組產生，框與標題屬渲染層。
@@ -767,7 +934,7 @@ pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
     use ratatui::text::Line;
 
     let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.clone())).collect();
-    draw_overlay(frame, CHEAT_SHEET_BLOCK_TITLE, &lines, scroll, None);
+    draw_overlay(frame, CHEAT_SHEET_BLOCK_TITLE, &lines, scroll, &[], None);
 }
 
 /// 書籤清單覆蓋框標題（#195／#196）：內容行由 `app` 產生，框與標題屬渲染層。
@@ -816,6 +983,7 @@ pub fn draw_marks(
         MARKS_BLOCK_TITLE,
         &lines,
         scroll,
+        &[],
         reserved.as_deref(),
     );
 }
@@ -830,63 +998,101 @@ pub const OVERLAY_FOOTER: &str =
 /// 覆蓋框的固定開銷列數（上邊框 + 下邊框 + footer；#107）。
 const OVERLAY_CHROME_ROWS: u16 = 3;
 
-/// 全螢幕覆蓋共用的框＋固定 footer 排版（#107；#196 多一列附加列）。
+/// 覆蓋框內固定列配置（表頭、內容、附加列、footer；#199）。
 ///
-/// 清底後只畫一次邊框與標題，再把框內切成內容、可選的附加列（footer 上方）
-/// 與 footer；內容只取可見切片（不用 `Paragraph::scroll`，寬字元下更穩），
-/// footer 不隨 `scroll` 移動。附加列只用於書籤預覽，`help`／公式速查傳
-/// `None`；矮視窗時附加列讓位給清單（至少留一列），不重疊 footer。框內沒有
-/// 列時只畫邊框，不 panic。
+/// 繪製與捲動上限共用這一份推導：表頭與附加列讓位給內容，框內至少留一列
+/// 條目；附加列只在扣掉表頭與 footer 後還有兩列時出現（清單至少留一列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayRows {
+    header: u16,
+    content: u16,
+    reserved: u16,
+    footer: u16,
+}
+
+/// 覆蓋框內各段列數（`area_height` 含上下邊框；#199）。
+fn overlay_rows(area_height: u16, header_rows: usize, reserved: bool) -> OverlayRows {
+    let inner = area_height.saturating_sub(2);
+    let footer = u16::from(inner > 0);
+    let body = inner.saturating_sub(footer);
+    let header = u16::try_from(header_rows)
+        .unwrap_or(u16::MAX)
+        .min(body.saturating_sub(1));
+    let rest = body.saturating_sub(header);
+    let reserved_rows = u16::from(reserved && rest >= 2);
+    OverlayRows {
+        header,
+        content: rest.saturating_sub(reserved_rows),
+        reserved: reserved_rows,
+        footer,
+    }
+}
+
+/// 全螢幕覆蓋共用的框＋固定表頭／footer 排版（#107；#196 附加列；#199 表頭）。
+///
+/// 清底後只畫一次邊框與標題，再把框內切成固定表頭（一覽圖例）、內容、
+/// 可選的附加列（footer 上方）與 footer；內容只取可見切片（不用
+/// `Paragraph::scroll`，寬字元下更穩），表頭與 footer 不隨 `scroll` 移動。
+/// 附加列只用於書籤預覽；一覽以外的覆蓋傳空表頭。
 fn draw_overlay(
     frame: &mut Frame,
     title: &str,
     lines: &[ratatui::text::Line<'_>],
     scroll: usize,
+    header: &[ratatui::text::Line<'static>],
     reserved: Option<&str>,
 ) {
     let area = frame.area();
-    let visible = overlay_content_lines(area.height, reserved.is_some());
+    let rows = overlay_rows(area.height, header.len(), reserved.is_some());
+    let visible = usize::from(rows.content);
     let scroll = scroll.min(overlay_max_scroll(lines.len(), visible));
     // 全螢幕覆蓋前先清底，避免捲動前後寬字元殘留（TestBackend 重繪必清）。
     frame.render_widget(Clear, area);
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    // 框內最後一列固定給 footer；附加列只在扣掉 footer 後還有兩列時出現，
-    // 其餘給內容（矮窗夾成 0，只畫邊框）。
-    let footer_rows = u16::from(inner.height > 0);
-    let body_height = inner.height.saturating_sub(footer_rows);
-    // 附加列只在 body 還有兩列時出現：清單至少留一列，不與 footer 重疊。
-    let reserved_rows = u16::from(reserved.is_some() && body_height >= 2);
-    let content_height = body_height.saturating_sub(reserved_rows);
+    let header_area = Rect {
+        height: rows.header,
+        ..inner
+    };
     let content_area = Rect {
-        height: content_height,
+        y: inner.y + rows.header,
+        height: rows.content,
         ..inner
     };
     let reserved_area = Rect {
-        y: inner.y + content_height,
-        height: reserved_rows,
+        y: inner.y + rows.header + rows.content,
+        height: rows.reserved,
         ..inner
     };
     let footer_area = Rect {
-        y: inner.y + body_height,
-        height: footer_rows,
+        y: inner.y + rows.header + rows.content + rows.reserved,
+        height: rows.footer,
         ..inner
     };
-    let end = (scroll + visible).min(lines.len());
-    let view: Vec<_> = lines[scroll..end].to_vec();
-    if content_area.height > 0 {
+    if rows.header > 0 {
+        frame.render_widget(Paragraph::new(header.to_vec()), header_area);
+    }
+    if rows.content > 0 {
+        // 可見切片只取畫得出來的列數（與捲動上限同一個推導）。
+        let end = (scroll + visible).min(lines.len());
+        let view: Vec<_> = lines[scroll..end].to_vec();
         frame.render_widget(Paragraph::new(view), content_area);
     }
-    if reserved_area.height > 0
+    if rows.reserved > 0
         && let Some(text) = reserved
     {
         let text = truncate_to_display_width(text, usize::from(inner.width));
         frame.render_widget(Paragraph::new(text), reserved_area);
     }
-    if footer_area.height > 0 {
+    if rows.footer > 0 {
         frame.render_widget(Paragraph::new(OVERLAY_FOOTER), footer_area);
     }
+}
+
+/// 全螢幕覆蓋框內寬（左右邊框各 1 欄；#199 一覽用）。
+pub fn overlay_inner_width(area_width: u16) -> usize {
+    usize::from(area_width.saturating_sub(2))
 }
 
 /// 全螢幕覆蓋內容可見行數（高扣上下邊框與固定 footer；至少 1；#23 一覽與
@@ -895,17 +1101,17 @@ pub fn overlay_visible_lines(area_height: u16) -> usize {
     (area_height.saturating_sub(OVERLAY_CHROME_ROWS) as usize).max(1)
 }
 
-/// 覆蓋內容可見行數，並可為 footer 上方的附加列保留一列（#196）。
+/// 覆蓋內容可見行數，扣掉固定表頭與 footer 上方的附加列（#196／#199）。
 ///
-/// 附加列只在扣掉 footer 後還有至少兩列內容時出現（矮視窗讓給清單，清單
-/// 至少留一列）。書籤清單的預覽列與 `app` 的捲動夾取共用這一個算法。
-pub fn overlay_content_lines(area_height: u16, reserved: bool) -> usize {
-    let content = overlay_visible_lines(area_height);
-    if reserved && content >= 2 {
-        content - 1
-    } else {
-        content
-    }
+/// 表頭列數由呼叫端算好（一覽圖例 1 或 2、其餘 0）；附加列只在扣完表頭與
+/// footer 後還有至少兩列時出現（矮視窗讓給清單，清單至少留一列）。書籤
+/// 清單的預覽列與 `app` 的捲動夾取共用這一個算法。
+pub fn overlay_content_lines(area_height: u16, header_rows: usize, reserved: bool) -> usize {
+    usize::from(
+        overlay_rows(area_height, header_rows, reserved)
+            .content
+            .max(1),
+    )
 }
 
 /// 依顯示寬截斷並以 `…` 收尾（#196 預覽列用；寬字元不拆）。
@@ -950,15 +1156,46 @@ mod tests {
 
     #[test]
     fn overlay_content_lines_reserves_a_row_only_when_a_list_row_survives() {
-        assert_eq!(overlay_content_lines(20, false), 17);
-        assert_eq!(overlay_content_lines(20, true), 16);
+        assert_eq!(overlay_content_lines(20, 0, false), 17);
+        assert_eq!(overlay_content_lines(20, 0, true), 16);
         assert_eq!(
-            overlay_content_lines(5, true),
+            overlay_content_lines(5, 0, true),
             1,
             "two rows leave one to the list"
         );
-        assert_eq!(overlay_content_lines(4, true), 1, "one row is not split");
-        assert_eq!(overlay_content_lines(3, true), 1, "no inner body at all");
+        assert_eq!(overlay_content_lines(4, 0, true), 1, "one row is not split");
+        assert_eq!(
+            overlay_content_lines(3, 0, true),
+            1,
+            "no inner body stays at one budgeted row"
+        );
+        // #199：一覽固定圖例佔用內容預算一列（或兩列）。
+        assert_eq!(overlay_content_lines(20, 1, false), 16);
+        assert_eq!(overlay_content_lines(20, 2, false), 15);
+    }
+
+    #[test]
+    fn help_legend_is_sixty_eight_columns_and_folds_below_it() {
+        assert_eq!(display_width(&help_legend()), 68);
+        assert_eq!(help_legend_rows(78), 1);
+        assert_eq!(help_legend_rows(68), 1, "68 columns is exactly enough");
+        assert_eq!(help_legend_rows(67), 2, "narrower folds into two rows");
+    }
+
+    #[test]
+    fn help_horizontal_limit_comes_from_each_groups_text_window() {
+        // 80×24（內寬 78）：最寬列剛好佔滿文字視窗，沒有水平偏移。
+        assert_eq!(help_max_h_offset(78), 0);
+        // 70×24（內寬 68）：最寬條目還藏著 10 欄。
+        assert_eq!(help_max_h_offset(68), 10);
+        // 100×30（內寬 98）：全部放得下。
+        assert_eq!(help_max_h_offset(98), 0);
+    }
+
+    #[test]
+    fn help_total_lines_counts_groups_entries_and_blank_separators() {
+        // 8 群 + 97 條 + 7 個群間空行；圖例與 footer 不計（#199）。
+        assert_eq!(help_total_lines(), 112);
     }
 
     #[test]

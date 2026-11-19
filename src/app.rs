@@ -1002,9 +1002,15 @@ pub struct AppState {
     help_visible: bool,
     /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
     help_scroll: usize,
+    /// 一覽文字視窗水平偏移（顯示欄，#199 窄窗 `h/l`；上限隨終端寬變動）。
+    help_h_offset: usize,
+    /// 一覽 `g` 待續（下一個 `g` 到頂；#199）。
+    help_g_pending: bool,
     /// 一覽上次已知的內容可見行數（半頁步長與夾取依據，`draw_to` 更新；
-    /// 已扣上下邊框與固定 footer，#23／#107）。
+    /// 已扣上下邊框、固定圖例與 footer，#23／#107／#199）。
     help_vis_lines: usize,
+    /// 一覽上次已知的框內寬（水平偏移上限依據，`draw_to` 更新；#199）。
+    help_vis_cols: usize,
     /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
     help_return_mode: Mode,
     /// 開啟一覽前的游標（關閉後原位返回；一覽內不改游標）。
@@ -1081,7 +1087,10 @@ impl AppState {
             case_sensitive: false,
             help_visible: false,
             help_scroll: 0,
-            help_vis_lines: crate::ui::overlay_visible_lines(20),
+            help_h_offset: 0,
+            help_g_pending: false,
+            help_vis_lines: crate::ui::help_content_lines(20, crate::ui::overlay_inner_width(80)),
+            help_vis_cols: crate::ui::overlay_inner_width(80),
             help_return_mode: Mode::Normal,
             help_return_cursor: (0, 0),
             help_return_anchor: None,
@@ -1255,6 +1264,18 @@ impl AppState {
     #[cfg(test)]
     pub fn help_scroll_limit(&self) -> usize {
         self.help_max_scroll()
+    }
+
+    /// 說明覆蓋文字視窗水平偏移（測試查詢；#199）。
+    #[cfg(test)]
+    pub fn help_h_offset(&self) -> usize {
+        self.help_h_offset
+    }
+
+    /// 說明覆蓋水平偏移上限（測試查詢；與夾取共用同一個私有推導；#199）。
+    #[cfg(test)]
+    pub fn help_h_limit(&self) -> usize {
+        self.help_max_h_offset()
     }
 
     /// 公式速查捲動偏移（測試查詢）。
@@ -1830,7 +1851,10 @@ impl AppState {
         self.help_return_cursor = (self.cursor_row, self.cursor_col);
         self.help_return_anchor = self.anchor;
         self.help_scroll = 0;
+        self.help_h_offset = 0;
+        self.help_g_pending = false;
         self.clamp_help_scroll();
+        self.clamp_help_h_offset();
         self.help_visible = true;
     }
 
@@ -1843,6 +1867,7 @@ impl AppState {
             return;
         }
         self.help_visible = false;
+        self.help_g_pending = false;
         self.cursor_row = self.help_return_cursor.0;
         self.cursor_col = self.help_return_cursor.1;
         self.anchor = self.help_return_anchor;
@@ -1871,6 +1896,32 @@ impl AppState {
     /// 一覽半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上，#23）。
     pub fn scroll_help_half(&mut self, dir: isize) {
         self.scroll_help(half_page_step(self.help_vis_lines) * dir.signum());
+    }
+
+    /// 一覽垂直跳到頂端或底端（`gg`／`G`；#199；夾取不 panic）。
+    pub fn scroll_help_edge(&mut self, bottom: bool) {
+        self.help_scroll = if bottom { self.help_max_scroll() } else { 0 };
+    }
+
+    /// 一覽文字視窗水平捲動（`delta` 正右負左，夾在 `0..=上限`；#199）。
+    ///
+    /// 上限 0（全部內容放得下）時偏移不變，`h/l` 因此不作用。
+    pub fn scroll_help_h(&mut self, delta: isize) {
+        let max = self.help_max_h_offset();
+        self.help_h_offset = stepped_offset(self.help_h_offset, delta, max);
+    }
+
+    /// 一覽水平偏移上限（依上次畫幀的框內寬推導；#199）。
+    fn help_max_h_offset(&self) -> usize {
+        crate::ui::help_max_h_offset(self.help_vis_cols)
+    }
+
+    /// 一覽水平偏移夾取於合法範圍（縮放後重夾取，永不 panic；#199）。
+    fn clamp_help_h_offset(&mut self) {
+        let max = self.help_max_h_offset();
+        if self.help_h_offset > max {
+            self.help_h_offset = max;
+        }
     }
 
     /// 是否可開公式速查：Normal／Visual／Insert 皆可；`?` 一覽開著或
@@ -4852,25 +4903,14 @@ impl AppState {
                 self.clear_current_autosave();
                 true
             }
+            // #199：`:help` 是 `?` 的別名，開同一個全螢幕一覽、不產生
+            // 狀態列訊息；帶參數一律用法錯誤（`:help <關鍵字>` 留給未來）。
             "help" => {
-                self.set_status(format!(
-                    "xlsx/…/csv；{} | \
-                     :w [++enc=編碼] [路徑] 存檔 | :e [++enc=編碼] [路徑] 開啟 | \
-                     自動暫存每 60 秒（未存檔變更；同目錄 .<檔名>.autosave.xlsx） | \
-                     當機還原：暫存檔不比主檔舊時 r 取回、d 丟棄、s 另存 | \
-                     :q 離開 | :wq [++enc=編碼] [路徑] 存檔離開 | \
-                     :new [路徑] 新檔 | \
-                     :sheetnew、:sheetrename、:sheetdelete、:sheetmove 工作表 | \
-                     :mark <a-z>、:delmark <a-z>、:marks 書籤 | \
-                     :g= 使用範圍自動適寬 | \
-                     :freeze 凍結窗格、:freeze off 取消凍結 | \
-                     :merge 合併選取、:unmerge 取消合併、:fill 填滿選取 | \
-                     :set vim on|off、:set mouse on|off、:set case on|off 切換 | \
-                     / 搜尋 n/N 走訪、Alt+C 大小寫切換 | \
-                     Ctrl-Alt-O 切換 | :help 說明 | \
-                     ? 按鍵綁定一覽",
-                    crate::format::SAVE_TARGET_REASON
-                ));
+                if rest.is_empty() {
+                    self.open_help();
+                } else {
+                    self.report_error("用法：:help".to_string());
+                }
                 false
             }
             "set" => {
@@ -5187,11 +5227,19 @@ impl AppState {
             return self.handle_cmdline_key(code, mods);
         }
         // 按鍵綁定一覽覆蓋（#21 全螢幕唯讀）：開著時 `Esc`/`?`/`q` 關閉
-        // 且不離開主迴圈；#23 矮視窗捲動 `j/k/↑/↓` 逐列、`Ctrl-D/U` 與
-        // `PageDown/PageUp` 翻半頁（Vim 開關無關），偏移夾取不 panic；
-        // 其餘鍵（含 `Ctrl-C` 與 `F1`）一律忽略，不改簿/表/游標/錨點與
-        // 未存檔旗標。`F1` 在此被吃掉是刻意維持這份契約（#85）。
+        // 且不離開主迴圈；`j/k/↑/↓` 逐列、`Ctrl-D/U` 與 `PageDown/PageUp`
+        // 翻半頁、`gg`/`G` 跳首尾、`h/l`（`←/→`、`H/L` 同義）只橫移文字
+        // 視窗（#23／#199，Vim 開關無關），偏移夾取不 panic。其餘鍵（含
+        // `Ctrl-C` 與 `F1`）一律忽略，不改簿/表/游標/錨點與未存檔旗標。
+        // `F1` 在此被吃掉是刻意維持這份契約（#85）。
         if self.help_visible {
+            // #199 `g` 待續（`gg` 到頂）：下一個鍵是 `g` 就到頂；不是 `g`
+            // 就清掉待續、照常處理該鍵（`g` 後按 `j` 仍捲一列）。
+            let g_pending = std::mem::take(&mut self.help_g_pending);
+            if g_pending && no_ctrl_alt && matches!(code, KeyCode::Char('g')) {
+                self.scroll_help_edge(false);
+                return false;
+            }
             if code == KeyCode::Esc && !ctrl && !alt {
                 self.close_help();
                 return false;
@@ -5202,6 +5250,15 @@ impl AppState {
             }
             if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
                 self.close_help();
+                return false;
+            }
+            // #199 `g` 待續與 `G` 到底。
+            if no_ctrl_alt && matches!(code, KeyCode::Char('g')) {
+                self.help_g_pending = true;
+                return false;
+            }
+            if no_ctrl_alt && matches!(code, KeyCode::Char('G')) {
+                self.scroll_help_edge(true);
                 return false;
             }
             // #23 逐列捲動（Vim 開關無關；Shift 大小寫皆認）。
@@ -5219,6 +5276,23 @@ impl AppState {
             }
             if !ctrl && !alt && matches!(code, KeyCode::Up) {
                 self.scroll_help(-1);
+                return false;
+            }
+            // #199 橫向捲動（`←/→`、`H/L` 同義；只移文字視窗，按鍵欄凍結）。
+            if no_ctrl_alt && matches!(code, KeyCode::Char('h') | KeyCode::Char('H')) {
+                self.scroll_help_h(-1);
+                return false;
+            }
+            if no_ctrl_alt && matches!(code, KeyCode::Char('l') | KeyCode::Char('L')) {
+                self.scroll_help_h(1);
+                return false;
+            }
+            if !ctrl && !alt && matches!(code, KeyCode::Left) {
+                self.scroll_help_h(-1);
+                return false;
+            }
+            if !ctrl && !alt && matches!(code, KeyCode::Right) {
+                self.scroll_help_h(1);
                 return false;
             }
             // #23 半頁翻頁（Vim 開關無關；`Ctrl-D/U` 為 Normal 半頁同鍵）。
@@ -5906,10 +5980,12 @@ impl AppState {
         // 變了才重掃已用格。畫面只查視窗內可見格。
         self.ensure_search_cache();
         let area = frame.area();
-        // #23／#107：一覽內容可見行數跟著終端高自適應（扣邊框與 footer），
-        // 偏移重夾取不 panic。
-        self.help_vis_lines = crate::ui::overlay_visible_lines(area.height);
+        // #23／#107／#199：一覽內容可見行數跟著終端高自適應（扣邊框、固定
+        // 圖例與 footer），水平偏移上限跟著框內寬；兩者都在這裡重夾取。
+        self.help_vis_cols = crate::ui::overlay_inner_width(area.width);
+        self.help_vis_lines = crate::ui::help_content_lines(area.height, self.help_vis_cols);
         self.clamp_help_scroll();
+        self.clamp_help_h_offset();
         // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
         self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
         self.clamp_cheat_sheet_scroll();
@@ -5921,7 +5997,7 @@ impl AppState {
             None
         };
         self.marks_vis_lines =
-            crate::ui::overlay_content_lines(area.height, marks_preview.is_some());
+            crate::ui::overlay_content_lines(area.height, 0, marks_preview.is_some());
         if self.marks_visible {
             self.reveal_marks_cursor();
         }
@@ -6015,6 +6091,7 @@ impl AppState {
             unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,
+            help_h_offset: self.help_h_offset,
             cheat_sheet_visible: self.cheat_sheet_visible,
             cheat_sheet_scroll: self.cheat_sheet_scroll,
             cheat_sheet_lines: &cheat_sheet_lines,

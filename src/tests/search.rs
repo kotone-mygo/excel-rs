@@ -313,11 +313,19 @@ fn set_case_sets_mode_without_refinding_or_moving_cursor() {
 
 #[test]
 fn colon_help_mentions_case_setting() {
-    let mut h = Harness::new(80, 20);
+    // #122／#199：`:help` 開的一覽列出 `:set case` 與 `Alt+C` 替代鍵。
+    let mut h = Harness::new(120, 116);
     assert!(!type_cmd(&mut h, "help"));
-    let msg = h.state.status().unwrap_or_default().to_string();
-    for want in [":set case on|off", "Alt+C"] {
-        assert!(msg.contains(want), ":help must mention {want}, got: {msg}");
+    assert!(h.state.help_visible());
+    assert_eq!(h.state.status(), None);
+    h.render();
+    let text = compact(&h.buffer_text());
+    for want in [":setcase", "Alt+C", "搜尋大小寫"] {
+        assert!(
+            text.contains(&compact(want)),
+            ":help must mention {want}:\n{}",
+            h.buffer_text()
+        );
     }
 }
 
@@ -384,31 +392,27 @@ fn case_insensitive_search_follows_unicode_lowercase_boundaries() {
 
 #[test]
 fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
-    // #122→#170：目錄 79→82 條、87→90 行。#167 review 把 M／:merge／
-    // :unmerge 三列併成一列（82→80 條、90→88 行）；#194 的 `f` 填滿再加
-    // 一條（→81 條、89 行）；#195 書籤五條（→86 條、94 行）；#197 的 `s`
-    // 清空並編輯再加一條（→87 條、95 行）；#198 凍結兩條（→89 條、97 行）。
-    // 120×90 的可視高度（扣邊框與 footer）是 87 行，仍不足以容納全量；
-    // 捲動由 #23 承擔（可視 87＋捲動 10）。捲到底要能看到最後一條 Alt+C。
+    // #199：八群 97 條、112 行；120×90 扣邊框、圖例與 footer 後內容可見
+    // 86 行，捲動 26 行到底要能看到最後的 `Alt+C`。
     assert_eq!(
         crate::vim::help_entries().len(),
-        89,
-        "directory must have 89 entries"
+        97,
+        "directory must have 97 entries"
     );
     assert_eq!(
         crate::ui::help_total_lines(),
-        97,
-        "2 headers + 6 groups + 89 entries"
+        112,
+        "8 groups + 97 entries + 7 blank separators"
     );
     assert_eq!(
-        crate::ui::overlay_visible_lines(90),
-        87,
-        "120x90 shows 87 content lines"
+        crate::ui::help_content_lines(90, 118),
+        86,
+        "120x90 shows 86 content lines after the fixed legend"
     );
     assert_eq!(
-        crate::ui::help_max_scroll(crate::ui::overlay_visible_lines(90)),
-        10,
-        "the directory overflows 120x90 by ten lines"
+        crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118)),
+        26,
+        "the directory overflows 120x90 by twenty-six lines"
     );
     let alt_c: Vec<_> = crate::vim::help_entries()
         .iter()
@@ -425,7 +429,7 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     assert!(alt_c[0].needs_vim, "Alt+C needs Vim enabled");
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
-    let bottom = crate::ui::help_max_scroll(crate::ui::overlay_visible_lines(90));
+    let bottom = crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118));
     for _ in 0..bottom {
         h.press(KeyCode::Char('j'));
     }
