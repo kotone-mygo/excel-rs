@@ -392,17 +392,17 @@ fn case_insensitive_search_follows_unicode_lowercase_boundaries() {
 
 #[test]
 fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
-    // #199／#200／#201：八群 99 條、114 行；120×90 扣邊框、圖例與 footer 後內容可見
-    // 86 行，捲動 27 行到底要能看到最後的 `Alt+C`。
+    // #199／#200／#201／#202：八群 100 條、115 行；120×90 扣邊框、圖例與 footer 後
+    // 內容可見 86 行，捲動 29 行到底要能看到最後的 `Alt+C` 與清除命中高亮。
     assert_eq!(
         crate::vim::help_entries().len(),
-        99,
-        "directory must have 99 entries"
+        100,
+        "directory must have 100 entries"
     );
     assert_eq!(
         crate::ui::help_total_lines(),
-        114,
-        "8 groups + 99 entries + 7 blank separators"
+        115,
+        "8 groups + 100 entries + 7 blank separators"
     );
     assert_eq!(
         crate::ui::help_content_lines(90, 118),
@@ -411,8 +411,8 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     );
     assert_eq!(
         crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118)),
-        28,
-        "the directory overflows 120x90 by twenty-eight lines"
+        29,
+        "the directory overflows 120x90 by twenty-nine lines"
     );
     let alt_c: Vec<_> = crate::vim::help_entries()
         .iter()
@@ -427,6 +427,15 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     assert_eq!(alt_c[0].action, "大小寫切換");
     assert_eq!(alt_c[0].desc, "搜尋比對大小寫敏感開關");
     assert!(alt_c[0].needs_vim, "Alt+C needs Vim enabled");
+    // #202：命令區在 Alt+C 後多一條 Esc 清除命中高亮。
+    let esc: Vec<_> = crate::vim::help_entries()
+        .iter()
+        .filter(|entry| entry.group == "命令區" && entry.key == "Esc")
+        .collect();
+    assert_eq!(esc.len(), 1, "directory must have one command Esc entry");
+    assert_eq!(esc[0].action, "清除命中高亮");
+    assert_eq!(esc[0].desc, "查詢保留；n/N 可走訪");
+    assert!(esc[0].needs_vim, "the dismissal is a search action");
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
     let bottom = crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118));
@@ -444,6 +453,14 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     assert!(
         c.contains(&compact("搜尋比對大小寫敏感開關")),
         "help overlay must describe the switch:\n{text}"
+    );
+    assert!(
+        c.contains(&compact("清除命中高亮")),
+        "help overlay must list the dismissal:\n{text}"
+    );
+    assert!(
+        c.contains(&compact("查詢保留；n/N 可走訪")),
+        "help overlay must describe the dismissal:\n{text}"
     );
 }
 
@@ -819,4 +836,355 @@ fn put_case_fixture(h: &mut Harness) {
     put_cell(h, 0, 0, "Apple");
     put_cell(h, 1, 0, "APPLE");
     put_cell(h, 2, 0, "apple");
+}
+
+// ---- 命中高亮清除（#202） ----
+
+/// #202 Esc 清除後狀態列文字（查詢保留、走訪仍可用）。
+const HIT_DISMISSED: &str = "已清除命中高亮（查詢保留，n/N 可走訪）";
+
+#[test]
+fn esc_clears_search_highlight_but_keeps_query_and_cursor() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG, "precondition: hit is painted");
+
+    h.press(KeyCode::Esc);
+    assert!(
+        !h.state.search_highlight_visible(),
+        "Esc must hide the hit highlight"
+    );
+    assert_eq!(
+        h.state.search_query(),
+        Some("apple"),
+        "dismissal must keep the committed query"
+    );
+    assert_eq!(h.state.status(), Some(HIT_DISMISSED));
+
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "2"),
+        ratatui::style::Color::Reset,
+        "the non-cursor hit must return to the plain background:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        hit_fg(&h, "A", "2"),
+        ratatui::style::Color::Reset,
+        "the non-cursor hit must return to the default foreground"
+    );
+    assert_eq!(
+        hit_bg(&h, "A", "1"),
+        ratatui::style::Color::Blue,
+        "the cursor keeps its own blue style"
+    );
+    assert_eq!(
+        hit_bg(&h, "B", "1"),
+        ratatui::style::Color::Reset,
+        "a miss stays unstyled"
+    );
+    assert!(
+        status_text(&h).contains(HIT_DISMISSED),
+        "the status line must explain the dismissal:\n{}",
+        h.buffer_text()
+    );
+}
+
+#[test]
+fn n_and_upper_n_bring_the_highlight_back() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Esc);
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Reset);
+
+    h.press(KeyCode::Char('n'));
+    assert!(
+        h.state.search_highlight_visible(),
+        "n is a jumping search action and must restore the highlight"
+    );
+    assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 2/2"));
+    h.render();
+    assert_eq!(
+        hit_bg(&h, "A", "1"),
+        HIT_BG,
+        "all hits must be painted again:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Blue);
+
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+    h.press(KeyCode::Char('N'));
+    assert!(
+        h.state.search_highlight_visible(),
+        "N is a jumping search action and must restore the highlight"
+    );
+    assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 1/2"));
+}
+
+#[test]
+fn new_search_and_alt_c_bring_the_highlight_back() {
+    let mut h = Harness::new(80, 20);
+    put_case_fixture(&mut h);
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+
+    // 新的 `/…Enter` 是會跳轉的搜尋動作。
+    type_search(&mut h, "apple");
+    assert!(h.state.search_highlight_visible());
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG);
+
+    // Normal Alt+C 以已提交查詢立即重算，也恢復高亮。
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+    h.press_with_mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(
+        h.state.search_highlight_visible(),
+        "Normal Alt+C jumps with the committed query and must restore the highlight"
+    );
+    assert_eq!(h.state.status(), Some("搜尋「apple」(Aa) 1/1"));
+}
+
+#[test]
+fn set_case_and_empty_search_do_not_restore_the_highlight() {
+    let mut h = Harness::new(80, 20);
+    put_case_fixture(&mut h);
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+
+    // `:set case` 只設定、不跳轉（#122），因此不恢復高亮。
+    assert!(!type_cmd(&mut h, "set case on"));
+    assert!(
+        !h.state.search_highlight_visible(),
+        ":set case only sets the option"
+    );
+    assert_eq!(h.state.status(), Some("大小寫敏感：開"));
+
+    // 空查詢 Enter 沿用 #162 契約：只關輸入列，不動查詢、不動旗標。
+    h.press(KeyCode::Char('/'));
+    assert_eq!(h.state.mode(), Mode::Search);
+    h.press(KeyCode::Enter);
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.search_query(), Some("apple"));
+    assert!(!h.state.search_highlight_visible());
+    assert_eq!(
+        h.state.status(),
+        Some("大小寫敏感：開"),
+        "an empty search must not overwrite the status line"
+    );
+}
+
+#[test]
+fn pending_prefix_consumes_esc_before_the_highlight() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Char('2'));
+    assert_eq!(h.state.pending_count(), Some(2));
+
+    h.press(KeyCode::Esc);
+    assert_eq!(
+        h.state.pending_count(),
+        None,
+        "the first Esc clears the pending count"
+    );
+    assert!(
+        h.state.search_highlight_visible(),
+        "a pending prefix owns the Esc; the highlight stays"
+    );
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG);
+
+    // 下一個 Esc 才清高亮。
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Reset);
+}
+
+#[test]
+fn visual_selection_consumes_esc_before_the_highlight() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal, "the first Esc leaves Visual");
+    assert!(
+        h.state.search_highlight_visible(),
+        "leaving Visual must not also clear the highlight"
+    );
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "2"), HIT_BG);
+
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+}
+
+#[test]
+fn esc_without_query_or_hits_is_quiet() {
+    // 無查詢：Esc 不動任何狀態訊息。
+    let mut clean = Harness::new(80, 20);
+    assert_eq!(clean.state.status(), None);
+    clean.press(KeyCode::Esc);
+    assert_eq!(clean.state.status(), None);
+    assert!(!clean.state.search_highlight_visible());
+
+    // 有查詢但無命中（/zzz）：Esc 清旗標但不覆寫「無命中」訊息。
+    let mut miss = Harness::new(80, 20);
+    put_cell(&mut miss, 0, 0, "apple");
+    type_search(&mut miss, "zzz");
+    assert_eq!(miss.state.status(), Some("無命中：zzz"));
+    miss.press(KeyCode::Esc);
+    assert!(!miss.state.search_highlight_visible());
+    assert_eq!(
+        miss.state.status(),
+        Some("無命中：zzz"),
+        "a hitless dismissal must not claim it cleared a visible highlight"
+    );
+}
+
+#[test]
+fn hidden_highlight_sticks_across_edit_undo_sheet_switch_and_overlay() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+
+    // 編輯提交：內容世代變了，但高亮維持關著。
+    h.place_cursor(1, 0);
+    h.press(KeyCode::Char('a'));
+    for _ in 0..5 {
+        h.press(KeyCode::Backspace);
+    }
+    type_str(&mut h, "pear");
+    h.press(KeyCode::Enter);
+    h.render();
+    assert!(
+        !h.state.search_highlight_visible(),
+        "a commit must not resurrect it"
+    );
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Reset);
+
+    // undo／redo 也不恢復。
+    h.press(KeyCode::Char('u'));
+    h.render();
+    assert!(
+        !h.state.search_highlight_visible(),
+        "undo must not resurrect it"
+    );
+    h.press_with_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    h.render();
+    assert!(
+        !h.state.search_highlight_visible(),
+        "redo must not resurrect it"
+    );
+
+    // 換工作表、再換回來。
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    assert!(!h.state.search_highlight_visible());
+    h.press(KeyCode::Char('g'));
+    h.press(KeyCode::Char('T'));
+    h.render();
+    assert!(
+        !h.state.search_highlight_visible(),
+        "a sheet switch must keep the dismissal"
+    );
+
+    // `?` 一覽往返：關閉後不得自己冒回來。
+    h.press(KeyCode::Char('?'));
+    h.render();
+    h.press(KeyCode::Esc);
+    h.render();
+    assert!(
+        !h.state.search_highlight_visible(),
+        "an overlay round trip must keep the dismissal"
+    );
+
+    // 只有會跳轉的 `n` 才恢復，且用目前內容重算（A2 已是 pear）。
+    h.press(KeyCode::Char('n'));
+    assert!(h.state.search_highlight_visible());
+    assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 1/1"));
+    h.render();
+    assert_eq!(hit_bg(&h, "A", "1"), ratatui::style::Color::Blue);
+    assert_eq!(hit_bg(&h, "A", "2"), ratatui::style::Color::Reset);
+}
+
+#[test]
+fn dismissal_is_view_state_without_scans_undo_or_unsaved_changes() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    type_search(&mut h, "apple");
+    assert_eq!(h.state.search_scan_count(), 1);
+    let undo_depth = h.state.undo_depth();
+
+    h.press(KeyCode::Esc);
+    h.render();
+    assert_eq!(
+        h.state.search_scan_count(),
+        1,
+        "Esc only reads the warm hit cache"
+    );
+    assert_eq!(
+        h.state.undo_depth(),
+        undo_depth,
+        "dismissal is not undoable"
+    );
+    assert_eq!(h.state.redo_depth(), 0);
+    assert!(!h.state.is_dirty(), "dismissal is not an unsaved change");
+
+    // 隱藏時仍照常失效重算：編輯提交讓內容世代前進，下一幀就重掃。
+    h.press(KeyCode::Char('a'));
+    for _ in 0..5 {
+        h.press(KeyCode::Backspace);
+    }
+    type_str(&mut h, "pear");
+    h.press(KeyCode::Enter);
+    h.render();
+    assert_eq!(
+        h.state.search_scan_count(),
+        2,
+        "the hidden highlight must still follow content revisions"
+    );
+    assert!(
+        !h.state.search_highlight_visible(),
+        "the rescan must not make the highlight visible again"
+    );
+}
+
+#[test]
+fn esc_dismisses_an_existing_highlight_with_vim_off() {
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    type_search(&mut h, "apple");
+    h.press_with_mods(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    assert!(!h.state.vim_enabled());
+    assert!(h.state.search_highlight_visible());
+
+    h.press(KeyCode::Esc);
+    assert!(
+        !h.state.search_highlight_visible(),
+        "an existing highlight is dismissable even with Vim off"
+    );
+    assert_eq!(h.state.search_query(), Some("apple"));
+    assert_eq!(h.state.status(), Some(HIT_DISMISSED));
 }

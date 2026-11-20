@@ -658,7 +658,7 @@ fn colon_help_overlay_lists_the_encoding_forms() {
 fn colon_help_explains_autosave_and_recovery_in_the_overlay() {
     // #156／#199：自動暫存與當機還原三選（r／d／s）都在一覽裡；`:help`
     // 不再有狀態列摘要。
-    let mut h = Harness::new(120, 118);
+    let mut h = Harness::new(120, 119);
     assert!(!type_cmd(&mut h, "help"));
     h.render();
     let text = compact(&h.buffer_text());

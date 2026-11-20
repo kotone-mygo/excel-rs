@@ -51,6 +51,9 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
+/// Esc 清除命中高亮的狀態訊息（#202；查詢保留，走訪仍可用）。
+const HIT_DISMISSED: &str = "已清除命中高亮（查詢保留，n/N 可走訪）";
+
 /// 來源的存檔揭露（重建版；#165、#169、#174、#200、#201）：xlsx 家族讀得到
 /// 合併與樣式，重建保留它們；第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開，
 /// 第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
@@ -1195,6 +1198,8 @@ pub struct AppState {
     cmd_cursor: usize,
     /// 上次搜尋字串（`n`/`N` 走訪依據；命中集合由 [`SearchHitCache`] 快取）。
     search_query: Option<String>,
+    /// 命中高亮是否可見（#202 檢視狀態：Esc 清除，會跳轉的搜尋動作恢復）。
+    search_highlight: bool,
     /// 已提交查詢的命中快取（#162；失效鍵見 [`SearchHitKey`]）。
     search_cache: SearchHitCache,
     /// 命中快取重算次數（#162 測試查詢：釘住「不每幀掃已用格」）。
@@ -1287,6 +1292,7 @@ impl AppState {
             cmd_buffer: Vec::new(),
             cmd_cursor: 0,
             search_query: None,
+            search_highlight: false,
             search_cache: SearchHitCache::default(),
             #[cfg(test)]
             search_scans: std::cell::Cell::new(0),
@@ -1459,6 +1465,12 @@ impl AppState {
     #[cfg(test)]
     pub fn help_visible(&self) -> bool {
         self.help_visible
+    }
+
+    /// 命中高亮是否可見（測試查詢；#202）。
+    #[cfg(test)]
+    pub fn search_highlight_visible(&self) -> bool {
+        self.search_highlight
     }
 
     /// 說明覆蓋捲動偏移（測試查詢）。
@@ -4653,6 +4665,15 @@ impl AppState {
         }
     }
 
+    /// 要畫出來的命中格（#202）：Esc 清除後回空切片，`ui` 不需要知道旗標。
+    fn visible_hits(&self) -> &[(usize, usize)] {
+        if self.search_highlight {
+            self.cached_hits()
+        } else {
+            &[]
+        }
+    }
+
     /// 命中快取重算次數（測試查詢；#162 的「不每幀重掃」契約）。
     #[cfg(test)]
     pub fn search_scan_count(&self) -> usize {
@@ -4678,6 +4699,8 @@ impl AppState {
     ///
     /// 命中：游標（含）之後首個，否則繞回第一；無命中：游標不動並提示。
     fn seek_search(&mut self, q: &str) {
+        // #202：會跳轉的搜尋動作恢復命中高亮（Enter／Alt+C 共用）。
+        self.search_highlight = true;
         self.ensure_search_cache();
         let target = {
             let hits = self.cached_hits();
@@ -4751,6 +4774,8 @@ impl AppState {
                 return;
             }
         };
+        // #202：`n`／`N` 是會跳轉的搜尋動作，恢復命中高亮。
+        self.search_highlight = true;
         self.ensure_search_cache();
         let step = {
             let hits = self.cached_hits();
@@ -5786,12 +5811,23 @@ impl AppState {
             self.toggle_vim();
             return false;
         }
-        // Esc：Visual 退出，Normal 清前綴。
+        // Esc：一次一件事（#202）——待定前綴 > Visual 選取 > 命中高亮。
         if code == KeyCode::Esc && !ctrl && !alt {
+            let had_prefix = self.prefix.count().is_some() || self.prefix.key().is_some();
             self.prefix.clear();
+            if had_prefix {
+                return false;
+            }
             if self.mode == Mode::Visual {
                 self.exit_visual();
                 return false;
+            }
+            if self.search_query.is_some() && self.search_highlight {
+                self.ensure_search_cache();
+                self.search_highlight = false;
+                if !self.cached_hits().is_empty() {
+                    self.set_status(HIT_DISMISSED.to_string());
+                }
             }
             return false;
         }
@@ -6534,7 +6570,7 @@ impl AppState {
             cmd_buffer,
             cmd_cursor: self.cmd_cursor,
             case_sensitive: self.case_sensitive,
-            hits: self.cached_hits(),
+            hits: self.visible_hits(),
             unsaved: self.is_dirty(),
             help_visible: self.help_visible,
             help_scroll: self.help_scroll,

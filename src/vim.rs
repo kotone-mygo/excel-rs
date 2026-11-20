@@ -1067,7 +1067,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "全域",
             key: "Esc",
             action: "關閉或退出或清除",
-            desc: "一覽關閉 選取保留 Visual退出 前綴清除",
+            desc: "一覽關閉 選取保留 Visual退出 前綴清除 命中高亮清除",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1292,6 +1292,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "Alt+C",
             action: "大小寫切換",
             desc: "搜尋比對大小寫敏感開關",
+            needs_vim: true,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: "Esc",
+            action: "清除命中高亮",
+            desc: "查詢保留；n/N 可走訪",
             needs_vim: true,
         },
         KeybindingEntry {
@@ -2243,14 +2250,14 @@ mod tests {
         }
         assert_eq!(
             entries.len(),
-            99,
-            "#199 目錄共 97 條，#200 加 :bg、#201 加 :fg"
+            100,
+            "#199 目錄共 97 條，#200 加 :bg、#201 加 :fg、#202 加清除命中高亮"
         );
         let counts: Vec<usize> = HELP_GROUPS
             .iter()
             .map(|g| entries.iter().filter(|e| e.group == *g).count())
             .collect();
-        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 25, 3]);
+        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 26, 3]);
         // 「一覽內」與「當機還原（提示時）」的新條目（#199）。
         for k in ["j／k", "h／l", "Ctrl-D／U", "gg／G"] {
             assert!(has(k), "help directory must contain overlay key {k}");

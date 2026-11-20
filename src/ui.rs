@@ -127,7 +127,7 @@ pub struct RenderState<'a> {
     pub cmd_cursor: usize,
     /// 搜尋比對大小寫敏感（#122；輸入列右端指示與命中訊息共用）。
     pub case_sensitive: bool,
-    /// 已提交查詢的命中格（列主序；由 `app` 快取，#162）。
+    /// 要畫出來的命中格（列主序；由 `app` 快取，#162；Esc 清除後給空，#202）。
     ///
     /// `ui` 只對視窗內命中格套用底色；集合本身不在此重算，也不改寬度、
     /// 溢出顯示、自動換行或格內捲動。
@@ -1322,8 +1322,8 @@ mod tests {
 
     #[test]
     fn help_total_lines_counts_groups_entries_and_blank_separators() {
-        // 8 群 + 98 條 + 7 個群間空行；圖例與 footer 不計（#199、#200）。
-        assert_eq!(help_total_lines(), 114);
+        // 8 群 + 100 條 + 7 個群間空行；圖例與 footer 不計（#199、#200、#202）。
+        assert_eq!(help_total_lines(), 115);
     }
 
     #[test]

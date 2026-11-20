@@ -95,8 +95,7 @@ impl NumericPrefix {
         }
     }
 
-    /// 待定數字（測試查詢）。
-    #[cfg(test)]
+    /// 待定數字（Esc 分派與測試查詢）。
     pub fn count(&self) -> Option<usize> {
         self.count
     }

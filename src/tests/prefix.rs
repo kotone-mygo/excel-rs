@@ -759,13 +759,20 @@ fn g29g_consumes_the_pending_key() {
 
 #[test]
 fn visual_prefix_then_escape_and_ctrl_c_discard_the_count() {
-    // #134：Visual 的 Esc／Ctrl-C 是輸入接縫，前綴必須結束。
+    // #134／#202：Visual 的 Esc／Ctrl-C 是輸入接縫，前綴必須結束。Esc 一次
+    // 一件事（先清前綴、再退 Visual），Ctrl-C 仍一次做完兩件。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('v'));
     press_digits(&mut h, "3");
     h.press(KeyCode::Esc);
-    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(
+        h.state.mode(),
+        Mode::Visual,
+        "the first Esc only clears the count"
+    );
     assert_eq!(h.state.pending_count(), None);
+    h.press(KeyCode::Esc);
+    assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
 
