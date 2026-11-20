@@ -68,9 +68,9 @@ pub(crate) enum SaveDisclosure {
     Content(Loss),
 }
 
-/// CSV 寫出會丟掉的事實（#192）：只有作用中工作表會寫出，公式變成值，
-/// 合併不承載。保留計數而不是句子——文案與 100 欄預算留在 `app`
-/// （ADR-0042 §5、ADR-0037）。
+/// CSV 寫出會丟掉的事實（#192、#200）：只有作用中工作表會寫出，公式變成值，
+/// 合併與填色不承載。保留計數而不是句子——文案與 100 欄預算留在 `app`
+/// （ADR-0042 §5、ADR-0037、ADR-0048）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Loss {
     /// 作用中工作表的公式格數。
@@ -79,6 +79,8 @@ pub(crate) struct Loss {
     pub(crate) other_sheets: usize,
     /// 作用中工作表是否有合併。
     pub(crate) merged: bool,
+    /// 作用中工作表有填色的格數（含沒有值的格）。
+    pub(crate) fills: usize,
 }
 
 impl Loss {
@@ -93,16 +95,23 @@ impl Loss {
         });
         let other_sheets = workbook.sheets.len().saturating_sub(1);
         let merged = sheet.is_some_and(|sheet| !sheet.merges().is_empty());
+        let fills = sheet.map_or(0, |sheet| {
+            sheet
+                .iter_cells()
+                .filter(|(_, cell)| cell.fill.is_some())
+                .count()
+        });
         Self {
             formulas,
             other_sheets,
             merged,
+            fills,
         }
     }
 
     /// 完全沒有損失：CSV 可以直接寫、不揭露。
     pub(crate) fn is_lossless(self) -> bool {
-        self.formulas == 0 && self.other_sheets == 0 && !self.merged
+        self.formulas == 0 && self.other_sheets == 0 && !self.merged && self.fills == 0
     }
 }
 
@@ -249,6 +258,7 @@ mod tests {
                     Cell {
                         formula: Some(Formula::new(text)),
                         value: Value::Number(2.0),
+                        fill: None,
                     },
                 )
                 .expect("in-bounds formula cell");
@@ -309,7 +319,7 @@ mod tests {
         // 那一次重建警告。
         let dir = TempDir::new("save-refusal-xlsx");
         let book = dir.join("book.xlsx");
-        let mut document = xlsx_document(&book, Some(SourceDisclosure::KeepMerges));
+        let mut document = xlsx_document(&book, Some(SourceDisclosure::KeepMergesAndFills));
 
         let refused = SavePlan::prepare(
             &mut document,
@@ -329,7 +339,7 @@ mod tests {
 
         // 第一次正確的 `:w` 仍然揭露，第二次才 Ready。
         match SavePlan::prepare(&mut document, request(None, None), 0) {
-            Prepared::Disclosed(SaveDisclosure::Source(SourceDisclosure::KeepMerges)) => {}
+            Prepared::Disclosed(SaveDisclosure::Source(SourceDisclosure::KeepMergesAndFills)) => {}
             other => panic!("expected the source disclosure, got {other:?}"),
         }
         assert!(matches!(
@@ -366,6 +376,7 @@ mod tests {
                 formulas: 2,
                 other_sheets: 1,
                 merged: true,
+                fills: 0,
             }
         );
         assert!(
@@ -480,7 +491,7 @@ mod tests {
         // 內容確認。兩者各自以自己的事實為鍵。
         let dir = TempDir::new("save-disclosures-independent");
         let book = dir.join("book.xlsx");
-        let mut document = xlsx_document(&book, Some(SourceDisclosure::KeepMerges));
+        let mut document = xlsx_document(&book, Some(SourceDisclosure::KeepMergesAndFills));
         let csv = dir.join("out.csv");
 
         assert!(matches!(
@@ -493,7 +504,7 @@ mod tests {
         );
         assert!(matches!(
             SavePlan::prepare(&mut document, request(None, None), 1),
-            Prepared::Disclosed(SaveDisclosure::Source(SourceDisclosure::KeepMerges))
+            Prepared::Disclosed(SaveDisclosure::Source(SourceDisclosure::KeepMergesAndFills))
         ));
         assert!(
             !document.source_disclosure_pending(),
@@ -540,6 +551,7 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=9+9")),
                     value: Value::Number(18.0),
+                    fill: None,
                 },
             )
             .expect("in-bounds cell on the second sheet");
@@ -556,6 +568,7 @@ mod tests {
                 formulas: 2,
                 other_sheets: 1,
                 merged: true,
+                fills: 0,
             }
         );
 
@@ -568,6 +581,7 @@ mod tests {
                 formulas: 1,
                 other_sheets: 1,
                 merged: false,
+                fills: 0,
             },
             "the second sheet's own facts are counted, the first sheet's are not"
         );
@@ -577,6 +591,41 @@ mod tests {
             .set(0, 0, Cell::from_input("plain"))
             .expect("in-bounds cell");
         assert!(Loss::of(&plain, 0).is_lossless());
+
+        // 只有填色也是損失（#200）。
+        let tinted = Cell {
+            fill: Some(crate::model::Fill::from_rgb(0xFFEB9C)),
+            ..Cell::default()
+        };
+        plain.sheets[0].set(5, 5, tinted).expect("in-bounds");
+        assert!(!Loss::of(&plain, 0).is_lossless());
+    }
+
+    #[test]
+    fn loss_counts_fills_on_the_active_sheet_including_blank_cells() {
+        // #200：填色是 CSV 會丟的內容；空白有填色的格也算，別的工作表不算。
+        let mut workbook = Workbook::new();
+        workbook.sheets[0]
+            .set(0, 0, Cell::from_input("plain"))
+            .expect("in-bounds cell");
+        let tinted = Cell {
+            fill: Some(crate::model::Fill::from_rgb(0xC6EFCE)),
+            ..Cell::default()
+        };
+        workbook.sheets[0]
+            .set(1, 1, tinted.clone())
+            .expect("in-bounds blank filled cell");
+        assert!(!Loss::of(&workbook, 0).is_lossless());
+        assert_eq!(Loss::of(&workbook, 0).fills, 1);
+
+        workbook.add_sheet("Other").expect("add");
+        workbook.sheets[1].set(0, 0, tinted).expect("in-bounds");
+        assert_eq!(Loss::of(&workbook, 0).fills, 1, "active sheet only");
+        assert_eq!(
+            Loss::of(&workbook, 1).fills,
+            1,
+            "the count follows the sheet"
+        );
     }
 
     #[test]

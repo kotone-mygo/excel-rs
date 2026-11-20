@@ -324,15 +324,15 @@ fn help_overlay_toggle_is_readonly() {
 #[test]
 fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
     // #199：#199 主切面之二：八群全量、群序、組合鍵、右緣 `V` 徽章與群間
-    // 空行；120×116 的內容預算剛好容納 112 列（8 群＋97 條＋7 空行）。
-    let mut h = Harness::new(120, 116);
+    // 空行；120×117 的內容預算剛好容納 113 列（8 群＋98 條＋7 空行）。
+    let mut h = Harness::new(120, 117);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
-    assert_eq!(crate::vim::help_entries().len(), 97);
-    assert_eq!(crate::ui::help_total_lines(), 112);
+    assert_eq!(crate::vim::help_entries().len(), 98);
+    assert_eq!(crate::ui::help_total_lines(), 113);
     let mut last = None;
     for group in crate::vim::HELP_GROUPS {
         let needle = compact(&format!("▍ {group}"));
@@ -374,9 +374,9 @@ fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
         "80/120-column windows must not truncate:\n{text}"
     );
     // 徽章：命令區的 `Alt+C` 需 Vim；`:help` 開關無關。
-    let alt_c_y = help_entry_row(&h, 116, "Alt+C", "大小寫切換");
+    let alt_c_y = help_entry_row(&h, 117, "Alt+C", "大小寫切換");
     let badge_x = last_symbol_x(&h, alt_c_y, "V").expect("Alt+C must carry the V badge");
-    let help_y = help_entry_row(&h, 116, ":help", "按鍵一覽");
+    let help_y = help_entry_row(&h, 117, ":help", "按鍵一覽");
     assert_eq!(
         symbol_at(&h, badge_x, help_y),
         " ",

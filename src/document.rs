@@ -23,22 +23,24 @@ use crate::commit;
 use crate::encoding::WriteConvention;
 use crate::model::Workbook;
 
-/// 來源的事實（#185）：這次載入的來源能力決定重建會丟掉什麼。
+/// 來源的事實（#185、#200）：這次載入的來源能力決定重建會丟掉什麼。
 ///
-/// 版本在安裝時由載入端依來源能力與這次讀取是否失敗定案（正常讀到、讀不到、
-/// 部分失敗），**不**從存檔目標推導。每份文件至多揭露一次，顯示即消耗。
-// 三個變體只差在合併；`Merges` 是這個揭露目前唯一的可變部分（ADR-0041 §3），
-// 名稱共用是刻意的。
+/// 版本在安裝時由載入端依來源能力（合併與填色）與這次讀取是否失敗定案
+/// （正常讀到、讀不到、部分失敗），**不**從存檔目標推導。每份文件至多揭露
+/// 一次，顯示即消耗。四個版本對應四句文案（ADR-0041 §3、ADR-0048 §5）。
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceDisclosure {
-    /// 來源支援合併讀取：值、公式與合併都保留。
-    KeepMerges,
-    /// 來源不讀合併：來源的合併不保留。
-    DropSourceMerges,
-    /// 來源讀得到合併，但這次載入有表讀取失敗：目前文件中的合併保留，
+    /// xlsx 家族讀得到合併與填色：值、公式、合併與填色都保留。
+    KeepMergesAndFills,
+    /// 讀得到合併與填色，但這次有表合併讀取失敗：目前文件中的合併保留，
     /// 失敗張表的來源合併不會（#190）。張數留在開檔狀態列。
     PartialSourceMerges,
+    /// 來源讀得到合併但沒有填色 API（xls）：值、公式與合併保留，來源填色
+    /// 不保留（#200）。
+    KeepMergesDropFills,
+    /// 來源兩者都讀不到（xlsb／ods）：來源的合併與填色都不保留。
+    DropSourceMergesAndFills,
 }
 
 /// 一次成功寫出的種類（#185）：認領時只兌現對應的那一種揭露。

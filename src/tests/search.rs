@@ -392,17 +392,17 @@ fn case_insensitive_search_follows_unicode_lowercase_boundaries() {
 
 #[test]
 fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
-    // #199：八群 97 條、112 行；120×90 扣邊框、圖例與 footer 後內容可見
-    // 86 行，捲動 26 行到底要能看到最後的 `Alt+C`。
+    // #199／#200：八群 98 條、113 行；120×90 扣邊框、圖例與 footer 後內容可見
+    // 86 行，捲動 27 行到底要能看到最後的 `Alt+C`。
     assert_eq!(
         crate::vim::help_entries().len(),
-        97,
-        "directory must have 97 entries"
+        98,
+        "directory must have 98 entries"
     );
     assert_eq!(
         crate::ui::help_total_lines(),
-        112,
-        "8 groups + 97 entries + 7 blank separators"
+        113,
+        "8 groups + 98 entries + 7 blank separators"
     );
     assert_eq!(
         crate::ui::help_content_lines(90, 118),
@@ -411,8 +411,8 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     );
     assert_eq!(
         crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118)),
-        26,
-        "the directory overflows 120x90 by twenty-six lines"
+        27,
+        "the directory overflows 120x90 by twenty-seven lines"
     );
     let alt_c: Vec<_> = crate::vim::help_entries()
         .iter()

@@ -41,7 +41,7 @@ def case(s, check):
     )
     check(
         "the rejected target did not consume the rebuild warning",
-        "存檔保留值、公式與合併" not in screen.status(),
+        "存檔保留值、公式、合併與填色" not in screen.status(),
         screen,
     )
 

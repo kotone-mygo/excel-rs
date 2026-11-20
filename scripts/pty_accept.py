@@ -124,6 +124,9 @@ class Session:
         command = " ".join(
             [
                 "env",
+                # Colour acceptance must not inherit the runner's NO_COLOR.
+                "-u",
+                "NO_COLOR",
                 f"HOME={shlex.quote(self.home)}",
                 f"XDG_CONFIG_HOME={shlex.quote(self.home)}",
                 f"XDG_DATA_HOME={shlex.quote(self.home)}",
@@ -198,6 +201,10 @@ class Session:
 
     def screen(self) -> Screen:
         return Screen(self._tmux("capture-pane", "-p", "-t", self.name).stdout.splitlines())
+
+    def screen_ansi(self) -> str:
+        """Raw pane capture including SGR escapes (colour acceptance)."""
+        return self._tmux("capture-pane", "-p", "-e", "-t", self.name).stdout
 
     def _tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

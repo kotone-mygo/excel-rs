@@ -298,6 +298,7 @@ fn number_overflow_refuses_the_whole_fill() {
         Cell {
             formula: None,
             value: Value::Number(f64::INFINITY),
+            fill: None,
         },
     );
     select_rect(&mut h, 0, 0, 2, 0);

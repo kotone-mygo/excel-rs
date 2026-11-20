@@ -14,6 +14,7 @@
 //! - `open` — multi-format open, failures, `:e`/`:new`, CSV, ODS.
 //! - `autosave` — production autosave tick, cleanup moments, failure visibility.
 //! - `recovery` — crash-recovery check, modal and recover (#154).
+//! - `cell_fill` — cell fill: `:bg`, content preservation, rendering, xlsx (#200).
 //! - `cmdline` — save boundary, `:help`, command line, error reporting.
 //! - `fill` — fill series from the selection's leading cells (#194).
 //! - `freeze` — frozen panes: per-sheet view state and 2×2 rows/columns (#198).
@@ -31,6 +32,7 @@
 //! - `unsupported` — unsupported-function recalc disclosure (#157).
 
 mod autosave;
+mod cell_fill;
 mod cmdline;
 mod document;
 mod fill;

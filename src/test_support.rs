@@ -305,6 +305,11 @@ pub(crate) fn cell_fg(h: &Harness, column: u16, row: u16) -> ratatui::style::Col
     h.terminal.backend().buffer()[(column, row)].fg
 }
 
+/// 畫面某格的修飾鍵（#200：填色格的游標／選取／命中提示只用屬性）。
+pub(crate) fn cell_modifier(h: &Harness, column: u16, row: u16) -> ratatui::style::Modifier {
+    h.terminal.backend().buffer()[(column, row)].modifier
+}
+
 // ---- 輸入與鋪排輔助 ----
 
 pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
@@ -315,6 +320,7 @@ pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
         Cell {
             formula: None,
             value: Value::Text(s.to_string()),
+            fill: None,
         },
     );
 }
@@ -343,13 +349,19 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
 ///
 /// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與揭露文字。
 pub(crate) fn type_cmd_warns_source_disclosure(h: &mut Harness, s: &str) {
-    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_REBUILD_WARNING);
+    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_KEEP_MERGES_AND_FILLS);
 }
 
-/// 從不讀合併的來源（xlsb／ods）載入的文件的第一次存檔（#169）：
-/// 顯示「來源的合併不保留」版（xls 在 #174 接上合併讀取後改用保留版）。
+/// 從不讀合併的來源（xlsb／ods）載入的文件的第一次存檔（#169、#200）：
+/// 顯示「來源的合併與填色都不保留」版。
 pub(crate) fn type_cmd_warns_source_disclosure_without_merges(h: &mut Harness, s: &str) {
-    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_REBUILD_WARNING_NO_SOURCE_MERGES);
+    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_DROP_MERGES_AND_FILLS);
+}
+
+/// 從讀得到合併但讀不到填色的來源（xls）載入的文件的第一次存檔（#200）：
+/// 顯示「不保留來源填色」版。
+pub(crate) fn type_cmd_warns_source_disclosure_without_fills(h: &mut Harness, s: &str) {
+    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_KEEP_MERGES_NO_FILLS);
 }
 
 /// 第一次存檔只顯示給定的來源存檔揭露（重建版）：不離開、不寫檔。

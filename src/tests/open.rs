@@ -341,8 +341,9 @@ fn colon_e_opens_xls_merges_and_saves_them_like_xlsx() {
     );
 
     let out = tmp_path("xls-merges-roundtrip.xlsx");
-    // #165／#169／#174：xls 現在讀得到合併，來源存檔揭露（重建版）用「合併保留」版。
-    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out.display()));
+    // #165／#169／#174／#200：xls 讀得到合併但讀不到填色，來源存檔揭露用
+    // 「合併保留、來源填色不保留」版。
+    type_cmd_warns_source_disclosure_without_fills(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -400,9 +401,9 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
         "a rejected .xls target must not be written"
     );
 
-    // #165、#174：第一次寫真正的 `.xlsx` 只提示重建（xls 現在合併保留），
-    // 第二次才寫。
-    type_cmd_warns_source_disclosure(&mut h, &format!("w {}", out.display()));
+    // #165、#174、#200：第一次寫真正的 `.xlsx` 只提示重建（xls 合併保留、
+    // 來源填色不保留），第二次才寫。
+    type_cmd_warns_source_disclosure_without_fills(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -550,7 +551,8 @@ fn colon_e_opens_xlsb_and_saves_the_document_as_xlsx() {
     assert!(!rejected.exists(), "a rejected target must not be written");
 
     let out = tmp_path("from-xlsb.xlsx");
-    // #165：第一次寫 `.xlsx` 只提示重建，第二次才寫。
+    // #165、#200：第一次寫 `.xlsx` 只提示重建（xlsb 的合併與填色都不保留），
+    // 第二次才寫。
     type_cmd_warns_source_disclosure_without_merges(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));

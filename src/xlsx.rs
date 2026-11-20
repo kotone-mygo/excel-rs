@@ -19,13 +19,20 @@
 use std::io::BufReader;
 use std::path::Path;
 
-use calamine::{Dimensions, Reader, Xlsx, XlsxError};
+use calamine::{Dimensions, FillPattern, Reader, Style, StyleRange, Xlsx, XlsxError};
 
 use crate::load::{
-    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_ref_to_value,
+    FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_ref_to_value,
     dimensions_to_merges, open_reader,
 };
-use crate::model::{Cell, Formula, MergeRect, Value, Worksheet};
+use crate::model::{Cell, Fill, Formula, MergeRect, Value, Worksheet};
+
+/// 每張表掃描「空白但有填色」的 bbox 格數上限（#200、ADR-0048 §4）。
+///
+/// 值格用 `StyleRange::get` 的 O(log runs) 查詢；空白格只能用 `cells()`
+/// 走整個 bbox，因此設上限：超過就停止掃描、該表已套用的填色保留，並在
+/// 開檔狀態列揭露「填色範圍過大，略過 N 張表」。
+const FILL_SCAN_LIMIT: usize = 1_000_000;
 
 /// `.xlsx` 家族的來源：已開啟的串流 cells reader。
 pub(crate) struct XlsxSource {
@@ -46,6 +53,11 @@ impl Source for XlsxSource {
     /// 合併：xlsx 有合併 API（ADR-0038 §2、ADR-0041）。
     fn merge_support(&self) -> MergeSupport {
         MergeSupport::Reads
+    }
+
+    /// 填色：xlsx 的樣式 API 讀得到純色填滿（#200、ADR-0048）。
+    fn fill_support(&self) -> FillSupport {
+        FillSupport::Reads
     }
 
     fn sheet_names(&mut self) -> Vec<String> {
@@ -80,20 +92,27 @@ impl Source for XlsxSource {
                             format!("={formula}")
                         })),
                         value,
+                        fill: None,
                     },
                     // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
                     _ if value == Value::Empty => continue,
                     _ => Cell {
                         formula: None,
                         value,
+                        fill: None,
                     },
                 };
                 let _ = ws.set(row, col, cell);
             }
         }
-        // 格先讀、合併後讀：套用由 `assemble` 負責（ADR-0029）。合併讀不到
-        // 或壞掉不讓這張表失敗，值照常回傳並在摘要計數（#174）。
+        // 格先讀、樣式與合併後讀：合併的套用由 `assemble` 負責（ADR-0029）。
+        // 填色與合併讀不到或壞掉都不讓這張表失敗，值照常回傳並在摘要計數
+        // （#174、#200）。
         let mut summary = LoadSummary::default();
+        match collect_styles(|| self.xl.worksheet_style(name)) {
+            Ok(range) => apply_fills(&mut ws, &range, &mut summary),
+            Err(()) => summary.fills.read_failures += 1,
+        }
         let merges = match collect_merges(|| self.xl.merge_cells_by_sheet_name(name)) {
             Ok(merges) => merges,
             Err(()) => {
@@ -107,6 +126,78 @@ impl Source for XlsxSource {
             merges,
         })
     }
+}
+
+/// 呼叫 calamine 的樣式讀取並把 panic 一併視為「這張表沒有可用填色」。
+///
+/// 與合併的降級同構（見 [`collect_merges`]）：樣式在另一趟 sheet 掃描裡
+/// 解析，那一趟的錯誤或 panic 不讓這張表失敗——值照常、填色全無，由呼叫端
+/// 計入 `fills.read_failures` 並在開檔狀態列揭露。（styles.xml 本身壞掉時
+/// calamine 在開檔就拒絕，那是整檔解析失敗，不走這條降級路徑；缺少 styles
+/// part 則解析成空的樣式範圍，不需要降級。）
+fn collect_styles(read: impl FnOnce() -> Result<StyleRange, XlsxError>) -> Result<StyleRange, ()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+        Ok(Ok(range)) => Ok(range),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
+}
+
+/// 把樣式範圍裡的純色填滿套到已載入的格（#200）。
+///
+/// - 值格：逐格用 [`StyleRange::get`]（O(log runs)），不展開 bbox。
+/// - 空白格：只有這裡走 [`StyleRange::cells`] 的 bbox 掃描，達
+///   [`FILL_SCAN_LIMIT`] 就停止並計一次「掃描略過」。
+/// - 只收 `FillPattern::Solid`；取 `get_color()`（foreground 優先）。**不**
+///   直接讀 `background_color`：純色的 `bgColor indexed="64"` 會解析成黑色。
+///   圖樣、`gray125`、漸層一律視為無填色（ADR-0048 §4）。
+fn apply_fills(worksheet: &mut Worksheet, range: &StyleRange, summary: &mut LoadSummary) {
+    let positions: Vec<(usize, usize)> = worksheet
+        .iter_cells()
+        .map(|(position, _)| position)
+        .collect();
+    for (row, col) in positions {
+        let Some(fill) = fill_at(range.get((row as u32, col as u32))) else {
+            continue;
+        };
+        let mut cell = worksheet.get(row, col);
+        cell.fill = Some(fill);
+        let _ = worksheet.set(row, col, cell);
+    }
+
+    for (index, (row, col, style)) in range.cells().enumerate() {
+        if index >= FILL_SCAN_LIMIT {
+            summary.fills.scan_skipped += 1;
+            return;
+        }
+        let Some(fill) = fill_at(Some(style)) else {
+            continue;
+        };
+        let (row, col) = (row as usize, col as usize);
+        // 值格（含公式格）已由上一段處理，這裡只補空白的填色格。
+        if worksheet.get(row, col).has_formula_or_value() {
+            continue;
+        }
+        let _ = worksheet.set(
+            row,
+            col,
+            Cell {
+                fill: Some(fill),
+                ..Cell::default()
+            },
+        );
+    }
+}
+
+/// calamine 的填色 → 模型 [`Fill`]：只認純色，alpha 丟棄（終端機沒有透明度）。
+fn fill_at(style: Option<&Style>) -> Option<Fill> {
+    let fill = style?.fill.as_ref()?;
+    if fill.pattern != FillPattern::Solid {
+        return None;
+    }
+    let color = fill.get_color()?;
+    Some(Fill::from_rgb(
+        (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue),
+    ))
 }
 
 /// 呼叫 calamine 的合併讀取並轉成模型矩形。`Err(())` 代表「這張表沒有可
@@ -161,6 +252,120 @@ mod tests {
         assert_eq!(
             collect_merges(|| panic!("reversed merge ref underflows")),
             Err(())
+        );
+    }
+
+    #[test]
+    fn xlsx_source_reads_solid_fills_including_blank_cells_and_theme_colors() {
+        // #200：只收 `FillPattern::Solid` 的 `get_color()`；空白有填色的格
+        // 也要進來；主題色已由 calamine 解析成 RGB；圖樣與 gray125 不近似。
+        use rust_xlsxwriter::{Color as XColor, Format, FormatPattern, Workbook as XWorkbook};
+        let path = temp_path("fills.xlsx");
+        {
+            let mut wb = XWorkbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name("Sheet1").expect("sheet name");
+            let solid = Format::new().set_background_color(XColor::RGB(0xFFC7CE));
+            let blank_solid = Format::new().set_background_color(XColor::RGB(0xC6EFCE));
+            let medium = Format::new()
+                .set_pattern(FormatPattern::MediumGray)
+                .set_foreground_color(XColor::Red);
+            let gray = Format::new().set_pattern(FormatPattern::Gray125);
+            let themed = Format::new().set_background_color(XColor::Theme(4, 0));
+            ws.write_string_with_format(0, 0, "solid", &solid)
+                .expect("solid value cell");
+            ws.write_blank(0, 1, &blank_solid)
+                .expect("blank filled cell");
+            ws.write_string_with_format(0, 2, "pattern", &medium)
+                .expect("pattern cell");
+            ws.write_string_with_format(0, 3, "gray", &gray)
+                .expect("gray125 cell");
+            ws.write_string_with_format(0, 4, "theme", &themed)
+                .expect("theme cell");
+            wb.save(&path).expect("save xlsx fixture");
+        }
+        let mut source = XlsxSource::open(&path).expect("open xlsx source");
+        let loaded = assemble(&mut source).expect("assemble");
+        let _ = std::fs::remove_file(&path);
+
+        let sheet = &loaded.workbook.sheets[0];
+        assert_eq!(
+            sheet.get(0, 0).fill,
+            Some(Fill::from_rgb(0xFFC7CE)),
+            "a solid value cell is read"
+        );
+        assert_eq!(
+            sheet.get(0, 1).fill,
+            Some(Fill::from_rgb(0xC6EFCE)),
+            "a blank filled cell is read"
+        );
+        assert_eq!(
+            sheet.get(0, 1).value,
+            Value::Empty,
+            "the blank filled cell keeps no value"
+        );
+        assert_eq!(
+            sheet.get(0, 2).fill,
+            None,
+            "pattern fills are not approximated"
+        );
+        assert_eq!(sheet.get(0, 3).fill, None, "gray125 is not a fill");
+        assert_eq!(
+            sheet.get(0, 4).fill,
+            Some(Fill::from_rgb(0x4F81BD)),
+            "theme colour 4 (accent1) resolves to the default palette RGB"
+        );
+        assert_eq!(loaded.summary.fills.read_failures, 0);
+        assert_eq!(loaded.summary.fills.scan_skipped, 0);
+    }
+
+    #[test]
+    fn fill_scan_stops_at_the_bbox_limit_and_discloses_the_skip() {
+        // #200：空白填色只能用 `cells()` 掃 bbox；兩格相距整個 grid 時，
+        // 掃到上限就停止、計數一次，A1（先掃到）的填色仍套用。
+        use rust_xlsxwriter::{Color as XColor, Format, Workbook as XWorkbook};
+        let path = temp_path("fill-scan-limit.xlsx");
+        {
+            let mut wb = XWorkbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name("Sheet1").expect("sheet name");
+            let fmt = Format::new().set_background_color(XColor::RGB(0xBDD7EE));
+            ws.write_blank(0, 0, &fmt).expect("first blank filled cell");
+            ws.write_blank(
+                (crate::model::MAX_ROWS - 1) as u32,
+                (crate::model::MAX_COLS - 1) as u16,
+                &fmt,
+            )
+            .expect("last blank filled cell");
+            wb.save(&path).expect("save xlsx fixture");
+        }
+        let mut source = XlsxSource::open(&path).expect("open xlsx source");
+        let loaded = assemble(&mut source).expect("a huge style bbox must not fail the open");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded.workbook.sheets[0].get(0, 0).fill,
+            Some(Fill::from_rgb(0xBDD7EE)),
+            "fills seen before the cap are applied"
+        );
+        assert_eq!(
+            loaded.summary.fills.scan_skipped, 1,
+            "the sheet is counted once when the bbox scan stops"
+        );
+    }
+
+    #[test]
+    fn collect_styles_treats_errors_and_panics_as_unavailable() {
+        // #200：樣式讀取失敗是「這張表沒有填色」，不是開檔失敗；呼叫端計入
+        // read_failures 並在開檔狀態列揭露。
+        assert!(
+            collect_styles(|| Ok(StyleRange::empty())).is_ok(),
+            "an empty style range is a successful read"
+        );
+        assert!(collect_styles(|| Err(XlsxError::XmlEof("styles"))).is_err());
+        assert!(
+            collect_styles(|| panic!("broken styles must not fail the open")).is_err(),
+            "a panic is the same degradation"
         );
     }
 

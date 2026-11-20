@@ -21,8 +21,8 @@ use std::path::Path;
 use calamine::{Reader, Xlsb, XlsbError};
 
 use crate::load::{
-    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_ref_to_value, load_formula_cell,
-    open_reader,
+    FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_ref_to_value,
+    load_formula_cell, open_reader,
 };
 use crate::model::{Value, Worksheet};
 
@@ -91,6 +91,11 @@ impl Source for XlsbSource {
     /// 合併：xlsb 沒有合併 API（ADR-0038 §2、ADR-0041）。
     fn merge_support(&self) -> MergeSupport {
         MergeSupport::Unavailable
+    }
+
+    /// 填色：xlsb 沒有樣式 API（#200）。
+    fn fill_support(&self) -> FillSupport {
+        FillSupport::Unavailable
     }
 
     fn sheet_names(&mut self) -> Vec<String> {

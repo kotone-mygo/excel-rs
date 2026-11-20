@@ -23,8 +23,8 @@ use std::path::Path;
 use calamine::{Reader, Xls, XlsError};
 
 use crate::load::{
-    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_to_value, dimensions_to_merges,
-    load_formula_cell, open_reader,
+    FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_to_value,
+    dimensions_to_merges, load_formula_cell, open_reader,
 };
 use crate::model::{Cell, Value, Worksheet};
 
@@ -47,6 +47,11 @@ impl Source for XlsSource {
     /// 合併：calamine 在開檔時已解析 BIFF 的 `MERGEDCELLS`（#174、ADR-0041）。
     fn merge_support(&self) -> MergeSupport {
         MergeSupport::Reads
+    }
+
+    /// 填色：xls reader 沒有樣式 API（#200）。
+    fn fill_support(&self) -> FillSupport {
+        FillSupport::Unavailable
     }
 
     fn sheet_names(&mut self) -> Vec<String> {
@@ -87,6 +92,7 @@ impl Source for XlsSource {
                 None => Cell {
                     formula: None,
                     value,
+                    fill: None,
                 },
             };
             let _ = ws.set(row as usize, col as usize, cell);
@@ -246,6 +252,7 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("=A1*2")),
                 value: Value::Number(20.0),
+                fill: None,
             }
         );
         assert_eq!(
@@ -413,6 +420,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(20.0),
+                fill: None,
             },
             "the unparseable formula's cell must keep only its cached value"
         );

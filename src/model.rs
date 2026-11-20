@@ -178,13 +178,42 @@ impl fmt::Display for Formula {
     }
 }
 
-/// 儲存格：公式原文（可空）+ 快取值。
+/// 填色：儲存格的背景顏色（`0xRRGGBB`；#200、ADR-0048）。
+///
+/// 填色是檔案內容：寫進 xlsx、重開還在、進 undo、影響未存檔變更；可以只存在
+/// 於沒有值的格子上。型別與 [`crate::fill`]（填滿：以種子推數列）是不同
+/// 概念，文件用語固定為「填色」與「填滿」。來源讀到的填色一律轉成明確
+/// RGB（不保留主題色連結）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Fill(u32);
+
+impl Fill {
+    /// 由 `0xRRGGBB` 建立填色；高位多餘位遮掉。
+    pub const fn from_rgb(rgb: u32) -> Self {
+        Self(rgb & 0x00FF_FFFF)
+    }
+
+    /// `0xRRGGBB`。
+    pub const fn rgb(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Fill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:06X}", self.0)
+    }
+}
+
+/// 儲存格：公式原文（可空）+ 快取值 + 填色。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
     /// 公式原文：`None` 為空；`Some` 以 `=` 起頭者為公式。
     pub formula: Option<Formula>,
     /// 快取值。
     pub value: Value,
+    /// 填色；`None` 表示沒有填色。屬檔案內容（ADR-0048）。
+    pub fill: Option<Fill>,
 }
 
 impl Cell {
@@ -195,6 +224,20 @@ impl Cell {
             .is_some_and(|s| Formula::is_formula_str(s.as_str()))
     }
 
+    /// 是否有公式或值；只有填色的格不算（CSV 只寫值、詞跳只停在有文字的
+    /// 格上）。
+    pub fn has_formula_or_value(&self) -> bool {
+        self.formula.is_some() || self.value != Value::Empty
+    }
+
+    /// 是否等於 [`Cell::default()`]：公式、值與填色都是預設值。
+    ///
+    /// [`Worksheet::set`] 用這個判定刪鍵；只有填色的格因此是合法的非預設格
+    /// （#200）。
+    pub fn is_default(&self) -> bool {
+        !self.has_formula_or_value() && self.fill.is_none()
+    }
+
     /// double 保證的有效位數；鍵入字面值超過此數才提示精度損失（ADR-0018）。
     const PRECISION_HINT_DIGITS: usize = 15;
 
@@ -203,6 +246,7 @@ impl Cell {
         Self {
             formula: None,
             value: Value::Text(s.to_string()),
+            fill: None,
         }
     }
 
@@ -232,6 +276,7 @@ impl Cell {
             return Self {
                 formula: Some(Formula::new(trimmed.to_string())),
                 value: Value::Empty,
+                fill: None,
             };
         }
         if s.contains('\n') {
@@ -241,12 +286,14 @@ impl Cell {
             return Self {
                 formula: None,
                 value: Value::Bool(true),
+                fill: None,
             };
         }
         if trimmed.eq_ignore_ascii_case("false") {
             return Self {
                 formula: None,
                 value: Value::Bool(false),
+                fill: None,
             };
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -259,12 +306,14 @@ impl Cell {
             return Self {
                 formula: None,
                 value: Value::Number(n),
+                fill: None,
             };
         }
         if is_valid_date(trimmed) {
             return Self {
                 formula: None,
                 value: Value::Date(trimmed.to_string()),
+                fill: None,
             };
         }
         Self::text(s)
@@ -352,6 +401,11 @@ impl Cell {
         end - start
     }
 
+    /// 公式與值是否與另一格相同（忽略填色）：編輯初始文字的自我一致檢查用。
+    fn same_formula_and_value(&self, other: &Self) -> bool {
+        self.formula == other.formula && self.value == other.value
+    }
+
     /// 進入 Insert 時的編輯初始文字：公式格用公式原文，其餘用值的顯示形式。
     ///
     /// 非公式格若原樣帶入再提交會改變型別或內容（文字型數字、`TRUE`、
@@ -362,11 +416,11 @@ impl Cell {
             return f.to_string();
         }
         let plain = self.value.to_string();
-        if Self::from_input(&plain) == *self {
+        if self.same_formula_and_value(&Self::from_input(&plain)) {
             return plain;
         }
         let quoted = format!("'{plain}");
-        if Self::from_input(&quoted) == *self {
+        if self.same_formula_and_value(&Self::from_input(&quoted)) {
             return quoted;
         }
         plain
@@ -619,6 +673,15 @@ impl MergeRect {
     }
 }
 
+/// 一次清空覆蓋格的結果：移除的格數與其中真正有值的格數（#200）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ClearedCovered {
+    /// 移除的稀疏格數（含只有填色的格）。
+    cells: usize,
+    /// 其中有公式或值的格數；載入摘要的「值丟棄」只算這些。
+    values: usize,
+}
+
 /// 一次合併套用的分類計數（#174）：每一筆被跳過的原因，加上清掉的覆蓋值。
 ///
 /// 載入路徑把這個結構嵌入 [`crate::load::MergeSummary`]；格式模組與 `app`
@@ -761,9 +824,9 @@ impl Worksheet {
         })
     }
 
-    /// 使用範圍 `(top, left, bottom, right)`：有值或有公式的儲存格與每個合併
-    /// 區域（含空錨點）的最小涵蓋矩形；欄寬、列高、游標與選取都不算，空表回
-    /// `None`。
+    /// 使用範圍 `(top, left, bottom, right)`：有值、有公式或有填色的儲存格與
+    /// 每個合併區域（含空錨點）的最小涵蓋矩形；欄寬、列高、游標與選取都不
+    /// 算，空表回 `None`。
     ///
     /// 由稀疏格與合併清單推導、不另存欄位，內容增刪（含 undo／redo）即時
     /// 反映。合併區域要算，`G`／`$` 才到得了區域右下角（ADR-0038 §1）。
@@ -976,7 +1039,7 @@ impl Worksheet {
                 counts.over_total += 1;
                 continue;
             }
-            counts.covered_values += self.clear_covered_cells(merge);
+            counts.covered_values += self.clear_covered_cells(merge).values;
             self.merges.push(merge);
             remaining -= area;
         }
@@ -985,21 +1048,32 @@ impl Worksheet {
         counts
     }
 
-    /// 清空該區域的覆蓋格並回傳清掉的格數（錨點內容永遠保留）。
+    /// 清空該區域的覆蓋格（錨點內容永遠保留）。
     ///
     /// 直接移除稀疏格，不經過 [`Worksheet::set`]（那條路徑會拒絕覆蓋格寫入）；
     /// 只走稀疏格，成本與覆蓋格中的已用格成正比，不隨面積展開（#119）。
-    fn clear_covered_cells(&mut self, merge: MergeRect) -> usize {
+    ///
+    /// 分開計算「移除了幾格」與「丟棄了幾個值」：#200 之後空值有填色的格也是
+    /// 非空格，建立合併時它算被清除的內容，但載入摘要的「覆蓋格值丟棄」不能
+    /// 把它算成值。
+    fn clear_covered_cells(&mut self, merge: MergeRect) -> ClearedCovered {
         let covered: Vec<(usize, usize)> = self
             .cells
             .keys()
             .filter(|&&(row, col)| merge.contains(row, col) && (row, col) != merge.anchor())
             .copied()
             .collect();
+        let values = covered
+            .iter()
+            .filter(|key| self.cells.get(key).is_some_and(Cell::has_formula_or_value))
+            .count();
         for key in &covered {
             self.cells.remove(key);
         }
-        covered.len()
+        ClearedCovered {
+            cells: covered.len(),
+            values,
+        }
     }
 
     /// 取消包含該格的合併區域，回傳被移除的區域（錨點內容保留；#170）。
@@ -1115,7 +1189,7 @@ impl Worksheet {
         if self.is_covered(row, col) {
             return Err(ModelError::CoveredCell { row, col });
         }
-        if cell == Cell::default() {
+        if cell.is_default() {
             self.cells.remove(&(row, col));
         } else {
             self.cells.insert((row, col), cell);
@@ -1701,7 +1775,7 @@ impl Workbook {
             .get_mut(sheet)
             .expect("the sheet index was checked above");
         worksheet.merges.retain(|merge| !absorbed.contains(merge));
-        let cleared = worksheet.clear_covered_cells(rect);
+        let cleared = worksheet.clear_covered_cells(rect).cells;
         worksheet.merges.push(rect);
         worksheet.merges.sort_unstable();
         debug_assert!(
@@ -1947,6 +2021,7 @@ mod tests {
         let cell = Cell {
             formula: Some("x".into()),
             value: Value::Text("x".into()),
+            fill: None,
         };
         // 0-based 第 1,048,576 列／第 16,384 欄起拒絕。
         assert!(ws.set(1_048_576, 0, cell.clone()).is_err());
@@ -2034,6 +2109,52 @@ mod tests {
     }
 
     #[test]
+    fn fill_is_file_content_and_fill_only_cells_are_kept() {
+        // #200／ADR-0048：填色是 Cell 上的檔案內容；空值但有填色的格是合法的
+        // 非預設格，`set` 不刪鍵，使用範圍也算。
+        let fill = Fill::from_rgb(0xFFC7CE);
+        assert_eq!(fill.to_string(), "#FFC7CE");
+        assert_eq!(fill.rgb(), 0xFFC7CE);
+
+        let mut ws = Worksheet::new("Sheet1");
+        let tinted = Cell {
+            formula: None,
+            value: Value::Empty,
+            fill: Some(fill),
+        };
+        assert!(!tinted.is_default(), "空值有填色不是預設格");
+        ws.set(4, 2, tinted.clone()).unwrap();
+        assert_eq!(ws.get(4, 2), tinted, "空值有填色必須留在稀疏格裡");
+        assert_eq!(ws.used_range(), Some((4, 2, 4, 2)), "填色算使用範圍");
+
+        // 填色是格的一部分：清掉填色（值本來就空）才回到預設並從稀疏格刪除。
+        ws.set(4, 2, Cell::default()).unwrap();
+        assert_eq!(ws.get(4, 2), Cell::default());
+        assert_eq!(ws.used_range(), None, "沒有內容也沒有填色即空表");
+
+        // PartialEq 含填色：同值不同填色是不同格。
+        let plain = Cell::from_input("x");
+        let mut colored = plain.clone();
+        colored.fill = Some(fill);
+        assert_ne!(plain, colored);
+        assert_eq!(Cell::default().fill, None);
+    }
+
+    #[test]
+    fn editable_text_ignores_fill_when_round_tripping_content() {
+        // #200：有填色的文字型數字帶入 Insert 時仍要得到文字逃生口的原文，
+        // 否則一確認就變成數字。填色不是內容，不影響自我一致檢查。
+        let mut cell = Cell {
+            formula: None,
+            value: Value::Text("42".to_string()),
+            fill: Some(Fill::from_rgb(0x00FF00)),
+        };
+        assert_eq!(cell.editable_text(), "'42");
+        cell.fill = None;
+        assert_eq!(cell.editable_text(), "'42", "填色不改變編輯文字");
+    }
+
+    #[test]
     fn model_has_no_sibling_dependency() {
         let src = include_str!("model.rs");
         for sibling in ["formula", "io", "ui", "vim", "config", "app", "structural"] {
@@ -2061,6 +2182,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Text("hello".to_string()),
+                fill: None,
             }
         );
         assert_eq!(
@@ -2068,6 +2190,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(42.0),
+                fill: None,
             }
         );
         assert_eq!(
@@ -2075,6 +2198,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(3.14),
+                fill: None,
             }
         );
         assert_eq!(
@@ -2082,6 +2206,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Bool(true),
+                fill: None,
             }
         );
         assert_eq!(
@@ -2089,6 +2214,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Bool(false),
+                fill: None,
             }
         );
         assert_eq!(
@@ -2096,6 +2222,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Date("2024-01-02".to_string()),
+                fill: None,
             }
         );
         assert_eq!(Cell::from_input(""), Cell::default());
@@ -2136,6 +2263,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(s.to_string()),
+                    fill: None,
                 },
                 "{s:?} must stay Text with LF"
             );
@@ -2166,6 +2294,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(want.to_string()),
+                    fill: None,
                 },
                 "{input:?} must keep the post-quote content as verbatim text"
             );
@@ -2214,6 +2343,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(field.to_string()),
+                    fill: None,
                 },
                 "field {field:?} must stay verbatim text"
             );
@@ -2243,6 +2373,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(field.to_string()),
+                    fill: None,
                 },
                 "field {field:?} must stay verbatim text"
             );
@@ -2268,6 +2399,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Text(field.to_string()),
+                    fill: None,
                 },
                 "field {field:?} must keep its quote"
             );
@@ -2286,21 +2418,25 @@ mod tests {
         let mut c = Cell {
             formula: Some(Formula::new("=1+1")),
             value: Value::Number(2.0),
+            fill: None,
         };
         assert_eq!(c.editable_text(), "=1+1");
         c = Cell {
             formula: None,
             value: Value::Number(42.0),
+            fill: None,
         };
         assert_eq!(c.editable_text(), "42");
         c = Cell {
             formula: None,
             value: Value::Bool(true),
+            fill: None,
         };
         assert_eq!(c.editable_text(), "TRUE");
         c = Cell {
             formula: None,
             value: Value::Text("a\nb".to_string()),
+            fill: None,
         };
         assert_eq!(c.editable_text(), "a\nb");
         assert_eq!(Cell::default().editable_text(), "");
@@ -2321,6 +2457,7 @@ mod tests {
             let cell = Cell {
                 formula: None,
                 value: Value::Text(text.to_string()),
+                fill: None,
             };
             assert_eq!(cell.editable_text(), want, "{text:?}");
         }
@@ -2328,6 +2465,7 @@ mod tests {
             let cell = Cell {
                 formula: None,
                 value: Value::Text(text.to_string()),
+                fill: None,
             };
             assert_eq!(cell.editable_text(), text, "{text:?} must not quote");
         }
@@ -2542,6 +2680,7 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("A1")),
                 value: Value::Number(1.0),
+                fill: None,
             },
         )
         .unwrap();
@@ -2816,6 +2955,36 @@ mod tests {
             ws.get(1100, 50).value,
             Value::Text("kept".to_string()),
             "a dropped region must not clear its cells"
+        );
+    }
+
+    #[test]
+    fn covered_fill_only_cells_are_dropped_without_counting_a_value() {
+        // #200：空值有填色的覆蓋格隨合併移除（它不屬於錨點），但沒有值可
+        // 丟，載入摘要不能報「覆蓋格值丟棄」。
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("anchor")).unwrap();
+        ws.set(
+            0,
+            1,
+            Cell {
+                fill: Some(Fill::from_rgb(0xFFEB9C)),
+                ..Cell::default()
+            },
+        )
+        .unwrap();
+
+        let counts = ws.apply_load_merges([MergeRect::new(0, 0, 0, 2)]);
+        assert_eq!(counts.covered_values, 0, "no value was under the region");
+        assert_eq!(
+            ws.get(0, 1),
+            Cell::default(),
+            "the covered fill-only cell is dropped"
+        );
+        assert_eq!(
+            ws.get(0, 0).value,
+            Value::Text("anchor".to_string()),
+            "the anchor keeps its content"
         );
     }
 

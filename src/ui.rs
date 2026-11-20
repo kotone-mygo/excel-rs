@@ -20,7 +20,7 @@ use ratatui::{
 };
 
 use crate::editor::{CursorCell, Editor, Paint, compose};
-use crate::model::{Cell as ModelCell, MergeRect, Workbook, col_name};
+use crate::model::{Cell as ModelCell, Fill, MergeRect, Workbook, col_name};
 use crate::selection::SelectionFootprint;
 use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -48,6 +48,32 @@ const CROSS_DIVIDER: &str = "┼";
 const SEARCH_HIT_BG: Color = Color::Rgb(0, 95, 0);
 /// 搜尋命中格前景（#162）：固定白色，淺色主題下也不依賴終端預設前景。
 const SEARCH_HIT_FG: Color = Color::White;
+
+/// 填色格的自動前景（#200）：相對亮度大於 0.5 用黑，否則白。
+///
+/// 亮度以 sRGB 通道（0.0–1.0）計算 `0.2126R + 0.7152G + 0.0722B`，只在渲染
+/// 時決定，不進模型、不寫檔（ADR-0048 §6）。
+fn auto_foreground(fill: Fill) -> Color {
+    let rgb = fill.rgb();
+    let channel = |shift: u32| f64::from((rgb >> shift) & 0xFF) / 255.0;
+    let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
+    if luminance > 0.5 {
+        Color::Black
+    } else {
+        Color::White
+    }
+}
+
+/// 填色格的底層樣式（#200）：`bg` 固定是填色，`fg` 是自動前景。
+fn fill_style(fill: Fill) -> Style {
+    let rgb = fill.rgb();
+    let color = Color::Rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
+    Style::default().bg(color).fg(auto_foreground(fill))
+}
 
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
 pub struct RenderState<'a> {
@@ -452,20 +478,51 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 cells.push(CellWidget::from(VERTICAL_DIVIDER));
             }
             let region = MergeRect::covering(&row_merges, r, c);
+            // #200：填色是畫面底層；合併區域整區用錨點的填色（覆蓋格沒有
+            // 自己的格）。
+            let fill = region.map_or_else(
+                || sheet.get(r, c).fill,
+                |merge| sheet.get(merge.top, merge.left).fill,
+            );
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
             // 游標塗滿整個合併矩形（ADR-0038 §6）；選取色由足跡決定（#187）。
             let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));
             let selected = state.footprint.contains(r, c);
             let hit = state.is_hit(r, c)
                 || region.is_some_and(|merge| state.is_hit(merge.top, merge.left));
-            let mut style = Style::default();
-            if is_cursor {
-                style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
+            let mut style = match fill {
+                Some(fill) => fill_style(fill),
+                None => Style::default(),
+            };
+            // #200：提示不得抹掉填色；有填色的格改用屬性提示，前景仍是自動
+            // 前景。沒有填色的格維持既有樣式（游標藍底、選取黃底、命中綠底）。
+            //
+            // Insert 的編輯格例外：文字游標由編輯器的 paint 畫成白底方塊，
+            // 填色格若再套整格提示，REVERSED 會把方塊變成黑底、和反轉後的
+            // 底色一起消失；BOLD／UNDERLINED 也會替整個編輯格加底線。編輯格
+            // 因此只留填色底。
+            let editing_here = at_cursor && editing_row;
+            if editing_here && fill.is_some() {
+                // 編輯器自己畫文字游標，格層不加提示。
+            } else if is_cursor {
+                style = if fill.is_some() {
+                    style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    style.bg(Color::Blue).add_modifier(Modifier::BOLD)
+                };
             } else if selected {
-                style = style.bg(Color::Yellow).fg(Color::Black);
+                style = if fill.is_some() {
+                    style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    style.bg(Color::Yellow).fg(Color::Black)
+                };
             } else if hit {
                 // #162：深綠底＋白字，游標與選取仍優先。
-                style = style.bg(SEARCH_HIT_BG).fg(SEARCH_HIT_FG);
+                style = if fill.is_some() {
+                    style.add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+                } else {
+                    style.bg(SEARCH_HIT_BG).fg(SEARCH_HIT_FG)
+                };
             }
             // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
             if at_cursor
@@ -1228,9 +1285,24 @@ mod tests {
     }
 
     #[test]
+    fn auto_foreground_picks_black_on_light_and_white_on_dark_fills() {
+        // #200：相對亮度 0.2126R + 0.7152G + 0.0722B 大於 0.5 用黑，否則白。
+        assert_eq!(auto_foreground(Fill::from_rgb(0xFFEB9C)), Color::Black);
+        assert_eq!(auto_foreground(Fill::from_rgb(0xFFFFFF)), Color::Black);
+        assert_eq!(auto_foreground(Fill::from_rgb(0x000000)), Color::White);
+        assert_eq!(auto_foreground(Fill::from_rgb(0xFFC7CE)), Color::Black);
+        // 灰色邊界：0x808080 的亮度略大於 0.5，0x7F7F7F 略小於。
+        assert_eq!(auto_foreground(Fill::from_rgb(0x808080)), Color::Black);
+        assert_eq!(auto_foreground(Fill::from_rgb(0x7F7F7F)), Color::White);
+        // 綠色權重最高、藍色最低：以同一個通道值比較。
+        assert_eq!(auto_foreground(Fill::from_rgb(0x00FF00)), Color::Black);
+        assert_eq!(auto_foreground(Fill::from_rgb(0x0000FF)), Color::White);
+    }
+
+    #[test]
     fn help_total_lines_counts_groups_entries_and_blank_separators() {
-        // 8 群 + 97 條 + 7 個群間空行；圖例與 footer 不計（#199）。
-        assert_eq!(help_total_lines(), 112);
+        // 8 群 + 98 條 + 7 個群間空行；圖例與 footer 不計（#199、#200）。
+        assert_eq!(help_total_lines(), 113);
     }
 
     #[test]

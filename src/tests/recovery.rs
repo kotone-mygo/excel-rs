@@ -300,7 +300,7 @@ fn r_recovers_the_autosave_into_an_unsaved_document_and_colon_w_clears_it() {
 fn recovered_document_warns_with_the_keep_merges_wording() {
     // #169 / D6：復原讀的是 xlsx autosave（合併一定在），即使主檔是讀不到
     // 合併的 xls，來源存檔揭露（重建版）仍說合併保留。
-    const KEEP: &str = "存檔保留值、公式與合併；樣式、圖表、隱藏工作表不保留。再 :w 確認";
+    const KEEP: &str = "存檔保留值、公式、合併與填色；其他樣式不保留。再 :w 確認";
     let dir = TempDir::new("recovery-keep-merges");
     let main = dir.join("legacy.xls");
     std::fs::copy(committed_fixture("xls/date_1904.xls"), &main).expect("copy xls fixture");

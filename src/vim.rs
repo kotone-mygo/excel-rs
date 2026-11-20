@@ -1226,6 +1226,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
         },
         KeybindingEntry {
             group: "命令區",
+            key: ":bg",
+            action: "填色",
+            desc: "色名／#RRGGBB／none；裸 :bg 查游標格",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
             key: ":set vim",
             action: "Vim 開關",
             desc: "on／off；Ctrl-Alt-O 亦可切換",
@@ -2227,12 +2234,12 @@ mod tests {
                 "help directory must contain group {g}"
             );
         }
-        assert_eq!(entries.len(), 97, "#199 目錄共 97 條");
+        assert_eq!(entries.len(), 98, "#199 目錄共 97 條， #200 加 :bg");
         let counts: Vec<usize> = HELP_GROUPS
             .iter()
             .map(|g| entries.iter().filter(|e| e.group == *g).count())
             .collect();
-        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 23, 3]);
+        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 24, 3]);
         // 「一覽內」與「當機還原（提示時）」的新條目（#199）。
         for k in ["j／k", "h／l", "Ctrl-D／U", "gg／G"] {
             assert!(has(k), "help directory must contain overlay key {k}");

@@ -39,7 +39,9 @@ use crate::encoding::{
     self, EncodingChoice, EncodingOutcome, FileEncoding, LineEnding, WriteConvention,
 };
 use crate::format::{Container, Format as FileFormat};
-use crate::load::{CsvTruncation, LoadError, LoadSummary, MergeSupport, SheetLoad, Source};
+use crate::load::{
+    CsvTruncation, FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source,
+};
 use crate::model::{Cell, Worksheet};
 
 /// CSV 剖析上限（#116）：由呼叫端傳入，讓 production 與測試各自決定規模。
@@ -528,6 +530,11 @@ impl Source for CsvSource {
     /// 合併：CSV 沒有合併概念（ADR-0041）。
     fn merge_support(&self) -> MergeSupport {
         MergeSupport::Unavailable
+    }
+
+    /// 填色：CSV 沒有填色概念（#200）。
+    fn fill_support(&self) -> FillSupport {
+        FillSupport::Unavailable
     }
 
     fn sheet_names(&mut self) -> Vec<String> {

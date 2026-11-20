@@ -94,6 +94,8 @@ pub(crate) fn plan(
         return Err(FillRefusal::NoTarget);
     }
     let seeds: Vec<Cell> = (0..seed_count).map(cell_at).collect();
+    // #200：延伸出來的格繼承種子的填色，整條連續帶底色（US13）。
+    let seed_fill = seeds[0].fill;
     let series = match kind {
         SeedKind::Number => {
             let first = number_of(&seeds[0]).ok_or(FillRefusal::UnsupportedSeed)?;
@@ -138,6 +140,7 @@ pub(crate) fn plan(
                 Cell {
                     formula: None,
                     value: Value::Number(value),
+                    fill: seed_fill,
                 }
             }
             Series::Date { first, step } => {
@@ -148,6 +151,7 @@ pub(crate) fn plan(
                 Cell {
                     formula: None,
                     value: Value::Date(date),
+                    fill: seed_fill,
                 }
             }
             Series::Formula { seeds } => {
@@ -161,11 +165,17 @@ pub(crate) fn plan(
                 let shift = (index - index % seed_count) as isize;
                 let (drow, dcol) = axis.delta(shift);
                 match formula::shift_refs(text, drow, dcol) {
-                    Some(shifted) => Cell::from_input(&shifted),
+                    Some(shifted) => Cell {
+                        fill: seed_fill,
+                        ..Cell::from_input(&shifted)
+                    },
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
                     None => {
                         skipped += 1;
-                        Cell::from_input(text)
+                        Cell {
+                            fill: seed_fill,
+                            ..Cell::from_input(text)
+                        }
                     }
                 }
             }
@@ -315,6 +325,7 @@ mod tests {
                     Cell {
                         formula: None,
                         value: Value::Number(1.0),
+                        fill: None,
                     },
                 ));
             }
@@ -399,6 +410,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Error(CellError::Div0),
+                    fill: None,
                 },
             )
             .unwrap();
@@ -468,6 +480,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(0.30000000000000004),
+                fill: None,
             }
         );
     }
@@ -482,6 +495,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(f64::INFINITY),
+                    fill: None,
                 },
             )
             .unwrap();
@@ -498,6 +512,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(-f64::MAX),
+                    fill: None,
                 },
             )
             .unwrap();
@@ -508,6 +523,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(f64::MAX),
+                    fill: None,
                 },
             )
             .unwrap();
