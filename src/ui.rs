@@ -20,7 +20,7 @@ use ratatui::{
 };
 
 use crate::editor::{CursorCell, Editor, Paint, compose};
-use crate::model::{Cell as ModelCell, Fill, MergeRect, Workbook, col_name};
+use crate::model::{Cell as ModelCell, Fill, FontColour, MergeRect, Workbook, col_name};
 use crate::selection::SelectionFootprint;
 use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -64,15 +64,31 @@ fn auto_foreground(fill: Fill) -> Color {
     }
 }
 
-/// 填色格的底層樣式（#200）：`bg` 固定是填色，`fg` 是自動前景。
-fn fill_style(fill: Fill) -> Style {
-    let rgb = fill.rgb();
-    let color = Color::Rgb(
+/// `0xRRGGBB` → ratatui 24-bit 顏色。
+fn rgb_color(rgb: u32) -> Color {
+    Color::Rgb(
         ((rgb >> 16) & 0xFF) as u8,
         ((rgb >> 8) & 0xFF) as u8,
         (rgb & 0xFF) as u8,
-    );
-    Style::default().bg(color).fg(auto_foreground(fill))
+    )
+}
+
+/// 儲存格的底層樣式（#200、#201）：填色是 `bg`，字色是 `fg`。
+///
+/// 明設字色蓋過自動前景；沒有字色但有填色時用自動前景；兩者都沒有就留終端
+/// 預設（不渲染活頁簿的預設字色，ADR-0049 §4）。
+fn cell_style(fill: Option<Fill>, font_colour: Option<FontColour>) -> Style {
+    let mut style = Style::default();
+    if let Some(fill) = fill {
+        style = style.bg(rgb_color(fill.rgb()));
+    }
+    match font_colour {
+        Some(colour) => style.fg(rgb_color(colour.rgb())),
+        None => match fill {
+            Some(fill) => style.fg(auto_foreground(fill)),
+            None => style,
+        },
+    }
 }
 
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
@@ -478,47 +494,52 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 cells.push(CellWidget::from(VERTICAL_DIVIDER));
             }
             let region = MergeRect::covering(&row_merges, r, c);
-            // #200：填色是畫面底層；合併區域整區用錨點的填色（覆蓋格沒有
-            // 自己的格）。
-            let fill = region.map_or_else(
-                || sheet.get(r, c).fill,
-                |merge| sheet.get(merge.top, merge.left).fill,
+            // #200／#201：填色與字色是畫面底層；合併區域整區用錨點的樣式
+            // （覆蓋格沒有自己的格）。
+            let (fill, font_colour) = region.map_or_else(
+                || {
+                    let cell = sheet.get(r, c);
+                    (cell.fill, cell.font_colour)
+                },
+                |merge| {
+                    let anchor = sheet.get(merge.top, merge.left);
+                    (anchor.fill, anchor.font_colour)
+                },
             );
+            let styled = fill.is_some() || font_colour.is_some();
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
             // 游標塗滿整個合併矩形（ADR-0038 §6）；選取色由足跡決定（#187）。
             let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));
             let selected = state.footprint.contains(r, c);
             let hit = state.is_hit(r, c)
                 || region.is_some_and(|merge| state.is_hit(merge.top, merge.left));
-            let mut style = match fill {
-                Some(fill) => fill_style(fill),
-                None => Style::default(),
-            };
-            // #200：提示不得抹掉填色；有填色的格改用屬性提示，前景仍是自動
-            // 前景。沒有填色的格維持既有樣式（游標藍底、選取黃底、命中綠底）。
+            let mut style = cell_style(fill, font_colour);
+            // #200／#201：提示不得抹掉填色或字色；有樣式（填色或字色）的格
+            // 改用屬性提示，前景仍是格自己的字色／自動前景。沒有樣式的格維持
+            // 既有樣式（游標藍底、選取黃底、命中綠底）。
             //
             // Insert 的編輯格例外：文字游標由編輯器的 paint 畫成白底方塊，
-            // 填色格若再套整格提示，REVERSED 會把方塊變成黑底、和反轉後的
-            // 底色一起消失；BOLD／UNDERLINED 也會替整個編輯格加底線。編輯格
-            // 因此只留填色底。
+            // 有樣式的格若再套整格提示，REVERSED 會把方塊變成黑底、和反轉後
+            // 的底色一起消失；BOLD／UNDERLINED 也會替整個編輯格加底線。編輯格
+            // 因此只留格自己的底色與字色（游標塊自己的前景優先）。
             let editing_here = at_cursor && editing_row;
-            if editing_here && fill.is_some() {
+            if editing_here && styled {
                 // 編輯器自己畫文字游標，格層不加提示。
             } else if is_cursor {
-                style = if fill.is_some() {
+                style = if styled {
                     style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
                 } else {
                     style.bg(Color::Blue).add_modifier(Modifier::BOLD)
                 };
             } else if selected {
-                style = if fill.is_some() {
+                style = if styled {
                     style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else {
                     style.bg(Color::Yellow).fg(Color::Black)
                 };
             } else if hit {
                 // #162：深綠底＋白字，游標與選取仍優先。
-                style = if fill.is_some() {
+                style = if styled {
                     style.add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
                 } else {
                     style.bg(SEARCH_HIT_BG).fg(SEARCH_HIT_FG)
@@ -1302,7 +1323,7 @@ mod tests {
     #[test]
     fn help_total_lines_counts_groups_entries_and_blank_separators() {
         // 8 群 + 98 條 + 7 個群間空行；圖例與 footer 不計（#199、#200）。
-        assert_eq!(help_total_lines(), 113);
+        assert_eq!(help_total_lines(), 114);
     }
 
     #[test]

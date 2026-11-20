@@ -16,8 +16,8 @@ pub struct Commit {
     pub pushed: bool,
 }
 
-/// 檔案內容投影：工作表名、工作表順序、每格的公式原文、值與填色、每張表的
-/// 合併區域。
+/// 檔案內容投影：工作表名、工作表順序、每格的公式原文、值、填色與字色、
+/// 每張表的合併區域。
 ///
 /// 欄寬、列高、模式、游標與檢視狀態都不在投影裡；合併區域是檔案內容
 /// （ADR-0038），所以未存檔比對與 undo／redo 快照都看得到它。兩份投影相等
@@ -33,7 +33,7 @@ pub struct FileContent {
 struct SheetContent {
     /// 表名（檔案內容的一部分）。
     name: String,
-    /// 依 `(row, col)` 排序的格投影；[`Cell`] 帶公式原文、值與填色。
+    /// 依 `(row, col)` 排序的格投影；[`Cell`] 帶公式原文、值、填色與字色。
     cells: Vec<((usize, usize), Cell)>,
     /// 這張表的合併區域（儲存本身即排序，投影沿用同一順序）。
     merges: Vec<MergeRect>,
@@ -103,21 +103,23 @@ impl StaleDiff {
     }
 }
 
-/// 兩份活頁簿的填色是否不同（#200）。
+/// 兩份活頁簿的樣式（填色與字色）是否不同（#200、#201）。
 ///
-/// 填色是檔案內容（ADR-0048）卻不在 [`stale_diff`] 裡：只改填色不會讓任何格
-/// 陳舊，所以提交接縫的空差分分支另外問這一個問題，決定是否換內容世代。
-/// 只比格位置聯集上的 `fill`，不做第二次整本投影。
-pub fn fills_changed(before: &Workbook, after: &Workbook) -> bool {
+/// 填色與字色是檔案內容（ADR-0048、ADR-0049）卻不在 [`stale_diff`] 裡：只改
+/// 樣式不會讓任何格陳舊，所以提交接縫的空差分分支另外問這一個問題，決定是否
+/// 換內容世代。只比格位置聯集上的 `fill` 與 `font_colour`，不做第二次整本投影。
+pub fn styles_changed(before: &Workbook, after: &Workbook) -> bool {
     before.sheets.len() != after.sheets.len()
         || before
             .sheets
             .iter()
             .zip(&after.sheets)
             .any(|(before, after)| {
-                cell_positions(before, after)
-                    .into_iter()
-                    .any(|(row, col)| before.get(row, col).fill != after.get(row, col).fill)
+                cell_positions(before, after).into_iter().any(|(row, col)| {
+                    let before = before.get(row, col);
+                    let after = after.get(row, col);
+                    before.fill != after.fill || before.font_colour != after.font_colour
+                })
             })
 }
 
@@ -227,6 +229,7 @@ mod tests {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .expect("in-bounds");
@@ -303,6 +306,7 @@ mod tests {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .expect("in-bounds");
@@ -447,26 +451,26 @@ mod tests {
     }
 
     #[test]
-    fn fills_changed_sees_fill_edits_and_sheet_membership() {
-        // #200：填色是檔案內容、不進 stale_diff；提交接縫的空差分分支用它
-        // 決定是否換內容世代與標未存檔。
+    fn styles_changed_sees_fill_and_font_edits_and_sheet_membership() {
+        // #200／#201：填色與字色是檔案內容、不進 stale_diff；提交接縫的空差分
+        // 分支用它決定是否換內容世代與標未存檔。
         let mut before = Workbook::new();
         before.sheets[0]
             .set(0, 0, Cell::from_input("x"))
             .expect("in-bounds");
-        assert!(!fills_changed(&before, &before.clone()), "同簿不算改變");
+        assert!(!styles_changed(&before, &before.clone()), "同簿不算改變");
 
         let mut view = before.clone();
         view.sheets[0].set_col_width(0, 30).expect("in-bounds");
-        assert!(!fills_changed(&before, &view), "檢視狀態不是填色");
+        assert!(!styles_changed(&before, &view), "檢視狀態不是樣式");
 
         let tint = crate::model::Fill::from_rgb(0xFFEB9C);
         let mut colored = before.clone();
         let mut cell = colored.sheets[0].get(0, 0);
         cell.fill = Some(tint);
         colored.sheets[0].set(0, 0, cell).expect("in-bounds");
-        assert!(fills_changed(&before, &colored), "新增填色必須看見");
-        assert!(fills_changed(&colored, &before), "移除填色必須看見");
+        assert!(styles_changed(&before, &colored), "新增填色必須看見");
+        assert!(styles_changed(&colored, &before), "移除填色必須看見");
 
         // 填色只存在於沒有值的格子上也算改變。
         let mut blank_colored = before.clone();
@@ -478,18 +482,47 @@ mod tests {
                     formula: None,
                     value: Value::Empty,
                     fill: Some(tint),
+                    font_colour: None,
                 },
             )
             .expect("in-bounds");
-        assert!(fills_changed(&before, &blank_colored), "空值有填色必須看見");
+        assert!(
+            styles_changed(&before, &blank_colored),
+            "空值有填色必須看見"
+        );
+
+        // 只改字色也算；字色只存在於沒有值的格子上同樣看見。
+        let red = crate::model::FontColour::from_rgb(0xC00000);
+        let mut fonted = before.clone();
+        let mut cell = fonted.sheets[0].get(0, 0);
+        cell.font_colour = Some(red);
+        fonted.sheets[0].set(0, 0, cell).expect("in-bounds");
+        assert!(styles_changed(&before, &fonted), "新增字色必須看見");
+        assert!(styles_changed(&fonted, &before), "移除字色必須看見");
+        let mut blank_fonted = before.clone();
+        blank_fonted.sheets[0]
+            .set(
+                3,
+                4,
+                Cell {
+                    formula: None,
+                    value: Value::Empty,
+                    fill: None,
+                    font_colour: Some(red),
+                },
+            )
+            .expect("in-bounds");
+        assert!(styles_changed(&before, &blank_fonted), "空值有字色必須看見");
 
         let mut added_sheet = before.clone();
         added_sheet.add_sheet("Data").expect("add");
-        assert!(fills_changed(&before, &added_sheet), "表數改變必須看見");
+        assert!(styles_changed(&before, &added_sheet), "表數改變必須看見");
 
-        // 只改填色不讓任何格陳舊：兩件事分開問。
+        // 只改樣式不讓任何格陳舊：兩件事分開問。
         assert!(stale_diff(&before, &colored).is_empty());
+        assert!(stale_diff(&before, &fonted).is_empty());
         assert!(file_content(&colored) != file_content(&before));
+        assert!(file_content(&fonted) != file_content(&before));
     }
 
     #[test]

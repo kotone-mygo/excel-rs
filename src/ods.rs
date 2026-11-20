@@ -20,7 +20,7 @@ use std::path::Path;
 use calamine::{Data, Ods, Range, Reader};
 
 use crate::load::{
-    FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_to_value,
+    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport, data_to_value,
     load_formula_cell, open_reader,
 };
 use crate::model::{Cell, Worksheet};
@@ -52,8 +52,8 @@ impl Source for OdsSource {
     }
 
     /// 填色：ods 沒有樣式 API（#200）。
-    fn fill_support(&self) -> FillSupport {
-        FillSupport::Unavailable
+    fn style_support(&self) -> StyleSupport {
+        StyleSupport::Unavailable
     }
 
     fn sheet_names(&mut self) -> Vec<String> {
@@ -73,6 +73,7 @@ impl Source for OdsSource {
                     formula: None,
                     value: data_to_value(data),
                     fill: None,
+                    font_colour: None,
                 },
             );
         }

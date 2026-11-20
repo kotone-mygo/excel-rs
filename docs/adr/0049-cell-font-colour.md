@@ -1,7 +1,7 @@
 # 儲存格字色：檔案內容、xlsx 的明確字色、提示不抹掉它
 
 Status: accepted（2026-11-20 定案；由 `/grill-with-docs` 的三輪問答收斂；
-spec 見 #201；實作未開始。）
+spec 見 #201；同日實作完成。）
 
 ## 背景
 
@@ -183,7 +183,7 @@ Insert 的編輯格是例外：保留填色底與字色（非游標字元），�
 
 - 三輪 `/grill-with-docs` 問答收斂；`GLOSSARY.md` 已加〈字色〉並更新〈檔案內容〉、
   〈使用範圍〉、〈儲存格〉、〈存檔揭露〉、〈來源能力〉、〈自動前景〉。
-- spec 見 #201（設計定案；實作未開始）。
-- 實作完成時才驗收：`./scripts/check.sh` 全綠、PTY
-  `./scripts/pty_accept.py scripts/pty_cases/cell_font.py` 通過、README 與
-  `docs/agents/module-map.md` 同步。
+- spec 見 #201（設計定案；同日實作完成）。
+- 實作驗收（2026-11-20）：`./scripts/check.sh` 全綠、PTY
+  `./scripts/pty_accept.py scripts/pty_cases/cell_font.py` 通過、README、
+  `CODING_STANDARDS.md` 與 `docs/agents/module-map.md` 同步。

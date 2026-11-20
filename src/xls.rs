@@ -23,7 +23,7 @@ use std::path::Path;
 use calamine::{Reader, Xls, XlsError};
 
 use crate::load::{
-    FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source, data_to_value,
+    LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport, data_to_value,
     dimensions_to_merges, load_formula_cell, open_reader,
 };
 use crate::model::{Cell, Value, Worksheet};
@@ -50,8 +50,8 @@ impl Source for XlsSource {
     }
 
     /// 填色：xls reader 沒有樣式 API（#200）。
-    fn fill_support(&self) -> FillSupport {
-        FillSupport::Unavailable
+    fn style_support(&self) -> StyleSupport {
+        StyleSupport::Unavailable
     }
 
     fn sheet_names(&mut self) -> Vec<String> {
@@ -93,6 +93,7 @@ impl Source for XlsSource {
                     formula: None,
                     value,
                     fill: None,
+                    font_colour: None,
                 },
             };
             let _ = ws.set(row as usize, col as usize, cell);
@@ -253,6 +254,7 @@ mod tests {
                 formula: Some(Formula::new("=A1*2")),
                 value: Value::Number(20.0),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(
@@ -421,6 +423,7 @@ mod tests {
                 formula: None,
                 value: Value::Number(20.0),
                 fill: None,
+                font_colour: None,
             },
             "the unparseable formula's cell must keep only its cached value"
         );

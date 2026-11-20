@@ -18,10 +18,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   stale set comes from its before/after diff, never from an address set the
   command reports.
 - A failing command must leave the workbook unchanged.
-- File content is sheet names, sheet order, every cell's formula text, value
-  and fill colour, and the merged-region list. Column width, row height, wrap,
-  viewport and named marks are view state and never reach the file (ADR-0013,
-  ADR-0038, ADR-0044, ADR-0048).
+- File content is sheet names, sheet order, every cell's formula text, value,
+  fill colour and font colour, and the merged-region list. Column width, row
+  height, wrap, viewport and named marks are view state and never reach the
+  file (ADR-0013, ADR-0038, ADR-0044, ADR-0048, ADR-0049).
 
 ## Numeric prefix (`src/prefix.rs`)
 
@@ -69,10 +69,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   and one row in the `io` dispatcher. `read_sheet` returning `Err` (currently
   `LoadError::Sheet`) means "blank this sheet", not "fail the open"; per-sheet
   tolerance is the shell's decision.
-- A source declares its own fill capability through `fill_support` (#200): it
-  is required, and only xlsx answers `Reads`. Fill read failures and bbox-scan
-  skips are per-sheet counters in `LoadSummary.fills`, disclosed on the open
-  status line, never an open failure.
+- A source declares its own style capability through `style_support` (#200,
+  #201): it is required, and only xlsx answers `Reads`. Fill and font-colour
+  read failures and bbox-scan skips share per-sheet counters in
+  `LoadSummary.styles`, disclosed on the open status line, never an open
+  failure.
 - A source declares its own merge capability through `merge_support` (ADR-0041).
   Do not restate reader ability in an extension table: the merge-disclosure
   version is derived from the loaded document (`Loaded.merge_support` +
@@ -256,11 +257,12 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   visible-cell query. Hit background applies only to visible cells; cursor and
   selection styles keep precedence. The hit style is a dark green background
   with white text so the terminal's default foreground cannot wash it out. A
-  filled cell keeps the fill as its background; cursor, selection and hit then
-  add `REVERSED`/`BOLD`/`UNDERLINED` instead of a background. The Insert
-  editing cell is the one exception: it keeps only the fill, because the
-  editor paints its own white text-cursor block and a cell-level `REVERSED`
-  would turn that block and the background into the same colour (ADR-0048 §6).
+  styled cell (fill or font colour) keeps its own colours; cursor, selection
+  and hit then add `REVERSED`/`BOLD`/`UNDERLINED` instead of a background. The
+  Insert editing cell is the one exception: it keeps only the cell's own
+  colours, because the editor paints its own white text-cursor block and a
+  cell-level `REVERSED` would turn that block and the background into the same
+  colour (ADR-0048 §6, ADR-0049 §6).
   The highlight changes no text, width, wrap, spill or in-cell scroll
   behaviour.
 

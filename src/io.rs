@@ -431,12 +431,16 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
             // grid 內；`merge_range` 仍會防禦性檢查，任何錯誤都映射成寫出
             // 錯誤（`xw.save` 不會執行，磁碟上的檔案不變）。
             //
-            // #200：合併區域的填色放在 `merge_range` 的 Format（錨點與覆蓋
-            // 格都由它上色）；錨點值稍後的寫出會換上自己的日期／換行格式。
+            // #200／#201：合併區域的填色與字色放在 `merge_range` 的 Format
+            // （錨點與覆蓋格都由它上色）；錨點值稍後的寫出會換上自己的日期／
+            // 換行格式。
             for merge in sh.merges() {
-                let format = match sh.get(merge.top, merge.left).fill {
-                    Some(fill) => xlsx_format(&mut formats, Some(fill), false, false),
-                    None => &blank_fmt,
+                let anchor = sh.get(merge.top, merge.left);
+                let format = match has_style(&anchor) {
+                    true => {
+                        xlsx_format(&mut formats, anchor.fill, anchor.font_colour, false, false)
+                    }
+                    false => &blank_fmt,
                 };
                 ws.merge_range(
                     merge.top as u32,
@@ -460,26 +464,33 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
                 {
                     let res = value_to_result_string(&cell.value);
                     let xf = XlsxFormula::new(f.as_str()).set_result(res);
-                    match cell.fill {
-                        Some(fill) => ws.write_formula_with_format(
+                    match has_style(cell) {
+                        true => ws.write_formula_with_format(
                             r,
                             c,
                             xf,
-                            xlsx_format(&mut formats, Some(fill), false, false),
+                            xlsx_format(&mut formats, cell.fill, cell.font_colour, false, false),
                         ),
-                        None => ws.write_formula(r, c, xf),
+                        false => ws.write_formula(r, c, xf),
                     }
                     .map_err(|e| IoError::Write(e.to_string()))?;
                     continue;
                 }
                 match &cell.value {
-                    // #200：空值但有填色的格走 `write_blank`，底色才留得下來。
+                    // #200／#201：空值但有填色或字色的格走 `write_blank`，
+                    // 樣式才留得下來。
                     Value::Empty => {
-                        if let Some(fill) = cell.fill {
+                        if has_style(cell) {
                             ws.write_blank(
                                 r,
                                 c,
-                                xlsx_format(&mut formats, Some(fill), false, false),
+                                xlsx_format(
+                                    &mut formats,
+                                    cell.fill,
+                                    cell.font_colour,
+                                    false,
+                                    false,
+                                ),
                             )
                             .map_err(|e| IoError::Write(e.to_string()))?;
                         }
@@ -487,48 +498,54 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
                     Value::Text(s) => {
                         // #49：含格內換行的文字格寫 wrap，Excel 開啟即多行顯示。
                         let wrap = s.contains('\n');
-                        match cell.fill {
-                            Some(fill) => ws.write_string_with_format(
+                        match has_style(cell) || wrap {
+                            true => ws.write_string_with_format(
                                 r,
                                 c,
                                 s.clone(),
-                                xlsx_format(&mut formats, Some(fill), false, wrap),
+                                xlsx_format(&mut formats, cell.fill, cell.font_colour, false, wrap),
                             ),
-                            None if wrap => ws.write_string_with_format(
-                                r,
-                                c,
-                                s.clone(),
-                                xlsx_format(&mut formats, None, false, true),
-                            ),
-                            None => ws.write_string(r, c, s.clone()),
+                            false => ws.write_string(r, c, s.clone()),
                         }
                         .map_err(|e| IoError::Write(e.to_string()))?;
                     }
                     Value::Number(n) => {
                         if n.is_finite() {
-                            match cell.fill {
-                                Some(fill) => ws.write_number_with_format(
+                            match has_style(cell) {
+                                true => ws.write_number_with_format(
                                     r,
                                     c,
                                     *n,
-                                    xlsx_format(&mut formats, Some(fill), false, false),
+                                    xlsx_format(
+                                        &mut formats,
+                                        cell.fill,
+                                        cell.font_colour,
+                                        false,
+                                        false,
+                                    ),
                                 ),
-                                None => ws.write_number(r, c, *n),
+                                false => ws.write_number(r, c, *n),
                             }
                             .map_err(|e| IoError::Write(e.to_string()))?;
                         } else {
-                            write_plain_string(ws, &mut formats, cell.fill, r, c, n.to_string())?;
+                            write_plain_string(ws, &mut formats, cell, r, c, n.to_string())?;
                         }
                     }
                     Value::Bool(b) => {
-                        match cell.fill {
-                            Some(fill) => ws.write_boolean_with_format(
+                        match has_style(cell) {
+                            true => ws.write_boolean_with_format(
                                 r,
                                 c,
                                 *b,
-                                xlsx_format(&mut formats, Some(fill), false, false),
+                                xlsx_format(
+                                    &mut formats,
+                                    cell.fill,
+                                    cell.font_colour,
+                                    false,
+                                    false,
+                                ),
                             ),
-                            None => ws.write_boolean(r, c, *b),
+                            false => ws.write_boolean(r, c, *b),
                         }
                         .map_err(|e| IoError::Write(e.to_string()))?;
                     }
@@ -536,39 +553,32 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
                         if let Some((y, m, d)) = parse_ymd(s) {
                             match ExcelDateTime::from_ymd(y, m, d) {
                                 Ok(dt) => {
-                                    match cell.fill {
-                                        Some(fill) => ws.write_date_with_format(
-                                            r,
-                                            c,
-                                            &dt,
-                                            xlsx_format(&mut formats, Some(fill), true, false),
+                                    ws.write_date_with_format(
+                                        r,
+                                        c,
+                                        &dt,
+                                        xlsx_format(
+                                            &mut formats,
+                                            cell.fill,
+                                            cell.font_colour,
+                                            true,
+                                            false,
                                         ),
-                                        None => ws.write_date_with_format(
-                                            r,
-                                            c,
-                                            &dt,
-                                            xlsx_format(&mut formats, None, true, false),
-                                        ),
-                                    }
+                                    )
                                     .map_err(|e| IoError::Write(e.to_string()))?;
                                 }
-                                Err(_) => write_plain_string(
-                                    ws,
-                                    &mut formats,
-                                    cell.fill,
-                                    r,
-                                    c,
-                                    s.clone(),
-                                )?,
+                                Err(_) => {
+                                    write_plain_string(ws, &mut formats, cell, r, c, s.clone())?
+                                }
                             }
                         } else {
-                            write_plain_string(ws, &mut formats, cell.fill, r, c, s.clone())?;
+                            write_plain_string(ws, &mut formats, cell, r, c, s.clone())?;
                         }
                     }
                     Value::Error(e) => {
                         // 非公式錯誤無直接寫法，退為顯示字串；
                         // 公式錯誤走上式 `set_result(t="e")`。
-                        write_plain_string(ws, &mut formats, cell.fill, r, c, e.to_string())?;
+                        write_plain_string(ws, &mut formats, cell, r, c, e.to_string())?;
                     }
                 }
             }
@@ -578,32 +588,39 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
     Ok(())
 }
 
-/// 一個 xlsx style 的快取鍵：填色、日期格式與自動換行（#200）。
+/// 一個 xlsx style 的快取鍵：填色、字色、日期格式與自動換行（#200、#201）。
 ///
-/// `fill` 用 `Option<u32>` 是為了區分「沒有填色」與黑色 `#000000`。
+/// `fill`／`font_colour` 用 `Option<u32>` 是為了區分「沒有顏色」與黑色
+/// `#000000`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FormatKey {
     /// `0xRRGGBB`；`None` 表示沒有填色。
     fill: Option<u32>,
+    /// `0xRRGGBB`；`None` 表示沒有明設字色。
+    font_colour: Option<u32>,
     /// 需要 `yyyy-mm-dd` 的數字格式。
     date: bool,
     /// 需要自動換行。
     wrap: bool,
 }
 
-/// 取（或建立）一個 xlsx `Format`：填色、日期格式與自動換行。
+/// 取（或建立）一個 xlsx `Format`：填色、字色、日期格式與自動換行。
 ///
-/// 同組合的格共用同一個 style。只寫 background，讓 `rust_xlsxwriter` 正規化
-/// 成 solid + fgColor（Excel 的 solid 反轉，不可同時設 foreground 與
-/// background；ADR-0048 §5）。
+/// 同組合的格共用同一個 style。填色只寫 background，讓 `rust_xlsxwriter`
+/// 正規化 成 solid + fgColor（Excel 的 solid 反轉，不可同時設 foreground 與
+/// background；ADR-0048 §5）；字色是 `set_font_color`，兩者互不衝突。日期與
+/// 換行必須在同一個 `Format` 上，因為新的 `Format::new()` 會丟掉 numFmt
+/// （ADR-0049 §5）。
 fn xlsx_format(
     formats: &mut HashMap<FormatKey, Format>,
     fill: Option<crate::model::Fill>,
+    font_colour: Option<crate::model::FontColour>,
     date: bool,
     wrap: bool,
 ) -> &Format {
     let key = FormatKey {
         fill: fill.map(crate::model::Fill::rgb),
+        font_colour: font_colour.map(crate::model::FontColour::rgb),
         date,
         wrap,
     };
@@ -611,6 +628,9 @@ fn xlsx_format(
         let mut format = Format::new();
         if let Some(fill) = fill {
             format = format.set_background_color(Color::RGB(fill.rgb()));
+        }
+        if let Some(font_colour) = font_colour {
+            format = format.set_font_color(Color::RGB(font_colour.rgb()));
         }
         if date {
             format = format.set_num_format("yyyy-mm-dd");
@@ -622,23 +642,28 @@ fn xlsx_format(
     })
 }
 
-/// 把一段文字寫成字串格；有填色時帶同一個 Format。
+/// 這格需要 Format 嗎（填色或字色）？沒有樣式的格走無格式的寫法。
+fn has_style(cell: &crate::model::Cell) -> bool {
+    cell.fill.is_some() || cell.font_colour.is_some()
+}
+
+/// 把一段文字寫成字串格；有填色或字色時帶同一個 Format。
 fn write_plain_string(
     ws: &mut rust_xlsxwriter::Worksheet,
     formats: &mut HashMap<FormatKey, Format>,
-    fill: Option<crate::model::Fill>,
+    cell: &crate::model::Cell,
     row: u32,
     col: u16,
     text: String,
 ) -> Result<(), IoError> {
-    match fill {
-        Some(fill) => ws.write_string_with_format(
+    match has_style(cell) {
+        true => ws.write_string_with_format(
             row,
             col,
             text,
-            xlsx_format(formats, Some(fill), false, false),
+            xlsx_format(formats, cell.fill, cell.font_colour, false, false),
         ),
-        None => ws.write_string(row, col, text),
+        false => ws.write_string(row, col, text),
     }
     .map(|_| ())
     .map_err(|e| IoError::Write(e.to_string()))
@@ -848,7 +873,7 @@ mod tests {
     use super::*;
     use crate::encoding::{FileEncoding, LineEnding};
     use crate::load::{LoadSummary, Loaded};
-    use crate::model::{Cell, CellError, MAX_MERGED_AREA, MergeRect, Value};
+    use crate::model::{Cell, CellError, Fill, FontColour, MAX_MERGED_AREA, MergeRect, Value};
     use crate::test_support::{
         TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, instant, set_mtime, sheet_xml,
         tmp_path, write_csv_fixture, xlsx_part,
@@ -1283,6 +1308,7 @@ mod tests {
                 formula: None,
                 value: Value::Text("line\nbreak".to_string()),
                 fill: None,
+                font_colour: None,
             },
         )
         .unwrap();
@@ -1296,6 +1322,7 @@ mod tests {
                 formula: None,
                 value: Value::Error(CellError::Div0),
                 fill: None,
+                font_colour: None,
             },
         )
         .unwrap();
@@ -1306,6 +1333,7 @@ mod tests {
                 formula: Some(Formula::new("=1+7")),
                 value: Value::Number(8.0),
                 fill: None,
+                font_colour: None,
             },
         )
         .unwrap();
@@ -1655,9 +1683,42 @@ mod tests {
     }
 
     #[test]
-    fn autosave_carries_cell_fills() {
-        // #200：自動暫存走同一個 xlsx writer，填色自動落進暫存檔。
-        use crate::model::Fill;
+    fn xlsx_format_cache_distinguishes_fill_font_date_and_wrap() {
+        // #201：填色、字色、日期與換行是四個獨立維度；同組合共用一個 Format，
+        // 不同組合不得共用（`Format::new()` 會丟掉 numFmt）。
+        let mut formats = HashMap::new();
+        let red = FontColour::from_rgb(0xC00000);
+        let blue = FontColour::from_rgb(0x0070C0);
+        let plain = xlsx_format(&mut formats, None, None, false, false) as *const Format;
+        let plain_again = xlsx_format(&mut formats, None, None, false, false) as *const Format;
+        assert!(
+            std::ptr::eq(plain, plain_again),
+            "the same key reuses a Format"
+        );
+        for (fill, font, date, wrap) in [
+            (None, Some(red), false, false),
+            (None, Some(blue), false, false),
+            (Some(Fill::from_rgb(0xFFC7CE)), None, false, false),
+            (None, None, true, false),
+            (None, None, false, true),
+        ] {
+            let other = xlsx_format(&mut formats, fill, font, date, wrap) as *const Format;
+            assert!(
+                !std::ptr::eq(plain, other),
+                "a different fill/font/date/wrap key gets a different Format"
+            );
+        }
+        let red_date = xlsx_format(&mut formats, None, Some(red), true, false) as *const Format;
+        let red_date_again =
+            xlsx_format(&mut formats, None, Some(red), true, false) as *const Format;
+        assert!(std::ptr::eq(red_date, red_date_again));
+        assert_eq!(formats.len(), 7);
+    }
+
+    #[test]
+    fn autosave_carries_cell_fills_and_font_colours() {
+        // #200／#201：自動暫存走同一個 xlsx writer，填色與字色自動落進暫存檔。
+        use crate::model::{Fill, FontColour};
         let mut wb = Workbook::new();
         wb.sheets[0]
             .set(
@@ -1669,12 +1730,26 @@ mod tests {
                 },
             )
             .expect("in-bounds");
+        wb.sheets[0]
+            .set(
+                1,
+                0,
+                Cell {
+                    font_colour: Some(FontColour::from_rgb(0xC00000)),
+                    ..Cell::from_input("y")
+                },
+            )
+            .expect("in-bounds");
         let original = tmp_path("autosave-fill.xlsx");
         let saved = save_autosave(&wb, &original).expect("autosave must write");
         let back = load_workbook(&saved).expect("the autosave must reopen");
         assert_eq!(
             back.sheets[0].get(0, 0).fill,
             Some(Fill::from_rgb(0xFFC7CE))
+        );
+        assert_eq!(
+            back.sheets[0].get(1, 0).font_colour,
+            Some(FontColour::from_rgb(0xC00000))
         );
         let _ = std::fs::remove_file(&saved);
         let _ = std::fs::remove_file(&original);
@@ -1982,6 +2057,7 @@ mod tests {
                         formula: None,
                         value: Value::Text((*text).to_string()),
                         fill: None,
+                        font_colour: None,
                     },
                 )
                 .expect("in bounds");
@@ -2147,6 +2223,7 @@ mod tests {
                 formula: None,
                 value: Value::Number(7.0),
                 fill: None,
+                font_colour: None,
             },
             "empty formula text must fall back to the cached value"
         );
@@ -2156,6 +2233,7 @@ mod tests {
                 formula: Some(Formula::new("=A1+1")),
                 value: Value::Empty,
                 fill: None,
+                font_colour: None,
             },
             "a formula-only cell must keep the formula and an empty value"
         );
@@ -2468,11 +2546,13 @@ mod tests {
                 formula: Some(Formula::new("=42+0.5")),
                 value: Value::Number(42.5),
                 fill: None,
+                font_colour: None,
             },
             Cell {
                 formula: None,
                 value: Value::Error(CellError::Div0),
                 fill: None,
+                font_colour: None,
             },
         ];
         for (row, cell) in cells.into_iter().enumerate() {

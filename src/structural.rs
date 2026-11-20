@@ -1038,6 +1038,7 @@ mod tests {
                     formula: Some(Formula::new("=A2+1")),
                     value: Value::Number(999.0),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .expect("in-bounds");

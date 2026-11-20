@@ -343,7 +343,7 @@ fn colon_e_opens_xls_merges_and_saves_them_like_xlsx() {
     let out = tmp_path("xls-merges-roundtrip.xlsx");
     // #165／#169／#174／#200：xls 讀得到合併但讀不到填色，來源存檔揭露用
     // 「合併保留、來源填色不保留」版。
-    type_cmd_warns_source_disclosure_without_fills(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_source_disclosure_without_styles(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(
@@ -403,7 +403,7 @@ fn colon_w_saves_xls_as_xlsx_and_reopens_identically() {
 
     // #165、#174、#200：第一次寫真正的 `.xlsx` 只提示重建（xls 合併保留、
     // 來源填色不保留），第二次才寫。
-    type_cmd_warns_source_disclosure_without_fills(&mut h, &format!("w {}", out.display()));
+    type_cmd_warns_source_disclosure_without_styles(&mut h, &format!("w {}", out.display()));
     assert!(!out.exists(), "the warning must not write the target");
     assert!(!type_cmd(&mut h, &format!("w {}", out.display())));
     assert_eq!(

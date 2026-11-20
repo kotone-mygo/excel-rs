@@ -205,7 +205,34 @@ impl fmt::Display for Fill {
     }
 }
 
-/// 儲存格：公式原文（可空）+ 快取值 + 填色。
+/// 字色：儲存格的文字顏色（`0xRRGGBB`；#201、ADR-0049）。
+///
+/// 字色是檔案內容：寫進 xlsx、重開還在、進 undo、影響未存檔變更；可以只存在
+/// 於沒有值的格子上。`None` 表示回到自動前景（有填色時依亮度選黑或白），
+/// 不是「沒有樣式」。與 [`Fill`] 平行但不同型別：#200 的填色是背景，這是
+/// 文字本身。來源讀到的字色一律轉成明確 RGB（不保留主題色連結）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FontColour(u32);
+
+impl FontColour {
+    /// 由 `0xRRGGBB` 建立字色；高位多餘位遮掉。
+    pub const fn from_rgb(rgb: u32) -> Self {
+        Self(rgb & 0x00FF_FFFF)
+    }
+
+    /// `0xRRGGBB`。
+    pub const fn rgb(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for FontColour {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:06X}", self.0)
+    }
+}
+
+/// 儲存格：公式原文（可空）+ 快取值 + 填色 + 字色。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
     /// 公式原文：`None` 為空；`Some` 以 `=` 起頭者為公式。
@@ -214,6 +241,8 @@ pub struct Cell {
     pub value: Value,
     /// 填色；`None` 表示沒有填色。屬檔案內容（ADR-0048）。
     pub fill: Option<Fill>,
+    /// 字色；`None` 表示自動前景。屬檔案內容（ADR-0049）。
+    pub font_colour: Option<FontColour>,
 }
 
 impl Cell {
@@ -230,12 +259,12 @@ impl Cell {
         self.formula.is_some() || self.value != Value::Empty
     }
 
-    /// 是否等於 [`Cell::default()`]：公式、值與填色都是預設值。
+    /// 是否等於 [`Cell::default()`]：公式、值、填色與字色都是預設值。
     ///
-    /// [`Worksheet::set`] 用這個判定刪鍵；只有填色的格因此是合法的非預設格
-    /// （#200）。
+    /// [`Worksheet::set`] 用這個判定刪鍵；只有填色或只有字色的格因此是合法的
+    /// 非預設格（#200、#201）。
     pub fn is_default(&self) -> bool {
-        !self.has_formula_or_value() && self.fill.is_none()
+        !self.has_formula_or_value() && self.fill.is_none() && self.font_colour.is_none()
     }
 
     /// double 保證的有效位數；鍵入字面值超過此數才提示精度損失（ADR-0018）。
@@ -247,6 +276,7 @@ impl Cell {
             formula: None,
             value: Value::Text(s.to_string()),
             fill: None,
+            font_colour: None,
         }
     }
 
@@ -277,6 +307,7 @@ impl Cell {
                 formula: Some(Formula::new(trimmed.to_string())),
                 value: Value::Empty,
                 fill: None,
+                font_colour: None,
             };
         }
         if s.contains('\n') {
@@ -287,6 +318,7 @@ impl Cell {
                 formula: None,
                 value: Value::Bool(true),
                 fill: None,
+                font_colour: None,
             };
         }
         if trimmed.eq_ignore_ascii_case("false") {
@@ -294,6 +326,7 @@ impl Cell {
                 formula: None,
                 value: Value::Bool(false),
                 fill: None,
+                font_colour: None,
             };
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -307,6 +340,7 @@ impl Cell {
                 formula: None,
                 value: Value::Number(n),
                 fill: None,
+                font_colour: None,
             };
         }
         if is_valid_date(trimmed) {
@@ -314,6 +348,7 @@ impl Cell {
                 formula: None,
                 value: Value::Date(trimmed.to_string()),
                 fill: None,
+                font_colour: None,
             };
         }
         Self::text(s)
@@ -2022,6 +2057,7 @@ mod tests {
             formula: Some("x".into()),
             value: Value::Text("x".into()),
             fill: None,
+            font_colour: None,
         };
         // 0-based 第 1,048,576 列／第 16,384 欄起拒絕。
         assert!(ws.set(1_048_576, 0, cell.clone()).is_err());
@@ -2121,6 +2157,7 @@ mod tests {
             formula: None,
             value: Value::Empty,
             fill: Some(fill),
+            font_colour: None,
         };
         assert!(!tinted.is_default(), "空值有填色不是預設格");
         ws.set(4, 2, tinted.clone()).unwrap();
@@ -2141,6 +2178,48 @@ mod tests {
     }
 
     #[test]
+    fn font_colour_is_file_content_and_font_only_cells_are_kept() {
+        // #201／ADR-0049：字色是 Cell 上的檔案內容；空值但有字色的格是合法的
+        // 非預設格，`set` 不刪鍵，使用範圍也算；`has_formula_or_value` 仍是
+        // CSV／詞跳的安全閥。
+        let colour = FontColour::from_rgb(0xC00000);
+        assert_eq!(colour.to_string(), "#C00000");
+        assert_eq!(colour.rgb(), 0xC00000);
+        assert_eq!(
+            FontColour::from_rgb(0xFFC0_0000).rgb(),
+            0xC00000,
+            "high bits are masked"
+        );
+
+        let mut ws = Worksheet::new("Sheet1");
+        let coloured = Cell {
+            formula: None,
+            value: Value::Empty,
+            fill: None,
+            font_colour: Some(colour),
+        };
+        assert!(!coloured.is_default(), "空值有字色不是預設格");
+        assert!(
+            !coloured.has_formula_or_value(),
+            "只有字色的格在 CSV 眼中仍是空的"
+        );
+        ws.set(4, 2, coloured.clone()).unwrap();
+        assert_eq!(ws.get(4, 2), coloured, "空值有字色必須留在稀疏格裡");
+        assert_eq!(ws.used_range(), Some((4, 2, 4, 2)), "字色算使用範圍");
+
+        ws.set(4, 2, Cell::default()).unwrap();
+        assert_eq!(ws.get(4, 2), Cell::default());
+        assert_eq!(ws.used_range(), None, "沒有內容也沒有字色即空表");
+
+        // PartialEq 含字色：同值不同字色是不同格。
+        let plain = Cell::from_input("x");
+        let mut tinted = plain.clone();
+        tinted.font_colour = Some(colour);
+        assert_ne!(plain, tinted);
+        assert_eq!(Cell::default().font_colour, None);
+    }
+
+    #[test]
     fn editable_text_ignores_fill_when_round_tripping_content() {
         // #200：有填色的文字型數字帶入 Insert 時仍要得到文字逃生口的原文，
         // 否則一確認就變成數字。填色不是內容，不影響自我一致檢查。
@@ -2148,6 +2227,7 @@ mod tests {
             formula: None,
             value: Value::Text("42".to_string()),
             fill: Some(Fill::from_rgb(0x00FF00)),
+            font_colour: None,
         };
         assert_eq!(cell.editable_text(), "'42");
         cell.fill = None;
@@ -2183,6 +2263,7 @@ mod tests {
                 formula: None,
                 value: Value::Text("hello".to_string()),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(
@@ -2191,6 +2272,7 @@ mod tests {
                 formula: None,
                 value: Value::Number(42.0),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(
@@ -2199,6 +2281,7 @@ mod tests {
                 formula: None,
                 value: Value::Number(3.14),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(
@@ -2207,6 +2290,7 @@ mod tests {
                 formula: None,
                 value: Value::Bool(true),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(
@@ -2215,6 +2299,7 @@ mod tests {
                 formula: None,
                 value: Value::Bool(false),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(
@@ -2223,6 +2308,7 @@ mod tests {
                 formula: None,
                 value: Value::Date("2024-01-02".to_string()),
                 fill: None,
+                font_colour: None,
             }
         );
         assert_eq!(Cell::from_input(""), Cell::default());
@@ -2264,6 +2350,7 @@ mod tests {
                     formula: None,
                     value: Value::Text(s.to_string()),
                     fill: None,
+                    font_colour: None,
                 },
                 "{s:?} must stay Text with LF"
             );
@@ -2295,6 +2382,7 @@ mod tests {
                     formula: None,
                     value: Value::Text(want.to_string()),
                     fill: None,
+                    font_colour: None,
                 },
                 "{input:?} must keep the post-quote content as verbatim text"
             );
@@ -2344,6 +2432,7 @@ mod tests {
                     formula: None,
                     value: Value::Text(field.to_string()),
                     fill: None,
+                    font_colour: None,
                 },
                 "field {field:?} must stay verbatim text"
             );
@@ -2374,6 +2463,7 @@ mod tests {
                     formula: None,
                     value: Value::Text(field.to_string()),
                     fill: None,
+                    font_colour: None,
                 },
                 "field {field:?} must stay verbatim text"
             );
@@ -2400,6 +2490,7 @@ mod tests {
                     formula: None,
                     value: Value::Text(field.to_string()),
                     fill: None,
+                    font_colour: None,
                 },
                 "field {field:?} must keep its quote"
             );
@@ -2419,24 +2510,28 @@ mod tests {
             formula: Some(Formula::new("=1+1")),
             value: Value::Number(2.0),
             fill: None,
+            font_colour: None,
         };
         assert_eq!(c.editable_text(), "=1+1");
         c = Cell {
             formula: None,
             value: Value::Number(42.0),
             fill: None,
+            font_colour: None,
         };
         assert_eq!(c.editable_text(), "42");
         c = Cell {
             formula: None,
             value: Value::Bool(true),
             fill: None,
+            font_colour: None,
         };
         assert_eq!(c.editable_text(), "TRUE");
         c = Cell {
             formula: None,
             value: Value::Text("a\nb".to_string()),
             fill: None,
+            font_colour: None,
         };
         assert_eq!(c.editable_text(), "a\nb");
         assert_eq!(Cell::default().editable_text(), "");
@@ -2458,6 +2553,7 @@ mod tests {
                 formula: None,
                 value: Value::Text(text.to_string()),
                 fill: None,
+                font_colour: None,
             };
             assert_eq!(cell.editable_text(), want, "{text:?}");
         }
@@ -2466,6 +2562,7 @@ mod tests {
                 formula: None,
                 value: Value::Text(text.to_string()),
                 fill: None,
+                font_colour: None,
             };
             assert_eq!(cell.editable_text(), text, "{text:?} must not quote");
         }
@@ -2681,6 +2778,7 @@ mod tests {
                 formula: Some(Formula::new("A1")),
                 value: Value::Number(1.0),
                 fill: None,
+                font_colour: None,
             },
         )
         .unwrap();

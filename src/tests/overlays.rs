@@ -324,15 +324,15 @@ fn help_overlay_toggle_is_readonly() {
 #[test]
 fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
     // #199：#199 主切面之二：八群全量、群序、組合鍵、右緣 `V` 徽章與群間
-    // 空行；120×117 的內容預算剛好容納 113 列（8 群＋98 條＋7 空行）。
-    let mut h = Harness::new(120, 117);
+    // 空行；120×118 的內容預算剛好容納 114 列（8 群＋99 條＋7 空行）。
+    let mut h = Harness::new(120, 118);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
-    assert_eq!(crate::vim::help_entries().len(), 98);
-    assert_eq!(crate::ui::help_total_lines(), 113);
+    assert_eq!(crate::vim::help_entries().len(), 99);
+    assert_eq!(crate::ui::help_total_lines(), 114);
     let mut last = None;
     for group in crate::vim::HELP_GROUPS {
         let needle = compact(&format!("▍ {group}"));

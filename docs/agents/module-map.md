@@ -21,11 +21,11 @@ file only answers *where*.
 
 | Module | Job | Reach for |
 |---|---|---|
-| `model.rs` | Workbook, worksheet, address, cell, fill, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Fill`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
+| `model.rs` | Workbook, worksheet, address, cell, fill, font colour, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Fill`, `FontColour`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
 | `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
 | `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
 | `editor.rs` | Insert-mode buffer, text cursor, in-cell geometry. | `Editor`, `EditRow`, `Paint`, `compose`, `ApplyOutcome` |
-| `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed` |
+| `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff, style diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed`, `styles_changed` |
 | `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
 | `selection.rs` | The selection resolved to a rectangle. | `SelectionFootprint` |
 | `fill.rs` | Fill series planning: seeds from the selection's leading cells. | `plan`, `FillPlan`, `FillRefusal` |
@@ -41,16 +41,16 @@ file only answers *where*.
 | `format.rs` | Extension → format, expected container, save-target boundary. | `Format`, `Container`, `is_save_target`, `SAVE_TARGET_REASON` |
 | `save.rs` | One `:w`: decide, then write. Refusal precedes disclosure. | `SavePlan`, `prepare`, `Prepared`, `SaveRefusal`, `SaveDisclosure`, `Loss`, `Saved` |
 | `io.rs` | The disk: dispatch, sniffing, writing, autosave, recovery. | `load_workbook`, `load_workbook_with_encoding`, `save_workbook`, `Writer`, `IoError`, `autosave_path_for`, `check_recovery`, `apply_recovery` |
-| `load.rs` | Load seam: `Source` contract, assembly policy, read errors. | `Source`, `assemble`, `Loaded`, `LoadSummary`, `MergeSupport`, `FillSupport`, `MergeSummary`, `FillSummary`, `load_formula_cell` |
+| `load.rs` | Load seam: `Source` contract, assembly policy, read errors. | `Source`, `assemble`, `Loaded`, `LoadSummary`, `MergeSupport`, `StyleSupport`, `MergeSummary`, `StyleSummary`, `load_formula_cell` |
 | `csv.rs` | CSV source: rows, field classification, truncation, write convention. | `CsvSource`, `read_rows`, `CsvRows`, `CsvLimits`, `CsvError` |
 | `encoding.rs` | Encoding labels, aliases, detection, write conventions. | `FileEncoding`, `EncodingChoice`, `WriteConvention`, `EncodingOutcome`, `detect` |
-| `xlsx.rs`, `xls.rs`, `xlsb.rs`, `ods.rs` | One `load::Source` per format; xlsx also reads solid fills in a second style scan. | `XlsxSource`, `XlsSource`, `XlsbSource`, `OdsSource`, `apply_fills`, `collect_styles`, `FILL_SCAN_LIMIT` |
+| `xlsx.rs`, `xls.rs`, `xlsb.rs`, `ods.rs` | One `load::Source` per format; xlsx also reads solid fills and explicit font colours in a second style scan. | `XlsxSource`, `XlsSource`, `XlsbSource`, `OdsSource`, `apply_styles`, `collect_styles`, `FILL_SCAN_LIMIT`, `font_at` |
 
 ## Display
 
 | Module | Job | Reach for |
 |---|---|---|
-| `ui.rs` | Frame: grid window, status line, overlays, fill colour as the base style. | `draw`, `RenderState`, `cell_text`, `fill_style`, `auto_foreground`, `split_areas`, `autofit_width`, `help_total_lines`, `help_content_lines`, `help_h_limit` |
+| `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `help_total_lines`, `help_content_lines`, `help_h_limit` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_rows_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. | `RowDisplay`, `frozen_row`, `spill_texts` |
 
@@ -98,9 +98,9 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 
 | Task | Start at |
 |---|---|
-| A new input format | a `load::Source` impl beside the format, one row in `io`'s dispatcher, `format::Format`, `MergeSupport` + `FillSupport`, tests in `src/tests/open.rs` |
+| A new input format | a `load::Source` impl beside the format, one row in `io`'s dispatcher, `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` answer (the match has no `_` arm), the dispatch and commit in `app.rs` |
-| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` |
+| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`) |
 | A user-facing sentence | the module owning the fact (`save.rs`, `io.rs`, `admission.rs`), then the pinning test in `src/tests/` |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |
 | Save behaviour | `save.rs` (ADR-0042) and `Document::record_write` |

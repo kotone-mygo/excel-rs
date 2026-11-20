@@ -94,8 +94,9 @@ pub(crate) fn plan(
         return Err(FillRefusal::NoTarget);
     }
     let seeds: Vec<Cell> = (0..seed_count).map(cell_at).collect();
-    // #200：延伸出來的格繼承種子的填色，整條連續帶底色（US13）。
+    // #200／#201：延伸出來的格繼承種子的填色與字色，整條連續帶樣式。
     let seed_fill = seeds[0].fill;
+    let seed_font_colour = seeds[0].font_colour;
     let series = match kind {
         SeedKind::Number => {
             let first = number_of(&seeds[0]).ok_or(FillRefusal::UnsupportedSeed)?;
@@ -141,6 +142,7 @@ pub(crate) fn plan(
                     formula: None,
                     value: Value::Number(value),
                     fill: seed_fill,
+                    font_colour: seed_font_colour,
                 }
             }
             Series::Date { first, step } => {
@@ -152,6 +154,7 @@ pub(crate) fn plan(
                     formula: None,
                     value: Value::Date(date),
                     fill: seed_fill,
+                    font_colour: seed_font_colour,
                 }
             }
             Series::Formula { seeds } => {
@@ -167,6 +170,7 @@ pub(crate) fn plan(
                 match formula::shift_refs(text, drow, dcol) {
                     Some(shifted) => Cell {
                         fill: seed_fill,
+                        font_colour: seed_font_colour,
                         ..Cell::from_input(&shifted)
                     },
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
@@ -174,6 +178,7 @@ pub(crate) fn plan(
                         skipped += 1;
                         Cell {
                             fill: seed_fill,
+                            font_colour: seed_font_colour,
                             ..Cell::from_input(text)
                         }
                     }
@@ -326,6 +331,7 @@ mod tests {
                         formula: None,
                         value: Value::Number(1.0),
                         fill: None,
+                        font_colour: None,
                     },
                 ));
             }
@@ -411,6 +417,7 @@ mod tests {
                     formula: None,
                     value: Value::Error(CellError::Div0),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .unwrap();
@@ -481,6 +488,7 @@ mod tests {
                 formula: None,
                 value: Value::Number(0.30000000000000004),
                 fill: None,
+                font_colour: None,
             }
         );
     }
@@ -496,6 +504,7 @@ mod tests {
                     formula: None,
                     value: Value::Number(f64::INFINITY),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .unwrap();
@@ -513,6 +522,7 @@ mod tests {
                     formula: None,
                     value: Value::Number(-f64::MAX),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .unwrap();
@@ -524,6 +534,7 @@ mod tests {
                     formula: None,
                     value: Value::Number(f64::MAX),
                     fill: None,
+                    font_colour: None,
                 },
             )
             .unwrap();

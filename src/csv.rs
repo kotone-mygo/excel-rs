@@ -40,7 +40,7 @@ use crate::encoding::{
 };
 use crate::format::{Container, Format as FileFormat};
 use crate::load::{
-    CsvTruncation, FillSupport, LoadError, LoadSummary, MergeSupport, SheetLoad, Source,
+    CsvTruncation, LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport,
 };
 use crate::model::{Cell, Worksheet};
 
@@ -533,8 +533,8 @@ impl Source for CsvSource {
     }
 
     /// 填色：CSV 沒有填色概念（#200）。
-    fn fill_support(&self) -> FillSupport {
-        FillSupport::Unavailable
+    fn style_support(&self) -> StyleSupport {
+        StyleSupport::Unavailable
     }
 
     fn sheet_names(&mut self) -> Vec<String> {

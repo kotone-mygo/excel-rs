@@ -28,7 +28,7 @@ use crate::marks::{MarkTarget, Marks};
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Fill, Formula,
+    Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Fill, FontColour, Formula,
     FrozenPanes, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook,
     Worksheet, col_name,
 };
@@ -51,36 +51,36 @@ const WHEEL_STEP_LINES: usize = 3;
 /// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
 const OVERLAY_WHEEL_STEP: isize = 3;
 
-/// 來源的存檔揭露（重建版；#165、#169、#174、#200）：xlsx 家族讀得到合併
-/// 與填色，重建保留它們；第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開，
+/// 來源的存檔揭露（重建版；#165、#169、#174、#200、#201）：xlsx 家族讀得到
+/// 合併與樣式，重建保留它們；第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開，
 /// 第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
-pub(crate) const SAVE_KEEP_MERGES_AND_FILLS: &str =
-    "存檔保留值、公式、合併與填色；其他樣式不保留。再 :w 確認";
+pub(crate) const SAVE_KEEP_MERGES_AND_STYLES: &str =
+    "存檔保留值、公式、合併、填色與字色；其他樣式不保留。再 :w 確認";
 
-/// 來源的存檔揭露（重建版）的第二句（#190）：reader 讀得到合併與填色，但
-/// 這次有表合併讀取失敗；部分來源合併不保留，其餘損失照列。張數留在開檔
+/// 來源的存檔揭露（重建版）的第二句（#190、#201）：reader 讀得到合併與樣式，
+/// 但這次有表合併讀取失敗；部分來源合併不保留，其餘損失照列。張數留在開檔
 /// 狀態列，文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_PARTIAL_MERGES: &str =
-    "存檔保留值與填色，部分來源合併不保留；其他樣式不保留。再 :w 確認";
+    "存檔保留值、填色與字色，部分合併不保留；其他樣式不保留。再 :w 確認";
 
-/// 來源的存檔揭露（重建版）的第三句（#200）：xls 讀得到合併但沒有填色
-/// API；來源填色不保留，其餘重建損失照列。
-pub(crate) const SAVE_KEEP_MERGES_NO_FILLS: &str =
-    "存檔保留值、公式與合併；不保留來源填色與其他樣式。再 :w 確認";
+/// 來源的存檔揭露（重建版）的第三句（#200、#201）：xls 讀得到合併但沒有樣式
+/// API；來源填色與字色不保留，其餘重建損失照列。
+pub(crate) const SAVE_KEEP_MERGES_NO_STYLES: &str =
+    "存檔保留值、公式與合併；不保留來源填色、字色與其他樣式。再 :w 確認";
 
-/// 來源的存檔揭露（重建版）的第四句（#169、#200）：來源（xlsb／ods）的
-/// 合併與填色都不會被保留，其餘重建損失照列。
-pub(crate) const SAVE_DROP_MERGES_AND_FILLS: &str =
-    "存檔不保留來源的合併與填色；其他樣式也不保留。再 :w 確認";
+/// 來源的存檔揭露（重建版）的第四句（#169、#200、#201）：來源（xlsb／ods）
+/// 的合併與樣式都不會被保留，其餘重建損失照列。
+pub(crate) const SAVE_DROP_MERGES_AND_STYLES: &str =
+    "存檔不保留來源的合併、填色與字色；其他樣式也不保留。再 :w 確認";
 
-/// 來源的存檔揭露（重建版）的文案（#169、#174、#190、#200）：事實留在
+/// 來源的存檔揭露（重建版）的文案（#169、#174、#190、#200、#201）：事實留在
 /// [`SourceDisclosure`]，句子留在畫面層。
 fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
     match disclosure {
-        SourceDisclosure::KeepMergesAndFills => SAVE_KEEP_MERGES_AND_FILLS,
+        SourceDisclosure::KeepMergesAndStyles => SAVE_KEEP_MERGES_AND_STYLES,
         SourceDisclosure::PartialSourceMerges => SAVE_PARTIAL_MERGES,
-        SourceDisclosure::KeepMergesDropFills => SAVE_KEEP_MERGES_NO_FILLS,
-        SourceDisclosure::DropSourceMergesAndFills => SAVE_DROP_MERGES_AND_FILLS,
+        SourceDisclosure::KeepMergesDropStyles => SAVE_KEEP_MERGES_NO_STYLES,
+        SourceDisclosure::DropSourceMergesAndStyles => SAVE_DROP_MERGES_AND_STYLES,
     }
 }
 
@@ -89,22 +89,22 @@ fn source_disclosure_message(disclosure: SourceDisclosure) -> &'static str {
 ///
 /// CSV 沒有樣式可丟，不提示；其餘格式（含未知副檔名照 OOXML 嘗試）一律
 /// 提示，因為重建會丟掉讀取器沒帶進來的東西。版本由來源能力
-/// （[`MergeSupport`]、[`crate::load::FillSupport`]）與這次載入的合併讀取
+/// （[`MergeSupport`]、[`crate::load::StyleSupport`]）與這次載入的合併讀取
 /// 失敗決定，不從副檔名或存檔目標推導。
 fn source_disclosure_for(path: &Path, loaded: &crate::load::Loaded) -> Option<SourceDisclosure> {
-    use crate::load::{FillSupport, MergeSupport};
+    use crate::load::{MergeSupport, StyleSupport};
     if crate::format::Format::is_csv(path) {
         return None;
     }
-    Some(match (loaded.merge_support, loaded.fill_support) {
-        (MergeSupport::Reads, FillSupport::Reads) if loaded.merge_read_failures() == 0 => {
-            SourceDisclosure::KeepMergesAndFills
+    Some(match (loaded.merge_support, loaded.style_support) {
+        (MergeSupport::Reads, StyleSupport::Reads) if loaded.merge_read_failures() == 0 => {
+            SourceDisclosure::KeepMergesAndStyles
         }
-        (MergeSupport::Reads, FillSupport::Reads) => SourceDisclosure::PartialSourceMerges,
-        (MergeSupport::Reads, FillSupport::Unavailable) => SourceDisclosure::KeepMergesDropFills,
+        (MergeSupport::Reads, StyleSupport::Reads) => SourceDisclosure::PartialSourceMerges,
+        (MergeSupport::Reads, StyleSupport::Unavailable) => SourceDisclosure::KeepMergesDropStyles,
         // 兩者都讀不到（xlsb／ods）。今天的組合裡沒有「有填色、無合併」的
         // 來源；若出現，誠實揭露兩者都不保留是安全的預設。
-        (MergeSupport::Unavailable, _) => SourceDisclosure::DropSourceMergesAndFills,
+        (MergeSupport::Unavailable, _) => SourceDisclosure::DropSourceMergesAndStyles,
     })
 }
 
@@ -115,49 +115,99 @@ fn source_disclosure_for(path: &Path, loaded: &crate::load::Loaded) -> Option<So
 /// 合併丟）而固定版會過度承諾——那是 ADR-0041 §4 的非範圍（復原不推導揭露）。
 /// CSV 沒有樣式可丟，不提示。
 fn recovery_source_disclosure(path: &Path) -> Option<SourceDisclosure> {
-    (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMergesAndFills)
+    (!crate::format::Format::is_csv(path)).then_some(SourceDisclosure::KeepMergesAndStyles)
 }
 
-/// CSV 的內容存檔揭露文案（#166、#192）：事實由 [`Loss`] 帶進來，句子留在
-/// 畫面層。
+/// CSV 的內容存檔揭露文案（#166、#192、#200、#201）：事實由 [`Loss`] 帶進
+/// 來，句子留在畫面層。
 ///
-/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併不承載
-/// （ADR-0038 的新類別，只看作用中工作表）。三者都沒有時回 `None`（無損
-/// 存檔不揭露）。
+/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併、填色與字色
+/// 不承載。以組合式產生：先選開頭（公式／多表有無），再把失去的項目依序組成
+/// 清單（其餘 N 張、公式、合併、填色、字色），套上「。再 :w 確認」。
 ///
-/// 沒有合併時的四句與 #166 逐字相同；有合併時追加「不保留合併」。三類別
-/// 同時存在的那一句必須壓縮，否則放不進 100 欄（ADR-0037 的文案約束）。
+/// 樣式子句是 `填色與字色`（兩者都有）／`填色`／`字色`；只有單一維度時既有
+/// 16 句的形狀不變。兩者都有時，三個最擠的形狀要壓（D 拿掉「的值」、G 改成
+/// 同一個清單、H 拿掉「公式」），全部句子 ≤70 欄（ADR-0049 §7）。
 fn csv_loss_message(loss: Loss) -> Option<String> {
     let Loss {
         formulas,
         other_sheets,
         merged,
         fills,
+        font_colours,
     } = loss;
-    // #200：有填色時把「不保留填色」併進同一句；沒有填色的八句逐字不變。
-    if fills > 0 {
-        return Some(match (formulas > 0, other_sheets > 0, merged) {
-            (false, false, false) => "CSV 不保留填色。再 :w 確認".to_string(),
-            (true, false, false) => "CSV 只寫值，公式會變成值；不保留填色。再 :w 確認".to_string(),
-            (false, true, false) => {
-                format!("CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；不保留填色。再 :w 確認")
-            }
-            // 三類以上同時存在時壓縮，否則放不進 100 欄（ADR-0037）。
-            (true, true, false) => format!(
-                "CSV 只寫作用中工作表的值，其餘 {other_sheets} 張、公式與填色不存。再 :w 確認"
+    let style_words: &[&str] = match (fills > 0, font_colours > 0) {
+        (false, false) => return csv_loss_without_styles(formulas, other_sheets, merged),
+        (true, false) => &["填色"],
+        (false, true) => &["字色"],
+        (true, true) => &["填色", "字色"],
+    };
+    let style = join_items(style_words);
+    let has_formulas = formulas > 0;
+    let has_other_sheets = other_sheets > 0;
+    let both = fills > 0 && font_colours > 0;
+    let sentence = if !has_other_sheets {
+        // 沒有多表：開頭只分「有公式」與否；失去的項目是合併（可選）＋樣式。
+        let items = if merged {
+            with_merge_of(style_words)
+        } else {
+            style_words.to_vec()
+        };
+        if has_formulas {
+            format!(
+                "CSV 只寫值，公式會變成值；不保留{}。再 :w 確認",
+                join_items(&items)
+            )
+        } else {
+            format!("CSV 不保留{}。再 :w 確認", join_items(&items))
+        }
+    } else if !both {
+        // 單一維度：既有 16 句的形狀不變（公式在「其餘 N 張」後面用「與」）。
+        match (has_formulas, merged) {
+            (false, false) => format!(
+                "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；不保留{style}。再 :w 確認"
             ),
-            (false, false, true) => "CSV 不保留合併與填色。再 :w 確認".to_string(),
-            (true, false, true) => {
-                "CSV 只寫值，公式會變成值；不保留合併與填色。再 :w 確認".to_string()
-            }
-            (false, true, true) => format!(
-                "CSV 只寫作用中工作表，其餘 {other_sheets} 張不存；不保留合併與填色。再 :w 確認"
+            (true, false) => format!(
+                "CSV 只寫作用中工作表的值，其餘 {} 張、公式與{style}不存。再 :w 確認",
+                other_sheets
             ),
-            (true, true, true) => format!(
-                "CSV 只寫作用中工作表的值；其餘 {other_sheets} 張、公式、合併與填色不存。再 :w 確認"
+            (false, true) => format!(
+                "CSV 只寫作用中工作表，其餘 {} 張不存；不保留{}。再 :w 確認",
+                other_sheets,
+                join_items(&with_merge_of(style_words))
             ),
-        });
-    }
+            (true, true) => format!(
+                "CSV 只寫作用中工作表的值；其餘 {} 張、公式、{}不存。再 :w 確認",
+                other_sheets,
+                join_items(&with_merge_of(style_words))
+            ),
+        }
+    } else {
+        // 兩者都有：最擠的三個形狀壓縮（D／G／H，ADR-0049 §7）。
+        match (has_formulas, merged) {
+            (false, false) => format!(
+                "CSV 只寫作用中工作表，其餘 {} 張不存；不保留{style}。再 :w 確認",
+                other_sheets
+            ),
+            (true, false) => format!(
+                "CSV 只寫作用中工作表；其餘 {} 張、公式、{style}不存。再 :w 確認",
+                other_sheets
+            ),
+            (false, true) => format!(
+                "CSV 只寫作用中工作表；其餘 {} 張、合併、{style}不存。再 :w 確認",
+                other_sheets
+            ),
+            (true, true) => format!(
+                "CSV 只寫作用中工作表的值；其餘 {} 張、合併、{style}不存。再 :w 確認",
+                other_sheets
+            ),
+        }
+    };
+    Some(sentence)
+}
+
+/// 沒有填色也沒有字色時的八句（#166、#192；逐字不變）。
+fn csv_loss_without_styles(formulas: usize, other_sheets: usize, merged: bool) -> Option<String> {
     match (formulas > 0, other_sheets > 0, merged) {
         (false, false, false) => None,
         (true, false, false) => Some("CSV 只寫值，公式會變成值。再 :w 確認".to_string()),
@@ -175,6 +225,31 @@ fn csv_loss_message(loss: Loss) -> Option<String> {
         (true, true, true) => Some(format!(
             "CSV 只寫作用中工作表的值；其餘 {other_sheets} 張、公式與合併不存。再 :w 確認"
         )),
+    }
+}
+
+/// 合併（若有）加上樣式字詞的失去項目清單，順序固定為合併、填色、字色。
+fn with_merge_of<'a>(style_words: &[&'a str]) -> Vec<&'a str> {
+    std::iter::once("合併")
+        .chain(style_words.iter().copied())
+        .collect()
+}
+
+/// 把項目依序接成中文清單：兩項用「與」，三項以上用「、」再接「與」。
+fn join_items(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, rest @ ..] => {
+            let mut out = (*first).to_string();
+            for item in &rest[..rest.len() - 1] {
+                out.push('、');
+                out.push_str(item);
+            }
+            out.push('與');
+            out.push_str(rest.last().expect("rest is not empty"));
+            out
+        }
     }
 }
 
@@ -441,14 +516,14 @@ fn opened_status(
     if applies.covered_values > 0 {
         notices.push(format!("合併覆蓋格值丟棄 {} 格", applies.covered_values));
     }
-    // #200：填色降級只在真的發生時追加；沒有填色問題時既有提示與順序逐字
-    // 不變。
-    let fills = summary.fills;
-    if fills.read_failures > 0 {
-        notices.push(format!("填色讀取失敗 {} 張表", fills.read_failures));
+    // #200／#201：樣式（填色與字色）降級只在真的發生時追加；沒有樣式問題
+    // 時既有提示與順序逐字不變。
+    let styles = summary.styles;
+    if styles.read_failures > 0 {
+        notices.push(format!("樣式讀取失敗 {} 張表", styles.read_failures));
     }
-    if fills.scan_skipped > 0 {
-        notices.push(format!("填色範圍過大，略過 {} 張表", fills.scan_skipped));
+    if styles.scan_skipped > 0 {
+        notices.push(format!("樣式範圍過大，略過 {} 張表", styles.scan_skipped));
     }
     if notices.is_empty() {
         format!("已開啟 {}", path.display())
@@ -601,6 +676,8 @@ enum Repeat {
     /// 填色：記原始色彩規格（色名／hex／`none`），重播時重新解析並套到
     /// 目前的選取（ADR-0017「重播命令，不重播效果」；#200）。
     Fill { spec: String },
+    /// 字色：記原始色彩規格，重播時重新解析並套到目前的選取（#201）。
+    Font { spec: String },
     /// 範圍編輯：矩形尺寸、插入段與插入側（`Before`＝`i`、`After`＝`a`）。
     ///
     /// 重播以當前格為左上、尺寸夾到表內，並以同一條逐格規則重新求值
@@ -615,6 +692,88 @@ enum Repeat {
         /// 插入段落在每格錨定內容的哪一側。
         side: Side,
     },
+}
+
+/// `:bg`／`:fg` 共用的樣式維度（#200、#201）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StyleKind {
+    /// 填色（背景）。
+    Fill,
+    /// 字色（文字本身）。
+    Font,
+}
+
+impl StyleKind {
+    /// 狀態列與 commit 標籤用的名詞。
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Fill => "填色",
+            Self::Font => "字色",
+        }
+    }
+
+    /// 解析這個維度的顏色規格；`None` 代表清除。
+    fn parse(self, spec: &str) -> Result<Option<u32>, String> {
+        match self {
+            Self::Fill => AppState::parse_fill_spec(spec).map(|fill| fill.map(Fill::rgb)),
+            Self::Font => AppState::parse_font_spec(spec).map(|colour| colour.map(FontColour::rgb)),
+        }
+    }
+
+    /// 這個格有沒有這個維度的明設值。
+    fn has(self, cell: &ModelCell) -> bool {
+        match self {
+            Self::Fill => cell.fill.is_some(),
+            Self::Font => cell.font_colour.is_some(),
+        }
+    }
+
+    /// 把解析後的值寫進格；`None` 清除這個維度。
+    fn apply(self, cell: &mut ModelCell, rgb: Option<u32>) {
+        match self {
+            Self::Fill => cell.fill = rgb.map(Fill::from_rgb),
+            Self::Font => cell.font_colour = rgb.map(FontColour::from_rgb),
+        }
+    }
+
+    /// 設定成功的狀態列文字。
+    fn set_status(self, a1: &str) -> String {
+        match self {
+            Self::Fill => format!("已填色 {a1}"),
+            Self::Font => format!("已設字色 {a1}"),
+        }
+    }
+
+    /// 清除成功的狀態列文字。
+    fn cleared_status(self, a1: &str) -> String {
+        format!("已清除{} {a1}", self.noun())
+    }
+
+    /// 裸命令的報告：明設值（`#RRGGBB`）或未設定時的說法。
+    fn describe(self, cell: &ModelCell) -> String {
+        match self {
+            Self::Fill => match cell.fill {
+                Some(fill) => fill.to_string(),
+                None => "無填色".to_string(),
+            },
+            Self::Font => match cell.font_colour {
+                Some(colour) => colour.to_string(),
+                None => "自動".to_string(),
+            },
+        }
+    }
+
+    /// 成功命令要記下的重播（no-op 也記）。
+    fn repeat(self, spec: &str) -> Repeat {
+        match self {
+            Self::Fill => Repeat::Fill {
+                spec: spec.to_string(),
+            },
+            Self::Font => Repeat::Font {
+                spec: spec.to_string(),
+            },
+        }
+    }
 }
 
 /// 一次貼上的目標區域（#101、ADR-0021）：左上、區域尺寸與逐軸塊數。
@@ -1475,6 +1634,12 @@ impl AppState {
     #[cfg(test)]
     pub fn cell_fill(&self, row: usize, col: usize) -> Option<crate::model::Fill> {
         self.cell(row, col).fill
+    }
+
+    /// 作用中工作表格的字色（測試查詢；未設定回 `None`）。
+    #[cfg(test)]
+    pub fn cell_font_colour(&self, row: usize, col: usize) -> Option<crate::model::FontColour> {
+        self.cell(row, col).font_colour
     }
 
     /// 作用中工作表欄寬（測試查詢）。
@@ -2570,26 +2735,41 @@ impl AppState {
         ("gray", 0xD9D9D9),
     ];
 
-    /// 解析 `:bg` 的顏色規格（#200）：色名（大小寫不敏感）、`#RRGGBB`
-    /// （`#` 可省、恰六位十六進位）或 `none`。
+    /// `:fg` 的九個預設色名與 RGB（#201、ADR-0049）。與 `:bg` 的粉彩分開：
+    /// 這一組深到白底讀得清楚；`none` 是清除，不是色名。
+    const FONT_COLORS: [(&'static str, u32); 9] = [
+        ("red", 0xC00000),
+        ("orange", 0xC55A11),
+        ("yellow", 0x9C6500),
+        ("green", 0x548235),
+        ("blue", 0x0070C0),
+        ("purple", 0x7030A0),
+        ("gray", 0x595959),
+        ("black", 0x000000),
+        ("white", 0xFFFFFF),
+    ];
+
+    /// 解析顏色規格（#200、#201）：色名（大小寫不敏感）、`#RRGGBB`（`#` 可
+    /// 省、恰六位十六進位）或 `none`。
     ///
-    /// 回傳 `Ok(None)` 代表清除填色。錯誤句子由呼叫端送上狀態列：`#` 起頭
-    /// 或看起來是十六進位但長度不對時說格式，其餘一律是未知色名。
-    fn parse_fill_spec(spec: &str) -> Result<Option<Fill>, String> {
+    /// 回傳 `Ok(None)` 代表清除。色名表由呼叫端提供（`:bg` 與 `:fg` 各自一組）；
+    /// 錯誤句子共用，由呼叫端送上狀態列：`#` 起頭或看起來是十六進位但長度
+    /// 不對時說格式，其餘一律是未知色名。
+    fn parse_colour_spec(spec: &str, palette: &[(&str, u32)]) -> Result<Option<u32>, String> {
         if spec.eq_ignore_ascii_case("none") {
             return Ok(None);
         }
-        if let Some((_, rgb)) = Self::FILL_COLORS
+        if let Some((_, rgb)) = palette
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(spec))
         {
-            return Ok(Some(Fill::from_rgb(*rgb)));
+            return Ok(Some(*rgb));
         }
         let hex = spec.strip_prefix('#').unwrap_or(spec);
         let is_hex = !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
         if is_hex && hex.len() == 6 {
             let rgb = u32::from_str_radix(hex, 16).expect("the digits were validated");
-            return Ok(Some(Fill::from_rgb(rgb)));
+            return Ok(Some(rgb & 0x00FF_FFFF));
         }
         if spec.starts_with('#') || is_hex {
             return Err("顏色要 #RRGGBB".to_string());
@@ -2597,23 +2777,51 @@ impl AppState {
         Err(format!("未知顏色：{spec}"))
     }
 
+    /// 解析 `:bg` 的顏色規格（#200）：色名、`#RRGGBB` 或 `none`。
+    fn parse_fill_spec(spec: &str) -> Result<Option<Fill>, String> {
+        Self::parse_colour_spec(spec, &Self::FILL_COLORS).map(|rgb| rgb.map(Fill::from_rgb))
+    }
+
+    /// 解析 `:fg` 的顏色規格（#201）：色名、`#RRGGBB` 或 `none`。
+    fn parse_font_spec(spec: &str) -> Result<Option<FontColour>, String> {
+        Self::parse_colour_spec(spec, &Self::FONT_COLORS).map(|rgb| rgb.map(FontColour::from_rgb))
+    }
+
     /// 命令列 `:bg <spec>`：把選取足跡塗上填色，`none` 清除（#200、ADR-0048）。
     ///
-    /// 目標是 `bounds`（`:bg` 從 Visual 進入時的命令列快照），沒有快照時用
-    /// [`AppState::selection_footprint`]：視覺選取或游標格，兩者都已併入
+    /// 目標是 `bounds`（`:bg`／`:fg` 從 Visual 進入時的命令列快照），沒有快照
+    /// 時用 [`AppState::selection_footprint`]：視覺選取或游標格，兩者都已併入
     /// 相交的合併區域。合併的覆蓋格略過，因此合併區域只由錨點上色。`spec`
-    /// 為 `None` 時只報告游標格目前的填色，不改動。`record` 讓 `.` 重播不
+    /// 為 `None` 時只報告游標格目前的樣式，不改動。`record` 讓 `.` 重播不
     /// 重新記錄（ADR-0017）。
     ///
     /// 失敗（未知顏色、格式錯、目標全為覆蓋格）在提交接縫之前返回：不動
     /// 任何格、不入歷史、不動選取。
     fn exec_bg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>, record: bool) {
+        self.exec_style(StyleKind::Fill, spec, bounds, record);
+    }
+
+    /// 命令列 `:fg <spec>`：把選取足跡設上字色，`none` 回自動前景（#201）。
+    ///
+    /// 目標、覆蓋格與失敗規則與 `:bg` 相同；字色規格另有九色色名表。
+    fn exec_fg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>, record: bool) {
+        self.exec_style(StyleKind::Font, spec, bounds, record);
+    }
+
+    /// `:bg`／`:fg` 共用的套用路徑：解析、求目標、提交與重播（#200、#201）。
+    fn exec_style(
+        &mut self,
+        kind: StyleKind,
+        spec: Option<&str>,
+        bounds: Option<MergeRect>,
+        record: bool,
+    ) {
         let Some(spec) = spec else {
-            self.report_cursor_fill();
+            self.report_cursor_style(kind);
             return;
         };
-        let fill = match Self::parse_fill_spec(spec) {
-            Ok(fill) => fill,
+        let colour = match kind.parse(spec) {
+            Ok(colour) => colour,
             Err(message) => {
                 self.report_error(message);
                 return;
@@ -2630,19 +2838,17 @@ impl AppState {
         };
         let targets: Vec<(usize, usize)> = {
             let sheet = &self.workbook().sheets[self.sheet()];
-            match fill {
+            match colour {
                 // 設定要逐格寫入整個矩形；覆蓋格沒有自己的內容，合併區域由
                 // 錨點上色。
                 Some(_) => (top..=bottom)
                     .flat_map(|row| (left..=right).map(move |col| (row, col)))
                     .filter(|&(row, col)| !sheet.is_covered(row, col))
                     .collect(),
-                // 清除只走稀疏格：成本與有填色的格數成正比，不隨選取面積展開。
+                // 清除只走稀疏格：成本與有樣式的格數成正比，不隨選取面積展開。
                 None => sheet
                     .cells_in(top, left, bottom, right)
-                    .filter(|((row, col), cell)| {
-                        cell.fill.is_some() && !sheet.is_covered(*row, *col)
-                    })
+                    .filter(|((row, col), cell)| kind.has(cell) && !sheet.is_covered(*row, *col))
                     .map(|(position, _)| position)
                     .collect(),
             }
@@ -2650,37 +2856,29 @@ impl AppState {
         if targets.is_empty() {
             // 覆蓋格沒有自己的內容。正常路徑的足跡會把相交的合併區域整區併入
             // （含錨點），所以這裡只是防禦性判定：真的整塊都在覆蓋格裡時，
-            // 設定與清除都沒有目標。
-            let all_covered = {
-                let sheet = &self.workbook().sheets[self.sheet()];
-                sheet.merge_at(top, left).is_some_and(|merge| {
-                    merge.top == top
-                        && merge.left == left
-                        && merge.bottom >= bottom
-                        && merge.right >= right
-                })
-            };
-            if fill.is_some() || all_covered {
-                self.report_error("填色目標都是合併覆蓋格".to_string());
+            // 設定沒有目標可上色；清除則本來就是 no-op。ADR-0049 §2：只有
+            // 「設定」在目標全為覆蓋格時是錯誤，清除且沒有樣式可清是成功。
+            if colour.is_some() {
+                self.report_error(format!("{}目標都是合併覆蓋格", kind.noun()));
             } else {
-                // 沒有填色可清：成功但不提交、不入歷史；`.` 仍可重播這個
-                // 清除命令。
+                // 沒有樣式可清：成功但不提交、不入歷史；`.` 仍可重播這個清除
+                // 命令。
                 self.exit_visual();
                 self.mode = Mode::Normal;
-                self.set_status(format!("已清除填色 {a1}"));
-                self.remember_repeat(spec, record);
+                self.set_status(kind.cleared_status(&a1));
+                self.remember_repeat(kind.repeat(spec), record);
             }
             return;
         }
         let sheet = self.sheet();
-        let status = match fill {
-            Some(_) => format!("已填色 {a1}"),
-            None => format!("已清除填色 {a1}"),
+        let status = match colour {
+            Some(_) => kind.set_status(&a1),
+            None => kind.cleared_status(&a1),
         };
-        self.commit("填色", move |state| {
+        self.commit(kind.noun(), move |state| {
             for (row, col) in targets {
                 let mut cell = state.workbook().sheets[sheet].get(row, col);
-                cell.fill = fill;
+                kind.apply(&mut cell, colour);
                 state.document.workbook_mut().sheets[sheet]
                     .set(row, col, cell)
                     .map_err(|error| error.to_string())?;
@@ -2690,42 +2888,37 @@ impl AppState {
             state.set_status(status);
             Ok(())
         });
-        // #200：填色成功即記重播，no-op（目標已是同色）也算——否則 `.` 會
+        // #200／#201：成功即記重播，no-op（目標已是同色）也算——否則 `.` 會
         // 重播更早的另一個動作。ADR-0017 的「重播命令，不重播效果」不變。
-        self.remember_repeat(spec, record);
+        self.remember_repeat(kind.repeat(spec), record);
     }
 
-    /// 記下（或跳過）一次成功的 `:bg` 重播（#200）。
+    /// 記下（或跳過）一次成功的樣式重播（#200、#201）。
     ///
-    /// 一般的 [`AppState::remember`] 只在推了歷史時記錄；填色的 no-op 仍是
-    /// 成功命令，spec 要求「`:bg` 成功後記 `Repeat::Fill`」，所以這裡不看
-    /// `commit.pushed`。`record` 為 `false` 的是 `.` 自己的重播路徑。
-    fn remember_repeat(&mut self, spec: &str, record: bool) {
+    /// 一般的 [`AppState::remember`] 只在推了歷史時記錄；填色與字色的 no-op
+    /// 仍是成功命令，spec 要求成功後記重播，所以這裡不看 `commit.pushed`。
+    /// `record` 為 `false` 的是 `.` 自己的重播路徑。
+    fn remember_repeat(&mut self, repeat: Repeat, record: bool) {
         if record {
-            self.repeat = Some(Repeat::Fill {
-                spec: spec.to_string(),
-            });
+            self.repeat = Some(repeat);
         }
     }
 
-    /// 裸 `:bg`：報告游標格目前的填色（#200）。
+    /// 裸 `:bg`／`:fg`：報告游標格目前的樣式（#200、#201）。
     ///
-    /// 游標在有填色的合併區域裡時報錨點的填色，因為畫面整區顯示的就是錨點
-    /// 的填色。
-    fn report_cursor_fill(&mut self) {
+    /// 游標在有樣式的合併區域裡時報錨點的樣式，因為畫面整區顯示的就是錨點
+    /// 的樣式。
+    fn report_cursor_style(&mut self, kind: StyleKind) {
         let (row, col) = (self.cursor_row, self.cursor_col);
-        let fill = {
+        let cell = {
             let sheet = &self.workbook().sheets[self.sheet()];
             match sheet.merge_at(row, col) {
-                Some(merge) => sheet.get(merge.top, merge.left).fill,
-                None => sheet.get(row, col).fill,
+                Some(merge) => sheet.get(merge.top, merge.left),
+                None => sheet.get(row, col),
             }
         };
         let addr = Address::new(self.sheet(), row, col).to_a1();
-        match fill {
-            Some(fill) => self.set_status(format!("{addr}：{fill}")),
-            None => self.set_status(format!("{addr}：無填色")),
-        }
+        self.set_status(format!("{addr}：{}", kind.describe(&cell)));
     }
 
     /// 命令列 `:merge`：Visual（命令輸入前的選取）才合併；Normal 拒絕（#170）。
@@ -3380,10 +3573,11 @@ impl AppState {
             // 空差分且有原始差異＝只差欄寬／列高：檔案內容不含檢視狀態，
             // 所以不重算也不影響未存檔；版面仍可復原。
             if self.workbook() != &before.workbook {
-                // 合併與填色是檔案內容卻不進陳舊集：只改它們也要換內容
-                // 世代，否則 CSV 損失揭露會停在舊內容（#185、#200）。
+                // 合併與樣式（填色、字色）是檔案內容卻不進陳舊集：只改
+                // 它們也要換內容世代，否則 CSV 損失揭露會停在舊內容
+                // （#185、#200、#201）。
                 if commit::merges_changed(&before.workbook, self.workbook())
-                    || commit::fills_changed(&before.workbook, self.workbook())
+                    || commit::styles_changed(&before.workbook, self.workbook())
                 {
                     self.mark_content_changed();
                 }
@@ -3611,6 +3805,7 @@ impl AppState {
             }
             Repeat::Edit(edit) => self.repeat_edit(&edit),
             Repeat::Fill { spec } => self.exec_bg(Some(&spec), None, false),
+            Repeat::Font { spec } => self.exec_fg(Some(&spec), None, false),
             Repeat::RangeEdit {
                 rows,
                 cols,
@@ -4057,9 +4252,10 @@ impl AppState {
     /// 路徑本來就在 Normal，收尾為 no-op。失敗時活頁簿不變、編輯器保留。
     fn commit_cell(&mut self, mut cell: ModelCell, drow: isize, dcol: isize) -> Commit {
         let old = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
-        // #200：填色不是編輯器的輸入；重建既有格時帶上原填色，`s` 清空內容
-        // 或輸入新值都不會把填色洗掉。
+        // #200／#201：填色與字色不是編輯器的輸入；重建既有格時帶上原樣式，
+        // `s` 清空內容或輸入新值都不會把樣式洗掉。
         cell.fill = old.fill;
+        cell.font_colour = old.font_colour;
         let changed = old != cell;
         // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
         // 內容，因此不重算、不入棧、不標未存檔（ADR-0013）。
@@ -4133,8 +4329,9 @@ impl AppState {
                 let base = old.editable_text();
                 let composed = compose(&base, inserted, insert_before);
                 let mut cell = ModelCell::from_input(&composed);
-                // #200：範圍編輯只重建內容，填色跟著目標格留下。
+                // #200／#201：範圍編輯只重建內容，填色與字色跟著目標格留下。
                 cell.fill = old.fill;
+                cell.font_colour = old.font_colour;
                 let same_formula = old.formula.is_some() && old.formula == cell.formula;
                 if old == cell || same_formula {
                     continue;
@@ -5101,13 +5298,18 @@ impl AppState {
                 });
                 head == "wq" && edge == SaveEdge::Wrote
             }
-            "bg" => {
-                // #200：裸 `:bg` 只報告游標格填色；帶參數才提交。`:`
+            "bg" | "fg" => {
+                // #200／#201：裸命令只報告游標格樣式；帶參數才提交。`:`
                 // 從 Visual 進入時選取已退、矩形記在 `cmdline_bounds`。
-                if rest.is_empty() {
-                    self.exec_bg(None, cmdline_bounds, false);
+                let kind = if head == "bg" {
+                    StyleKind::Fill
                 } else {
-                    self.exec_bg(Some(&rest), cmdline_bounds, true);
+                    StyleKind::Font
+                };
+                if rest.is_empty() {
+                    self.exec_style(kind, None, cmdline_bounds, false);
+                } else {
+                    self.exec_style(kind, Some(&rest), cmdline_bounds, true);
                 }
                 false
             }
@@ -6458,12 +6660,33 @@ mod messages {
             other_sheets,
             merged,
             fills,
+            font_colours: 0,
+        }
+    }
+
+    fn font_loss(formulas: usize, other_sheets: usize, merged: bool, font_colours: usize) -> Loss {
+        Loss {
+            formulas,
+            other_sheets,
+            merged,
+            fills: 0,
+            font_colours,
+        }
+    }
+
+    fn both_loss(formulas: usize, other_sheets: usize, merged: bool) -> Loss {
+        Loss {
+            formulas,
+            other_sheets,
+            merged,
+            fills: 1,
+            font_colours: 1,
         }
     }
 
     #[test]
-    fn csv_loss_sentences_without_fills_are_unchanged() {
-        // #166／#192：沒有填色時八句逐字不變。
+    fn csv_loss_sentences_without_styles_are_unchanged() {
+        // #166／#192：沒有填色也沒有字色時八句逐字不變。
         let cases = [
             ((0, 0, false), None),
             ((1, 0, false), Some("CSV 只寫值，公式會變成值。再 :w 確認")),
@@ -6490,14 +6713,17 @@ mod messages {
             ),
         ];
         for ((formulas, sheets, merged), want) in cases {
-            let message = csv_loss_message(loss(formulas, sheets, merged, 0));
-            assert_eq!(message.as_deref(), want, "{formulas}/{sheets}/{merged}");
+            assert_eq!(
+                csv_loss_message(loss(formulas, sheets, merged, 0)).as_deref(),
+                want,
+                "{formulas}/{sheets}/{merged}"
+            );
         }
     }
 
     #[test]
     fn csv_loss_sentences_with_fills_include_the_fill_loss() {
-        // #200：有填色時把「不保留填色」併進同一句，最擠的那句壓縮。
+        // #200：只有填色時八句（既有形狀；在 1 張的形狀不壓縮）。
         let cases = [
             (0, 0, false, "CSV 不保留填色。再 :w 確認"),
             (
@@ -6548,14 +6774,210 @@ mod messages {
     }
 
     #[test]
-    fn opened_status_discloses_fill_degradation_after_the_merge_notices() {
-        // #200：填色讀取失敗與掃描略過都是開檔狀態列的降級提示，逐字。
+    fn csv_loss_sentences_with_font_colours_include_the_font_loss() {
+        // #201：只有字色時八句，形狀與填色句一致、只換字。
+        let cases = [
+            (0, 0, false, "CSV 不保留字色。再 :w 確認"),
+            (
+                1,
+                0,
+                false,
+                "CSV 只寫值，公式會變成值；不保留字色。再 :w 確認",
+            ),
+            (
+                0,
+                1,
+                false,
+                "CSV 只寫作用中工作表，其餘 1 張不存；不保留字色。再 :w 確認",
+            ),
+            (
+                1,
+                1,
+                false,
+                "CSV 只寫作用中工作表的值，其餘 1 張、公式與字色不存。再 :w 確認",
+            ),
+            (0, 0, true, "CSV 不保留合併與字色。再 :w 確認"),
+            (
+                1,
+                0,
+                true,
+                "CSV 只寫值，公式會變成值；不保留合併與字色。再 :w 確認",
+            ),
+            (
+                0,
+                1,
+                true,
+                "CSV 只寫作用中工作表，其餘 1 張不存；不保留合併與字色。再 :w 確認",
+            ),
+            (
+                1,
+                1,
+                true,
+                "CSV 只寫作用中工作表的值；其餘 1 張、公式、合併與字色不存。再 :w 確認",
+            ),
+        ];
+        for (formulas, sheets, merged, want) in cases {
+            assert_eq!(
+                csv_loss_message(font_loss(formulas, sheets, merged, 3)).as_deref(),
+                Some(want),
+                "{formulas}/{sheets}/{merged}"
+            );
+        }
+    }
+
+    #[test]
+    fn csv_loss_sentences_with_both_styles_use_the_combined_phrase() {
+        // #201／ADR-0049 §7：填色與字色都在時用「填色與字色」，最擠的
+        // D／G／H 三句壓縮；其餘五句自然。
+        let cases = [
+            (0, 0, false, "CSV 不保留填色與字色。再 :w 確認"),
+            (
+                1,
+                0,
+                false,
+                "CSV 只寫值，公式會變成值；不保留填色與字色。再 :w 確認",
+            ),
+            (
+                0,
+                1,
+                false,
+                "CSV 只寫作用中工作表，其餘 1 張不存；不保留填色與字色。再 :w 確認",
+            ),
+            (
+                1,
+                1,
+                false,
+                "CSV 只寫作用中工作表；其餘 1 張、公式、填色與字色不存。再 :w 確認",
+            ),
+            (0, 0, true, "CSV 不保留合併、填色與字色。再 :w 確認"),
+            (
+                1,
+                0,
+                true,
+                "CSV 只寫值，公式會變成值；不保留合併、填色與字色。再 :w 確認",
+            ),
+            (
+                0,
+                1,
+                true,
+                "CSV 只寫作用中工作表；其餘 1 張、合併、填色與字色不存。再 :w 確認",
+            ),
+            (
+                1,
+                1,
+                true,
+                "CSV 只寫作用中工作表的值；其餘 1 張、合併、填色與字色不存。再 :w 確認",
+            ),
+        ];
+        for (formulas, sheets, merged, want) in cases {
+            assert_eq!(
+                csv_loss_message(both_loss(formulas, sheets, merged)).as_deref(),
+                Some(want),
+                "{formulas}/{sheets}/{merged}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_csv_loss_sentence_fits_70_columns() {
+        // #201／ADR-0049 §7：32 句在 N=99 的最壞情況都不超過 70 欄，且最寬
+        // 正好是 70（不製造新的最壞情況）。
+        let mut widest = 0;
+        let mut shapes = 0;
+        let mut sentences = 0;
+        for formulas in [0, 1] {
+            for sheets in [0, 99] {
+                for merged in [false, true] {
+                    let states = [
+                        loss(formulas, sheets, merged, 0),
+                        loss(formulas, sheets, merged, 1),
+                        font_loss(formulas, sheets, merged, 1),
+                        both_loss(formulas, sheets, merged),
+                    ];
+                    for state in states {
+                        shapes += 1;
+                        if let Some(message) = csv_loss_message(state) {
+                            sentences += 1;
+                            let width = crate::text::display_width(&message);
+                            assert!(width <= 70, "{width} columns: {message}");
+                            widest = widest.max(width);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(shapes, 32, "4 style states x 8 content shapes");
+        assert_eq!(
+            sentences, 31,
+            "the lossless no-style shape is the one shape without a sentence"
+        );
+        assert_eq!(widest, 70, "the widest sentence stays at 70 columns");
+    }
+
+    #[test]
+    fn colour_specs_parse_names_hex_none_and_errors() {
+        // #200／#201：色名大小寫不敏感、`#` 可省、`none` 是清除；兩張色名表
+        // 分開，`:fg` 的九色是深色版（spec §2 的逐字數值）。
+        let expected = [
+            ("red", 0xC00000),
+            ("orange", 0xC55A11),
+            ("yellow", 0x9C6500),
+            ("green", 0x548235),
+            ("blue", 0x0070C0),
+            ("purple", 0x7030A0),
+            ("gray", 0x595959),
+            ("black", 0x000000),
+            ("white", 0xFFFFFF),
+        ];
+        for (name, rgb) in expected {
+            assert_eq!(
+                AppState::parse_colour_spec(name, &AppState::FONT_COLORS),
+                Ok(Some(rgb)),
+                "{name}"
+            );
+            assert_eq!(
+                AppState::parse_colour_spec(&name.to_ascii_uppercase(), &AppState::FONT_COLORS),
+                Ok(Some(rgb)),
+                "names are case-insensitive: {name}"
+            );
+        }
+        assert_eq!(AppState::FONT_COLORS.len(), expected.len());
+        assert_ne!(
+            AppState::parse_colour_spec("red", &AppState::FILL_COLORS),
+            AppState::parse_colour_spec("red", &AppState::FONT_COLORS),
+            "the fill and font name tables are separate"
+        );
+        assert_eq!(
+            AppState::parse_colour_spec("NoNe", &AppState::FONT_COLORS),
+            Ok(None)
+        );
+        assert_eq!(
+            AppState::parse_colour_spec("#c00000", &AppState::FONT_COLORS),
+            Ok(Some(0xC00000))
+        );
+        assert_eq!(
+            AppState::parse_colour_spec("C00000", &AppState::FONT_COLORS),
+            Ok(Some(0xC00000))
+        );
+        assert_eq!(
+            AppState::parse_colour_spec("#12345", &AppState::FONT_COLORS),
+            Err("顏色要 #RRGGBB".to_string())
+        );
+        assert_eq!(
+            AppState::parse_colour_spec("chartreuse", &AppState::FONT_COLORS),
+            Err("未知顏色：chartreuse".to_string())
+        );
+    }
+
+    #[test]
+    fn opened_status_discloses_style_degradation_after_the_merge_notices() {
+        // #200／#201：樣式讀取失敗與掃描略過都是開檔狀態列的降級提示，逐字。
         let mut summary = crate::load::LoadSummary::default();
-        summary.fills.read_failures = 2;
-        summary.fills.scan_skipped = 1;
+        summary.styles.read_failures = 2;
+        summary.styles.scan_skipped = 1;
         assert_eq!(
             opened_status(Path::new("book.xlsx"), &summary, None),
-            "已開啟 book.xlsx（填色讀取失敗 2 張表；填色範圍過大，略過 1 張表）"
+            "已開啟 book.xlsx（樣式讀取失敗 2 張表；樣式範圍過大，略過 1 張表）"
         );
     }
 }

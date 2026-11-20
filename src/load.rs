@@ -279,8 +279,8 @@ pub(crate) struct LoadSummary {
     pub(crate) dropped_formulas: usize,
     /// 合併讀取與降級套用的分類計數（#174）。
     pub(crate) merges: MergeSummary,
-    /// 填色讀取與掃描上限的分類計數（#200）。
-    pub(crate) fills: FillSummary,
+    /// 樣式（填色與字色）讀取與掃描上限的分類計數（#200、#201）。
+    pub(crate) styles: StyleSummary,
 }
 
 /// 由原始公式文字建公式格：非 xlsx reader 的唯一公式驗證點，也是
@@ -306,6 +306,7 @@ pub(crate) fn load_formula_cell(
             formula: None,
             value,
             fill: None,
+            font_colour: None,
         };
     };
     let normalized = match normalize {
@@ -318,6 +319,7 @@ pub(crate) fn load_formula_cell(
             formula: None,
             value,
             fill: None,
+            font_colour: None,
         };
     };
     let formula = if text.starts_with('=') {
@@ -330,6 +332,7 @@ pub(crate) fn load_formula_cell(
             formula: Some(Formula::new(formula)),
             value,
             fill: None,
+            font_colour: None,
         }
     } else {
         summary.dropped_formulas += 1;
@@ -337,6 +340,7 @@ pub(crate) fn load_formula_cell(
             formula: None,
             value,
             fill: None,
+            font_colour: None,
         }
     }
 }
@@ -351,15 +355,15 @@ impl LoadSummary {
         self.truncation.cols |= other.truncation.cols;
         self.dropped_formulas += other.dropped_formulas;
         self.merges.merge(other.merges);
-        self.fills.merge(other.fills);
+        self.styles.merge(other.styles);
     }
 }
 
 /// 一張表的讀取結果：模型的工作表，加上這張表貢獻的摘要與原始合併矩形。
 ///
-/// 填色不需要額外欄位：來源已經把填色寫進 `worksheet`，讀取失敗與掃描略過
-/// 的計數在 `summary.fills`；能力本身由 `Source::fill_support` 在
-/// [`assemble`] 一次取用（#200）。
+/// 樣式不需要額外欄位：來源已經把填色與字色寫進 `worksheet`，讀取失敗與
+/// 掃描略過的計數在 `summary.styles`；能力本身由 `Source::style_support` 在
+/// [`assemble`] 一次取用（#200、#201）。
 #[derive(Debug)]
 pub(crate) struct SheetLoad {
     /// 這張表讀到的 Cells（稀疏）。
@@ -382,9 +386,9 @@ pub(crate) struct Loaded {
     /// 來源的合併讀取能力（ADR-0041）；與 [`LoadSummary`] 的
     /// `merges.read_failures` 一起決定存檔揭露的版本。
     pub(crate) merge_support: MergeSupport,
-    /// 來源的填色讀取能力（#200）；存檔揭露的句子由它與合併能力（及合併
-    /// 讀取失敗）一起選出，填色讀取失敗留在開檔狀態列揭露。
-    pub(crate) fill_support: FillSupport,
+    /// 來源的樣式讀取能力（#200、#201）；存檔揭露的句子由它與合併能力
+    /// （及合併讀取失敗）一起選出，樣式讀取失敗留在開檔狀態列揭露。
+    pub(crate) style_support: StyleSupport,
     /// CSV 這次用的檔案編碼與來源（#138）；非文字格式為 `None`。
     pub(crate) encoding: Option<EncodingOutcome>,
     /// 來源檔的寫出慣例（#166；編碼、BOM、換行）；非 CSV 來源為 `None`。
@@ -403,30 +407,32 @@ pub(crate) enum MergeSupport {
     Unavailable,
 }
 
-/// 來源的填色讀取能力（#200、ADR-0048）：能力屬於 reader，不從副檔名或
-/// 存檔目標推導。只有 xlsx 讀得到既有的純色填滿。
+/// 來源的樣式讀取能力（#200、#201）：填色與字色是兩個維度、同一個能力，
+/// 能力屬於 reader，不從副檔名或存檔目標推導。只有 xlsx 讀得到既有的純色
+/// 填滿與明確字色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FillSupport {
-    /// reader 有填色 API；這次讀不讀得到由 [`FillSummary`] 另外回報。
+pub(crate) enum StyleSupport {
+    /// reader 有樣式 API；這次讀不讀得到由 [`StyleSummary`] 另外回報。
     Reads,
-    /// reader 沒有填色 API（xls／xlsb／ods），或格式沒有填色概念（CSV）。
+    /// reader 沒有樣式 API（xls／xlsb／ods），或格式沒有樣式概念（CSV）。
     Unavailable,
 }
 
-/// 填色載入摘要（#200）：讀取失敗與掃描上限略過的張數。
+/// 樣式載入摘要（#200、#201）：讀取失敗與掃描上限略過的張數。
 ///
-/// 兩者都不讓開檔失敗：值照常載入，該表的填色全無，由開檔狀態列揭露。
+/// 兩者都不讓開檔失敗：值照常載入，該表的填色與字色全無，由開檔狀態列
+/// 揭露。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct FillSummary {
-    /// 樣式讀取失敗（XML 壞掉、沒有 styles）而整表沒有填色的次數；每張表
+pub(crate) struct StyleSummary {
+    /// 樣式讀取失敗（XML 壞掉、沒有 styles）而整表沒有樣式的次數；每張表
     /// 最多一次。
     pub(crate) read_failures: usize,
-    /// 空白有填色的掃描超過 bbox 格數上限而停止的張數；每張表最多一次。
+    /// 空白樣式格的掃描超過 bbox 格數上限而停止的張數；每張表最多一次。
     pub(crate) scan_skipped: usize,
 }
 
-impl FillSummary {
-    /// 把一張表的填色摘要併進整份活頁簿的摘要。
+impl StyleSummary {
+    /// 把一張表的樣式摘要併進整份活頁簿的摘要。
     fn merge(&mut self, other: Self) {
         self.read_failures += other.read_failures;
         self.scan_skipped += other.scan_skipped;
@@ -460,11 +466,11 @@ pub(crate) trait Source {
     /// xlsb／ods 沒有合併 API，CSV 沒有合併概念。
     fn merge_support(&self) -> MergeSupport;
 
-    /// 這個來源讀不讀得到儲存格填色（#200）。
+    /// 這個來源讀不讀得到儲存格樣式（填色與字色，#200、#201）。
     ///
-    /// 必填：新 reader 必須自己回答。只有 xlsx 的樣式 API 讀得到純色填滿，
-    /// 其餘來源一律 `Unavailable`。
-    fn fill_support(&self) -> FillSupport;
+    /// 必填：新 reader 必須自己回答。只有 xlsx 的樣式 API 讀得到純色填滿與
+    /// 明確字色，其餘來源一律 `Unavailable`。
+    fn style_support(&self) -> StyleSupport;
 
     /// 這次開啟實際使用的檔案編碼（#138）；容器自帶編碼的格式不適用，
     /// 預設回 `None`。CSV 是唯一會回報的來源。
@@ -486,14 +492,14 @@ pub(crate) trait Source {
 /// loader 相同。
 pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
     let merge_support = source.merge_support();
-    let fill_support = source.fill_support();
+    let style_support = source.style_support();
     let names = source.sheet_names();
     if names.is_empty() {
         return Ok(Loaded {
             workbook: Workbook::new(),
             summary: LoadSummary::default(),
             merge_support,
-            fill_support,
+            style_support,
             encoding: source.encoding(),
             write_convention: source.write_convention(),
         });
@@ -526,7 +532,7 @@ pub(crate) fn assemble(source: &mut dyn Source) -> Result<Loaded, LoadError> {
         workbook,
         summary,
         merge_support,
-        fill_support,
+        style_support,
         encoding: source.encoding(),
         write_convention: source.write_convention(),
     })
@@ -545,7 +551,7 @@ mod tests {
         cells: Vec<Vec<((usize, usize), Cell)>>,
         merges: Vec<Vec<MergeRect>>,
         merge_support: MergeSupport,
-        fill_support: FillSupport,
+        style_support: StyleSupport,
         reads: usize,
     }
 
@@ -559,7 +565,7 @@ mod tests {
                 cells: vec![Vec::new(); count],
                 merges: vec![Vec::new(); count],
                 merge_support: MergeSupport::Reads,
-                fill_support: FillSupport::Reads,
+                style_support: StyleSupport::Reads,
                 reads: 0,
             }
         }
@@ -574,8 +580,8 @@ mod tests {
             self.merge_support
         }
 
-        fn fill_support(&self) -> FillSupport {
-            self.fill_support
+        fn style_support(&self) -> StyleSupport {
+            self.style_support
         }
 
         fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError> {
@@ -639,24 +645,25 @@ mod tests {
     }
 
     #[test]
-    fn assemble_reports_the_source_fill_support_in_both_branches() {
-        // #200：填色能力由來源宣告，assemble 在正常與空表名分支都放進 Loaded。
+    fn assemble_reports_the_source_style_support_in_both_branches() {
+        // #200／#201：樣式能力由來源宣告，assemble 在正常與空表名分支都放進
+        // Loaded。
         let mut source = FakeSource::from_names(vec!["S1".to_string()]);
-        source.fill_support = FillSupport::Unavailable;
+        source.style_support = StyleSupport::Unavailable;
         assert_eq!(
-            assemble(&mut source).expect("one sheet").fill_support,
-            FillSupport::Unavailable
+            assemble(&mut source).expect("one sheet").style_support,
+            StyleSupport::Unavailable
         );
 
         let mut empty = FakeSource::from_names(Vec::new());
-        empty.fill_support = FillSupport::Unavailable;
+        empty.style_support = StyleSupport::Unavailable;
         let loaded = assemble(&mut empty).expect("an empty source must open");
-        assert_eq!(loaded.fill_support, FillSupport::Unavailable);
+        assert_eq!(loaded.style_support, StyleSupport::Unavailable);
 
         let mut readable = FakeSource::from_names(vec!["S1".to_string()]);
         assert_eq!(
-            assemble(&mut readable).expect("one sheet").fill_support,
-            FillSupport::Reads,
+            assemble(&mut readable).expect("one sheet").style_support,
+            StyleSupport::Reads,
             "the fake default is Reads"
         );
     }
@@ -728,21 +735,22 @@ mod tests {
     }
 
     #[test]
-    fn assemble_merges_fill_counters_only_from_successful_sheets() {
-        // #200：填色讀取失敗與掃描略過都逐表併入整簿摘要；失敗的表不洩漏。
+    fn assemble_merges_style_counters_only_from_successful_sheets() {
+        // #200／#201：樣式讀取失敗與掃描略過都逐表併入整簿摘要；失敗的表不
+        // 洩漏。
         let mut source = FakeSource::from_names(vec![
             "first".to_string(),
             "second".to_string(),
             "broken".to_string(),
         ]);
-        source.summaries[0].fills.read_failures = 1;
-        source.summaries[1].fills.scan_skipped = 1;
-        source.summaries[2].fills.read_failures = 5;
+        source.summaries[0].styles.read_failures = 1;
+        source.summaries[1].styles.scan_skipped = 1;
+        source.summaries[2].styles.read_failures = 5;
         source.fail[2] = true;
         let loaded = assemble(&mut source).expect("open");
         assert_eq!(
-            loaded.summary.fills,
-            FillSummary {
+            loaded.summary.styles,
+            StyleSummary {
                 read_failures: 1,
                 scan_skipped: 1,
             }
@@ -998,6 +1006,7 @@ mod tests {
                 formula: None,
                 value: Value::Number(3.0),
                 fill: None,
+                font_colour: None,
             }
         );
         let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
@@ -1028,6 +1037,7 @@ mod tests {
                 formula: None,
                 value: Value::Text("cached".to_string()),
                 fill: None,
+                font_colour: None,
             },
             "an unparseable formula falls back to the cached value"
         );

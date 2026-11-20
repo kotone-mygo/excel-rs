@@ -2,7 +2,7 @@
 //!
 //! 只斷言外部行為：腳本化按鍵 → 格填色／值、狀態列、模式、選取、undo 與
 //! 存讀結果。`:bg` 的規格解析由本檔的命令斷言釘住；自動前景亮度在
-//! `src/ui.rs` 的單元測試，`fills_changed` 在 `src/commit.rs`。
+//! `src/ui.rs` 的單元測試，`styles_changed` 在 `src/commit.rs`。
 
 use crossterm::event::KeyCode;
 
@@ -714,7 +714,7 @@ fn opening_a_huge_fill_range_discloses_the_skipped_scan() {
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     let status = h.state.status().expect("opening sets a status");
     assert!(
-        status.contains("填色範圍過大，略過 1 張表"),
+        status.contains("樣式範圍過大，略過 1 張表"),
         "the degradation must be disclosed: {status}"
     );
     assert_eq!(

@@ -961,6 +961,7 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
             formula: Some(crate::model::Formula::new("=1+1")),
             value: crate::model::Value::Empty,
             fill: None,
+            font_colour: None,
         },
     );
     h.stage_cell(
@@ -970,6 +971,7 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
             formula: None,
             value: crate::model::Value::Error(CellError::Div0),
             fill: None,
+            font_colour: None,
         },
     );
     for (letter, row) in [
@@ -1158,11 +1160,12 @@ fn marks_preview_yields_to_the_list_in_short_windows() {
 #[test]
 fn help_directory_lists_mark_keys_and_commands() {
     // #197 新增「清空並編輯」條目；#198 再補凍結兩條；#199 併入 `:help`
-    // 並補一覽內與當機還原群；#200 再補 `:bg`，目錄共 98 條、113 行。
-    assert_eq!(crate::vim::help_entries().len(), 98);
-    assert_eq!(crate::ui::help_total_lines(), 113);
+    // 並補一覽內與當機還原群；#200 再補 `:bg`、#201 再補 `:fg`，目錄共
+    // 99 條、114 行。
+    assert_eq!(crate::vim::help_entries().len(), 99);
+    assert_eq!(crate::ui::help_total_lines(), 114);
 
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::new(120, 118);
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
