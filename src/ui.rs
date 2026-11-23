@@ -166,7 +166,7 @@ pub struct RenderState<'a> {
 }
 
 impl RenderState<'_> {
-    /// 該格是否為已提交查詢的命中（#162；`hits` 已排序，只查可見格）。
+    /// 該格是否為要畫出來的命中（#162；Esc 清除後 `hits` 為空，#202）。
     pub fn is_hit(&self, row: usize, col: usize) -> bool {
         self.hits.binary_search(&(row, col)).is_ok()
     }

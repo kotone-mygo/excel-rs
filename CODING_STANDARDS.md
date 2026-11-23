@@ -253,8 +253,13 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - Every path that can change displayed cell text bumps `content_revision`:
   content-changing commits, undo/redo rolls back, document replacement and test
   staging. Width/height-only commits and no-op commits must not bump it.
-- `RenderState::hits` is the sorted hit slice and `RenderState::is_hit` is the
-  visible-cell query. Hit background applies only to visible cells; cursor and
+- `search_highlight` only gates painting: `Esc` clears it after pending-prefix
+  and Visual handling; `seek_search` and `search_step` restore it. It never
+  changes the query, `content_revision`, undo or the unsaved baseline.
+- `RenderState::hits` is the sorted slice to paint and `RenderState::is_hit` is
+  the visible-cell query. The slice is empty while the highlight is dismissed
+  (`search_highlight`, view state, #202); dismissal never skips the cache
+  invalidation above. Hit background applies only to visible cells; cursor and
   selection styles keep precedence. The hit style is a dark green background
   with white text so the terminal's default foreground cannot wash it out. A
   styled cell (fill or font colour) keeps its own colours; cursor, selection

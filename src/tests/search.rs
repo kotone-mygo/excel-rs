@@ -435,7 +435,10 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     assert_eq!(esc.len(), 1, "directory must have one command Esc entry");
     assert_eq!(esc[0].action, "清除命中高亮");
     assert_eq!(esc[0].desc, "查詢保留；n/N 可走訪");
-    assert!(esc[0].needs_vim, "the dismissal is a search action");
+    assert!(
+        !esc[0].needs_vim,
+        "Esc dismissal works with Vim off; the V badge must stay blank"
+    );
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
     let bottom = crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118));
@@ -1132,6 +1135,8 @@ fn dismissal_is_view_state_without_scans_undo_or_unsaved_changes() {
     type_search(&mut h, "apple");
     assert_eq!(h.state.search_scan_count(), 1);
     let undo_depth = h.state.undo_depth();
+    let unsaved_target = tmp_path("dismiss-view-state.xlsx");
+    h.state.stage_save_target(unsaved_target.clone());
 
     h.press(KeyCode::Esc);
     h.render();
@@ -1147,6 +1152,10 @@ fn dismissal_is_view_state_without_scans_undo_or_unsaved_changes() {
     );
     assert_eq!(h.state.redo_depth(), 0);
     assert!(!h.state.is_dirty(), "dismissal is not an unsaved change");
+    assert!(
+        !unsaved_target.exists(),
+        "dismissal must not write the file"
+    );
 
     // 隱藏時仍照常失效重算：編輯提交讓內容世代前進，下一幀就重掃。
     h.press(KeyCode::Char('a'));
@@ -1165,6 +1174,37 @@ fn dismissal_is_view_state_without_scans_undo_or_unsaved_changes() {
         !h.state.search_highlight_visible(),
         "the rescan must not make the highlight visible again"
     );
+}
+
+#[test]
+fn hidden_highlight_survives_document_switch() {
+    let path = write_open_fixture("dismiss-document.xlsx");
+    let mut h = Harness::new(80, 20);
+    put_cell(&mut h, 0, 0, "apple");
+    put_cell(&mut h, 1, 0, "apple");
+    let baseline = save_baseline(&mut h);
+    type_search(&mut h, "apple");
+    h.press(KeyCode::Esc);
+    assert!(!h.state.search_highlight_visible());
+
+    // `:new`：查詢與高亮狀態都跨文件保留（查詢本來就跨文件，#162）。
+    assert!(!type_cmd(&mut h, "new"));
+    assert_eq!(h.state.search_query(), Some("apple"));
+    assert!(!h.state.search_highlight_visible());
+
+    // `:e`：install_document 不清旗標。
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    assert_eq!(h.state.search_query(), Some("apple"));
+    assert!(!h.state.search_highlight_visible());
+
+    // 新文件有命中時，`n` 才恢復，並用新內容重算。
+    put_cell(&mut h, 0, 0, "apple");
+    h.press(KeyCode::Char('n'));
+    assert!(h.state.search_highlight_visible());
+    assert_eq!(h.state.status(), Some("搜尋「apple」(aa) 1/1"));
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&baseline);
 }
 
 #[test]

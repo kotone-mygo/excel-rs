@@ -1299,7 +1299,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: "Esc",
             action: "清除命中高亮",
             desc: "查詢保留；n/N 可走訪",
-            needs_vim: true,
+            needs_vim: false,
         },
         KeybindingEntry {
             group: "當機還原（提示時）",
