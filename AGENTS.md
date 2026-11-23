@@ -24,6 +24,13 @@ action enums in `src/vim.rs`. Design rationale:
 `docs/agents/module-map.md` — module → job → the symbols to grep, and the
 keystroke/open/save/frame paths — before exploring `src/` by hand.
 
+## Editing
+
+Single-site edits use `edit`. A multi-line or multi-site rewrite uses
+`./scripts/replace.py`: it asserts the old text is present (once by default,
+`--count N` / `--all` to widen), writes atomically, and exits non-zero when it
+is missing, so a mistyped anchor cannot pass as a no-op.
+
 ## Spec work and delegation
 
 Before spec or multi-agent work, read `docs/agents/spec-workflow.md`.

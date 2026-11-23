@@ -2,9 +2,9 @@
 
 Where things live in `src/`, so a session spends its first steps reading the
 right file instead of grepping a 5,000-line one. Symbols are names, not line
-numbers: `grep -n 'fn assemble' src/load.rs` survives a refactor, an offset
-does not. Rules about *how* to change a seam live in `CODING_STANDARDS.md`; this
-file only answers *where*.
+numbers: searching `fn assemble` finds the seam again after a refactor, an
+offset does not. Rules about *how* to change a seam live in
+`CODING_STANDARDS.md`; this file only answers *where*.
 
 ## Orchestration and input
 
