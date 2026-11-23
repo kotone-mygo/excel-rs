@@ -383,6 +383,24 @@ fn a_failed_write_does_not_clear_the_content_disclosure() {
     assert_eq!(std::fs::read(&good).expect("read csv"), b"2\n");
 }
 
+#[test]
+fn release_runbook_quotes_every_source_disclosure_verbatim() {
+    // 手動驗收照著跑本找句子；#200／#201 換掉四句之後本子還留著舊文案，
+    // 驗收會去找一段永遠不會出現的字。這裡釘住逐字引用。
+    let runbook = include_str!("../../docs/release.md");
+    for sentence in [
+        crate::app::SAVE_KEEP_MERGES_AND_STYLES,
+        crate::app::SAVE_PARTIAL_MERGES,
+        crate::app::SAVE_KEEP_MERGES_NO_STYLES,
+        crate::app::SAVE_DROP_MERGES_AND_STYLES,
+    ] {
+        assert!(
+            runbook.contains(sentence),
+            "docs/release.md must quote {sentence:?} verbatim"
+        );
+    }
+}
+
 // ---- 六個安裝者（#184） ----
 
 /// 空白簿的 A1 放指定格：安裝事實的預期值，獨立於讀取器的輸出。
