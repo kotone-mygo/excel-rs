@@ -11,12 +11,15 @@ wrote its own. This is that script.
     ./scripts/tick.py CHECKLIST.md --section '#193' 'MeasurementSession'
     ./scripts/tick.py CHECKLIST.md 'delete' 'AppState::save'
     ./scripts/tick.py CHECKLIST.md --section '## Testing decisions'
+    ./scripts/tick.py CHECKLIST.md --all
 
-With no patterns, every open item in scope is ticked. With patterns, an item is
-ticked only when its marker line contains **all** of them. `--section` narrows
-the scope to the block under the first heading whose text contains the argument,
-ending at the next heading of the same or a higher level. Patterns match the
-`- [ ]` line itself, not an item's continuation lines.
+With patterns, an item is ticked only when its marker line contains **all** of
+them. `--all` ticks every open item in scope and is the only way to do that: an
+empty pattern list is a usage error, so a forgotten pattern cannot silently
+check off a whole spec. `--section` narrows the scope to the block under the
+first heading whose text contains the argument, ending at the next heading of
+the same or a higher level. Patterns match the `- [ ]` line itself, not an
+item's continuation lines.
 
 It prints what it ticked and how many items stay open in scope, and exits 1
 when nothing matched, so a typo cannot pass as a no-op. Everything outside the
@@ -76,7 +79,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print the open items in scope instead of ticking them",
     )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="tick every open item in scope (required when no pattern is given)",
+    )
     args = parser.parse_args(argv)
+    if args.all and args.patterns:
+        parser.error("--all takes no patterns")
+    if args.all and args.list:
+        parser.error("--all and --list are exclusive")
+    if not (args.all or args.list or args.patterns):
+        parser.error("give PATTERN..., or --all to tick every open item")
 
     try:
         with open(args.checklist, encoding="utf-8") as handle:
@@ -99,21 +113,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(candidates)} open in {scope}")
         return 0
 
-    chosen = [
-        index
-        for index in candidates
-        if all(pattern in lines[index] for pattern in args.patterns)
-    ]
+    if args.all:
+        chosen = list(candidates)
+    else:
+        chosen = [
+            index
+            for index in candidates
+            if all(pattern in lines[index] for pattern in args.patterns)
+        ]
     if not chosen:
-        if args.patterns:
-            wanted = f"matched {' '.join(repr(p) for p in args.patterns)}"
+        if args.all:
+            message = f"no open item in {scope}"
         else:
-            wanted = "has no open item"
-        print(
-            f"tick.py: nothing {wanted} in {scope} "
-            f"({len(candidates)} open item(s) there)",
-            file=sys.stderr,
-        )
+            matched = " ".join(repr(pattern) for pattern in args.patterns)
+            message = (
+                f"nothing matched {matched} in {scope} "
+                f"({len(candidates)} open item(s) there)"
+            )
+        print(f"tick.py: {message}", file=sys.stderr)
         return 1
 
     for index in chosen:
@@ -126,7 +143,11 @@ def main(argv: list[str] | None = None) -> int:
         handle.writelines(lines)
 
     left = len(open_items(lines, start, end))
-    print(f"ticked {len(chosen)} of {len(candidates)} open, {left} left in {scope}")
+    how = " (--all)" if args.all else ""
+    print(
+        f"ticked {len(chosen)} of {len(candidates)} open{how}, "
+        f"{left} left in {scope}"
+    )
     return 0
 
 

@@ -56,7 +56,9 @@ with `grep -c '^- \[ \]'`.
 Tick with `./scripts/tick.py <checklist> [--section TEXT] <pattern>...`: it
 ticks the items whose marker line contains every pattern, prints what moved,
 and exits non-zero when a pattern matches nothing, so a typo cannot pass as a
-no-op. `--list` prints what is still open in scope.
+no-op. Ticking every open item needs `--all`; an empty pattern list is a usage
+error, so a forgotten pattern cannot check off a whole spec. `--list` prints
+what is still open in scope.
 
 ## Checks
 
