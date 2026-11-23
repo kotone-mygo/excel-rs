@@ -95,9 +95,15 @@ impl NumericPrefix {
         }
     }
 
-    /// 待定數字（Esc 分派與測試查詢）。
+    /// 待定數字（測試查詢）。
+    #[cfg(test)]
     pub fn count(&self) -> Option<usize> {
         self.count
+    }
+
+    /// 是否有任何待定前綴（數字或第二鍵）；Esc 分派要先問這一題。
+    pub fn has_pending(&self) -> bool {
+        self.count.is_some() || self.key.is_some()
     }
 
     /// 丟棄全部前綴狀態。
@@ -201,11 +207,17 @@ mod tests {
     #[test]
     fn clear_drops_count_and_key() {
         let mut p = NumericPrefix::default();
+        assert!(!p.has_pending());
         p.arm(PendingKey::R);
-        p.push_digit('3');
+        assert!(p.has_pending(), "a pending second key counts");
         p.clear();
         assert_eq!(p.key(), None);
         assert_eq!(p.count(), None);
+        assert!(!p.has_pending());
+        p.push_digit('3');
+        assert!(p.has_pending(), "a pending count counts");
+        p.clear();
+        assert!(!p.has_pending());
     }
 
     #[test]

@@ -5813,7 +5813,7 @@ impl AppState {
         }
         // Esc：一次一件事（#202）——待定前綴 > Visual 選取 > 命中高亮。
         if code == KeyCode::Esc && !ctrl && !alt {
-            let had_prefix = self.prefix.count().is_some() || self.prefix.key().is_some();
+            let had_prefix = self.prefix.has_pending();
             self.prefix.clear();
             if had_prefix {
                 return false;
