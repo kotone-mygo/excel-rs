@@ -7,13 +7,23 @@ and the status line are checked against what a terminal actually shows.
 
     ./scripts/cargo.sh build
     ./scripts/pty_accept.py scripts/pty_cases/smoke.py
+    ./scripts/pty_accept.py --all scripts/pty_cases
 
 A case is a module with `def case(session, check)`: `session` sends keys and
 captures the screen, `check(name, cond)` records a PASS/FAIL and dumps the
 screen on FAIL. Start a spec's own case from `scripts/pty_cases/smoke.py`.
-A case may also define `def startup_arguments() -> list[str]`; when `--args`
-is not given, its return value is the binary's argv (so a case can write a
-fixture to a temp file before launch).
+A case may also declare its launch environment; `--size`/`--args` override:
+
+- `def startup_arguments() -> list[str]`: the binary's argv (so a case can
+  write a fixture to a temp file before launch).
+- `def startup_size() -> tuple[int, int]`: the terminal size, when a layout
+  only holds at one width.
+- `def startup_sizes() -> list[tuple[int, int]]`: several sizes; the case runs
+  once per size.
+
+A case without a size declaration runs at 100x24. `--all DIR` runs every case
+module in DIR (`*_support.py` excluded), each at its declared size and argv, so
+a full run is one command.
 
 tmux is required. `HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a temp dir,
 so a case never reads or writes the real config and log.
@@ -31,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BIN = os.path.join(ROOT, "target", "debug", "excel-rs")
@@ -236,17 +247,30 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Drive the real TUI in a terminal and assert what it renders."
     )
-    parser.add_argument("case", help="case module defining case(session, check)")
+    parser.add_argument(
+        "case", nargs="*", help="case module(s) defining case(session, check)"
+    )
+    parser.add_argument(
+        "--all",
+        metavar="DIR",
+        help="run every case module in DIR (each at its declared size and argv)",
+    )
     parser.add_argument(
         "--bin", default=DEFAULT_BIN, help="binary to drive (default: target/debug/excel-rs)"
     )
     parser.add_argument(
-        "--size", type=parse_size, default=DEFAULT_SIZE, help="terminal size WxH (default: 100x24)"
+        "--size",
+        type=parse_size,
+        default=None,
+        help=(
+            "terminal size WxH; overrides the case's startup_size(s) "
+            "(default: the case's, else 100x24)"
+        ),
     )
     parser.add_argument(
         "--args",
         default="",
-        help="arguments passed to the binary (default: the case's startup_arguments)",
+        help="arguments passed to the binary; overrides the case's startup_arguments",
     )
     parser.add_argument(
         "--ready",
@@ -256,26 +280,77 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--keep",
         action="store_true",
-        help="leave the tmux session running and print how to attach",
+        help="leave the tmux session running and print how to attach (single run only)",
     )
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    module = load_case(args.case)
-    case = module.case
-    arguments = shlex.split(args.args)
+def collect_cases(args: argparse.Namespace) -> list[str]:
+    """The case modules to run: the positional ones, or every module in --all."""
+    if args.all:
+        if args.case:
+            raise SystemExit("give either case modules or --all DIR, not both")
+        directory = args.all
+        if not os.path.isdir(directory):
+            raise SystemExit(f"not a directory: {directory}")
+        paths = sorted(
+            os.path.join(directory, name)
+            for name in os.listdir(directory)
+            if name.endswith(".py")
+            and not name.endswith("_support.py")
+            and not name.startswith("_")
+        )
+        if not paths:
+            raise SystemExit(f"no case modules in {directory}")
+        return paths
+    if not args.case:
+        raise SystemExit("give a case module, or --all DIR")
+    return list(args.case)
+
+
+def case_sizes(module, explicit: tuple[int, int] | None) -> list[tuple[int, int]]:
+    """The terminal sizes to run a case at: `--size`, else the case's declaration."""
+    if explicit is not None:
+        return [explicit]
+    plural = getattr(module, "startup_sizes", None)
+    declared = list(plural()) if callable(plural) else None
+    if declared is None:
+        single = getattr(module, "startup_size", None)
+        declared = [single()] if callable(single) else [DEFAULT_SIZE]
+    sizes = []
+    for pair in declared:
+        try:
+            width, height = (int(part) for part in pair)
+        except (TypeError, ValueError):
+            raise SystemExit(
+                f"bad startup size {pair!r}; expected (width, height)"
+            ) from None
+        if width <= 0 or height <= 0:
+            raise SystemExit(f"bad startup size {pair!r}; expected positive")
+        sizes.append((width, height))
+    return sizes
+
+
+def case_arguments(module, explicit: str) -> list[str]:
+    """The binary's argv: `--args`, else the case's startup_arguments."""
+    arguments = shlex.split(explicit)
     if not arguments:
         startup = getattr(module, "startup_arguments", None)
         if callable(startup):
             arguments = [str(argument) for argument in startup()]
+    return arguments
+
+
+def run_once(
+    module, size: tuple[int, int], arguments: list[str], options: argparse.Namespace
+) -> tuple[list[str], list[str]]:
+    """Run one case at one size; return (passed, failed) check names."""
     session = Session(
-        binary=args.bin,
-        size=args.size,
+        binary=options.bin,
+        size=size,
         arguments=arguments,
-        ready=args.ready,
-        keep=args.keep,
+        ready=options.ready,
+        keep=options.keep,
     )
     passed: list[str] = []
     failed: list[str] = []
@@ -292,21 +367,69 @@ def main(argv: list[str] | None = None) -> int:
 
     session.start()
     try:
-        case(session, check)
+        module.case(session, check)
+    except Exception as error:  # a broken case must not abort a batch run
+        failed.append(f"case raised {type(error).__name__}: {error}")
+        traceback.print_exc()
     finally:
-        if args.keep:
+        if options.keep:
             print(f"\ntmux session left running: tmux attach -t {session.name}")
             print(f"isolated HOME: {session.home}")
         else:
             session.close()
+    return passed, failed
 
-    print()
-    if failed:
-        print(f"FAILED: {len(failed)} of {len(passed) + len(failed)} check(s)")
-        for name in failed:
-            print(f"  - {name}")
+
+def main(argv: list[str] | None = None) -> int:
+    # Keep batch output in order under a pipe (CI); stderr is unbuffered.
+    sys.stdout.reconfigure(line_buffering=True)
+    args = parse_args(argv)
+    runs: list[tuple[str, tuple[int, int], object]] = []
+    for path in collect_cases(args):
+        module = load_case(path)
+        for size in case_sizes(module, args.size):
+            runs.append((path, size, module))
+    if args.keep and len(runs) != 1:
+        raise SystemExit(f"--keep needs exactly one run; this is {len(runs)}")
+    if not runs:
+        raise SystemExit("nothing to run")
+
+    started = time.monotonic()
+    total_passed = 0
+    failures: list[tuple[str, tuple[int, int], list[str]]] = []
+    arguments: dict[str, list[str]] = {}
+    for path, size, module in runs:
+        if len(runs) > 1:
+            print(f"\n== {path} ({size[0]}x{size[1]})")
+        # Resolve argv right before the run: `startup_arguments` may write a
+        # fixture that its module hands to `case()` through a global (see
+        # csv_encoding_support.FIXTURE), so resolving every case up front would
+        # leave the earlier cases pointing at the last fixture.
+        if path not in arguments:
+            arguments[path] = case_arguments(module, args.args)
+        passed, failed = run_once(module, size, arguments[path], args)
+        total_passed += len(passed)
+        print()
+        if failed:
+            failures.append((path, size, failed))
+            print(f"FAILED: {len(failed)} of {len(passed) + len(failed)} check(s)")
+            for name in failed:
+                print(f"  - {name}")
+        else:
+            print(f"OK: {len(passed)} check(s) passed")
+
+    if len(runs) == 1 and not failures:
+        return 0
+    elapsed = time.monotonic() - started
+    failed_checks = sum(len(failed) for _, _, failed in failures)
+    print(
+        f"\n== {len(runs)} run(s) in {elapsed:.0f}s: "
+        f"{total_passed} check(s) passed, {failed_checks} failed"
+    )
+    if failures:
+        for path, size, _ in failures:
+            print(f"  - {path} ({size[0]}x{size[1]})")
         return 1
-    print(f"OK: {len(passed)} check(s) passed")
     return 0
 
 

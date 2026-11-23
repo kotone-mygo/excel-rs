@@ -1,12 +1,18 @@
 """The ? / :help key directory through a real terminal.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py scripts/pty_cases/help_overlay.py --size 80x24
-    ./scripts/pty_accept.py scripts/pty_cases/help_overlay.py --size 70x24
+    ./scripts/pty_accept.py scripts/pty_cases/help_overlay.py
 
-Checks the frame title, the fixed legend, group headers, the right-edge `V`
-badge, `gg`/`G`, and the narrow-window `h`/`l` behaviour. `TestBackend` cannot
-see truncation, folding or the fixed badge column; this case reads the pane.
+An 80x24 or 70x24 directory clamps its description column, which is the layout
+this case pins: the badge falls back to the frame's right edge, the description
+truncates with `…`, and `h`/`l` scroll only that column. `startup_sizes()`
+declares both sizes, so a bare run (and `--all`) covers them; a wider terminal
+lays the badge out after the description instead and its own checks would not
+hold, hence no 100x24 run here.
+
+Checks the frame title, the fixed legend, group headers, the badge column,
+`gg`/`G`, and the narrow-window `h`/`l` behaviour. `TestBackend` cannot see
+truncation, folding or the fixed badge column; this case reads the pane.
 """
 
 import time
@@ -20,6 +26,14 @@ def row_with(screen, *needles):
     return None
 
 
+def entry_row(screen, key):
+    """The directory row whose frozen key column is `key`, or None."""
+    for line in screen.lines:
+        if line.startswith(f"│  {key} "):
+            return line
+    return None
+
+
 def g_equals_row(screen):
     """The `g=` directory row (its frozen key column survives h/l)."""
     for line in screen.lines:
@@ -28,12 +42,20 @@ def g_equals_row(screen):
     return None
 
 
-def right_edge(line):
-    """The character just inside the right border (badge column)."""
-    line = line.rstrip()
-    if line.endswith("│"):
-        return line[-2]
-    return line[-1] if line else ""
+def badge_tail(line):
+    """From a row's `V` badge to the right border, or None without a badge."""
+    if "V" not in line:
+        return None
+    return line[line.rindex("V"):]
+
+
+# Rows whose description has no `V`, so `rindex("V")` is the badge, not `Vim`.
+BADGE_KEYS = ("hjkl", "gg", "G", "0", "$", "b")
+
+
+def startup_sizes():
+    """Both narrow sizes: the clamped layout is what this case pins."""
+    return [(80, 24), (70, 24)]
 
 
 def case(s, check):
@@ -64,12 +86,29 @@ def case(s, check):
         screen,
     )
 
-    hjkl = row_with(screen, "hjkl", "移動")
-    arrows = row_with(screen, "方向鍵", "移動")
-    check("hjkl carries the right-edge V badge", hjkl is not None and right_edge(hjkl) == "V", screen)
+    hjkl = entry_row(screen, "hjkl")
+    arrows = entry_row(screen, "方向鍵")
+    hjkl_tail = badge_tail(hjkl) if hjkl is not None else None
+    tails = [
+        badge_tail(row)
+        for row in (entry_row(screen, key) for key in BADGE_KEYS)
+        if row is not None
+    ]
+    check(
+        "hjkl carries a V badge",
+        hjkl_tail is not None and hjkl_tail.strip(" │") == "V",
+        screen,
+    )
     check(
         "switch-independent keys have a blank badge",
-        arrows is not None and right_edge(arrows) == " ",
+        arrows is not None and not arrows.rstrip("│ ").endswith("V"),
+        screen,
+    )
+    check(
+        "every Vim-only row in the group shares one badge column",
+        len(tails) == len(BADGE_KEYS)
+        and all(tail is not None for tail in tails)
+        and len(set(tails)) == 1,
         screen,
     )
     check("footer renders", "滾輪捲動" in text, screen)
@@ -98,6 +137,7 @@ def case(s, check):
         g_row is not None and "自動適寬" in g_row,
         screen,
     )
+    badge_before = badge_tail(g_row) if g_row is not None else None
     for _ in range(18):
         s.keys("l")
     screen = s.screen()
@@ -110,7 +150,9 @@ def case(s, check):
     )
     check(
         "badge does not move with l",
-        g_row is not None and right_edge(g_row) == "V",
+        badge_before is not None
+        and g_row is not None
+        and badge_tail(g_row) == badge_before,
         screen,
     )
     for _ in range(20):

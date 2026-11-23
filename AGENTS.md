@@ -50,6 +50,9 @@ the harness may export a read-only `CARGO_TARGET_DIR`, and a bare `cargo` then
 dies at the build lock. When `~/.cargo` is read-only, cargo falls back to the
 repo's `.cargo-home` (see `scripts/env.sh`).
 
+`./scripts/check_pty.sh` runs every rendered-screen case (tmux, ~6 min); CI
+runs it, the hook does not.
+
 ## Release
 
 Follow `docs/release.md`. Tag-driven releases build a draft first; do not

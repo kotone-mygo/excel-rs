@@ -65,13 +65,21 @@ The rule is in `AGENTS.md` § Checks. If hooks are not active in a clone, run
 
 ## Rendered-screen acceptance
 
-`TestBackend` assertions cannot see layout, wrap, spill or overlay bugs.
-`./scripts/pty_accept.py <case>` drives the debug binary in tmux and checks the
-captured pane; start a case from `scripts/pty_cases/smoke.py`, and read the
-screen with its `cell`/`row`/`status`/`columns` helpers.
+`TestBackend` assertions cannot see layout, wrap, spill, overlay or cursor bugs.
+`./scripts/check_pty.sh` builds the debug binary and drives **every** case in
+`scripts/pty_cases/` in tmux (about six minutes); CI runs it, the pre-commit
+hook does not. A single case is `./scripts/pty_accept.py <case>`; start one from
+`scripts/pty_cases/smoke.py`, and read the pane with its
+`cell`/`row`/`status`/`columns` helpers.
 
-Run it before closing a spec that changes what the terminal draws, and cite the
-case path from the ADR's acceptance note.
+A case declares its own launch environment so a batch run needs nothing
+remembered: `startup_size()`/`startup_sizes()` for a terminal width whose
+layout it pins, and `startup_arguments()` for a fixture. `--size`/`--args`
+override them for one-off debugging.
+
+Run `./scripts/check_pty.sh` before closing a spec that changes what the
+terminal draws, and cite the case path from the ADR's acceptance note. A case
+that only holds at one width says so in `startup_sizes()`, not in ADR prose.
 
 ## Landing the spec
 

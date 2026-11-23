@@ -7,7 +7,7 @@ fixture and the decoded-row assertions are shared with the `--encoding=big5`
 case in `csv_encoding_cli_eq.py`.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding_cli.py
+    ./scripts/pty_accept.py scripts/pty_cases/csv_encoding_cli.py
 """
 
 import os
@@ -16,6 +16,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import csv_encoding_support as support
+
+
+def startup_size():
+    """The documented acceptance width for this case."""
+    return (160, 24)
 
 
 def startup_arguments():

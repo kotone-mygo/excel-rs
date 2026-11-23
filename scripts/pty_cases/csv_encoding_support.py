@@ -9,7 +9,7 @@ The fixture is written with Python's Big5 codec to a temp file before launch,
 so no binary fixture is committed.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding_cli.py
+    ./scripts/pty_accept.py scripts/pty_cases/csv_encoding_cli.py
 """
 
 import atexit

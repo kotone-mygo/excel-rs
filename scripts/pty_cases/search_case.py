@@ -4,10 +4,15 @@ The behaviour tests pin the toggle logic; this pins what the terminal draws:
 the `[aa]`/`[Aa]` indicator, the `(aa) 1/3` hit message and the `Alt+C` help row.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py --size 120x90 scripts/pty_cases/search_case.py
+    ./scripts/pty_accept.py scripts/pty_cases/search_case.py
 """
 
 import time
+
+
+def startup_size():
+    """The documented acceptance width for this case."""
+    return (120, 90)
 
 
 def case(s, check):

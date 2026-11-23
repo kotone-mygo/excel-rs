@@ -15,3 +15,17 @@ jobs:
           components: rustfmt, clippy
       - name: checks
         run: ./scripts/check.sh
+
+  pty:
+    # Rendered-screen acceptance: cargo test cannot see layout, wrap, spill,
+    # overlays or the cursor, so the PTY cases run here on the real binary.
+    # `needs` keeps six minutes of tmux off a red tree.
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: tmux
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y tmux
+      - name: rendered-screen cases
+        run: ./scripts/check_pty.sh

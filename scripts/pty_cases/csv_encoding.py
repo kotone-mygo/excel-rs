@@ -8,7 +8,7 @@ notice). The grid must show decoded CJK in both cases. The fixture and the
 decoded-row assertions live in `csv_encoding_support.py`.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py --size 160x24 scripts/pty_cases/csv_encoding.py
+    ./scripts/pty_accept.py scripts/pty_cases/csv_encoding.py
 """
 
 import os
@@ -18,6 +18,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import csv_encoding_support as support
+
+
+def startup_size():
+    """The documented acceptance width for this case."""
+    return (160, 24)
 
 
 def startup_arguments():

@@ -55,11 +55,7 @@
 - [ ] 解開後 `excel-rs --version` 等於 tag；`--help` 的格式清單與 README 一致。
 - [ ] 用**解開的 binary**（不是 `target/debug`）跑：
 
-      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/smoke.py
-      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/autosave_crash_recovery.py
-      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_disclosure.py
-      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/save_disclosure_degraded.py
-      ./scripts/pty_accept.py --bin <dir>/excel-rs scripts/pty_cases/merged_regions.py
+      ./scripts/check_pty.sh --bin <dir>/excel-rs
 
 - [ ] 手動：開一個有樣式／合併的 xlsx，第一次 `:w` 看到來源的存檔揭露（重建
       版；文案不再說合併不保留），第二次存檔，重開確認值、公式與合併都在；

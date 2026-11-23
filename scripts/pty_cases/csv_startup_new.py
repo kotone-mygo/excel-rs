@@ -6,7 +6,7 @@ nothing is written until `:w`, the written file is UTF-8 without a BOM, and a
 second launch with the now-existing file reopens the value.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py --size 120x24 scripts/pty_cases/csv_startup_new.py
+    ./scripts/pty_accept.py scripts/pty_cases/csv_startup_new.py
 """
 
 import os
@@ -18,6 +18,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autosave_support as support
 
 CSV = ""
+
+
+def startup_size():
+    """The documented acceptance width for this case."""
+    return (120, 24)
 
 
 def startup_arguments():

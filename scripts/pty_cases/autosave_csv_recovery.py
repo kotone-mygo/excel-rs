@@ -7,7 +7,7 @@ pending for `d` to decode the grid. The second document exercises `r` on a CSV
 target: the recovered xlsx content is shown with the read-only save hint.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py --size 160x24 scripts/pty_cases/autosave_csv_recovery.py
+    ./scripts/pty_accept.py scripts/pty_cases/autosave_csv_recovery.py
 """
 
 import os
@@ -20,6 +20,11 @@ import autosave_support as support
 
 CSV = ""
 RECOVER_CSV = ""
+
+
+def startup_size():
+    """The documented acceptance width for this case."""
+    return (160, 24)
 
 
 def startup_arguments():

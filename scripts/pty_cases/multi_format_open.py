@@ -5,13 +5,22 @@ a real terminal draws: a committed `.xls` opened from the positional argument,
 the read-only notice, a known cell, and the refusal to save back to `.xls`.
 
     ./scripts/cargo.sh build
-    ./scripts/pty_accept.py scripts/pty_cases/multi_format_open.py --size 120x90 \
-    --args tests/fixtures/xls/types.xls
+    ./scripts/pty_accept.py scripts/pty_cases/multi_format_open.py
 """
 
 import time
 
 FIXTURE = "tests/fixtures/xls/types.xls"
+
+
+def startup_size():
+    """The fixture is wide; the read-only notice needs the columns."""
+    return (120, 90)
+
+
+def startup_arguments():
+    """Open the committed .xls fixture from the positional argument."""
+    return [FIXTURE]
 
 
 def case(s, check):
