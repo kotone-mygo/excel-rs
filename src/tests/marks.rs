@@ -1161,11 +1161,8 @@ fn marks_preview_yields_to_the_list_in_short_windows() {
 fn help_directory_lists_mark_keys_and_commands() {
     // #197 新增「清空並編輯」條目；#198 再補凍結兩條；#199 併入 `:help`
     // 並補一覽內與當機還原群；#200 再補 `:bg`、#201 再補 `:fg`、#202 再補
-    // 清除命中高亮，目錄共 100 條、115 行。
-    assert_eq!(crate::vim::help_entries().len(), 100);
-    assert_eq!(crate::ui::help_total_lines(), 115);
-
-    let mut h = Harness::new(120, 118);
+    // 清除命中高亮。目錄總數與行數由 `vim`／`ui` 的 golden 各自釘一次。
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();

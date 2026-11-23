@@ -2431,7 +2431,7 @@ fn help_directory_and_colon_help_list_the_merge_actions() {
         );
     }
 
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     h.render();
     let text = h.buffer_text();

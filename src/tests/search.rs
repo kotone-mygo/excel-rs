@@ -314,7 +314,7 @@ fn set_case_sets_mode_without_refinding_or_moving_cursor() {
 #[test]
 fn colon_help_mentions_case_setting() {
     // #122／#199：`:help` 開的一覽列出 `:set case` 與 `Alt+C` 替代鍵。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     assert!(h.state.help_visible());
     assert_eq!(h.state.status(), None);
@@ -392,27 +392,13 @@ fn case_insensitive_search_follows_unicode_lowercase_boundaries() {
 
 #[test]
 fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
-    // #199／#200／#201／#202：八群 100 條、115 行；120×90 扣邊框、圖例與 footer 後
-    // 內容可見 86 行，捲動 29 行到底要能看到最後的 `Alt+C` 與清除命中高亮。
-    assert_eq!(
-        crate::vim::help_entries().len(),
-        100,
-        "directory must have 100 entries"
-    );
-    assert_eq!(
-        crate::ui::help_total_lines(),
-        115,
-        "8 groups + 100 entries + 7 blank separators"
-    );
+    // #199／#200／#201／#202：120×90 扣邊框、圖例與 footer 後內容可見 86 行；
+    // 目錄比這長，捲到底要能看到最後的 `Alt+C` 與清除命中高亮。目錄總數與
+    // 行數由 `vim`／`ui` 的 golden 各自釘一次。
     assert_eq!(
         crate::ui::help_content_lines(90, 118),
         86,
         "120x90 shows 86 content lines after the fixed legend"
-    );
-    assert_eq!(
-        crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118)),
-        29,
-        "the directory overflows 120x90 by twenty-nine lines"
     );
     let alt_c: Vec<_> = crate::vim::help_entries()
         .iter()

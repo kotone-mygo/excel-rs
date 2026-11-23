@@ -638,7 +638,7 @@ fn colon_help_opens_the_overlay_with_the_save_rule_legend() {
 #[test]
 fn colon_help_overlay_lists_the_encoding_forms() {
     // #140／#199：`:help` 開的一覽把 `++enc=` 寫進 :e／:w／:wq 條目。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     h.render();
     let text = compact(&h.buffer_text());
@@ -658,7 +658,7 @@ fn colon_help_overlay_lists_the_encoding_forms() {
 fn colon_help_explains_autosave_and_recovery_in_the_overlay() {
     // #156／#199：自動暫存與當機還原三選（r／d／s）都在一覽裡；`:help`
     // 不再有狀態列摘要。
-    let mut h = Harness::new(120, 119);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     h.render();
     let text = compact(&h.buffer_text());
@@ -829,7 +829,7 @@ fn colon_w_failed_save_keeps_the_error_status() {
 #[test]
 fn colon_help_overlay_lists_commands() {
     // #199：`:help` 開的一覽列出命令區代表條目，並說明 `:g=` 的作用範圍。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     assert!(h.state.help_visible());
     assert_eq!(h.state.status(), None);

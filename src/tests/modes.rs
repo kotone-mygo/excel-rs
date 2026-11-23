@@ -74,7 +74,7 @@ fn colon_set_usage_error_names_vim_and_mouse() {
 #[test]
 fn colon_help_mentions_mouse_setting() {
     // #104／#199：`:help` 開的一覽列出 `:set mouse`，且 `:set vim` 不消失。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     assert!(h.state.help_visible());
     assert_eq!(h.state.status(), None);

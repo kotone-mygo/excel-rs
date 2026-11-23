@@ -355,7 +355,7 @@ fn colon_sheetmove_noop_and_bad_arguments_leave_history_unchanged() {
 #[test]
 fn colon_sheet_commands_appear_in_help_overlay() {
     // #80／#199：工作表命令在 `:help` 開的一覽裡，`?` 也顯示同一份目錄。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     assert!(h.state.help_visible());
     assert_eq!(h.state.status(), None);

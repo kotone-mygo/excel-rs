@@ -40,6 +40,16 @@ impl Harness {
         Self::build(width, height, AppState::with_defaults())
     }
 
+    /// 一覽測試用的 harness：120 欄，高度剛好放得下整份目錄。
+    ///
+    /// 高度由 [`crate::ui::help_total_lines`] 推導（內容列加上框、下框、圖例
+    /// 與 footer 共 4 列），所以目錄加一條時不必再手改任何測試的高度。
+    pub fn help_overlay() -> Self {
+        let height = u16::try_from(crate::ui::help_total_lines() + 4)
+            .expect("the help directory fits in a u16");
+        Self::new(120, height)
+    }
+
     /// 建立 harness，啟動時狀態列帶一則警告（例如 `Config` 解析失敗）。
     pub fn with_status(width: u16, height: u16, message: impl Into<String>) -> Self {
         Self::build(

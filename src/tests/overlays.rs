@@ -19,8 +19,8 @@ fn row_inner(h: &Harness, y: u16) -> String {
 }
 
 /// 一覽內容列中，同時含 `key` 與 `action` 的畫面列（找不到即失敗）。
-fn help_entry_row(h: &Harness, height: u16, key: &str, action: &str) -> u16 {
-    (0..height)
+fn help_entry_row(h: &Harness, key: &str, action: &str) -> u16 {
+    (0..h.terminal.backend().buffer().area.height)
         .find(|&y| {
             let row = screen_row(h, y);
             row.contains(key) && row.contains(action)
@@ -87,16 +87,16 @@ fn help_overlay_opens_in_normal_with_legend_groups_and_vim_badge() {
     );
     // `V` 徽章在說明欄之後；80 欄時 Normal 的說明欄被夾到右緣，徽章仍
     // 可見：hjkl 需 Vim，方向鍵開關無關。
-    let hjkl_y = help_entry_row(&h, 24, "hjkl", "移動");
+    let hjkl_y = help_entry_row(&h, "hjkl", "移動");
     assert_eq!(badge_at(&h, hjkl_y), 'V', "hjkl must carry the V badge");
-    let arrow_y = help_entry_row(&h, 24, "方向鍵", "移動");
+    let arrow_y = help_entry_row(&h, "方向鍵", "移動");
     assert_eq!(
         badge_at(&h, arrow_y),
         ' ',
         "arrow keys are switch-independent"
     );
     // 同一群的動作與說明逐欄對齊。
-    let gg_y = help_entry_row(&h, 24, "gg", "到頂");
+    let gg_y = help_entry_row(&h, "gg", "到頂");
     let action_x = text_x(&h, hjkl_y, "移動").expect("hjkl action");
     assert_eq!(
         text_x(&h, gg_y, "到頂"),
@@ -152,7 +152,7 @@ fn help_overlay_documents_explicit_encoding_on_w_and_wq_entries() {
         "the :e! forcing hint must stay"
     );
 
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     h.render();
     let text = compact(&h.buffer_text());
@@ -324,15 +324,13 @@ fn help_overlay_toggle_is_readonly() {
 #[test]
 fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
     // #199／#202 主切面之二：八群全量、群序、組合鍵、右緣 `V` 徽章與群間
-    // 空行；120×119 的內容預算剛好容納 115 列（8 群＋100 條＋7 空行）。
-    let mut h = Harness::new(120, 119);
+    // 空行；harness 高度由目錄推導，整份一覽都在畫面上。
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
-    assert_eq!(crate::vim::help_entries().len(), 100);
-    assert_eq!(crate::ui::help_total_lines(), 115);
     let mut last = None;
     for group in crate::vim::HELP_GROUPS {
         let needle = compact(&format!("▍ {group}"));
@@ -347,11 +345,14 @@ fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
         }
         last = Some(at);
     }
-    // 群間空行恰好 7 個，且不連續。
-    let blanks: Vec<u16> = (2..117).filter(|&y| row_inner(&h, y).is_empty()).collect();
+    // 群間空行數恰為群數減一，且不連續。
+    let height = h.terminal.backend().buffer().area.height;
+    let blanks: Vec<u16> = (2..height)
+        .filter(|&y| row_inner(&h, y).is_empty())
+        .collect();
     assert_eq!(
         blanks.len(),
-        7,
+        crate::vim::HELP_GROUPS.len() - 1,
         "one blank row between eight groups:\n{text}"
     );
     assert!(
@@ -374,9 +375,9 @@ fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
         "80/120-column windows must not truncate:\n{text}"
     );
     // 徽章：命令區的 `Alt+C` 需 Vim；`:help` 開關無關。
-    let alt_c_y = help_entry_row(&h, 119, "Alt+C", "大小寫切換");
+    let alt_c_y = help_entry_row(&h, "Alt+C", "大小寫切換");
     let badge_x = last_symbol_x(&h, alt_c_y, "V").expect("Alt+C must carry the V badge");
-    let help_y = help_entry_row(&h, 119, ":help", "按鍵一覽");
+    let help_y = help_entry_row(&h, ":help", "按鍵一覽");
     assert_eq!(
         symbol_at(&h, badge_x, help_y),
         " ",
@@ -609,9 +610,9 @@ fn help_opens_with_vim_off_and_marks_vim() {
         compact_text.contains(&compact("V＝需 Vim，空白＝開關無關")),
         "help must keep the badge legend:\n{text}"
     );
-    let hjkl_y = help_entry_row(&h, 24, "hjkl", "移動");
+    let hjkl_y = help_entry_row(&h, "hjkl", "移動");
     let badge_x = last_symbol_x(&h, hjkl_y, "V").expect("hjkl must carry the V badge");
-    let arrow_y = help_entry_row(&h, 24, "方向鍵", "移動");
+    let arrow_y = help_entry_row(&h, "方向鍵", "移動");
     assert_eq!(
         symbol_at(&h, badge_x, arrow_y),
         " ",
@@ -749,7 +750,7 @@ fn help_overlay_freezes_key_and_action_columns_while_the_description_scrolls() {
         h.press(KeyCode::Char('j'));
     }
     h.render();
-    let y = help_entry_row(&h, 24, "g=", "自動適寬");
+    let y = help_entry_row(&h, "g=", "自動適寬");
     let action_x = text_x(&h, y, "自動適寬").expect("g= action");
     let before = screen_row(&h, y);
     assert!(
@@ -803,7 +804,7 @@ fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
         h.press(KeyCode::Char('j'));
     }
     h.render();
-    let y = help_entry_row(&h, 24, "g=", "自動適寬");
+    let y = help_entry_row(&h, "g=", "自動適寬");
     let top = h.buffer_text();
     // l 一次一欄；夾取。
     h.press(KeyCode::Char('l'));
@@ -1152,11 +1153,43 @@ fn help_overlay_legend_folds_into_two_rows_below_sixty_eight_columns() {
 }
 
 #[test]
+fn help_overlay_harness_shows_every_directory_entry() {
+    // `Harness::help_overlay()` 的高度推導自 `help_total_lines()`；這條釘住
+    // 「整份目錄都在畫面上」。推導錯了，其他一覽測試只會安靜地少看最後幾列
+    // ——#200／#201 就是手改高度改到漏看。
+    let mut h = Harness::help_overlay();
+    h.press(KeyCode::Char('?'));
+    h.render();
+    let text = h.buffer_text();
+    // 條目列縮排 2；群間空行同樣縮排但框內全空，不算條目。
+    let rendered = text
+        .lines()
+        .filter(|line| line.starts_with("│  "))
+        .filter(|line| {
+            !line
+                .trim_start_matches('│')
+                .trim_end_matches('│')
+                .trim()
+                .is_empty()
+        })
+        .count();
+    assert_eq!(
+        rendered,
+        crate::vim::help_entries().len(),
+        "every entry must be on screen at the harness height"
+    );
+    assert!(
+        compact(&text).contains(&compact("滾輪捲動")),
+        "the footer must fit under the last row"
+    );
+}
+
+#[test]
 fn help_overlay_aligns_columns_and_badges_per_group() {
     // #199 follow-up：每群自成一張表——按鍵、動作、說明、徽章四欄對齊；
     // 寬終端下說明欄取該群最寬說明，`V` 徽章緊接在說明欄之後（不再貼齊
     // 畫面右緣），各群的欄寬互不相干。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     h.render();
     assert_eq!(
@@ -1175,8 +1208,8 @@ fn help_overlay_aligns_columns_and_badges_per_group() {
     };
 
     // Normal 導覽：hjkl 與 gg 的動作、說明起點相同，徽章同一欄。
-    let hjkl_y = help_entry_row(&h, 116, "hjkl", "移動");
-    let gg_y = help_entry_row(&h, 116, "gg", "到頂");
+    let hjkl_y = help_entry_row(&h, "hjkl", "移動");
+    let gg_y = help_entry_row(&h, "gg", "到頂");
     let action_x = text_x(&h, hjkl_y, "移動").expect("hjkl action");
     assert_eq!(
         text_x(&h, gg_y, "到頂"),
@@ -1196,17 +1229,17 @@ fn help_overlay_aligns_columns_and_badges_per_group() {
         "the badge column must follow the group description column"
     );
     assert_eq!(last_symbol_x(&h, gg_y, "V"), Some(badge_x));
-    let arrow_y = help_entry_row(&h, 116, "方向鍵", "移動");
+    let arrow_y = help_entry_row(&h, "方向鍵", "移動");
     assert_eq!(symbol_at(&h, badge_x, arrow_y), " ");
 
     // Visual 群自成一張表：動作欄比 Normal 寬，徽章跟著自己的說明欄。
-    let v_y = help_entry_row(&h, 116, "v", "進入/退出 Visual");
+    let v_y = help_entry_row(&h, "v", "進入/退出 Visual");
     let vis_action_x = text_x(&h, v_y, "進入/退出 Visual").expect("Visual action");
     assert_ne!(
         vis_action_x, action_x,
         "each group sizes its own action column"
     );
-    let m_y = help_entry_row(&h, 116, "M", "合併／取消合併");
+    let m_y = help_entry_row(&h, "M", "合併／取消合併");
     assert_eq!(
         text_x(&h, m_y, "合併／取消合併"),
         Some(vis_action_x),
@@ -1236,7 +1269,7 @@ fn help_overlay_truncates_only_the_description_column_at_eighty_columns() {
     h.press(KeyCode::Char('?'));
     h.render();
     assert_eq!(h.state.help_h_limit(), 8);
-    let w_y = help_entry_row(&h, 24, "w", "下個詞首");
+    let w_y = help_entry_row(&h, "w", "下個詞首");
     let action_x = text_x(&h, w_y, "下個詞首").expect("w action");
     let badge_x = last_symbol_x(&h, w_y, "V").expect("w badge");
     let row = screen_row(&h, w_y);
@@ -1271,7 +1304,7 @@ fn help_overlay_truncates_only_the_description_column_at_eighty_columns() {
         h.press(KeyCode::Char('j'));
     }
     h.render();
-    let g_y = help_entry_row(&h, 24, "g=", "自動適寬");
+    let g_y = help_entry_row(&h, "g=", "自動適寬");
     assert!(
         screen_row(&h, g_y).contains('…'),
         "the g= description must truncate at 80 columns"
@@ -1781,7 +1814,7 @@ fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
         f1[0].desc
     );
 
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();

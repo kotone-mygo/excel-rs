@@ -85,7 +85,7 @@ fn freeze_usage_error_is_reported() {
 #[test]
 fn help_mentions_the_freeze_command() {
     // #198／#199：`:help` 開的一覽列 `:freeze` 與 `:freeze off`。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     assert!(h.state.help_visible());
     assert_eq!(h.state.status(), None);
@@ -141,7 +141,7 @@ fn help_overlay_lists_both_freeze_commands() {
         assert!(entry.action.contains("凍結"), "action names the feature");
         assert!(!entry.desc.is_empty(), "each entry carries a description");
     }
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
     assert!(h.state.help_visible());
     h.render();

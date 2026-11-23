@@ -480,7 +480,7 @@ fn dot_reports_nothing_to_repeat_after_a_first_fill() {
 #[test]
 fn help_lists_fill_and_the_colon_command() {
     // US25／#199：一覽的 Visual 群有 `f`，並以 `:fill` 指引命令列。
-    let mut listed = Harness::new(120, 116);
+    let mut listed = Harness::help_overlay();
     listed.press(KeyCode::Char('?'));
     listed.render();
     let text = compact(&listed.buffer_text());
@@ -494,7 +494,7 @@ fn help_lists_fill_and_the_colon_command() {
     );
 
     // `:help` 開同一個一覽，不產生狀態列摘要。
-    let mut summary = Harness::new(120, 116);
+    let mut summary = Harness::help_overlay();
     assert!(!type_cmd(&mut summary, "help"));
     assert!(summary.state.help_visible());
     assert_eq!(summary.state.status(), None);

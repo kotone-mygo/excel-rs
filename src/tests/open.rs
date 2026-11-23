@@ -3297,7 +3297,7 @@ fn colon_new_guards_dirty_and_bang_replaces_keeping_session_state() {
 #[test]
 fn colon_new_appears_in_help_and_overlay() {
     // #92／#199：`:help` 與 `?` 都開同一份目錄，命令區列出 `:new`。
-    let mut h = Harness::new(120, 116);
+    let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
     assert!(h.state.help_visible());
     assert_eq!(h.state.status(), None);
