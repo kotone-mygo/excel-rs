@@ -6,6 +6,7 @@
 use crossterm::event::{KeyCode, MouseEventKind};
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 
 /// 畫面某個資料列的完整文字（不含列號 gutter 之後的裁切）。
 fn grid_line(h: &Harness, y: u16) -> String {
@@ -87,7 +88,7 @@ fn help_mentions_the_freeze_command() {
     // #198／#199：`:help` 開的一覽列 `:freeze` 與 `:freeze off`。
     let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), None);
     h.render();
     let text = compact(&h.buffer_text());
@@ -143,7 +144,7 @@ fn help_overlay_lists_both_freeze_commands() {
     }
     let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     assert!(

@@ -13,6 +13,7 @@ use rust_xlsxwriter::{Format, Workbook as XlsxWorkbook};
 use crate::model::MergeRect;
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- fixture（#168）：rust_xlsxwriter 現場產生含合併的 xlsx ----
@@ -2452,7 +2453,7 @@ fn help_directory_and_colon_help_list_the_merge_actions() {
 
     // `:help` 開同一個一覽，狀態列不多訊息。
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), None);
     h.render();
     let text = compact(&h.buffer_text());

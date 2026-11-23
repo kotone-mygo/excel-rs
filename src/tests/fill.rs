@@ -10,6 +10,7 @@ use crate::model::{Cell, Value};
 use crate::test_support::{
     Harness, compact, left_click, left_drag, left_up, put_cell, screen_cell, select_rect, type_cmd,
 };
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 填滿：數字、日期與公式數列（#194） ----
@@ -496,7 +497,7 @@ fn help_lists_fill_and_the_colon_command() {
     // `:help` 開同一個一覽，不產生狀態列摘要。
     let mut summary = Harness::help_overlay();
     assert!(!type_cmd(&mut summary, "help"));
-    assert!(summary.state.help_visible());
+    assert_eq!(summary.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(summary.state.status(), None);
     summary.render();
     assert!(

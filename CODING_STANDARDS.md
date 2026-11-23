@@ -271,6 +271,45 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   The highlight changes no text, width, wrap, spill or in-cell scroll
   behaviour.
 
+## Overlay (`src/overlay.rs`)
+
+- One protocol owns every full-screen overlay (help, formula cheat sheet, marks
+  list): open state, prior-interaction snapshot, offsets, the list cursor,
+  per-frame geometry and clamping, keys and the wheel. `AppState` keeps one
+  `overlay: Overlay` field; never re-derive "which overlay is open" from
+  booleans, and never add a second `*_visible` flag.
+- An overlay's differences are data: one `Spec` (key rows plus `open_in`,
+  `h_limit`, `header_rows`, `list_cursor`) in `overlay.rs` and one
+  `OverlayKind` variant in `ui.rs`. A fourth overlay is that spec, its kind,
+  its draw fn, its two content sites in `draw_to` (length and lines) and one
+  open site — not new `AppState` fields or another clamp helper.
+- `layout(area, content_len)` runs once per frame in `draw_to` and is the only
+  place that derives the limits and re-clamps after a resize (including the
+  list cursor's reveal). Key actions only step within the stored limits, and a
+  list cursor's move reveals it (ADR-0045 §2); they never re-measure the frame.
+  Drawing reads `geometry()` for the offsets and still `min`s them locally as
+  defence (`draw_overlay` slices with the scroll value). Before the first
+  `layout` nothing scrolls: `Geometry::default()` is one row and zero limits
+  (the run loop draws before it reads, so a user never sees this).
+- Key rows are frozen one by one (ADR-0051 appendix A). The three modifier
+  grammars differ on purpose (`Bare` ignores Shift, `Plain` requires no
+  modifier at all), and the module parity test pins every difference. Do not
+  merge or "unify" rows; changing one is its own ticket.
+- `open` takes the prior snapshot and the list length; only a spec with
+  `list_cursor` gets a cursor, and an empty list has none. `handle_key` closes
+  the module first and hands the prior snapshot back (`Outcome::Closed` /
+  `Outcome::Jump`); `app` restores the snapshot and only then jumps, so a
+  cross-sheet status line is never covered (ADR-0045 §5).
+  Unmatched keys are swallowed and clear the pending `g`; no overlay closes on
+  a key it does not own. The module owns the wheel step (3 lines); `app` only
+  maps a wheel event to a direction.
+- `ui` owns `OverlayKind`/`OverlayRender` and the pure geometry helpers; the
+  dependency stays one-way `overlay → ui` (pinned by
+  `ui_has_no_overlay_dependency`) and `overlay` never mentions `crate::app`.
+  Behaviour stays frozen by the existing screen tests; add module tests for the
+  protocol itself (parity, single open, resize reclamp), not a second copy of
+  the screen assertions.
+
 ## Test surface（測試面）
 
 - Behavior tests live in the crate-root `#[cfg(test)]` `tests` module

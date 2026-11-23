@@ -119,7 +119,7 @@ impl Marks {
         self.slots.iter().flatten().count()
     }
 
-    /// 是否沒有任何書籤（空清單沒有游標）。
+    /// 是否沒有任何書籤（空清單只有一行提示、沒有游標）。
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
     }

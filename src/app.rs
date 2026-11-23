@@ -32,10 +32,12 @@ use crate::model::{
     FrozenPanes, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeApplied, MergeRect, Value, Workbook,
     Worksheet, col_name,
 };
+use crate::overlay::{Before, Outcome, Overlay};
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::save::{Loss, Prepared, SaveDisclosure, SavePlan, SaveRefusal, SaveRequest, Saved};
 use crate::selection::SelectionFootprint;
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
+use crate::ui::OverlayKind;
 use crate::vim::{
     CmdlineAction, ColonCommand, Mode, NormalAction, SecondKeyAction, translate_commandline,
     translate_insert, translate_normal, translate_second_key,
@@ -46,10 +48,6 @@ pub const UNDO_DEPTH: usize = 100;
 
 /// 滾輪一次的垂直步長（顯示行；ADR-0022）。
 const WHEEL_STEP_LINES: usize = 3;
-
-/// 覆蓋層滾輪步長（內容行；#107）：垂直滾輪一次捲 3 行，沿用各覆蓋
-/// [`AppState::scroll_help`]／[`AppState::scroll_cheat_sheet`] 的上下限夾取。
-const OVERLAY_WHEEL_STEP: isize = 3;
 
 /// Esc 清除命中高亮的狀態訊息（#202；查詢保留，走訪仍可用）。
 const HIT_DISMISSED: &str = "已清除命中高亮（查詢保留，n/N 可走訪）";
@@ -407,12 +405,13 @@ pub fn append_log_line(line: &str) {
     }
 }
 
-/// 垂直滾輪的覆蓋層捲動增量（一次 ±[`OVERLAY_WHEEL_STEP`] 行）；
-/// 橫向滾輪與其他事件回 `None`。
-fn vertical_wheel_delta(kind: MouseEventKind) -> Option<isize> {
+/// 垂直滾輪的方向（正下負上；覆蓋層一次 3 行由
+/// [`crate::overlay::Overlay::handle_wheel`] 換算）；橫向滾輪與其他事件
+/// 回 `None`。
+fn vertical_wheel_direction(kind: MouseEventKind) -> Option<isize> {
     match kind {
-        MouseEventKind::ScrollDown => Some(OVERLAY_WHEEL_STEP),
-        MouseEventKind::ScrollUp => Some(-OVERLAY_WHEEL_STEP),
+        MouseEventKind::ScrollDown => Some(1),
+        MouseEventKind::ScrollUp => Some(-1),
         _ => None,
     }
 }
@@ -441,23 +440,6 @@ fn normalize_paste(text: &str) -> String {
         .chars()
         .filter(|ch| matches!(ch, '\t' | '\n') || is_paste_char(*ch))
         .collect()
-}
-
-/// 覆蓋捲動偏移一步（`delta` 正下負上）：正值夾取到 `max`，負值飽和到 0。
-///
-/// 兩個全螢幕覆蓋（按鍵綁定一覽與公式速查）共用同一套加減與夾取，
-/// 但各自擁有可見旗標、偏移與鍵位契約（ADR-0016）。
-fn stepped_offset(offset: usize, delta: isize, max: usize) -> usize {
-    if delta >= 0 {
-        offset.saturating_add(delta as usize).min(max)
-    } else {
-        offset.saturating_sub(delta.unsigned_abs())
-    }
-}
-
-/// 覆蓋半頁步長（可見行數的一半，至少 1；兩個覆蓋共用）。
-fn half_page_step(visible: usize) -> isize {
-    (visible.max(1) / 2).max(1) as isize
 }
 
 /// 開啟成功訊息（#124、#138）：`已開啟 <路徑>` 加一組提示。
@@ -1210,44 +1192,9 @@ pub struct AppState {
     content_revision: u64,
     /// 搜尋比對大小寫敏感（預設不敏感；session 狀態，`Alt+C`／`:set case` 切換，#122）。
     case_sensitive: bool,
-    /// 按鍵綁定一覽是否可見（`?` 開關，#21 全螢幕唯讀覆蓋）。
-    help_visible: bool,
-    /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗 `j/k/↑/↓` 逐列、半頁翻頁）。
-    help_scroll: usize,
-    /// 一覽文字視窗水平偏移（顯示欄，#199 窄窗 `h/l`；上限隨終端寬變動）。
-    help_h_offset: usize,
-    /// 一覽 `g` 待續（下一個 `g` 到頂；#199）。
-    help_g_pending: bool,
-    /// 一覽上次已知的內容可見行數（半頁步長與夾取依據，`draw_to` 更新；
-    /// 已扣上下邊框、固定圖例與 footer，#23／#107／#199）。
-    help_vis_lines: usize,
-    /// 一覽上次已知的框內寬（水平偏移上限依據，`draw_to` 更新；#199）。
-    help_vis_cols: usize,
-    /// 開啟一覽前的模式（僅 `Normal`/`Visual`，關閉後原位返回）。
-    help_return_mode: Mode,
-    /// 開啟一覽前的游標（關閉後原位返回；一覽內不改游標）。
-    help_return_cursor: (usize, usize),
-    /// 開啟一覽前的選取錨點（`Visual` 保留，關閉後還原）。
-    help_return_anchor: Option<(usize, usize)>,
-    /// 公式速查是否可見（`F1` 開關，#85 獨立全螢幕唯讀覆蓋）。
-    cheat_sheet_visible: bool,
-    /// 公式速查捲動偏移（行數，#85）。
-    cheat_sheet_scroll: usize,
-    /// 公式速查上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
-    /// 更新；已扣上下邊框與固定 footer，#85／#107）。
-    cheat_sheet_vis_lines: usize,
-    /// 書籤清單是否可見（`:marks` 開關；#195 全螢幕覆蓋、#196 可導覽）。
-    marks_visible: bool,
-    /// 書籤清單游標：字母序第 N 個已設定書籤；空清單 `None`（#196）。
-    ///
-    /// 每次開啟重置到第一個，關閉即消失；移動由按鍵推導，不持久化。
-    marks_cursor: Option<usize>,
-    /// 書籤清單捲動偏移（行數，#195）。#196 起不再由按鍵直接改：唯一寫入
-    /// 點是游標移動後的 reveal（游標保持可見的最小偏移）。
-    marks_scroll: usize,
-    /// 書籤清單上次已知的內容可見行數（半頁步長與夾取依據，`draw_to`
-    /// 更新；已扣上下邊框、固定 footer 與預覽列，#195／#196）。
-    marks_vis_lines: usize,
+    /// 三個全螢幕覆蓋的唯一狀態：開啟種類、開啟前快照、偏移、游標與每幀
+    /// 幾何都由模組持有（`?`／`F1`／`:marks`；ADR-0051）。
+    overlay: Overlay,
     /// 當機還原待決（`Some` 期間 modal 吃掉輸入、暫停自動暫存；#154）。
     recovery: Option<RecoveryPending>,
 }
@@ -1298,22 +1245,7 @@ impl AppState {
             search_scans: std::cell::Cell::new(0),
             content_revision: 0,
             case_sensitive: false,
-            help_visible: false,
-            help_scroll: 0,
-            help_h_offset: 0,
-            help_g_pending: false,
-            help_vis_lines: crate::ui::help_content_lines(20, crate::ui::overlay_inner_width(80)),
-            help_vis_cols: crate::ui::overlay_inner_width(80),
-            help_return_mode: Mode::Normal,
-            help_return_cursor: (0, 0),
-            help_return_anchor: None,
-            cheat_sheet_visible: false,
-            cheat_sheet_scroll: 0,
-            cheat_sheet_vis_lines: crate::ui::overlay_visible_lines(20),
-            marks_visible: false,
-            marks_cursor: None,
-            marks_scroll: 0,
-            marks_vis_lines: crate::ui::overlay_visible_lines(20),
+            overlay: Overlay::default(),
             recovery: None,
         };
         state.install_document(Install::blank(None), Forced::No);
@@ -1461,64 +1393,16 @@ impl AppState {
         self.display_height_for_row(self.cursor_row)
     }
 
-    /// 說明覆蓋是否可見（測試查詢）。
-    #[cfg(test)]
-    pub fn help_visible(&self) -> bool {
-        self.help_visible
-    }
-
     /// 命中高亮是否可見（測試查詢；#202）。
     #[cfg(test)]
     pub fn search_highlight_visible(&self) -> bool {
         self.search_highlight
     }
 
-    /// 說明覆蓋捲動偏移（測試查詢）。
+    /// 覆蓋狀態（測試查詢；種類、偏移、上限與清單游標都由模組回答）。
     #[cfg(test)]
-    pub fn help_scroll(&self) -> usize {
-        self.help_scroll
-    }
-
-    /// 說明覆蓋最大合法捲動偏移（測試查詢；與夾取共用同一個私有推導）。
-    #[cfg(test)]
-    pub fn help_scroll_limit(&self) -> usize {
-        self.help_max_scroll()
-    }
-
-    /// 說明覆蓋文字視窗水平偏移（測試查詢；#199）。
-    #[cfg(test)]
-    pub fn help_h_offset(&self) -> usize {
-        self.help_h_offset
-    }
-
-    /// 說明覆蓋水平偏移上限（測試查詢；與夾取共用同一個私有推導；#199）。
-    #[cfg(test)]
-    pub fn help_h_limit(&self) -> usize {
-        self.help_max_h_offset()
-    }
-
-    /// 公式速查捲動偏移（測試查詢）。
-    #[cfg(test)]
-    pub fn cheat_sheet_scroll(&self) -> usize {
-        self.cheat_sheet_scroll
-    }
-
-    /// 書籤清單是否可見（測試查詢；#195）。
-    #[cfg(test)]
-    pub fn marks_visible(&self) -> bool {
-        self.marks_visible
-    }
-
-    /// 書籤清單游標（測試查詢；字母序索引，空清單 `None`；#196）。
-    #[cfg(test)]
-    pub fn marks_cursor(&self) -> Option<usize> {
-        self.marks_cursor
-    }
-
-    /// 書籤清單捲動偏移（測試查詢；#195）。
-    #[cfg(test)]
-    pub fn marks_scroll(&self) -> usize {
-        self.marks_scroll
+    pub fn overlay(&self) -> &Overlay {
+        &self.overlay
     }
 
     /// 跨幀視窗錨點（測試查詢）。
@@ -2065,227 +1949,64 @@ impl AppState {
         self.mode == Mode::Visual && self.anchor.is_some()
     }
 
-    /// 是否可顯示按鍵綁定一覽（僅 `Normal`/`Visual`）。
-    fn can_show_help(&self) -> bool {
-        matches!(self.mode, Mode::Normal | Mode::Visual)
+    /// 開啟一個全螢幕覆蓋（`?`／`F1`／`:help`／`:marks` 共用）。
+    ///
+    /// 單一開啟（已開著任何覆蓋就拒絕）與各覆蓋的開啟模式都由模組的
+    /// `Spec::open_in` 判定；這裡只把開啟前的互動狀態與清單項目數交給
+    /// 模組（書籤清單的游標由此決定有沒有）。呼叫端負責先清待定前綴
+    /// （`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋，#134）。
+    fn open_overlay(&mut self, kind: OverlayKind) -> bool {
+        let before = Before {
+            mode: self.mode,
+            cursor: (self.cursor_row, self.cursor_col),
+            anchor: self.anchor,
+        };
+        // 清單游標只在有書籤時存在（空清單沒有游標，ADR-0045 §1）；其餘
+        // 覆蓋沒有清單，這個數字不用。
+        let list_len = match kind {
+            OverlayKind::Marks => self.marks.len(),
+            OverlayKind::Help | OverlayKind::CheatSheet => 0,
+        };
+        self.overlay.open(kind, before, list_len)
     }
 
-    /// 開啟按鍵綁定一覽（#21 全螢幕唯讀覆蓋）。
+    /// 關閉覆蓋並還原開啟前的模式、格游標與選取錨點（模組已先關閉自己）。
+    fn restore_overlay(&mut self, before: Before) {
+        self.mode = before.mode;
+        self.cursor_row = before.cursor.0;
+        self.cursor_col = before.cursor.1;
+        self.anchor = before.anchor;
+    }
+
+    /// 覆蓋開著時的按鍵：模組查自己的鍵表；關閉或啟動時交回開啟前快照。
     ///
-    /// 僅 `Normal`/`Visual` 可開（Vim 開關無關）；記住返回前模式、
-    /// 游標與錨點，清空 `g`/`r`/`c` 待定前綴；不改活頁簿、工作表、
-    /// 游標、錨點與未存檔旗標。#23：捲動偏移歸零由頂開始。
+    /// 清單的 `Enter` 由模組先關閉自己再回傳列索引，這裡還原快照後才跳轉
+    /// （ADR-0045 §5 先關後跳：跨表的狀態訊息不被覆蓋蓋住）。
+    fn handle_overlay_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        match self.overlay.handle_key(code, mods) {
+            None => {}
+            Some(Outcome::Closed(before)) => self.restore_overlay(before),
+            Some(Outcome::Jump { index, before }) => {
+                self.restore_overlay(before);
+                self.activate_mark(index);
+            }
+        }
+    }
+
+    /// 開啟按鍵綁定一覽（#21 全螢幕唯讀覆蓋；`?`／`:help` 共用）。
+    ///
+    /// 僅 `Normal`/`Visual` 可開（Vim 開關無關）；開啟前的模式、游標與錨點
+    /// 由模組快照、關閉時還原；不改活頁簿、工作表、游標、錨點與未存檔
+    /// 旗標。#23：捲動偏移歸零由頂開始。
     pub fn open_help(&mut self) {
-        if self.help_visible {
-            return;
-        }
-        if !self.can_show_help() {
-            return;
-        }
-        self.help_return_mode = self.mode;
-        self.help_return_cursor = (self.cursor_row, self.cursor_col);
-        self.help_return_anchor = self.anchor;
-        self.help_scroll = 0;
-        self.help_h_offset = 0;
-        self.help_g_pending = false;
-        self.clamp_help_scroll();
-        self.clamp_help_h_offset();
-        self.help_visible = true;
-    }
-
-    /// 關閉按鍵綁定一覽並回到原游標與原模式（`Esc`/`?`/`q` 共用）。
-    ///
-    /// 唯讀還原：游標與錨點寫回開啟前快照（期間本就不改，兜底），
-    /// 不改活頁簿、工作表與未存檔旗標，永不離開主迴圈。
-    pub fn close_help(&mut self) {
-        if !self.help_visible {
-            return;
-        }
-        self.help_visible = false;
-        self.help_g_pending = false;
-        self.cursor_row = self.help_return_cursor.0;
-        self.cursor_col = self.help_return_cursor.1;
-        self.anchor = self.help_return_anchor;
-        self.mode = self.help_return_mode;
-    }
-
-    /// 一覽最大捲動偏移（總行 - 可見，飽和 0，#23）。
-    fn help_max_scroll(&self) -> usize {
-        crate::ui::help_max_scroll(self.help_vis_lines.max(1))
-    }
-
-    /// 一覽偏移夾取於合法範圍（縮放後重夾取，永不 panic，#23）。
-    fn clamp_help_scroll(&mut self) {
-        let max = self.help_max_scroll();
-        if self.help_scroll > max {
-            self.help_scroll = max;
-        }
-    }
-
-    /// 一覽逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取，#23）。
-    pub fn scroll_help(&mut self, delta: isize) {
-        let max = self.help_max_scroll();
-        self.help_scroll = stepped_offset(self.help_scroll, delta, max);
-    }
-
-    /// 一覽半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上，#23）。
-    pub fn scroll_help_half(&mut self, dir: isize) {
-        self.scroll_help(half_page_step(self.help_vis_lines) * dir.signum());
-    }
-
-    /// 一覽垂直跳到頂端或底端（`gg`／`G`；#199；夾取不 panic）。
-    pub fn scroll_help_edge(&mut self, bottom: bool) {
-        self.help_scroll = if bottom { self.help_max_scroll() } else { 0 };
-    }
-
-    /// 一覽文字視窗水平捲動（`delta` 正右負左，夾在 `0..=上限`；#199）。
-    ///
-    /// 上限 0（全部內容放得下）時偏移不變，`h/l` 因此不作用。
-    pub fn scroll_help_h(&mut self, delta: isize) {
-        let max = self.help_max_h_offset();
-        self.help_h_offset = stepped_offset(self.help_h_offset, delta, max);
-    }
-
-    /// 一覽水平偏移上限（依上次畫幀的框內寬推導；#199）。
-    fn help_max_h_offset(&self) -> usize {
-        crate::ui::help_max_h_offset(self.help_vis_cols)
-    }
-
-    /// 一覽水平偏移夾取於合法範圍（縮放後重夾取，永不 panic；#199）。
-    fn clamp_help_h_offset(&mut self) {
-        let max = self.help_max_h_offset();
-        if self.help_h_offset > max {
-            self.help_h_offset = max;
-        }
-    }
-
-    /// 是否可開公式速查：Normal／Visual／Insert 皆可；`?` 一覽開著或
-    /// 命令列／搜尋輸入時不可（#85）。
-    fn can_open_cheat_sheet(&self) -> bool {
-        !self.help_visible && !self.mode.is_cmd_input()
-    }
-
-    /// 開啟公式速查（#85 全螢幕唯讀覆蓋）。
-    ///
-    /// 只動自己的可見旗標與捲動偏移：模式、游標、錨點與編輯器原樣，
-    /// 關閉後結構性返回；捲動由頂開始。與 [`open_help`] 一致，開覆蓋
-    /// 的呼叫端先清待定（`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋，#134）。
-    pub fn open_cheat_sheet(&mut self) {
-        if self.cheat_sheet_visible || !self.can_open_cheat_sheet() {
-            return;
-        }
-        self.cheat_sheet_scroll = 0;
-        self.clamp_cheat_sheet_scroll();
-        self.cheat_sheet_visible = true;
-    }
-
-    /// 關閉公式速查（`Esc`／`q`／`F1` 共用）：只清可見旗標；模式、游標、
-    /// 錨點與編輯器不動，Insert 開的仍留在 Insert。
-    pub fn close_cheat_sheet(&mut self) {
-        self.cheat_sheet_visible = false;
-    }
-
-    /// 公式速查最大捲動偏移（總行 - 可見，飽和 0，#85）。
-    fn cheat_sheet_max_scroll(&self) -> usize {
-        crate::ui::overlay_max_scroll(
-            formula::cheat_sheet_lines().len(),
-            self.cheat_sheet_vis_lines.max(1),
-        )
-    }
-
-    /// 公式速查偏移夾取於合法範圍（縮放後重夾取，永不 panic，#85）。
-    fn clamp_cheat_sheet_scroll(&mut self) {
-        let max = self.cheat_sheet_max_scroll();
-        if self.cheat_sheet_scroll > max {
-            self.cheat_sheet_scroll = max;
-        }
-    }
-
-    /// 公式速查逐列捲動（`delta` 正下負上，夾取不 panic；不改簿/游標/選取）。
-    pub fn scroll_cheat_sheet(&mut self, delta: isize) {
-        let max = self.cheat_sheet_max_scroll();
-        self.cheat_sheet_scroll = stepped_offset(self.cheat_sheet_scroll, delta, max);
-    }
-
-    /// 公式速查半頁捲動（步長 `可見/2` 至少 1，`dir` 正下負上）。
-    pub fn scroll_cheat_sheet_half(&mut self, dir: isize) {
-        self.scroll_cheat_sheet(half_page_step(self.cheat_sheet_vis_lines) * dir.signum());
-    }
-
-    /// 公式速查開著時的按鍵（#85）：只認關閉鍵（`Esc`／`q`／`F1`）與捲動鍵
-    /// （`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／`PageDown`／`PageUp`）；其餘
-    /// （含貼上）一律忽略，不離開、不改模式／游標／錨點／編輯器。
-    ///
-    /// #81 review：spec 只列小寫輸入，`Q`／`J`／`K` 與帶 Shift 的 `Ctrl-D/U`
-    /// 不認（`?` 一覽的大小寫語義是它自己的契約，不套用到速查）。
-    fn handle_cheat_sheet_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
-        let alt = mods.contains(KeyModifiers::ALT);
-        let shift = mods.contains(KeyModifiers::SHIFT);
-        let no_ctrl_alt = !ctrl && !alt;
-        let plain = no_ctrl_alt && !shift;
-        if plain && matches!(code, KeyCode::Esc | KeyCode::F(1)) {
-            self.close_cheat_sheet();
-            return;
-        }
-        if plain && matches!(code, KeyCode::Char('q')) {
-            self.close_cheat_sheet();
-            return;
-        }
-        // 逐列捲動（Vim 開關無關；只認小寫）。
-        if plain && matches!(code, KeyCode::Char('j')) {
-            self.scroll_cheat_sheet(1);
-            return;
-        }
-        if plain && matches!(code, KeyCode::Char('k')) {
-            self.scroll_cheat_sheet(-1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Down) {
-            self.scroll_cheat_sheet(1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Up) {
-            self.scroll_cheat_sheet(-1);
-            return;
-        }
-        // 半頁翻頁（`Ctrl-D/U` 與 `PageDown/PageUp`；只認 Ctrl+小寫）。
-        if ctrl && !alt && !shift && matches!(code, KeyCode::Char('d')) {
-            self.scroll_cheat_sheet_half(1);
-            return;
-        }
-        if ctrl && !alt && !shift && matches!(code, KeyCode::Char('u')) {
-            self.scroll_cheat_sheet_half(-1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::PageDown) {
-            self.scroll_cheat_sheet_half(1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::PageUp) {
-            self.scroll_cheat_sheet_half(-1);
-        }
+        self.open_overlay(OverlayKind::Help);
     }
 
     /// 開啟書籤清單覆蓋（`:marks`；#195 全螢幕覆蓋、#196 可導覽）。
     ///
     /// 每次開啟都落在字母序第一個書籤、視窗由頂開始；空清單沒有游標。
-    pub fn open_marks(&mut self) {
-        if self.marks_visible {
-            return;
-        }
-        self.marks_cursor = (!self.marks.is_empty()).then_some(0);
-        self.marks_scroll = 0;
-        self.marks_visible = true;
-        self.clamp_marks_scroll();
-    }
-
-    /// 關閉書籤清單覆蓋（`Esc`／`q`／`Enter` 共用）：游標與捲動都消失，
-    /// 模式與格游標不動（#195／#196）。
-    pub fn close_marks(&mut self) {
-        self.marks_visible = false;
-        self.marks_cursor = None;
-        self.marks_scroll = 0;
+    fn open_marks(&mut self) {
+        self.open_overlay(OverlayKind::Marks);
     }
 
     /// 書籤清單內容（依字母序 `a  Sheet2!C5`；空清單一行 `沒有書籤`；#195）。
@@ -2294,16 +2015,13 @@ impl AppState {
     /// [`Self::marks_preview_text`] 提供給清單游標所指的那一列（ADR-0045）。
     /// `app` 擁有 `Sheet!A1` 文案，`ui` 只排版與上色。
     fn marks_lines(&self) -> Vec<String> {
-        let lines: Vec<String> = self
-            .marks
+        if self.marks.is_empty() {
+            return vec!["沒有書籤".to_string()];
+        }
+        self.marks
             .iter()
             .map(|(letter, target)| format!("{letter}  {}", mark_label(target)))
-            .collect();
-        if lines.is_empty() {
-            vec!["沒有書籤".to_string()]
-        } else {
-            lines
-        }
+            .collect()
     }
 
     /// 狀態列位址尾的書籤指示（`◆a`／`◆ab`；沒有則空字串；#195）。
@@ -2329,7 +2047,7 @@ impl AppState {
     /// `（空白）`、錯誤與布林照值原樣；合併覆蓋格解析錨點；目標表不存在
     /// 回防禦文字（跳轉路徑另行清除該書籤）。`ui` 只標籤、換行與截斷。
     fn marks_preview_text(&self) -> Option<String> {
-        let index = self.marks_cursor?;
+        let index = self.overlay.cursor()?;
         let (_, target) = self.marks.nth(index)?;
         Some(self.mark_preview(target))
     }
@@ -2370,119 +2088,14 @@ impl AppState {
         }
     }
 
-    /// 書籤清單最大捲動偏移（總行 - 可見，飽和 0；#195）。
-    fn marks_max_scroll(&self) -> usize {
-        crate::ui::overlay_max_scroll(self.marks_lines().len(), self.marks_vis_lines.max(1))
-    }
-
-    /// 書籤清單偏移夾取於合法範圍（縮放後重夾取，永不 panic；#195）。
-    fn clamp_marks_scroll(&mut self) {
-        let max = self.marks_max_scroll();
-        if self.marks_scroll > max {
-            self.marks_scroll = max;
-        }
-    }
-
-    /// 移動書籤清單游標（`delta` 正下負上，兩端夾取不繞回；#196）。
+    /// `Enter`：跳回清單游標所指的書籤（#196）。
     ///
-    /// 這是清單唯一的前後移動入口：按鍵、半頁與滾輪都走這裡；捲動偏移只由
-    /// 移動後的 reveal 推導，不另外操作。空清單沒有游標，原樣返回。
-    pub fn move_marks_cursor(&mut self, delta: isize) {
-        let Some(cursor) = self.marks_cursor else {
-            return;
-        };
-        let last = self.marks.len().saturating_sub(1);
-        self.marks_cursor = Some(stepped_offset(cursor, delta, last));
-        self.reveal_marks_cursor();
-    }
-
-    /// 書籤清單半頁移動（步長 `可見/2` 至少 1，`dir` 正下負上；#196）。
-    pub fn move_marks_cursor_half(&mut self, dir: isize) {
-        self.move_marks_cursor(half_page_step(self.marks_vis_lines) * dir.signum());
-    }
-
-    /// 把捲動偏移收到「游標保持可見」的最小值（游標之上或之下才動；#196）。
-    fn reveal_marks_cursor(&mut self) {
-        let Some(cursor) = self.marks_cursor else {
-            return;
-        };
-        let visible = self.marks_vis_lines.max(1);
-        if cursor < self.marks_scroll {
-            self.marks_scroll = cursor;
-        } else if cursor >= self.marks_scroll.saturating_add(visible) {
-            self.marks_scroll = cursor + 1 - visible;
-        }
-        self.clamp_marks_scroll();
-    }
-
-    /// `Enter`：先關清單再跳回游標所指書籤（#196）。
-    ///
-    /// 先關是必要的：跨表的「工作表 X」與未設定書籤的錯誤都寫進狀態列，
-    /// 覆蓋開著時整個狀態列被蓋掉。空清單不跳、不關、不報錯；跳轉完全重用
-    /// `'{a-z}` 的語義（不提交、不進 undo、不影響未存檔）。
-    fn activate_marks(&mut self) {
-        let Some(cursor) = self.marks_cursor else {
-            return;
-        };
-        // 游標應永遠指向存在的書籤（清單開著時書籤不會變）；真的不一致時
-        // 收掉清單，不留下沒有預覽的卡住覆蓋。
-        let Some((letter, _)) = self.marks.nth(cursor) else {
-            self.close_marks();
-            return;
-        };
-        self.close_marks();
-        self.jump_to_mark(letter);
-    }
-
-    /// 書籤清單開著時的按鍵（#195）：只認關閉鍵（`Esc`／`q`）、跳轉鍵
-    /// （`Enter`）與移動鍵（`j`／`k`／方向鍵／`Ctrl-D`／`Ctrl-U`／
-    /// `PageDown`／`PageUp`），其餘一律忽略，不離開、不改游標／模式／選取。
-    fn handle_marks_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
-        let alt = mods.contains(KeyModifiers::ALT);
-        let no_ctrl_alt = !ctrl && !alt;
-        if no_ctrl_alt && matches!(code, KeyCode::Esc) {
-            self.close_marks();
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
-            self.close_marks();
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Enter) {
-            self.activate_marks();
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Char('j') | KeyCode::Char('J')) {
-            self.move_marks_cursor(1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Char('k') | KeyCode::Char('K')) {
-            self.move_marks_cursor(-1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Down) {
-            self.move_marks_cursor(1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::Up) {
-            self.move_marks_cursor(-1);
-            return;
-        }
-        if ctrl && !alt && matches!(code, KeyCode::Char('d') | KeyCode::Char('D')) {
-            self.move_marks_cursor_half(1);
-            return;
-        }
-        if ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
-            self.move_marks_cursor_half(-1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::PageDown) {
-            self.move_marks_cursor_half(1);
-            return;
-        }
-        if no_ctrl_alt && matches!(code, KeyCode::PageUp) {
-            self.move_marks_cursor_half(-1);
+    /// 覆蓋已在模組內先關閉（ADR-0045 §5：先關再跳，跨表的「工作表 X」與
+    /// 未設定書籤的錯誤才不會被蓋掉）；跳轉完全重用 `'{a-z}` 的語義。游標
+    /// 應永遠指向存在的書籤，對不上的防禦路徑不跳、不報錯。
+    fn activate_mark(&mut self, index: usize) {
+        if let Some((letter, _)) = self.marks.nth(index) {
+            self.jump_to_mark(letter);
         }
     }
 
@@ -5666,27 +5279,22 @@ impl AppState {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
-        // #195／#196 書籤清單覆蓋（`:marks` 全螢幕）：開著時只認關閉鍵、
-        // `Enter` 跳轉與移動鍵，其餘鍵（含 `?`／F1／Ctrl-C 與貼上）一律
-        // 忽略，不改游標／模式／選取。
-        if self.marks_visible {
-            self.handle_marks_key(code, mods);
+        // #21／#85／#195／#196 三個全螢幕覆蓋共用同一個協議（ADR-0051）：
+        // 開著時所有鍵都歸覆蓋——只有規格鍵表上的鍵有作用，其餘（含
+        // Ctrl-C、`?`、F1 與貼上）一律吞掉，不改游標／模式／選取，也不
+        // 離開主迴圈。`F1` 在一覽開著時被吃掉是刻意維持這份契約（#85）。
+        if self.overlay.is_open() {
+            self.handle_overlay_key(code, mods);
             return false;
         }
-        // #85 公式速查覆蓋（全螢幕唯讀）：開著時（含 Insert）只認關閉鍵
-        // `Esc`/`q`/`F1` 與捲動鍵，其餘鍵一律忽略且不離開；Insert 開的
-        // `Esc` 只關覆蓋、不取消編輯（模式與編輯器本就不動）。
-        if self.cheat_sheet_visible {
-            self.handle_cheat_sheet_key(code, mods);
-            return false;
-        }
-        // #85 `F1` 開公式速查：Normal／Visual／Insert 皆可；命令列／搜尋
-        // 輸入不開。`?` 一覽開著時 `F1` 刻意忽略：一覽的契約是「只認自己的
-        // 關閉與捲動鍵，其餘鍵一律忽略」（見下方分支），不是漏接 `F1`，也
-        // 不讓 `F1` 在 `?` 上開速查。
-        if no_ctrl_alt && self.can_open_cheat_sheet() && matches!(code, KeyCode::F(1)) {
+        // #85 `F1` 開公式速查：Normal／Visual／Insert 皆可，命令列／搜尋
+        // 輸入不開（`Spec::open_in`）；模式、游標、錨點與編輯器原樣，關閉
+        // 後結構性返回、捲動由頂開始。
+        if no_ctrl_alt
+            && matches!(code, KeyCode::F(1))
+            && self.open_overlay(OverlayKind::CheatSheet)
+        {
             self.prefix.clear();
-            self.open_cheat_sheet();
             return false;
         }
         // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
@@ -5698,99 +5306,11 @@ impl AppState {
         if self.mode.is_cmd_input() {
             return self.handle_cmdline_key(code, mods);
         }
-        // 按鍵綁定一覽覆蓋（#21 全螢幕唯讀）：開著時 `Esc`/`?`/`q` 關閉
-        // 且不離開主迴圈；`j/k/↑/↓` 逐列、`Ctrl-D/U` 與 `PageDown/PageUp`
-        // 翻半頁、`gg`/`G` 跳首尾、`h/l`（`←/→`、`H/L` 同義）只橫移文字
-        // 視窗（#23／#199，Vim 開關無關），偏移夾取不 panic。其餘鍵（含
-        // `Ctrl-C` 與 `F1`）一律忽略，不改簿/表/游標/錨點與未存檔旗標。
-        // `F1` 在此被吃掉是刻意維持這份契約（#85）。
-        if self.help_visible {
-            // #199 `g` 待續（`gg` 到頂）：下一個鍵是 `g` 就到頂；不是 `g`
-            // 就清掉待續、照常處理該鍵（`g` 後按 `j` 仍捲一列）。
-            let g_pending = std::mem::take(&mut self.help_g_pending);
-            if g_pending && no_ctrl_alt && matches!(code, KeyCode::Char('g')) {
-                self.scroll_help_edge(false);
-                return false;
-            }
-            if code == KeyCode::Esc && !ctrl && !alt {
-                self.close_help();
-                return false;
-            }
-            if no_ctrl_alt && matches!(code, KeyCode::Char('?')) {
-                self.close_help();
-                return false;
-            }
-            if no_ctrl_alt && matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
-                self.close_help();
-                return false;
-            }
-            // #199 `g` 待續與 `G` 到底。
-            if no_ctrl_alt && matches!(code, KeyCode::Char('g')) {
-                self.help_g_pending = true;
-                return false;
-            }
-            if no_ctrl_alt && matches!(code, KeyCode::Char('G')) {
-                self.scroll_help_edge(true);
-                return false;
-            }
-            // #23 逐列捲動（Vim 開關無關；Shift 大小寫皆認）。
-            if no_ctrl_alt && matches!(code, KeyCode::Char('j') | KeyCode::Char('J')) {
-                self.scroll_help(1);
-                return false;
-            }
-            if no_ctrl_alt && matches!(code, KeyCode::Char('k') | KeyCode::Char('K')) {
-                self.scroll_help(-1);
-                return false;
-            }
-            if !ctrl && !alt && matches!(code, KeyCode::Down) {
-                self.scroll_help(1);
-                return false;
-            }
-            if !ctrl && !alt && matches!(code, KeyCode::Up) {
-                self.scroll_help(-1);
-                return false;
-            }
-            // #199 橫向捲動（`←/→`、`H/L` 同義；只移文字視窗，按鍵欄凍結）。
-            if no_ctrl_alt && matches!(code, KeyCode::Char('h') | KeyCode::Char('H')) {
-                self.scroll_help_h(-1);
-                return false;
-            }
-            if no_ctrl_alt && matches!(code, KeyCode::Char('l') | KeyCode::Char('L')) {
-                self.scroll_help_h(1);
-                return false;
-            }
-            if !ctrl && !alt && matches!(code, KeyCode::Left) {
-                self.scroll_help_h(-1);
-                return false;
-            }
-            if !ctrl && !alt && matches!(code, KeyCode::Right) {
-                self.scroll_help_h(1);
-                return false;
-            }
-            // #23 半頁翻頁（Vim 開關無關；`Ctrl-D/U` 為 Normal 半頁同鍵）。
-            if ctrl && !alt && matches!(code, KeyCode::Char('d') | KeyCode::Char('D')) {
-                self.scroll_help_half(1);
-                return false;
-            }
-            if ctrl && !alt && matches!(code, KeyCode::Char('u') | KeyCode::Char('U')) {
-                self.scroll_help_half(-1);
-                return false;
-            }
-            if !ctrl && !alt && matches!(code, KeyCode::PageDown) {
-                self.scroll_help_half(1);
-                return false;
-            }
-            if !ctrl && !alt && matches!(code, KeyCode::PageUp) {
-                self.scroll_help_half(-1);
-                return false;
-            }
-            return false;
-        }
-        // `?` 開啟一覽：僅 Normal/Visual，無 Ctrl/Alt 修飾（Shift 可，
-        // `?` 本就需 Shift），Vim 開關無關（逃生口語義）。
-        if self.can_show_help() && no_ctrl_alt && matches!(code, KeyCode::Char('?')) {
+        // `?` 開啟一覽：僅 Normal/Visual（`Spec::open_in`），無 Ctrl/Alt 修飾
+        // （Shift 可，`?` 本就需 Shift），Vim 開關無關（逃生口語義）。
+        if no_ctrl_alt && matches!(code, KeyCode::Char('?')) && self.open_overlay(OverlayKind::Help)
+        {
             self.prefix.clear();
-            self.open_help();
             return false;
         }
         // Ctrl-C：Normal 離開，Visual 退出選取（避免誤關）。
@@ -6111,7 +5631,7 @@ impl AppState {
     }
 
     /// 處理終端機貼上（單一事件；#40）：一般字元落當前輸入緩衝、控制字元
-    /// 忽略；Normal／Visual／兩個全螢幕覆蓋忽略整段，永不觸發確認或離開主迴圈。
+    /// 忽略；Normal／Visual／全螢幕覆蓋忽略整段，永不觸發確認或離開主迴圈。
     ///
     /// Insert 內定位點／換行依確認鍵義分段落格（#41）：定位點右移一欄、
     /// 換行下移一列並回到貼上起始欄；空段只移動不寫入，尾端分隔符結束於
@@ -6121,7 +5641,8 @@ impl AppState {
         if self.recovery.is_some() {
             return;
         }
-        if self.help_visible || self.cheat_sheet_visible || self.marks_visible {
+        // 任一覆蓋開著時貼上整段吞掉（#195／#85／#21）。
+        if self.overlay.is_open() {
             return;
         }
         if self.mode == Mode::Insert {
@@ -6137,11 +5658,10 @@ impl AppState {
 
     /// 處理滑鼠事件（單一輸入接縫；`main` 只負責轉發與終端機擷取對帳，#104）。
     ///
-    /// 優先序比照 [`AppState::handle_key`]：公式速查 → 命令列／搜尋 → 書籤
-    /// 清單 → 按鍵一覽 → Insert → grid。三個覆蓋層開啟時垂直滾輪捲動覆蓋
-    /// 內容（一次 [`OVERLAY_WHEEL_STEP`] 行；書籤清單是移動清單游標，其餘
-    /// 是捲動偏移），點擊等其他事件一律不作用（不關閉、不移游標、不改捲
-    /// 動）；命令列／搜尋輸入與 Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
+    /// 優先序比照 [`AppState::handle_key`]：覆蓋 → 命令列／搜尋 → Insert →
+    /// grid。覆蓋開著時垂直滾輪走覆蓋自己的動作（一次 3 行；書籤清單是
+    /// 移動清單游標，其餘是捲動偏移），點擊等其他事件一律不作用（不關閉、
+    /// 不移游標、不改捲動）；命令列／搜尋輸入與 Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
     /// 放開收合單格選取；滾輪自由捲動視窗（#106，含終端機原生水平事件）。
     /// 滑鼠事件永不進 `.` 重播、不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
@@ -6159,28 +5679,16 @@ impl AppState {
         if self.recovery.is_some() {
             return;
         }
-        // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪捲動覆蓋內容，
-        // 其餘滑鼠事件一律忽略；公式速查優先於命令列／搜尋，再優先於一覽。
-        if self.cheat_sheet_visible {
-            if let Some(delta) = vertical_wheel_delta(event.kind) {
-                self.scroll_open_overlay(delta);
+        // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪走覆蓋的
+        // 動作詞彙，其餘滑鼠事件一律忽略。
+        if self.overlay.is_open() {
+            if let Some(dir) = vertical_wheel_direction(event.kind) {
+                self.overlay.handle_wheel(dir);
             }
             return;
         }
         // 命令列／搜尋輸入中所有滑鼠事件都不作用（US18）。
         if self.mode.is_cmd_input() {
-            return;
-        }
-        if self.marks_visible {
-            if let Some(delta) = vertical_wheel_delta(event.kind) {
-                self.scroll_open_overlay(delta);
-            }
-            return;
-        }
-        if self.help_visible {
-            if let Some(delta) = vertical_wheel_delta(event.kind) {
-                self.scroll_open_overlay(delta);
-            }
             return;
         }
         // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
@@ -6213,17 +5721,6 @@ impl AppState {
             MouseEventKind::Up(MouseButton::Left) => self.mouse_up(event.column, event.row),
             // 移動、右／中鍵與其他放開都不作用。
             _ => {}
-        }
-    }
-
-    /// 把垂直滾輪增量套到目前開啟的覆蓋層（速查 → 書籤清單 → 按鍵一覽）。
-    fn scroll_open_overlay(&mut self, delta: isize) {
-        if self.cheat_sheet_visible {
-            self.scroll_cheat_sheet(delta);
-        } else if self.marks_visible {
-            self.move_marks_cursor(delta);
-        } else if self.help_visible {
-            self.scroll_help(delta);
         }
     }
 
@@ -6463,28 +5960,42 @@ impl AppState {
         // 變了才重掃已用格。畫面只查視窗內可見格。
         self.ensure_search_cache();
         let area = frame.area();
-        // #23／#107／#199：一覽內容可見行數跟著終端高自適應（扣邊框、固定
-        // 圖例與 footer），水平偏移上限跟著框內寬；兩者都在這裡重夾取。
-        self.help_vis_cols = crate::ui::overlay_inner_width(area.width);
-        self.help_vis_lines = crate::ui::help_content_lines(area.height, self.help_vis_cols);
-        self.clamp_help_scroll();
-        self.clamp_help_h_offset();
-        // #85／#107：公式速查可見行數同樣跟著終端高自適應，偏移重夾取不 panic。
-        self.cheat_sheet_vis_lines = crate::ui::overlay_visible_lines(area.height);
-        self.clamp_cheat_sheet_scroll();
-        // #196：預覽與可見列共用同一個 predicate；偏移只由「游標保持可見」
-        // 推導，縮放後也在這裡重算。
-        let marks_preview = if self.marks_visible {
+        // 覆蓋的內容與量測（ADR-0051 §2）：速查與清單的內容只在該覆蓋開著
+        // 時推導一次（真相源是公式模組與 `app`；一覽的列由 `ui` 自己組）。
+        let kind = self.overlay.kind();
+        // #85：速查內容的真相源是公式模組（表與錯誤說明）。
+        let cheat_sheet_lines: Vec<String> = if kind == Some(OverlayKind::CheatSheet) {
+            formula::cheat_sheet_lines()
+        } else {
+            Vec::new()
+        };
+        // #195／#196：書籤清單的字母序與空清單文案在 `app`（`ui` 只排版、
+        // 上色與截斷）。
+        let marks_lines: Vec<String> = if kind == Some(OverlayKind::Marks) {
+            self.marks_lines()
+        } else {
+            Vec::new()
+        };
+        // 開著的那一個覆蓋的內容；一覽的列由 `ui` 自己組，行數取自目錄。
+        let lines: &[String] = match kind {
+            Some(OverlayKind::CheatSheet) => &cheat_sheet_lines,
+            Some(OverlayKind::Marks) => &marks_lines,
+            Some(OverlayKind::Help) | None => &[],
+        };
+        let content_len = match kind {
+            Some(OverlayKind::Help) => crate::ui::help_total_lines(),
+            _ => lines.len(),
+        };
+        // 每幀一次量測與夾取：可見列數、垂直／水平上限與縮放後的重夾取
+        // （含書籤清單的 reveal）都只在 `layout` 這一處。
+        self.overlay.layout(area, content_len);
+        // #196：預覽與可見列共用同一個 predicate（`reserved` ＝ 有清單
+        // 游標）；預覽文字仍由 `app` 組、`ui` 截斷與排版。
+        let marks_preview = if self.overlay.geometry().reserved {
             self.marks_preview_text()
         } else {
             None
         };
-        self.marks_vis_lines =
-            crate::ui::overlay_content_lines(area.height, 0, marks_preview.is_some());
-        if self.marks_visible {
-            self.reveal_marks_cursor();
-        }
-        self.clamp_marks_scroll();
         let grid_area = crate::ui::grid_area(area);
         let (grid_width, grid_height) = (grid_area.width, grid_area.height);
         let edit_row = self.edit_row();
@@ -6510,20 +6021,6 @@ impl AppState {
             Some(self.cmd_buffer.as_slice())
         } else {
             None
-        };
-        // #85：速查內容只在可見時由公式模組推導一次（表與錯誤說明的唯一
-        // 真相源）；`ui` 只排版與捲動，不認識公式。
-        let cheat_sheet_lines: Vec<String> = if self.cheat_sheet_visible {
-            formula::cheat_sheet_lines()
-        } else {
-            Vec::new()
-        };
-        // #195／#196：書籤清單只在可見時產生（字母序、空清單文案與預覽的
-        // 真相源在 `app`；`ui` 只排版、上色與截斷）。
-        let marks_lines: Vec<String> = if self.marks_visible {
-            self.marks_lines()
-        } else {
-            Vec::new()
         };
         // #91：標題列只看存檔目標的 basename；無目標＝未命名。
         let file_name = self
@@ -6572,17 +6069,14 @@ impl AppState {
             case_sensitive: self.case_sensitive,
             hits: self.visible_hits(),
             unsaved: self.is_dirty(),
-            help_visible: self.help_visible,
-            help_scroll: self.help_scroll,
-            help_h_offset: self.help_h_offset,
-            cheat_sheet_visible: self.cheat_sheet_visible,
-            cheat_sheet_scroll: self.cheat_sheet_scroll,
-            cheat_sheet_lines: &cheat_sheet_lines,
-            marks_visible: self.marks_visible,
-            marks_scroll: self.marks_scroll,
-            marks_cursor: self.marks_cursor,
-            marks_lines: &marks_lines,
-            marks_preview: marks_preview.as_deref(),
+            overlay: kind.map(|kind| crate::ui::OverlayRender {
+                kind,
+                lines,
+                scroll: self.overlay.scroll(),
+                h_offset: self.overlay.h_offset(),
+                cursor: self.overlay.cursor(),
+                preview: marks_preview.as_deref(),
+            }),
             marks_here: self.marks_here(),
             recovery,
         };
@@ -6591,19 +6085,16 @@ impl AppState {
 
     /// 畫一幀：清除策略、`was_overlay` 更新與繪製的唯一入口。
     ///
-    /// #23／#85：一覽與公式速查都是全螢幕 CJK 覆蓋，捲動與關閉後首幀的
-    /// 增量 diff 易殘留寬字元尾格；`was_overlay` 由呼叫端跨幀保存，涵蓋兩個
-    /// 覆蓋（上一幀任一可見或本幀任一可見）時先全量清除，再更新
+    /// #23／#85：三個覆蓋都是全螢幕 CJK 覆蓋，捲動與關閉後首幀的增量 diff
+    /// 易殘留寬字元尾格；`was_overlay` 由呼叫端跨幀保存，涵蓋覆蓋與當機
+    /// 還原 modal（上一幀任一可見或本幀任一可見）時先全量清除，再更新
     /// `*was_overlay` 並畫入終端機。
     pub fn render_frame<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
         was_overlay: &mut bool,
     ) -> Result<(), B::Error> {
-        let overlay_visible = self.help_visible
-            || self.cheat_sheet_visible
-            || self.marks_visible
-            || self.recovery.is_some();
+        let overlay_visible = self.overlay.is_open() || self.recovery.is_some();
         if *was_overlay || overlay_visible {
             terminal.clear()?;
         }

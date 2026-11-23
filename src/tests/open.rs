@@ -9,6 +9,7 @@ use crate::load::Loaded;
 use crate::model::{Cell as ModelCell, MAX_COLS, MAX_ROWS, Workbook};
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 檔案與命令輔助 ----
@@ -3299,7 +3300,7 @@ fn colon_new_appears_in_help_and_overlay() {
     // #92／#199：`:help` 與 `?` 都開同一份目錄，命令區列出 `:new`。
     let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), None);
     h.render();
     let text = h.buffer_text();

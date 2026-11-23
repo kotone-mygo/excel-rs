@@ -9,6 +9,7 @@ use ratatui::style::Color;
 use crate::model::{Cell as ModelCell, CellError};
 use crate::prefix::PendingKey;
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 設定、覆寫與命令（#195） ----
@@ -454,11 +455,11 @@ fn marks_overlay_lists_nothing_with_an_explicit_empty_line() {
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "marks x"));
     assert_eq!(h.state.status(), Some("用法：:marks（無參數）"));
-    assert!(!h.state.marks_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Marks));
 
     assert!(!type_cmd(&mut h, "marks"));
-    assert!(h.state.marks_visible());
-    assert_eq!(h.state.marks_scroll(), 0);
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Marks));
+    assert_eq!(h.state.overlay().scroll(), 0);
     h.render();
     let text = h.buffer_text();
     let compacted = compact(&text);
@@ -476,7 +477,7 @@ fn marks_overlay_lists_nothing_with_an_explicit_empty_line() {
     );
 
     h.press(KeyCode::Esc);
-    assert!(!h.state.marks_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Marks));
     h.render();
     assert!(
         h.buffer_text().contains("[N]"),
@@ -569,21 +570,21 @@ fn marks_cursor_starts_on_the_first_mark_and_resets_on_each_open() {
     mark_at(&mut h, 'a', 0, 0);
 
     assert!(!type_cmd(&mut h, "marks"));
-    assert_eq!(h.state.marks_cursor(), Some(0), "letters sort a first");
+    assert_eq!(h.state.overlay().cursor(), Some(0), "letters sort a first");
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.marks_cursor(), Some(1));
+    assert_eq!(h.state.overlay().cursor(), Some(1));
 
     h.press(KeyCode::Esc);
-    assert!(!h.state.marks_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Marks));
     assert_eq!(
-        h.state.marks_cursor(),
+        h.state.overlay().cursor(),
         None,
         "closing drops the list cursor"
     );
 
     assert!(!type_cmd(&mut h, "marks"));
     assert_eq!(
-        h.state.marks_cursor(),
+        h.state.overlay().cursor(),
         Some(0),
         "every open resets to the first mark"
     );
@@ -596,7 +597,7 @@ fn marks_list_starts_at_the_first_set_letter_even_when_a_is_unset() {
     mark_at(&mut h, 'e', 1, 0);
     assert!(!type_cmd(&mut h, "marks"));
     assert_eq!(
-        h.state.marks_cursor(),
+        h.state.overlay().cursor(),
         Some(0),
         "the ordinal points at the first set letter, not slot a"
     );
@@ -617,12 +618,16 @@ fn reopening_the_list_forgets_the_previous_scroll() {
     for _ in 0..17 {
         h.press(KeyCode::Char('j'));
     }
-    assert_eq!(h.state.marks_scroll(), 2);
+    assert_eq!(h.state.overlay().scroll(), 2);
 
     h.press(KeyCode::Esc);
     assert!(!type_cmd(&mut h, "marks"));
-    assert_eq!(h.state.marks_cursor(), Some(0));
-    assert_eq!(h.state.marks_scroll(), 0, "every open starts at the top");
+    assert_eq!(h.state.overlay().cursor(), Some(0));
+    assert_eq!(
+        h.state.overlay().scroll(),
+        0,
+        "every open starts at the top"
+    );
 }
 
 #[test]
@@ -634,28 +639,32 @@ fn marks_cursor_clamps_at_both_ends_without_wrapping() {
     for _ in 0..4 {
         h.press(KeyCode::Char('j'));
     }
-    assert_eq!(h.state.marks_cursor(), Some(2), "bottom clamps, no wrap");
+    assert_eq!(
+        h.state.overlay().cursor(),
+        Some(2),
+        "bottom clamps, no wrap"
+    );
     h.press(KeyCode::Down);
-    assert_eq!(h.state.marks_cursor(), Some(2));
+    assert_eq!(h.state.overlay().cursor(), Some(2));
 
     for _ in 0..4 {
         h.press(KeyCode::Char('k'));
     }
-    assert_eq!(h.state.marks_cursor(), Some(0), "top clamps, no wrap");
+    assert_eq!(h.state.overlay().cursor(), Some(0), "top clamps, no wrap");
     h.press(KeyCode::Up);
-    assert_eq!(h.state.marks_cursor(), Some(0));
+    assert_eq!(h.state.overlay().cursor(), Some(0));
 }
 
 #[test]
 fn empty_marks_list_has_no_list_cursor() {
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "marks"));
-    assert_eq!(h.state.marks_cursor(), None);
+    assert_eq!(h.state.overlay().cursor(), None);
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('k'));
-    assert_eq!(h.state.marks_cursor(), None, "no cursor to move");
+    assert_eq!(h.state.overlay().cursor(), None, "no cursor to move");
     assert!(
-        h.state.marks_visible(),
+        h.state.overlay().kind() == Some(OverlayKind::Marks),
         "movement keys must not close the empty list"
     );
     h.render();
@@ -674,23 +683,23 @@ fn marks_cursor_moves_half_a_page_and_the_wheel_by_three_rows() {
 
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert_eq!(
-        h.state.marks_cursor(),
+        h.state.overlay().cursor(),
         Some(8),
         "Ctrl-D moves half the visible rows"
     );
     h.press(KeyCode::PageDown);
-    assert_eq!(h.state.marks_cursor(), Some(16));
+    assert_eq!(h.state.overlay().cursor(), Some(16));
     h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.marks_cursor(), Some(8));
+    assert_eq!(h.state.overlay().cursor(), Some(8));
     h.press(KeyCode::PageUp);
-    assert_eq!(h.state.marks_cursor(), Some(0));
+    assert_eq!(h.state.overlay().cursor(), Some(0));
 
     h.mouse(MouseEventKind::ScrollDown, 10, 3);
-    assert_eq!(h.state.marks_cursor(), Some(3));
+    assert_eq!(h.state.overlay().cursor(), Some(3));
     h.mouse(MouseEventKind::ScrollDown, 10, 3);
-    assert_eq!(h.state.marks_cursor(), Some(6));
+    assert_eq!(h.state.overlay().cursor(), Some(6));
     h.mouse(MouseEventKind::ScrollUp, 10, 3);
-    assert_eq!(h.state.marks_cursor(), Some(3));
+    assert_eq!(h.state.overlay().cursor(), Some(3));
 }
 
 // ---- `:marks` Enter 跳轉（#196） ----
@@ -705,8 +714,11 @@ fn enter_closes_the_list_and_jumps_within_the_sheet() {
     h.render();
 
     h.press(KeyCode::Enter);
-    assert!(!h.state.marks_visible(), "Enter closes the list");
-    assert_eq!(h.state.marks_cursor(), None);
+    assert!(
+        h.state.overlay().kind() != Some(OverlayKind::Marks),
+        "Enter closes the list"
+    );
+    assert_eq!(h.state.overlay().cursor(), None);
     assert_eq!(h.state.cursor(), (4, 2));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.undo_depth(), 0, "a jump is not a change");
@@ -739,7 +751,7 @@ fn enter_across_sheets_closes_first_so_the_status_line_reports_the_sheet() {
     assert!(!type_cmd(&mut h, "marks"));
     h.render();
     h.press(KeyCode::Enter);
-    assert!(!h.state.marks_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Marks));
     assert_eq!(
         h.state.active_sheet(),
         0,
@@ -771,8 +783,11 @@ fn enter_on_an_empty_list_does_nothing() {
     let before = h.buffer_text();
 
     h.press(KeyCode::Enter);
-    assert!(h.state.marks_visible(), "an empty list stays open");
-    assert_eq!(h.state.marks_cursor(), None);
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Marks),
+        "an empty list stays open"
+    );
+    assert_eq!(h.state.overlay().cursor(), None);
     assert_eq!(h.state.status(), None, "an empty Enter reports nothing");
     h.render();
     assert_eq!(before, h.buffer_text(), "an empty Enter changes nothing");
@@ -798,7 +813,7 @@ fn marks_navigation_and_enter_work_with_vim_off() {
     h.press(KeyCode::Char('j'));
     h.render();
     h.press(KeyCode::Enter);
-    assert!(!h.state.marks_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Marks));
     assert_eq!(h.state.cursor(), (0, 0));
 }
 
@@ -812,16 +827,16 @@ fn marks_half_page_uses_the_preview_reduced_row_budget() {
 
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert_eq!(
-        h.state.marks_cursor(),
+        h.state.overlay().cursor(),
         Some(2),
         "the half-page step must use the list rows left after the preview"
     );
     h.press(KeyCode::PageDown);
-    assert_eq!(h.state.marks_cursor(), Some(4));
+    assert_eq!(h.state.overlay().cursor(), Some(4));
     h.press_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    assert_eq!(h.state.marks_cursor(), Some(2));
+    assert_eq!(h.state.overlay().cursor(), Some(2));
     h.press(KeyCode::PageUp);
-    assert_eq!(h.state.marks_cursor(), Some(0));
+    assert_eq!(h.state.overlay().cursor(), Some(0));
 }
 
 #[test]
@@ -830,14 +845,14 @@ fn marks_scroll_follows_the_cursor_and_never_pages_without_it() {
     mark_rows(&mut h, "abcdefghijklmnopqrst");
     assert!(!type_cmd(&mut h, "marks"));
     h.render();
-    assert_eq!(h.state.marks_scroll(), 0, "opening starts at the top");
+    assert_eq!(h.state.overlay().scroll(), 0, "opening starts at the top");
 
     for _ in 0..17 {
         h.press(KeyCode::Char('j'));
     }
-    assert_eq!(h.state.marks_cursor(), Some(17));
+    assert_eq!(h.state.overlay().cursor(), Some(17));
     assert_eq!(
-        h.state.marks_scroll(),
+        h.state.overlay().scroll(),
         2,
         "the offset is the minimum that keeps cursor 17 visible in 16 rows"
     );
@@ -855,27 +870,27 @@ fn marks_scroll_follows_the_cursor_and_never_pages_without_it() {
 
     // 視窗內上移不動偏移；跨出視窗上緣才拉動。
     h.press(KeyCode::Char('k'));
-    assert_eq!(h.state.marks_cursor(), Some(16));
+    assert_eq!(h.state.overlay().cursor(), Some(16));
     assert_eq!(
-        h.state.marks_scroll(),
+        h.state.overlay().scroll(),
         2,
         "moving inside the window keeps it"
     );
     for _ in 0..15 {
         h.press(KeyCode::Char('k'));
     }
-    assert_eq!(h.state.marks_cursor(), Some(1));
-    assert_eq!(h.state.marks_scroll(), 1);
+    assert_eq!(h.state.overlay().cursor(), Some(1));
+    assert_eq!(h.state.overlay().scroll(), 1);
     h.press(KeyCode::Char('k'));
-    assert_eq!(h.state.marks_cursor(), Some(0));
-    assert_eq!(h.state.marks_scroll(), 0);
+    assert_eq!(h.state.overlay().cursor(), Some(0));
+    assert_eq!(h.state.overlay().scroll(), 0);
 
     // 滾輪同樣只移動游標，兩端夾取（不繞回、不越過偏移上限）。
     for _ in 0..10 {
         h.mouse(MouseEventKind::ScrollDown, 10, 3);
     }
-    assert_eq!(h.state.marks_cursor(), Some(19));
-    assert_eq!(h.state.marks_scroll(), 4);
+    assert_eq!(h.state.overlay().cursor(), Some(19));
+    assert_eq!(h.state.overlay().scroll(), 4);
 }
 
 // ---- `:marks` 預覽與版面（#196） ----
@@ -1109,7 +1124,7 @@ fn marks_preview_reports_a_missing_target_sheet() {
 
     // Enter 走既有跳轉防禦路徑：先關清單、報未設定並移除該書籤。
     h.press(KeyCode::Enter);
-    assert!(!h.state.marks_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Marks));
     assert_eq!(h.state.status(), Some("書籤 a 未設定"));
     assert!(!type_cmd(&mut h, "marks"));
     h.render();
@@ -1164,7 +1179,7 @@ fn help_directory_lists_mark_keys_and_commands() {
     // 清除命中高亮。目錄總數與行數由 `vim`／`ui` 的 golden 各自釘一次。
     let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     let compacted = compact(&text);

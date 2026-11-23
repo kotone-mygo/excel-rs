@@ -5,7 +5,9 @@
 //!
 //! 依賴方向：`ui` 只依 `model` / `vim` / `editor` / `text`（型別與共用
 //! primitive），不依 `app`；由 `app` 組出 [`RenderState`] 後呼叫 [`draw`]
-//! （單向 `app → ui`）。
+//! （單向 `app → ui`）。覆蓋的種類與渲染輸入（[`OverlayKind`]／
+//! [`OverlayRender`]）定義在本層，`overlay` 模組單向取用，`ui` 不依賴
+//! `overlay`（ADR-0051 §4）。
 
 pub mod row;
 pub mod viewport;
@@ -91,6 +93,40 @@ fn cell_style(fill: Option<Fill>, font_colour: Option<FontColour>) -> Style {
     }
 }
 
+/// 全螢幕覆蓋的種類：`ui` 按它選排版器，`overlay` 按它選規格。
+///
+/// 定義在渲染層（下層）而非 `overlay` 模組，`overlay` 單向取用，
+/// `ui` 因此不依賴 `overlay`（ADR-0051 §4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    /// 按鍵綁定一覽（`?`／`:help`；#21／#199）。
+    Help,
+    /// 公式速查（`F1`；#85）。
+    CheatSheet,
+    /// 書籤清單（`:marks`；#195／#196）。
+    Marks,
+}
+
+/// 覆蓋的渲染輸入（`app` 每幀組一次，`ui` 只按 [`OverlayKind`] 排版）。
+///
+/// 一次只有一個覆蓋，所以欄位是同一份資料而不是三個 `*_visible`；哪些欄位
+/// 有作用由 `kind` 決定（一覽自己組列、速查與清單取 `lines`、只有清單有
+/// `cursor` 與 `preview`）。
+pub struct OverlayRender<'a> {
+    /// 覆蓋種類。
+    pub kind: OverlayKind,
+    /// 內容行（一覽由本層自己組，傳空；速查與清單由 `app` 推導）。
+    pub lines: &'a [String],
+    /// 垂直捲動偏移（`layout` 已夾取）。
+    pub scroll: usize,
+    /// 水平偏移（只有一覽非 0；`layout` 已夾取）。
+    pub h_offset: usize,
+    /// 清單游標（只有書籤清單有）。
+    pub cursor: Option<usize>,
+    /// footer 上方的預覽列（只有書籤清單有；不含 `預覽：` 標籤）。
+    pub preview: Option<&'a str>,
+}
+
 /// 渲染輸入（由 `app` 組裝，`ui` 只讀）。
 pub struct RenderState<'a> {
     /// 活頁簿。
@@ -136,29 +172,8 @@ pub struct RenderState<'a> {
     pub unsaved: bool,
     /// 存檔目標的檔名（basename；`None` 表示未命名，標題列用，#91）。
     pub file_name: Option<String>,
-    /// 按鍵綁定一覽是否可見（`?`／`:help` 開關，#21 全螢幕唯讀覆蓋）。
-    pub help_visible: bool,
-    /// 按鍵綁定一覽捲動偏移（行數，#23 矮視窗捲動）。
-    pub help_scroll: usize,
-    /// 按鍵綁定一覽說明欄水平偏移（顯示欄，#199 窄窗 `h/l`）。
-    pub help_h_offset: usize,
-    /// 公式速查是否可見（`F1` 開關，#85 全螢幕唯讀覆蓋）。
-    pub cheat_sheet_visible: bool,
-    /// 公式速查捲動偏移（行數，#85）。
-    pub cheat_sheet_scroll: usize,
-    /// 公式速查內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#85）。
-    pub cheat_sheet_lines: &'a [String],
-    /// 書籤清單是否可見（`:marks` 開關，#195 全螢幕覆蓋、#196 可導覽）。
-    pub marks_visible: bool,
-    /// 書籤清單捲動偏移（行數，#195；#196 起只由游標可見性推導）。
-    pub marks_scroll: usize,
-    /// 書籤清單游標（字母序索引；空清單 `None`，#196）。
-    pub marks_cursor: Option<usize>,
-    /// 書籤清單內容行（僅可見時由 `app` 推導；`ui` 只排版與捲動，#195）。
-    pub marks_lines: &'a [String],
-    /// 書籤清單游標所指書籤的預覽文字（僅可見且有游標時由 `app` 推導；
-    /// 不含 `預覽：` 標籤，`ui` 截斷與排版，#196）。
-    pub marks_preview: Option<&'a str>,
+    /// 開著的覆蓋與它的渲染輸入（一次只開一個；`None` 表示一般畫面）。
+    pub overlay: Option<OverlayRender<'a>>,
     /// 游標格上的書籤指示（`◆a`／`◆ab`；空字串表示沒有；`app` 每幀算，#195）。
     pub marks_here: String,
     /// 當機還原 modal（`Some` 時置中覆蓋在一般畫面上；#154）。
@@ -348,27 +363,26 @@ pub(crate) fn grid_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
 ///
 /// 全螢幕覆蓋（一覽／公式速查／書籤清單）優先且與當機還原 modal 互斥；
-/// 三個覆蓋本身也互斥；modal 疊在一般畫面上，只有一條畫幀路徑（#154、#195）。
+/// 一次只開一個覆蓋由 `overlay` 模組保證，這裡只按種類選排版器。modal 疊在
+/// 一般畫面上，只有一條畫幀路徑（#154、#195）。
 pub fn draw(frame: &mut Frame, state: &RenderState) {
-    // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
-    if state.help_visible {
-        draw_help(frame, state.help_scroll, state.help_h_offset);
-        return;
-    }
-    // 公式速查覆蓋（#85）：全螢幕唯讀，不露底層 grid/狀態列。
-    if state.cheat_sheet_visible {
-        draw_cheat_sheet(frame, state.cheat_sheet_lines, state.cheat_sheet_scroll);
-        return;
-    }
-    // 書籤清單覆蓋（#195／#196）：全螢幕可導覽清單，不露底層 grid/狀態列。
-    if state.marks_visible {
-        draw_marks(
-            frame,
-            state.marks_lines,
-            state.marks_scroll,
-            state.marks_cursor,
-            state.marks_preview,
-        );
+    if let Some(overlay) = &state.overlay {
+        match overlay.kind {
+            // 按鍵綁定一覽覆蓋（#21）：全螢幕唯讀，不露底層 grid/狀態列。
+            OverlayKind::Help => draw_help(frame, overlay.scroll, overlay.h_offset),
+            // 公式速查覆蓋（#85）：全螢幕唯讀，不露底層 grid/狀態列。
+            OverlayKind::CheatSheet => {
+                draw_cheat_sheet(frame, overlay.lines, overlay.scroll);
+            }
+            // 書籤清單覆蓋（#195／#196）：全螢幕可導覽清單，不露底層 grid/狀態列。
+            OverlayKind::Marks => draw_marks(
+                frame,
+                overlay.lines,
+                overlay.scroll,
+                overlay.cursor,
+                overlay.preview,
+            ),
+        }
         return;
     }
     draw_main(frame, state);
@@ -776,7 +790,10 @@ fn help_legend() -> String {
 }
 
 /// 一覽固定圖例列數（內寬放得下 68 欄圖例時 1 列，否則折成 2 列；#199）。
-fn help_legend_rows(inner_width: usize) -> usize {
+///
+/// 也是 `overlay` 模組一覽規格的 `header_rows`：可見列數與繪製共用同一個
+/// 推導（ADR-0051 §2）。
+pub fn help_legend_rows(inner_width: usize) -> usize {
     usize::from(display_width(&help_legend()) > inner_width) + 1
 }
 
@@ -1030,17 +1047,11 @@ pub fn help_total_lines() -> usize {
     groups + crate::vim::help_entries().len() + groups.saturating_sub(1)
 }
 
-/// 一覽內容可見行數（扣固定圖例與 footer，至少 1；`app` 與 [`draw_help`]
-/// 共用同一個純函式，畫出來的列數與捲動上限因此一致，#199）。
-pub fn help_content_lines(area_height: u16, inner_width: usize) -> usize {
-    overlay_content_lines(area_height, help_legend_rows(inner_width), false)
-}
-
 /// 公式速查覆蓋框標題（#85）：內容行由公式模組產生，框與標題屬渲染層。
 pub const CHEAT_SHEET_BLOCK_TITLE: &str = "公式速查 (Esc/q/F1 關閉)";
 
 /// 公式速查覆蓋（#85 全螢幕唯讀）：只排版；內容行由 `app` 從公式模組推導
-/// 後經 [`RenderState::cheat_sheet_lines`] 傳入。行偏移夾取於
+/// 後經 [`OverlayRender::lines`] 傳入。行偏移夾取於
 /// `0..=overlay_max_scroll(總行, 可見)`，超界不 panic；框內最後一列同樣
 /// 固定為 [`OVERLAY_FOOTER`]（#107）。
 pub fn draw_cheat_sheet(frame: &mut Frame, lines: &[String], scroll: usize) {
@@ -1058,7 +1069,7 @@ const MARKS_PREVIEW_LABEL: &str = "預覽：";
 
 /// 書籤清單覆蓋（#195／#196）：只排版、上色與截斷。
 ///
-/// 內容行由 `app` 依字母序推導後經 [`RenderState::marks_lines`] 傳入；游標
+/// 內容行由 `app` 依字母序推導後經 [`OverlayRender::lines`] 傳入；游標
 /// 所指列整列反白（白底黑字，行首不加記號），反白補滿框內寬。`preview` 不含
 /// 標籤，`ui` 加上 [`MARKS_PREVIEW_LABEL`]、把格內換行換成 [`BREAK_GLYPH`]
 /// 並以顯示寬截斷。行偏移夾取於 `0..=overlay_max_scroll(總行, 清單可見)`，
@@ -1107,9 +1118,6 @@ pub fn draw_marks(
 /// 直欄對齊斷言。內容不隨捲動移動，矮視窗由渲染層夾取。
 pub const OVERLAY_FOOTER: &str =
     "點擊移動/拖曳選取/滾輪捲動｜複製 Shift/Alt/Option(依終端機)或 :set mouse off";
-
-/// 覆蓋框的固定開銷列數（上邊框 + 下邊框 + footer；#107）。
-const OVERLAY_CHROME_ROWS: u16 = 3;
 
 /// 覆蓋框內固定列配置（表頭、內容、附加列、footer；#199）。
 ///
@@ -1208,12 +1216,6 @@ pub fn overlay_inner_width(area_width: u16) -> usize {
     usize::from(area_width.saturating_sub(2))
 }
 
-/// 全螢幕覆蓋內容可見行數（高扣上下邊框與固定 footer；至少 1；#23 一覽與
-/// #85 公式速查共用，#107 同步扣掉 footer）。
-pub fn overlay_visible_lines(area_height: u16) -> usize {
-    (area_height.saturating_sub(OVERLAY_CHROME_ROWS) as usize).max(1)
-}
-
 /// 覆蓋內容可見行數，扣掉固定表頭與 footer 上方的附加列（#196／#199）。
 ///
 /// 表頭列數由呼叫端算好（一覽圖例 1 或 2、其餘 0）；附加列只在扣完表頭與
@@ -1258,14 +1260,21 @@ pub fn overlay_max_scroll(total_lines: usize, visible: usize) -> usize {
     total_lines.saturating_sub(visible)
 }
 
-/// 按鍵綁定一覽最大捲動偏移（#23 夾取）。
-pub fn help_max_scroll(visible: usize) -> usize {
-    overlay_max_scroll(help_total_lines(), visible)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_has_no_overlay_dependency() {
+        // ADR-0051 §4：`ui` 只排版，覆蓋協定在 `overlay` 模組；方向是單向的
+        // `overlay → ui`，反向取用會讓兩層互相依賴。
+        let src = include_str!("ui.rs");
+        let forbidden = format!("crate::{}", "overlay");
+        assert!(
+            !src.contains(&forbidden),
+            "ui.rs must not depend on the overlay module"
+        );
+    }
 
     #[test]
     fn overlay_content_lines_reserves_a_row_only_when_a_list_row_survives() {

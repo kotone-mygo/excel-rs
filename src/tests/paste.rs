@@ -8,6 +8,7 @@ use crate::editor::Editor;
 use crate::model::Workbook;
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 終端機貼上與分段確認 ----
@@ -711,8 +712,8 @@ fn paste_invariant(h: &Harness) -> PasteInvariant {
         pending_count: h.state.pending_count(),
         edit_text: h.state.editor().map(Editor::text).unwrap_or_default(),
         cmd_text: h.state.cmdline_text(),
-        help_visible: h.state.help_visible(),
-        help_scroll: h.state.help_scroll(),
+        help_visible: h.state.overlay().kind() == Some(OverlayKind::Help),
+        help_scroll: h.state.overlay().scroll(),
     }
 }
 

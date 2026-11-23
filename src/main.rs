@@ -17,6 +17,7 @@ mod load;
 mod marks;
 mod model;
 mod ods;
+mod overlay;
 mod path;
 mod prefix;
 mod save;

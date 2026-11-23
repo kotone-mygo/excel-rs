@@ -8,6 +8,7 @@ use crate::load::Loaded;
 use crate::model::{Cell as ModelCell, MAX_COLS, MAX_ROWS};
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 存檔邊界（#124） ----
@@ -613,7 +614,10 @@ fn colon_help_opens_the_overlay_with_the_save_rule_legend() {
     for width in [80u16, 100] {
         let mut h = Harness::new(width, 30);
         assert!(!type_cmd(&mut h, "help"));
-        assert!(h.state.help_visible(), "the overlay must open");
+        assert!(
+            h.state.overlay().kind() == Some(OverlayKind::Help),
+            "the overlay must open"
+        );
         assert_eq!(h.state.status(), None, ":help must not write a status line");
         h.render();
         let text = h.buffer_text();
@@ -831,7 +835,7 @@ fn colon_help_overlay_lists_commands() {
     // #199：`:help` 開的一覽列出命令區代表條目，並說明 `:g=` 的作用範圍。
     let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), None);
     h.render();
     let text = compact(&h.buffer_text());

@@ -206,6 +206,19 @@ pub(crate) fn compact(s: &str) -> String {
     s.chars().filter(|c| *c != ' ').collect()
 }
 
+/// 一覽內容可見列數（扣上下邊框、固定圖例與 footer；#199／#107）。
+///
+/// 與 `ui` 的繪製、`overlay` 的捲動上限同一份推導；畫面斷言的另一側是
+/// 實際量到的內容列（footer 之上的列數），兩者必須相等。`width` 是終端
+/// 寬（不是框內寬）。
+pub(crate) fn help_content_rows(height: u16, width: u16) -> usize {
+    crate::ui::overlay_content_lines(
+        height,
+        crate::ui::help_legend_rows(crate::ui::overlay_inner_width(width)),
+        false,
+    )
+}
+
 /// 畫面第 `y` 列的顯示文字（跳過寬字元尾格；`status_rows` 與 `screen_row` 共用）。
 pub(crate) fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
     let mut row = String::new();

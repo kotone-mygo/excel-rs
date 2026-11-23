@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::model::Cell as ModelCell;
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 滑鼠：點擊、滾輪與跟隨（#103） ----
@@ -359,11 +360,11 @@ fn wheel_is_a_noop_in_insert_and_cmdline_but_scrolls_overlays() {
 
     // 說明覆蓋：垂直滾輪捲動覆蓋內容（#107），底下的 grid 不動。
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
-    assert!(h.state.help_visible());
-    assert_eq!(h.state.help_scroll(), 3);
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
+    assert_eq!(h.state.overlay().scroll(), 3);
     assert_eq!(h.state.viewport().top, 0);
     h.press(KeyCode::Esc);
 
@@ -375,7 +376,7 @@ fn wheel_is_a_noop_in_insert_and_cmdline_but_scrolls_overlays() {
         compact(&h.buffer_text()).contains("公式"),
         "cheat sheet must stay open"
     );
-    assert_eq!(h.state.cheat_sheet_scroll(), 3);
+    assert_eq!(h.state.overlay().scroll(), 3);
     assert_eq!(h.state.viewport().top, 0);
 }
 
@@ -385,12 +386,16 @@ fn help_overlay_wheel_scrolls_three_lines_and_clamps() {
     // 底層 grid 視窗不動。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let top = h.buffer_text();
 
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
-    assert_eq!(h.state.help_scroll(), 3, "wheel down must scroll 3 lines");
+    assert_eq!(
+        h.state.overlay().scroll(),
+        3,
+        "wheel down must scroll 3 lines"
+    );
     h.render();
     assert_ne!(top, h.buffer_text(), "wheel down must change the overlay");
     assert_eq!(
@@ -401,7 +406,7 @@ fn help_overlay_wheel_scrolls_three_lines_and_clamps() {
 
     h.mouse(MouseEventKind::ScrollUp, 10, 5);
     assert_eq!(
-        h.state.help_scroll(),
+        h.state.overlay().scroll(),
         0,
         "wheel up must scroll 3 lines back"
     );
@@ -416,19 +421,28 @@ fn help_overlay_wheel_scrolls_three_lines_and_clamps() {
 
     // 頂端夾取：再往上仍停在 0。
     h.mouse(MouseEventKind::ScrollUp, 10, 5);
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     // 底端夾取：一路往下停在最大偏移，重繪穩定。
     for _ in 0..300 {
         h.mouse(MouseEventKind::ScrollDown, 10, 5);
     }
-    assert_eq!(h.state.help_scroll(), h.state.help_scroll_limit());
+    assert_eq!(
+        h.state.overlay().scroll(),
+        h.state.overlay().geometry().max_scroll
+    );
     h.render();
     let bottom = h.buffer_text();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
-    assert_eq!(h.state.help_scroll(), h.state.help_scroll_limit());
+    assert_eq!(
+        h.state.overlay().scroll(),
+        h.state.overlay().geometry().max_scroll
+    );
     h.render();
     assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay stable");
-    assert!(h.state.help_visible(), "wheel must not close the overlay");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "wheel must not close the overlay"
+    );
 }
 
 #[test]
@@ -442,7 +456,7 @@ fn cheat_sheet_wheel_scrolls_three_lines_and_clamps() {
 
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
     assert_eq!(
-        h.state.cheat_sheet_scroll(),
+        h.state.overlay().scroll(),
         3,
         "wheel down must scroll 3 lines"
     );
@@ -455,7 +469,7 @@ fn cheat_sheet_wheel_scrolls_three_lines_and_clamps() {
     );
 
     h.mouse(MouseEventKind::ScrollUp, 10, 5);
-    assert_eq!(h.state.cheat_sheet_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     h.render();
     assert_eq!(
         top,
@@ -465,16 +479,16 @@ fn cheat_sheet_wheel_scrolls_three_lines_and_clamps() {
 
     // 頂端與底端夾取：多滾不越界，重繪穩定。
     h.mouse(MouseEventKind::ScrollUp, 10, 5);
-    assert_eq!(h.state.cheat_sheet_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     for _ in 0..300 {
         h.mouse(MouseEventKind::ScrollDown, 10, 5);
     }
-    let bottom_scroll = h.state.cheat_sheet_scroll();
+    let bottom_scroll = h.state.overlay().scroll();
     assert!(bottom_scroll > 0, "cheat sheet must have scrolled");
     h.render();
     let bottom = h.buffer_text();
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
-    assert_eq!(h.state.cheat_sheet_scroll(), bottom_scroll);
+    assert_eq!(h.state.overlay().scroll(), bottom_scroll);
     h.render();
     assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay stable");
     assert!(
@@ -490,13 +504,13 @@ fn overlay_jk_and_wheel_share_one_offset() {
     h.press(KeyCode::Char('?'));
     h.render();
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.help_scroll(), 1, "j scrolls one line");
+    assert_eq!(h.state.overlay().scroll(), 1, "j scrolls one line");
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
-    assert_eq!(h.state.help_scroll(), 4, "wheel adds three lines");
+    assert_eq!(h.state.overlay().scroll(), 4, "wheel adds three lines");
     h.press(KeyCode::Char('k'));
-    assert_eq!(h.state.help_scroll(), 3, "k scrolls one line back");
+    assert_eq!(h.state.overlay().scroll(), 3, "k scrolls one line back");
     h.mouse(MouseEventKind::ScrollUp, 10, 5);
-    assert_eq!(h.state.help_scroll(), 0, "wheel subtracts three lines");
+    assert_eq!(h.state.overlay().scroll(), 0, "wheel subtracts three lines");
     // 相同偏移（3 行）由鍵盤與滾輪各自到達，畫面必須一致。
     for _ in 0..3 {
         h.press(KeyCode::Char('j'));
@@ -504,9 +518,9 @@ fn overlay_jk_and_wheel_share_one_offset() {
     h.render();
     let keyboard_screen = h.buffer_text();
     h.mouse(MouseEventKind::ScrollUp, 10, 5);
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
-    assert_eq!(h.state.help_scroll(), 3);
+    assert_eq!(h.state.overlay().scroll(), 3);
     h.render();
     assert_eq!(
         keyboard_screen,
@@ -521,10 +535,10 @@ fn overlay_jk_and_wheel_share_one_offset() {
     c.render();
     c.mouse(MouseEventKind::ScrollDown, 10, 5);
     c.press(KeyCode::Char('j'));
-    assert_eq!(c.state.cheat_sheet_scroll(), 4);
+    assert_eq!(c.state.overlay().scroll(), 4);
     c.mouse(MouseEventKind::ScrollUp, 10, 5);
     c.press(KeyCode::Char('k'));
-    assert_eq!(c.state.cheat_sheet_scroll(), 0);
+    assert_eq!(c.state.overlay().scroll(), 0);
     assert!(
         compact(&c.buffer_text()).contains("新手入口"),
         "top offset must restore the first cheat sheet line"
@@ -546,7 +560,7 @@ fn overlay_clicks_change_nothing() {
     h.mouse(MouseEventKind::ScrollDown, 10, 5);
     h.render();
     let before = h.buffer_text();
-    let scroll = h.state.help_scroll();
+    let scroll = h.state.overlay().scroll();
 
     left_click(&mut h, 10, 5);
     left_drag(&mut h, 15, 6);
@@ -556,8 +570,11 @@ fn overlay_clicks_change_nothing() {
     h.mouse(MouseEventKind::Moved, 20, 8);
     h.mouse(MouseEventKind::ScrollLeft, 10, 5);
     h.mouse(MouseEventKind::ScrollRight, 10, 5);
-    assert!(h.state.help_visible(), "click must not close help");
-    assert_eq!(h.state.help_scroll(), scroll, "click must not scroll");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "click must not close help"
+    );
+    assert_eq!(h.state.overlay().scroll(), scroll, "click must not scroll");
     assert_eq!(h.state.cursor(), cursor, "click must not move the cursor");
     assert_eq!(h.state.mode(), Mode::Visual, "click must not change mode");
     assert_eq!(h.state.selection().anchor, anchor);
@@ -576,7 +593,7 @@ fn overlay_clicks_change_nothing() {
     c.press(KeyCode::F(1));
     c.render();
     c.mouse(MouseEventKind::ScrollDown, 10, 5);
-    let scroll = c.state.cheat_sheet_scroll();
+    let scroll = c.state.overlay().scroll();
     assert_eq!(scroll, 3, "wheel must scroll the cheat sheet over Insert");
     c.render();
     let before = c.buffer_text();
@@ -586,7 +603,7 @@ fn overlay_clicks_change_nothing() {
     assert_eq!(c.state.mode(), Mode::Insert);
     assert_eq!(editing(&c.state).text(), text);
     assert_eq!(c.state.cursor(), cursor);
-    assert_eq!(c.state.cheat_sheet_scroll(), scroll);
+    assert_eq!(c.state.overlay().scroll(), scroll);
     c.render();
     assert_eq!(before, c.buffer_text(), "screen must not change");
 }
@@ -676,11 +693,11 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
         );
         assert_eq!(
             content_rows,
-            crate::ui::help_content_lines(height, crate::ui::overlay_inner_width(80)),
+            help_content_rows(height, 80),
             "rendered content rows must match the scroll budget"
         );
         assert_eq!(
-            h.state.help_scroll_limit(),
+            h.state.overlay().geometry().max_scroll,
             crate::ui::help_total_lines() - content_rows,
             "scroll limit must use the legend/footer-reduced budget at height {height}"
         );
@@ -696,7 +713,7 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
         c.mouse(MouseEventKind::ScrollDown, 10, 3);
     }
     assert_eq!(
-        c.state.cheat_sheet_scroll(),
+        c.state.overlay().scroll(),
         crate::formula::cheat_sheet_lines().len() - content_rows,
         "cheat sheet limit must subtract the footer row"
     );
@@ -709,7 +726,7 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
     let bottom = c.buffer_text();
     c.mouse(MouseEventKind::ScrollDown, 10, 3);
     assert_eq!(
-        c.state.cheat_sheet_scroll(),
+        c.state.overlay().scroll(),
         crate::formula::cheat_sheet_lines().len() - content_rows
     );
     c.render();
@@ -722,7 +739,7 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
     half.render();
     half.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert_eq!(
-        half.state.help_scroll(),
+        half.state.overlay().scroll(),
         3,
         "help half-page step must use footer-reduced content rows"
     );
@@ -731,7 +748,7 @@ fn overlay_visible_budget_and_limit_match_rendered_content_rows() {
     cheat_half.render();
     cheat_half.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     assert_eq!(
-        cheat_half.state.cheat_sheet_scroll(),
+        cheat_half.state.overlay().scroll(),
         3,
         "cheat sheet half-page step must use footer-reduced content rows"
     );
@@ -887,7 +904,10 @@ fn left_press_restores_follow_before_overlay_and_cmdline_early_returns() {
         "opening help by command keeps the free-scroll origin"
     );
     left_click(&mut help, 10, 5);
-    assert!(help.state.help_visible(), "overlay click stays ignored");
+    assert!(
+        help.state.overlay().kind() == Some(OverlayKind::Help),
+        "overlay click stays ignored"
+    );
     help.render();
     assert_eq!(
         help.state.viewport().top,
@@ -1032,10 +1052,13 @@ fn mouse_click_is_ignored_by_overlays_and_command_input() {
     // #104：覆蓋層與命令列中的點擊依既有優先序被忽略（不移動、不關閉）。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     left_click(&mut h, 33, 6);
-    assert!(h.state.help_visible(), "help must stay open");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "help must stay open"
+    );
     assert_eq!(h.state.cursor(), (0, 0));
     h.press(KeyCode::Esc);
 

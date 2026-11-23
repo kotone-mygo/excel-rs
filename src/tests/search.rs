@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::test_support::*;
 
 use super::open::write_open_fixture;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 搜尋（/、n） ----
@@ -316,7 +317,7 @@ fn colon_help_mentions_case_setting() {
     // #122／#199：`:help` 開的一覽列出 `:set case` 與 `Alt+C` 替代鍵。
     let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), None);
     h.render();
     let text = compact(&h.buffer_text());
@@ -396,7 +397,7 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     // 目錄比這長，捲到底要能看到最後的 `Alt+C` 與清除命中高亮。目錄總數與
     // 行數由 `vim`／`ui` 的 golden 各自釘一次。
     assert_eq!(
-        crate::ui::help_content_lines(90, 118),
+        help_content_rows(90, 120),
         86,
         "120x90 shows 86 content lines after the fixed legend"
     );
@@ -427,7 +428,10 @@ fn help_overlay_lists_alt_c_and_scrolls_to_the_last_entry_at_120x90() {
     );
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
-    let bottom = crate::ui::help_max_scroll(crate::ui::help_content_lines(90, 118));
+    // 主迴圈先畫再讀：先量測一幀，捲動鍵才用得到這一幀的捲動上限。
+    h.render();
+    let bottom =
+        crate::ui::overlay_max_scroll(crate::ui::help_total_lines(), help_content_rows(90, 120));
     for _ in 0..bottom {
         h.press(KeyCode::Char('j'));
     }

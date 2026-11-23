@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::prefix::PendingKey;
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 換行顯示切換 ----
@@ -121,7 +122,7 @@ fn help_overlay_lists_wrap_toggle_with_vim_badge() {
     // #34／#199：一覽含 `W` 條目，右緣 `V` 徽章表示需 Vim 開啟。
     let mut h = Harness::new(100, 80);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     assert!(text.contains('W'), "help must list the W entry:\n{text}");
@@ -1466,7 +1467,7 @@ fn colon_g_equals_leaves_key_autofit_and_dot_replay_unchanged() {
 fn help_overlay_lists_autofit_with_cursor_or_selection_description() {
     let mut h = Harness::new(120, 80);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     let line = text

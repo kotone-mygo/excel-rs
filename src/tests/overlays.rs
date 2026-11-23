@@ -5,6 +5,7 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 按鍵一覽覆蓋（?） ----
@@ -38,9 +39,12 @@ fn help_overlay_opens_in_normal_with_legend_groups_and_vim_badge() {
     // #199 主切面：80×24 開一覽，框標題、固定圖例、第一群與右緣 `V` 徽章
     // 全部看得見；沒有舊四欄標頭，寬度足夠時 `h/l` 不作用。
     let mut h = Harness::new(80, 24);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible(), "Normal ? must open the overlay");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "Normal ? must open the overlay"
+    );
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
@@ -110,12 +114,16 @@ fn help_overlay_opens_in_normal_with_legend_groups_and_vim_badge() {
         "descriptions must align"
     );
     // 80×24：Normal 藏 4 欄、Visual 藏 8 欄；`l` 只捲說明欄，動作欄不動。
-    assert_eq!(h.state.help_h_offset(), 0);
-    assert_eq!(h.state.help_h_limit(), 8, "80×24 hides the longest tails");
+    assert_eq!(h.state.overlay().h_offset(), 0);
+    assert_eq!(
+        h.state.overlay().geometry().max_h_offset,
+        8,
+        "80×24 hides the longest tails"
+    );
     let before = h.buffer_text();
     h.press(KeyCode::Char('l'));
     h.render();
-    assert_eq!(h.state.help_h_offset(), 1);
+    assert_eq!(h.state.overlay().h_offset(), 1);
     assert_ne!(
         before,
         h.buffer_text(),
@@ -173,7 +181,7 @@ fn help_overlay_close_clears_first_frame_without_remnants() {
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 1, 0, "你");
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let open = h.buffer_text();
     assert!(
@@ -182,7 +190,7 @@ fn help_overlay_close_clears_first_frame_without_remnants() {
     );
 
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
@@ -228,28 +236,40 @@ fn help_overlay_opens_in_visual_and_closes_back_to_cursor_without_quit() {
     assert_eq!(anchor, Some((0, 0)));
 
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible(), "Visual ? must open help");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "Visual ? must open help"
+    );
     assert_eq!(h.state.cursor(), (1, 1));
 
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible(), "Esc must close help");
+    assert!(
+        h.state.overlay().kind() != Some(OverlayKind::Help),
+        "Esc must close help"
+    );
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(h.state.selection().anchor, anchor);
 
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Char('?'));
-    assert!(!h.state.help_visible(), "? must close help");
+    assert!(
+        h.state.overlay().kind() != Some(OverlayKind::Help),
+        "? must close help"
+    );
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(h.state.selection().anchor, anchor);
 
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     let quit = h.press(KeyCode::Char('q'));
     assert!(!quit, "q closing help must not quit main loop");
-    assert!(!h.state.help_visible(), "q must close help");
+    assert!(
+        h.state.overlay().kind() != Some(OverlayKind::Help),
+        "q must close help"
+    );
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.cursor(), (1, 1));
     assert_eq!(h.state.selection().anchor, anchor);
@@ -259,10 +279,10 @@ fn help_overlay_opens_in_visual_and_closes_back_to_cursor_without_quit() {
     assert_eq!(h.state.mode(), Mode::Normal);
     h.place_cursor(4, 2);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     let quit2 = h.press(KeyCode::Char('q'));
     assert!(!quit2, "q closing help in Normal must not quit");
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (4, 2));
 }
@@ -285,7 +305,7 @@ fn help_overlay_toggle_is_readonly() {
     let undo_len = h.state.undo_depth();
 
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     // 一覽內移動鍵不動游標（其餘鍵忽略）。
     h.press(KeyCode::Char('l'));
     h.press(KeyCode::Char('j'));
@@ -298,7 +318,7 @@ fn help_overlay_toggle_is_readonly() {
     );
 
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(
         h.state.workbook_snapshot(),
         wb,
@@ -315,9 +335,9 @@ fn help_overlay_toggle_is_readonly() {
     let mut h2 = Harness::new(80, 20);
     assert!(!h2.state.is_dirty());
     h2.press(KeyCode::Char('?'));
-    assert!(h2.state.help_visible());
+    assert_eq!(h2.state.overlay().kind(), Some(OverlayKind::Help));
     h2.press(KeyCode::Char('q'));
-    assert!(!h2.state.help_visible());
+    assert_ne!(h2.state.overlay().kind(), Some(OverlayKind::Help));
     assert!(!h2.state.is_dirty(), "help must not dirty a clean buffer");
 }
 
@@ -327,7 +347,7 @@ fn help_overlay_shows_eight_groups_in_order_with_combos_and_vim_badges() {
     // 空行；harness 高度由目錄推導，整份一覽都在畫面上。
     let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
@@ -390,7 +410,7 @@ fn help_overlay_scrolls_with_jk_arrows_and_clamps() {
     // footer 不隨捲動移動（#199）。
     let mut h = Harness::new(80, 10);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let top_text = h.buffer_text();
     let legend_y = (0..10)
@@ -451,7 +471,7 @@ fn help_overlay_half_page_and_resize_reclamps() {
     h.render();
     let top = h.buffer_text();
     // 80×12：內容 8 列 → 半頁 4 列。
-    let step = crate::ui::help_content_lines(12, 78) / 2;
+    let step = help_content_rows(12, 80) / 2;
     assert_eq!(step, 4);
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     h.render();
@@ -498,7 +518,7 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     let wb = h.state.workbook_snapshot();
     let sheet = h.state.active_sheet();
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Char('j'));
     h.press_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL);
     h.press(KeyCode::Down);
@@ -509,15 +529,15 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     assert!(h.state.is_dirty());
     assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.workbook_snapshot(), wb);
     assert!(h.state.is_dirty());
     // 重開由頂開始（偏移歸零）。
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
+    assert_eq!(h.state.overlay().scroll(), 0);
     h.render();
     assert!(h.buffer_text().contains("hjkl"));
     h.press(KeyCode::Esc);
@@ -530,14 +550,14 @@ fn help_overlay_scroll_is_readonly_and_returns_cursor() {
     let anchor = v.state.selection().anchor;
     let cursor = v.state.cursor();
     v.press(KeyCode::Char('?'));
-    assert!(v.state.help_visible());
+    assert_eq!(v.state.overlay().kind(), Some(OverlayKind::Help));
     v.press(KeyCode::Char('j'));
     v.press(KeyCode::Down);
     v.render();
     assert_eq!(v.state.cursor(), cursor);
     assert_eq!(v.state.selection().anchor, anchor);
     v.press(KeyCode::Esc);
-    assert!(!v.state.help_visible());
+    assert_ne!(v.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(v.state.mode(), Mode::Visual);
     assert_eq!(v.state.cursor(), cursor);
     assert_eq!(v.state.selection().anchor, anchor);
@@ -552,7 +572,7 @@ fn help_mode_semantics_insert_cmdline_question_is_text() {
     assert_eq!(h.state.mode(), Mode::Insert);
     h.press(KeyCode::Char('?'));
     assert!(
-        !h.state.help_visible(),
+        h.state.overlay().kind() != Some(OverlayKind::Help),
         "Insert ? must not open help overlay"
     );
     assert_eq!(h.state.mode(), Mode::Insert);
@@ -567,14 +587,14 @@ fn help_mode_semantics_insert_cmdline_question_is_text() {
     assert_eq!(c.state.mode(), Mode::CommandLine);
     c.press(KeyCode::Char('?'));
     assert!(
-        !c.state.help_visible(),
+        c.state.overlay().kind() != Some(OverlayKind::Help),
         "CommandLine ? must not open help overlay"
     );
     assert_eq!(c.state.mode(), Mode::CommandLine);
     assert_eq!(c.state.cmdline_text(), "?");
     c.press(KeyCode::Esc);
     assert_eq!(c.state.mode(), Mode::Normal);
-    assert!(!c.state.help_visible());
+    assert_ne!(c.state.overlay().kind(), Some(OverlayKind::Help));
 
     // 搜尋輸入內 `?` 為輸入問號。
     let mut s = Harness::new(80, 20);
@@ -582,14 +602,14 @@ fn help_mode_semantics_insert_cmdline_question_is_text() {
     assert_eq!(s.state.mode(), Mode::Search);
     s.press(KeyCode::Char('?'));
     assert!(
-        !s.state.help_visible(),
+        s.state.overlay().kind() != Some(OverlayKind::Help),
         "Search ? must not open help overlay"
     );
     assert_eq!(s.state.mode(), Mode::Search);
     assert_eq!(s.state.cmdline_text(), "?");
     s.press(KeyCode::Esc);
     assert_eq!(s.state.mode(), Mode::Normal);
-    assert!(!s.state.help_visible());
+    assert_ne!(s.state.overlay().kind(), Some(OverlayKind::Help));
 }
 
 #[test]
@@ -601,7 +621,10 @@ fn help_opens_with_vim_off_and_marks_vim() {
     assert!(!h.state.vim_enabled());
     assert_eq!(h.state.mode(), Mode::Normal);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible(), "vim off Normal ? must open help");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "vim off Normal ? must open help"
+    );
     h.render();
     let text = h.buffer_text();
     let compact_text = compact(&text);
@@ -619,7 +642,7 @@ fn help_opens_with_vim_off_and_marks_vim() {
         "switch-independent rows leave the badge column blank"
     );
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert!(!h.state.vim_enabled());
 
@@ -635,11 +658,11 @@ fn help_opens_with_vim_off_and_marks_vim() {
     assert_eq!(r.state.mode(), Mode::Normal);
     r.press(KeyCode::Char('?'));
     assert!(
-        r.state.help_visible(),
+        r.state.overlay().kind() == Some(OverlayKind::Help),
         "after vim toggle off, ? must still open help"
     );
     r.press(KeyCode::Esc);
-    assert!(!r.state.help_visible());
+    assert_ne!(r.state.overlay().kind(), Some(OverlayKind::Help));
 }
 #[test]
 fn help_visual_selection_return_is_preserved_and_documented() {
@@ -657,7 +680,7 @@ fn help_visual_selection_return_is_preserved_and_documented() {
     assert_eq!(cursor, (1, 1));
 
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     // 開啟期間錨點與游標不動。
     assert_eq!(h.state.selection().anchor, anchor);
     assert_eq!(h.state.cursor(), cursor);
@@ -671,26 +694,26 @@ fn help_visual_selection_return_is_preserved_and_documented() {
 
     // Esc 關閉：模式/錨點/游標原位返回。
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selection().anchor, anchor);
     assert_eq!(h.state.cursor(), cursor);
 
     // `?` 關閉同樣保留。
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Char('?'));
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selection().anchor, anchor);
     assert_eq!(h.state.cursor(), cursor);
 
     // `q` 關閉不離開主迴圈，同樣保留。
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     let quit = h.press(KeyCode::Char('q'));
     assert!(!quit, "q closing help must not quit main loop");
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Visual);
     assert_eq!(h.state.selection().anchor, anchor);
     assert_eq!(h.state.cursor(), cursor);
@@ -711,7 +734,10 @@ fn colon_help_opens_the_same_overlay_without_a_status_message() {
     let mut h = Harness::new(80, 24);
     h.place_cursor(3, 2);
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible(), ":help must open the overlay");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        ":help must open the overlay"
+    );
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.status(), None, ":help must not write a status line");
     h.render();
@@ -722,20 +748,23 @@ fn colon_help_opens_the_same_overlay_without_a_status_message() {
     );
     // Esc 回原游標／模式，且沒有殘留訊息。
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.status(), None);
     // 參數是用法錯誤：不開覆蓋、狀態列報用法。
     assert!(!type_cmd(&mut h, "help x"));
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), Some("用法：:help"));
     // Vim 關閉時仍可開（逃生口語義）。
     h.state.set_vim(false);
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible(), ":help must work with vim off");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        ":help must work with vim off"
+    );
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
 }
 #[test]
 fn help_overlay_freezes_key_and_action_columns_while_the_description_scrolls() {
@@ -744,7 +773,7 @@ fn help_overlay_freezes_key_and_action_columns_while_the_description_scrolls() {
     let mut h = Harness::new(70, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    assert_eq!(h.state.help_h_limit(), 18);
+    assert_eq!(h.state.overlay().geometry().max_h_offset, 18);
     // g= 列在 Visual 群：往下捲到它，尾端的「Vim」被藏在說明欄之外。
     for _ in 0..12 {
         h.press(KeyCode::Char('j'));
@@ -767,7 +796,7 @@ fn help_overlay_freezes_key_and_action_columns_while_the_description_scrolls() {
     for _ in 0..18 {
         h.press(KeyCode::Char('l'));
     }
-    assert_eq!(h.state.help_h_offset(), 18);
+    assert_eq!(h.state.overlay().h_offset(), 18);
     h.render();
     let after = screen_row(&h, y);
     assert!(
@@ -798,7 +827,7 @@ fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
     let mut h = Harness::new(70, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    assert_eq!(h.state.help_h_limit(), 18);
+    assert_eq!(h.state.overlay().geometry().max_h_offset, 18);
     // 12 次 j 讓 g= 列可見。
     for _ in 0..12 {
         h.press(KeyCode::Char('j'));
@@ -808,30 +837,34 @@ fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
     let top = h.buffer_text();
     // l 一次一欄；夾取。
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.help_h_offset(), 1);
+    assert_eq!(h.state.overlay().h_offset(), 1);
     h.render();
     assert_ne!(top, h.buffer_text(), "l must move the text window");
     for _ in 0..50 {
         h.press(KeyCode::Char('l'));
     }
-    assert_eq!(h.state.help_h_offset(), 18, "l must clamp at the limit");
+    assert_eq!(
+        h.state.overlay().h_offset(),
+        18,
+        "l must clamp at the limit"
+    );
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.help_h_offset(), 18);
+    assert_eq!(h.state.overlay().h_offset(), 18);
     // h 回推；箭頭與 H/L 同義。
     h.press(KeyCode::Char('h'));
-    assert_eq!(h.state.help_h_offset(), 17);
+    assert_eq!(h.state.overlay().h_offset(), 17);
     h.press(KeyCode::Right);
-    assert_eq!(h.state.help_h_offset(), 18);
+    assert_eq!(h.state.overlay().h_offset(), 18);
     h.press(KeyCode::Left);
-    assert_eq!(h.state.help_h_offset(), 17);
+    assert_eq!(h.state.overlay().h_offset(), 17);
     h.press(KeyCode::Char('L'));
-    assert_eq!(h.state.help_h_offset(), 18);
+    assert_eq!(h.state.overlay().h_offset(), 18);
     h.press(KeyCode::Char('H'));
-    assert_eq!(h.state.help_h_offset(), 17);
+    assert_eq!(h.state.overlay().h_offset(), 17);
     for _ in 0..20 {
         h.press(KeyCode::Char('h'));
     }
-    assert_eq!(h.state.help_h_offset(), 0);
+    assert_eq!(h.state.overlay().h_offset(), 0);
     h.render();
     assert_eq!(
         top,
@@ -847,12 +880,12 @@ fn help_overlay_horizontal_scroll_clamps_and_wide_windows_do_not_scroll() {
     let mut wide = Harness::new(100, 30);
     wide.press(KeyCode::Char('?'));
     wide.render();
-    assert_eq!(wide.state.help_h_limit(), 0);
+    assert_eq!(wide.state.overlay().geometry().max_h_offset, 0);
     let before = wide.buffer_text();
     wide.press(KeyCode::Char('l'));
     wide.press(KeyCode::Right);
     wide.render();
-    assert_eq!(wide.state.help_h_offset(), 0);
+    assert_eq!(wide.state.overlay().h_offset(), 0);
     assert_eq!(
         before,
         wide.buffer_text(),
@@ -876,7 +909,7 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     let wb = h.state.workbook_snapshot();
     let sheet = h.state.active_sheet();
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let top = h.buffer_text();
     h.render();
@@ -908,32 +941,32 @@ fn help_overlay_short_scroll_clamps_stable_and_returns_cursor() {
     }
     h.render();
     assert_eq!(bottom, h.buffer_text(), "bottom clamp must stay");
-    let max = h.state.help_scroll_limit();
+    let max = h.state.overlay().geometry().max_scroll;
     assert!(
-        h.state.help_scroll() <= max,
+        h.state.overlay().scroll() <= max,
         "scroll must be within max {max}"
     );
     h.resize(80, 30);
     h.render();
-    let max2 = h.state.help_scroll_limit();
-    assert!(h.state.help_scroll() <= max2);
+    let max2 = h.state.overlay().geometry().max_scroll;
+    assert!(h.state.overlay().scroll() <= max2);
     assert!(
         compact(&h.buffer_text()).contains("滾輪捲動"),
         "help must keep its fixed footer after resize"
     );
     h.resize(80, 10);
     h.render();
-    let max3 = h.state.help_scroll_limit();
-    assert!(h.state.help_scroll() <= max3);
+    let max3 = h.state.overlay().geometry().max_scroll;
+    assert!(h.state.overlay().scroll() <= max3);
     assert_eq!(h.state.cursor(), (3, 2));
     assert_eq!(h.state.workbook_snapshot(), wb);
     assert_eq!(h.state.active_sheet(), sheet);
     assert!(h.state.is_dirty());
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.cursor(), (3, 2));
     h.press(KeyCode::Char('?'));
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     h.render();
     assert!(h.buffer_text().contains("hjkl"));
     h.press(KeyCode::Esc);
@@ -962,7 +995,10 @@ fn help_overlay_narrowest_window_keeps_the_frame_and_does_not_panic() {
         let mut h = Harness::new(width, 12);
         h.press(KeyCode::Char('?'));
         h.render();
-        assert!(h.state.help_visible(), "{width}: overlay must open");
+        assert!(
+            h.state.overlay().kind() == Some(OverlayKind::Help),
+            "{width}: overlay must open"
+        );
         let text = h.buffer_text();
         assert!(
             text.contains('┌') && text.contains('└'),
@@ -972,17 +1008,17 @@ fn help_overlay_narrowest_window_keeps_the_frame_and_does_not_panic() {
             compact(&text).contains("點擊"),
             "{width}: footer must render:\n{text}"
         );
-        assert!(h.state.help_h_offset() <= h.state.help_h_limit());
+        assert!(h.state.overlay().h_offset() <= h.state.overlay().geometry().max_h_offset);
         // 逐欄右移並重繪：一覽內每個群的文字視窗寬度不同，偏移會落在
         // 寬字元中間或 1 欄視窗（#199 review 回歸鎖，曾在此 panic）。
         for _ in 0..3 {
             h.press(KeyCode::Char('l'));
-            assert!(h.state.help_h_offset() <= h.state.help_h_limit());
+            assert!(h.state.overlay().h_offset() <= h.state.overlay().geometry().max_h_offset);
             h.render();
         }
         h.press(KeyCode::Char('h'));
         h.press(KeyCode::Esc);
-        assert!(!h.state.help_visible());
+        assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     }
 }
 
@@ -993,10 +1029,13 @@ fn help_overlay_gg_and_g_jump_to_top_and_bottom() {
     let mut h = Harness::new(80, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     h.press(KeyCode::Char('G'));
     h.render();
-    assert_eq!(h.state.help_scroll(), h.state.help_scroll_limit());
+    assert_eq!(
+        h.state.overlay().scroll(),
+        h.state.overlay().geometry().max_scroll
+    );
     let bottom = h.buffer_text();
     assert!(
         compact(&bottom).contains("recovered.xlsx"),
@@ -1005,7 +1044,7 @@ fn help_overlay_gg_and_g_jump_to_top_and_bottom() {
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('g'));
     h.render();
-    assert_eq!(h.state.help_scroll(), 0);
+    assert_eq!(h.state.overlay().scroll(), 0);
     assert!(
         h.buffer_text().contains("hjkl"),
         "gg must return to the first entry"
@@ -1013,20 +1052,24 @@ fn help_overlay_gg_and_g_jump_to_top_and_bottom() {
     // `g` 後按 `j` 仍只捲一列（待續清掉、照常處理）。
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.help_scroll(), 1);
+    assert_eq!(h.state.overlay().scroll(), 1);
     // `g` 後按 `q` 關閉（待續清掉、q 照常關閉）。
     h.press(KeyCode::Char('g'));
     assert!(
         !h.press(KeyCode::Char('q')),
         "q must not quit the main loop"
     );
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     // 數字前綴無效：`3` 被吞掉，`j` 只捲一列。
     h.press(KeyCode::Char('?'));
     h.render();
     h.press(KeyCode::Char('3'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.help_scroll(), 1, "digits must not prefix scrolling");
+    assert_eq!(
+        h.state.overlay().scroll(),
+        1,
+        "digits must not prefix scrolling"
+    );
     h.press(KeyCode::Esc);
 }
 
@@ -1041,14 +1084,14 @@ fn colon_help_from_visual_returns_normal_because_the_command_line_exits_visual()
     assert_eq!(h.state.mode(), Mode::Visual);
     let cursor = h.state.cursor();
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(
         h.state.mode(),
         Mode::Normal,
         "the command line leaves Visual (#170)"
     );
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), cursor);
     assert_eq!(
@@ -1069,31 +1112,31 @@ fn help_overlay_reopen_resets_offsets_and_pending_g() {
     }
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('j'));
-    assert_eq!(h.state.help_h_offset(), 10);
-    assert_eq!(h.state.help_scroll(), 2);
+    assert_eq!(h.state.overlay().h_offset(), 10);
+    assert_eq!(h.state.overlay().scroll(), 2);
     h.press(KeyCode::Char('g'));
     h.press(KeyCode::Esc);
     // 關閉時 `g` 待續清掉：重開後第一個 `j` 只捲一列。
     h.press(KeyCode::Char('?'));
     assert_eq!(
-        h.state.help_h_offset(),
+        h.state.overlay().h_offset(),
         0,
         "reopen resets the horizontal offset"
     );
     assert_eq!(
-        h.state.help_scroll(),
+        h.state.overlay().scroll(),
         0,
         "reopen resets the vertical offset"
     );
     h.render();
     h.press(KeyCode::Char('j'));
     assert_eq!(
-        h.state.help_scroll(),
+        h.state.overlay().scroll(),
         1,
         "a stale g must not survive closing"
     );
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
 }
 
 #[test]
@@ -1105,22 +1148,22 @@ fn help_overlay_resize_reclamps_horizontal_offset() {
     for _ in 0..20 {
         h.press(KeyCode::Char('l'));
     }
-    assert_eq!(h.state.help_h_offset(), 18);
+    assert_eq!(h.state.overlay().h_offset(), 18);
     h.resize(80, 24);
     h.render();
-    assert_eq!(h.state.help_h_limit(), 8);
+    assert_eq!(h.state.overlay().geometry().max_h_offset, 8);
     assert_eq!(
-        h.state.help_h_offset(),
+        h.state.overlay().h_offset(),
         8,
         "80 columns must reclamp to their own limit"
     );
     h.resize(70, 24);
     h.render();
-    assert_eq!(h.state.help_h_limit(), 18);
+    assert_eq!(h.state.overlay().geometry().max_h_offset, 18);
     h.press(KeyCode::Char('l'));
-    assert_eq!(h.state.help_h_offset(), 9);
+    assert_eq!(h.state.overlay().h_offset(), 9);
     assert!(!h.press(KeyCode::Esc));
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
 }
 
 #[test]
@@ -1142,14 +1185,14 @@ fn help_overlay_legend_folds_into_two_rows_below_sixty_eight_columns() {
         "narrow windows fold the legend into two rows"
     );
     assert_eq!(
-        crate::ui::help_content_lines(24, 58),
+        help_content_rows(24, 60),
         19,
         "two legend rows take one more content row"
     );
 
     // 內寬 68（70 欄終端）剛好放得下一列圖例，67 欄才折。
-    assert_eq!(crate::ui::help_content_lines(24, 68), 20);
-    assert_eq!(crate::ui::help_content_lines(24, 67), 19);
+    assert_eq!(help_content_rows(24, 70), 20);
+    assert_eq!(help_content_rows(24, 69), 19);
 }
 
 #[test]
@@ -1193,7 +1236,7 @@ fn help_overlay_aligns_columns_and_badges_per_group() {
     h.press(KeyCode::Char('?'));
     h.render();
     assert_eq!(
-        h.state.help_h_limit(),
+        h.state.overlay().geometry().max_h_offset,
         0,
         "120 columns fit every description"
     );
@@ -1268,7 +1311,7 @@ fn help_overlay_truncates_only_the_description_column_at_eighty_columns() {
     let mut h = Harness::new(80, 24);
     h.press(KeyCode::Char('?'));
     h.render();
-    assert_eq!(h.state.help_h_limit(), 8);
+    assert_eq!(h.state.overlay().geometry().max_h_offset, 8);
     let w_y = help_entry_row(&h, "w", "下個詞首");
     let action_x = text_x(&h, w_y, "下個詞首").expect("w action");
     let badge_x = last_symbol_x(&h, w_y, "V").expect("w badge");
@@ -1282,7 +1325,7 @@ fn help_overlay_truncates_only_the_description_column_at_eighty_columns() {
         h.press(KeyCode::Char('l'));
     }
     h.render();
-    assert_eq!(h.state.help_h_offset(), 4);
+    assert_eq!(h.state.overlay().h_offset(), 4);
     let row = screen_row(&h, w_y);
     assert!(row.contains("N詞首"), "l must reveal the w tail: {row:?}");
     assert_eq!(
@@ -1313,7 +1356,7 @@ fn help_overlay_truncates_only_the_description_column_at_eighty_columns() {
         h.press(KeyCode::Char('l'));
     }
     h.render();
-    assert_eq!(h.state.help_h_offset(), 8);
+    assert_eq!(h.state.overlay().h_offset(), 8);
     assert!(
         screen_row(&h, g_y).contains("不須 Vim"),
         "l must reveal the g= tail: {g_row:?}",
@@ -1598,7 +1641,7 @@ fn cheat_sheet_ignores_other_keys_and_paste() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.cursor(), (2, 3));
     assert!(
-        !h.state.help_visible(),
+        h.state.overlay().kind() != Some(OverlayKind::Help),
         "? must not open the keybinding directory over the cheat sheet"
     );
     assert!(!h.state.is_dirty());
@@ -1784,10 +1827,13 @@ fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
     h.press(KeyCode::Esc);
 
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::F(1));
     h.render();
-    assert!(h.state.help_visible(), "F1 must not close the ? overlay");
+    assert!(
+        h.state.overlay().kind() == Some(OverlayKind::Help),
+        "F1 must not close the ? overlay"
+    );
     let text = h.buffer_text();
     assert!(
         compact(&text).contains(&compact(crate::vim::HELP_TITLE)),
@@ -1795,7 +1841,7 @@ fn f1_ignored_in_cmdline_search_and_while_help_overlay_visible() {
     );
     assert!(!compact(&text).contains(&compact("新手入口")));
     h.press(KeyCode::Char('?'));
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
 }
 
 #[test]
@@ -1816,7 +1862,7 @@ fn help_overlay_lists_f1_formula_cheat_sheet_entry() {
 
     let mut h = Harness::help_overlay();
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     let c = compact(&text);
@@ -1844,7 +1890,7 @@ fn help_overlay_describes_visual_paste_target() {
 
     let mut h = Harness::new(120, 90);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     assert!(

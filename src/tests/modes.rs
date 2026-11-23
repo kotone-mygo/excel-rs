@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::model::MAX_ROWS;
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- :set vim／mouse ----
@@ -76,7 +77,7 @@ fn colon_help_mentions_mouse_setting() {
     // #104／#199：`:help` 開的一覽列出 `:set mouse`，且 `:set vim` 不消失。
     let mut h = Harness::help_overlay();
     assert!(!type_cmd(&mut h, "help"));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.status(), None);
     h.render();
     let text = compact(&h.buffer_text());

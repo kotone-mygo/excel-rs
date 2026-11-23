@@ -5,6 +5,7 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::test_support::*;
+use crate::ui::OverlayKind;
 use crate::vim::Mode;
 
 // ---- 數字前綴 ----
@@ -181,14 +182,14 @@ fn digits_inert_in_help_overlay_and_jk_still_scroll() {
     // #29：一覽內數字不累積且 j/k 仍為捲動；關閉後無殘留。
     let mut h = Harness::new(80, 20);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     press_digits(&mut h, "30");
     h.press(KeyCode::Char('j'));
     h.press(KeyCode::Char('k'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     assert_eq!(h.state.cursor_a1(), "A1");
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
 }
@@ -542,9 +543,9 @@ fn pending_cleared_on_help_toggle_insert_cmdline() {
     let mut h = Harness::new(80, 20);
     press_digits(&mut h, "29");
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Esc);
-    assert!(!h.state.help_visible());
+    assert_ne!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.press(KeyCode::Char('j'));
     assert_eq!(h.state.cursor_a1(), "A2");
     // 29 + 切換開關（關再開）後 j 單步。
@@ -664,7 +665,7 @@ fn help_documents_numeric_prefix_semantics() {
     // #32：一覽載明 N+hjkl、N+G、N+gg、N+w/b。
     let mut h = Harness::new(100, 80);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     for want in ["N+hjkl", "N+G", "N+gg", "N+w/b"] {
@@ -678,7 +679,7 @@ fn arrow_prefix_help_and_behavior_parity() {
     // 一覽文案須同時反映兩者（key 保持 `方向鍵` 穩定）。
     let mut h = Harness::new(100, 80);
     h.press(KeyCode::Char('?'));
-    assert!(h.state.help_visible());
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Help));
     h.render();
     let text = h.buffer_text();
     assert!(
