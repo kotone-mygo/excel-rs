@@ -37,8 +37,8 @@ use crate::save::{Loss, Prepared, SaveDisclosure, SavePlan, SaveRefusal, SaveReq
 use crate::selection::SelectionFootprint;
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::vim::{
-    CmdlineAction, Mode, NormalAction, SecondKeyAction, translate_commandline, translate_insert,
-    translate_normal, translate_second_key,
+    CmdlineAction, ColonCommand, Mode, NormalAction, SecondKeyAction, translate_commandline,
+    translate_insert, translate_normal, translate_second_key,
 };
 
 /// Undo 深度（沿 spec：100 步環形丟棄）。
@@ -5272,41 +5272,45 @@ impl AppState {
             Some((h, r)) => (h.to_string(), r.trim().to_string()),
             None => (cmd.clone(), String::new()),
         };
-        match head.as_str() {
-            "e" | "e!" => {
+        let Some(command) = ColonCommand::parse(&head) else {
+            self.report_error(format!("未知命令：{cmd}"));
+            return false;
+        };
+        match command {
+            ColonCommand::Open | ColonCommand::OpenForce => {
                 match parse_open_args(&rest) {
                     Err(message) => self.report_error(message),
                     Ok((encoding, path)) => {
-                        if head == "e" && self.is_dirty() {
+                        if command == ColonCommand::Open && self.is_dirty() {
                             self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
                         } else {
                             self.admit_and_apply(
                                 Path::new(path),
                                 Intent::Open,
                                 encoding,
-                                Forced::from_bang(head == "e!"),
+                                Forced::from_bang(command == ColonCommand::OpenForce),
                             );
                         }
                     }
                 }
                 false
             }
-            "new" | "new!" => {
-                if head == "new" && self.is_dirty() {
+            ColonCommand::New | ColonCommand::NewForce => {
+                if command == ColonCommand::New && self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
                 } else if rest.is_empty() {
-                    self.new_untitled(Forced::from_bang(head == "new!"));
+                    self.new_untitled(Forced::from_bang(command == ColonCommand::NewForce));
                 } else {
                     self.admit_and_apply(
                         Path::new(&rest),
                         Intent::New,
                         EncodingChoice::Auto,
-                        Forced::from_bang(head == "new!"),
+                        Forced::from_bang(command == ColonCommand::NewForce),
                     );
                 }
                 false
             }
-            "w" | "wq" => {
+            ColonCommand::Write | ColonCommand::WriteQuit => {
                 // #166：`[++enc=<編碼>] [路徑]`；省略路徑時寫回目前存檔目標。
                 let (encoding, path) = match parse_write_args(&rest) {
                     Ok(parsed) => parsed,
@@ -5321,12 +5325,12 @@ impl AppState {
                     target: path.map(PathBuf::from),
                     encoding,
                 });
-                head == "wq" && edge == SaveEdge::Wrote
+                command == ColonCommand::WriteQuit && edge == SaveEdge::Wrote
             }
-            "bg" | "fg" => {
+            ColonCommand::Background | ColonCommand::Foreground => {
                 // #200／#201：裸命令只報告游標格樣式；帶參數才提交。`:`
                 // 從 Visual 進入時選取已退、矩形記在 `cmdline_bounds`。
-                let kind = if head == "bg" {
+                let kind = if command == ColonCommand::Background {
                     StyleKind::Fill
                 } else {
                     StyleKind::Font
@@ -5338,13 +5342,13 @@ impl AppState {
                 }
                 false
             }
-            "freeze" => {
+            ColonCommand::Freeze => {
                 self.exec_freeze(&rest);
                 false
             }
-            "merge" | "unmerge" => {
+            ColonCommand::Merge | ColonCommand::Unmerge => {
                 if rest.is_empty() {
-                    if head == "merge" {
+                    if command == ColonCommand::Merge {
                         self.exec_merge(cmdline_bounds);
                     } else {
                         self.exec_unmerge(cmdline_bounds);
@@ -5354,7 +5358,7 @@ impl AppState {
                 }
                 false
             }
-            "fill" => {
+            ColonCommand::FillSeries => {
                 if rest.is_empty() {
                     self.exec_fill(cmdline_bounds);
                 } else {
@@ -5362,7 +5366,7 @@ impl AppState {
                 }
                 false
             }
-            "q" => {
+            ColonCommand::Quit => {
                 if self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
                     false
@@ -5371,13 +5375,13 @@ impl AppState {
                     true
                 }
             }
-            "q!" => {
+            ColonCommand::QuitForce => {
                 self.clear_current_autosave();
                 true
             }
             // #199：`:help` 是 `?` 的別名，開同一個全螢幕一覽、不產生
             // 狀態列訊息；帶參數一律用法錯誤（`:help <關鍵字>` 留給未來）。
-            "help" => {
+            ColonCommand::Help => {
                 if rest.is_empty() {
                     self.open_help();
                 } else {
@@ -5385,48 +5389,44 @@ impl AppState {
                 }
                 false
             }
-            "set" => {
+            ColonCommand::Set => {
                 self.exec_set(&rest);
                 false
             }
-            "sheetnew" => {
+            ColonCommand::SheetNew => {
                 self.exec_sheet_new(&rest);
                 false
             }
-            "sheetrename" => {
+            ColonCommand::SheetRename => {
                 self.exec_sheet_rename(&rest);
                 false
             }
-            "sheetdelete" => {
+            ColonCommand::SheetDelete => {
                 self.exec_sheet_delete(&rest);
                 false
             }
-            "sheetmove" => {
+            ColonCommand::SheetMove => {
                 self.exec_sheet_move(&rest);
                 false
             }
-            "mark" => {
+            ColonCommand::Mark => {
                 self.exec_mark(&rest);
                 false
             }
-            "delmark" => {
+            ColonCommand::Delmark => {
                 self.exec_delmark(&rest);
                 false
             }
-            "marks" => {
+            ColonCommand::Marks => {
                 self.exec_marks(&rest);
                 false
             }
-            "g=" => {
+            ColonCommand::Autofit => {
                 if rest.is_empty() {
                     self.autofit_used_range();
                 } else {
                     self.report_error("用法：:g=（無參數）".to_string());
                 }
-                false
-            }
-            _ => {
-                self.report_error(format!("未知命令：{cmd}"));
                 false
             }
         }
