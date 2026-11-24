@@ -326,7 +326,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   keep returning facts, not sentences; an error type's `Display` is the
   stderr/log channel, not a status message.
 - A one-line message with no foreign fact and a single call site stays there
-  (`已撤回`, `已複製 N 格`, save/autosave acks, the `:q` refusals). `StyleKind`'s copy
+  (`已撤回`, `已複製 N 格`, `自動暫存失敗：<原因>`, the `:q` refusals). The
+  save/save-as ack is not one: it carries `save::Saved`'s clear-failure fact and
+  the note is shared by both call sites, so it lives in `status`
+  (`saved`, `saved_as`). `StyleKind`'s copy
   methods stay too: `noun` also feeds commit labels, so moving them would make
   history depend on the copy module.
 - Width is a test-time budget, not runtime truncation. `status.rs::tests` holds

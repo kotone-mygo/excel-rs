@@ -32,7 +32,7 @@ use crate::model::{
 };
 use crate::overlay::{Before, Outcome, Overlay};
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
-use crate::save::{Prepared, SaveDisclosure, SavePlan, SaveRequest, Saved};
+use crate::save::{Prepared, SaveDisclosure, SavePlan, SaveRequest, Saved, WriteJob};
 use crate::selection::SelectionFootprint;
 use crate::status;
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
@@ -4101,24 +4101,19 @@ impl AppState {
 
     /// `exec_save` 存檔成功的結算（#192）：狀態列與 log 留在畫面層。
     fn settle_save(&mut self, saved: Saved) {
-        // 舊目標的清除失敗只寫 log（#153）；新目標的失敗另外加註。
-        if let Some((old, reason)) = &saved.previous_cleanup_failed {
-            log_autosave_clear_failure(old, reason);
+        // 兩個清除失敗都只寫 log（#153）；新目標的失敗另外上狀態列加註。
+        for (autosave, reason) in saved.clear_failures() {
+            log_autosave_clear_failure(autosave, reason);
         }
         // `:w` 成功重置自動暫存節奏，並把失敗／未命名提示重新計數。
         self.last_autosave_tick = SystemTime::now();
         self.autosave_failure_reason = None;
         self.autosave_unnamed_prompted = false;
-        match &saved.autosave_clear_failed {
-            None => self.set_status(format!("已存檔 {}", saved.target.display())),
-            Some((autosave, reason)) => {
-                log_autosave_clear_failure(autosave, reason);
-                self.set_status(format!(
-                    "已存檔 {}（暫存檔清除失敗）",
-                    saved.target.display()
-                ));
-            }
-        }
+        // `:w` 的取捨不變（#153）：只有新目標的清除失敗加註。
+        self.set_status(status::saved(
+            &saved.target,
+            saved.autosave_clear_failed.is_some(),
+        ));
     }
 
     /// 測試用的一次性存檔入口（#192）：production 的 `:w` 只剩 [`Self::exec_save`]。
@@ -5076,7 +5071,7 @@ impl AppState {
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
         }
-        match crate::io::apply_recovery(&original, &autosave, crate::io::RecoveryChoice::Recover) {
+        match crate::io::load_workbook(&autosave) {
             Ok(workbook) => {
                 // 未存檔基準＝主檔的檔案內容；主檔讀不起來用空白簿，救援不
                 // 因壞主檔失效。`[+]` 仍由基準比較推導，不手寫旗標（ADR-0013）。
@@ -5189,12 +5184,13 @@ impl AppState {
         }
     }
 
-    /// Enter 確認另存（#155、#166）：規則同 `:w`（xlsx 與 csv 是存檔格式、
-    /// 父目錄由 writer 判定、手動指定的既有路徑可覆蓋）。
+    /// Enter 確認另存（#155、#166、#205）：規則同 `:w`（xlsx 與 csv 是存檔
+    /// 格式、父目錄由 writer 判定、手動指定的既有路徑可覆蓋）。
     ///
-    /// 成功後文件＝新路徑、未存檔基準＝剛寫出的內容（乾淨）、暫存檔已刪、
-    /// 狀態列 `已另存 <路徑>`；失敗留在輸入列顯示 `另存失敗：<原因>` 並保留
-    /// 文字，不換文件、不刪檔。
+    /// 寫出走 `:w` 同一個接縫，順序照 ADR-0053 §4：建寫出值（拒絕留在輸入列）
+    /// → 載入暫存檔 → 寫檔 → 安裝新文件 → 清來源的暫存檔。成功後文件＝新路
+    /// 徑、未存檔基準＝剛寫出的內容（乾淨）、狀態列 `已另存 <路徑>`；失敗留
+    /// 在輸入列顯示 `另存失敗：<原因>` 並保留文字，不換文件、不刪檔。
     fn confirm_save_as(&mut self) {
         let Some(pending) = self.recovery.as_ref() else {
             return;
@@ -5211,38 +5207,51 @@ impl AppState {
         if let Some(pending) = self.recovery.as_mut() {
             pending.error = None;
         }
-        if !crate::format::Format::is_save_target(&target) {
-            self.fail_recovery(format!("另存失敗：{}", crate::format::SAVE_TARGET_REASON));
-            return;
-        }
-        match crate::io::apply_recovery(
-            &original,
-            &autosave,
-            crate::io::RecoveryChoice::SaveAs(target.clone()),
+        // 寫出慣例一律預設（ADR-0053 §5）：另存寫的是新檔案，pending 階段也
+        // 還沒載入主檔，沒有可靠的來源慣例可沿用。
+        let job = match WriteJob::for_path(
+            target.clone(),
+            Some(original),
+            0,
+            WriteConvention::default(),
+            None,
         ) {
-            Ok(workbook) => {
-                // 剛寫出的內容就是基準：另存後的文件是乾淨的。
-                let baseline = commit::file_content(&workbook);
-                self.recovery = None;
-                // #166：另存 CSV 用預設寫出慣例——pending 階段還沒載入主檔，
-                // 沒有可靠的來源慣例可沿用；`r` 取回後才會從主檔取得。非 CSV
-                // 沿用目前文件的慣例（安裝前讀，安裝會換掉它）。
-                let convention = if crate::format::Format::is_csv(&target) {
-                    WriteConvention::default()
-                } else {
-                    self.document.write_convention()
-                };
-                self.install_document(
-                    Install::saved_as(workbook, baseline, convention, target.clone()),
-                    forced,
-                );
-                // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
-                // 內容才是最新）；被丟棄文件的暫存檔由強制安裝清（#155）。
-                self.clear_target_autosave(&target);
-                self.set_status(format!("已另存 {}", target.display()));
+            Ok(job) => job,
+            Err(refusal) => {
+                self.fail_recovery(format!("另存失敗：{}", status::save_refusal(refusal)));
+                return;
             }
-            Err(err) => self.fail_recovery(format!("另存失敗：{err}")),
+        };
+        let workbook = match crate::io::load_workbook(&autosave) {
+            Ok(workbook) => workbook,
+            Err(err) => {
+                self.fail_recovery(format!("另存失敗：{err}"));
+                return;
+            }
+        };
+        let written = match job.write(&workbook) {
+            Ok(written) => written,
+            Err(err) => {
+                self.fail_recovery(format!("另存失敗：{err}"));
+                return;
+            }
+        };
+        // 剛寫出的內容就是基準：另存後的文件是乾淨的。
+        let baseline = commit::file_content(&workbook);
+        self.recovery = None;
+        self.install_document(
+            Install::saved_as(workbook, baseline, written.convention, target),
+            forced,
+        );
+        // 收尾在寫出之後：來源（原始主檔）的暫存檔清不掉是加註，不是失敗
+        // （ADR-0053 §2）——目標檔已經寫出、內容安全，報失敗只會讓使用者
+        // 重試同一個寫出。
+        let saved = job.finish(written);
+        // 兩個失敗事實都寫 log；狀態列在任一失敗時才加註（ADR-0053 §2）。
+        for (autosave, reason) in saved.clear_failures() {
+            log_autosave_clear_failure(autosave, reason);
         }
+        self.set_status(status::saved_as(&saved.target, saved.any_clear_failed()));
     }
 
     /// 處理終端機貼上（單一事件；#40）：一般字元落當前輸入緩衝、控制字元

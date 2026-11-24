@@ -121,8 +121,9 @@ pub(crate) enum Install {
     },
     /// 當機還原另存：基準是剛寫出的活頁簿投影。
     ///
-    /// 另存是新寫出的文件，沒有來源的揭露；寫出慣例由呼叫端描述（CSV 用
-    /// 預設，其餘沿用原文件）。
+    /// 另存是新寫出的文件，沒有來源的揭露；寫出慣例一律是
+    /// `WriteConvention::default()`（ADR-0053 §5）——`pending` 階段還沒載入
+    /// 主檔，從一份無關的目前文件繼承慣例是隱藏的耦合。
     SavedAs {
         /// 寫出的活頁簿。
         workbook: Workbook,
@@ -174,6 +175,9 @@ impl Install {
     }
 
     /// 當機還原另存；基準是剛寫出的檔案內容。
+    ///
+    /// `convention` 帶著這次寫出實際使用的慣例，而它一律是
+    /// `WriteConvention::default()`（ADR-0053 §5）。
     pub(crate) fn saved_as(
         workbook: Workbook,
         baseline: commit::FileContent,

@@ -210,3 +210,11 @@ model, save}`；`app → status`；`status` **不**依 `app`、`ui`、`io`、`te
   呼叫 `crate::text::display_width`（顯示寬度的唯一定義），守門測試依 §5 只釘
   `app`／`ui`／副作用，不釘 `text`。§1 的 `crate::io` 禁令併入
   `status_has_no_side_effects` 的掃描（不新增第四條測試）。
+
+## 修訂（#205，2026-11-24）
+
+存檔／另存的 ack（`已存檔 <路徑>`／`已另存 <路徑>`）自 #205 起帶上
+`save::Saved` 的清除失敗事實，而且兩處共用同一個加註（`（暫存檔清除失敗）`），
+符合 §2 的判準（帶別的模組的事實＋多處重複），因此搬進 `status`
+（`saved`／`saved_as`，共用私有的 envelope）。§2 留給呼叫點的判準不變：
+`自動暫存失敗：<原因>` 仍是單處、不帶事實，留在 `app`。

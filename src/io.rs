@@ -37,13 +37,10 @@ pub const AUTOSAVE_INTERVAL_SECS: u64 = 60;
 
 /// 寫入與檔案清理的 I/O 錯誤。
 ///
-/// 活頁簿讀取的錯誤在 [`crate::load::LoadError`]；這裡只留寫入與 recovery 的
-/// 檔案操作（#130）。
+/// 活頁簿讀取的錯誤在 [`crate::load::LoadError`]；這裡只留寫出與暫存檔刪除
+/// （#130）。
 #[derive(Debug, Error)]
 pub enum IoError {
-    /// 讀取／刪除檔案失敗（僅 recovery 的檔案清理使用）。
-    #[error("讀取失敗：{0}")]
-    Read(String),
     /// 寫入失敗。
     #[error("寫入失敗：{0}")]
     Write(String),
@@ -76,18 +73,6 @@ pub(crate) enum Writer {
         /// 編碼、BOM 與換行。
         convention: WriteConvention,
     },
-}
-
-/// 還原三選的錯誤：讀檔走 [`crate::load::LoadError`]，寫檔／刪檔走
-/// [`IoError`]（#130）。`Display` 轉內層，使用者可見字串與拆分前相同。
-#[derive(Debug, Error)]
-pub enum RecoveryError {
-    /// 讀取活頁簿失敗。
-    #[error(transparent)]
-    Load(#[from] crate::load::LoadError),
-    /// 寫入或刪除 autosave／主檔失敗。
-    #[error(transparent)]
-    Io(#[from] IoError),
 }
 
 /// 模型 [`Value`] → 公式結果字串（供 `rust_xlsxwriter` 以 `t` 分流）。
@@ -259,6 +244,11 @@ pub fn load_workbook(path: &Path) -> Result<Workbook, LoadError> {
 
 /// 存檔（#166、#192）：由路徑建 writer——`.csv` 用第 0 張工作表與預設寫出
 /// 慣例，`.xlsx` 寫全簿；非存檔格式拒絕。
+///
+/// 自 #205 起 production 只有寫出接縫（[`crate::save::WriteJob`]），writer 由
+/// 它建好帶進來；這條路徑入口只剩測試 fixture 在用（`src/tests/document.rs`
+/// 的 setup 是「一個字都不改」的行為契約），所以只編進測試建置。
+#[cfg(test)]
 pub fn save_workbook(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
     let writer = if FileFormat::is_csv(path) {
         Writer::Csv {
@@ -825,54 +815,6 @@ pub fn check_recovery(original: &Path) -> Option<RecoveryInfo> {
         autosave_time,
         main_state,
     })
-}
-
-/// 還原三選。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryChoice {
-    /// 載入 autosave 為當前簿（不動檔案，待下次正常存檔清）。
-    Recover,
-    /// 載入主檔成功後刪 autosave；主檔讀失敗則不刪（#155）。
-    ///
-    /// `app` 的 `d` 走 `apply_admitted_now`（保留那次開啟的編碼，且
-    /// `Admitted::New` 不讀主檔），所以這個變體只由本模組的介面測試建構；
-    /// binary crate 的一般建置仍需要 allow。
-    #[allow(dead_code)]
-    Discard,
-    /// 載入 autosave 並另存到指定路徑（主檔不動，autosave 刪；#155）。
-    SaveAs(PathBuf),
-}
-
-/// 執行三選，回載入後活頁簿（檔案副作用見各變體註）。
-pub fn apply_recovery(
-    original: &Path,
-    autosave: &Path,
-    choice: RecoveryChoice,
-) -> Result<Workbook, RecoveryError> {
-    match choice {
-        RecoveryChoice::Recover => Ok(load_workbook(autosave)?),
-        RecoveryChoice::Discard => {
-            // #155：先成功載入主檔，才刪暫存檔；主檔讀失敗時暫存檔（安全網）
-            // 必須原封不動。順序由呼叫端保證，這裡也照同一順序做。
-            let workbook = load_workbook(original)?;
-            match std::fs::remove_file(autosave) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(IoError::Read(e.to_string()).into()),
-            }
-            Ok(workbook)
-        }
-        RecoveryChoice::SaveAs(dst) => {
-            let wb = load_workbook(autosave)?;
-            save_workbook(&wb, &dst)?;
-            match std::fs::remove_file(autosave) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(IoError::Write(e.to_string()).into()),
-            }
-            Ok(wb)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2945,90 +2887,6 @@ mod tests {
         let found = check_recovery(&orig).expect("an unreadable main mtime must prompt");
 
         assert_eq!(found.main_state, MainFileState::Older);
-    }
-
-    #[test]
-    fn recovery_three_choices_end_to_end() {
-        // Seam 3 還原三選各走一遍端到端；mtime 用 set_times 鋪排，不 sleep。
-        use crate::model::Workbook;
-        let dir = TempDir::new("recovery-three-choices");
-        let orig = dir.join("w.xlsx");
-        let mut wb_old = Workbook::new();
-        wb_old.sheets[0].set(0, 0, Cell::from_input("old")).unwrap();
-        save_workbook(&wb_old, &orig).unwrap();
-        let mut wb_new = Workbook::new();
-        wb_new.sheets[0].set(0, 0, Cell::from_input("new")).unwrap();
-        let auto_p = save_autosave(&wb_new, &orig).unwrap();
-        set_mtime(&orig, instant(1_000_001));
-        set_mtime(&auto_p, instant(1_000_002));
-
-        // Recover：autosave 新 → 載入 autosave。
-        let found = check_recovery(&orig).expect("must need recovery");
-        assert_eq!(found.autosave, autosave_path_for(&orig));
-        let rec = apply_recovery(&orig, &found.autosave, RecoveryChoice::Recover).unwrap();
-        assert_eq!(
-            rec.sheets[0].get(0, 0).value,
-            Value::Text("new".to_string())
-        );
-        assert!(
-            found.autosave.exists(),
-            "recover keeps autosave until normal save"
-        );
-
-        // SaveAs：載 autosave 另存，主檔不動，autosave 刪。
-        let alt = dir.join("alt.xlsx");
-        let via =
-            apply_recovery(&orig, &found.autosave, RecoveryChoice::SaveAs(alt.clone())).unwrap();
-        assert_eq!(
-            via.sheets[0].get(0, 0).value,
-            Value::Text("new".to_string())
-        );
-        assert!(alt.exists(), "save-as target must exist");
-        assert!(!found.autosave.exists(), "save-as must clear autosave");
-        let main_back = load_workbook(&orig).unwrap();
-        assert_eq!(
-            main_back.sheets[0].get(0, 0).value,
-            Value::Text("old".to_string()),
-            "main must stay old after save-as"
-        );
-
-        // Discard：刪 autosave，載主檔。
-        let auto_p = save_autosave(&wb_new, &orig).unwrap();
-        set_mtime(&orig, instant(1_000_001));
-        set_mtime(&auto_p, instant(1_000_003));
-        let found2 = check_recovery(&orig).expect("must need recovery again");
-        let disc = apply_recovery(&orig, &found2.autosave, RecoveryChoice::Discard).unwrap();
-        assert_eq!(
-            disc.sheets[0].get(0, 0).value,
-            Value::Text("old".to_string())
-        );
-        assert!(!found2.autosave.exists(), "discard must delete autosave");
-        assert!(check_recovery(&orig).is_none(), "no recovery after discard");
-    }
-
-    #[test]
-    fn discard_keeps_the_autosave_when_the_main_file_cannot_be_loaded() {
-        // #155：丟棄是「先成功載入主檔才刪暫存檔」；主檔壞掉時暫存檔必須還在。
-        use crate::model::Workbook;
-        let dir = TempDir::new("discard-load-failure");
-        let orig = dir.join("report.xlsx");
-        std::fs::write(&orig, b"not an xlsx").expect("write corrupt main fixture");
-        let auto = save_autosave(&Workbook::new(), &orig).expect("seed autosave");
-        let before = std::fs::read(&auto).expect("read seeded autosave");
-
-        let err = apply_recovery(&orig, &auto, RecoveryChoice::Discard)
-            .expect_err("a corrupt main file must fail the discard");
-
-        assert!(
-            matches!(err, RecoveryError::Load(_)),
-            "the load failure must surface as a load error, got: {err:?}"
-        );
-        assert!(auto.exists(), "a failed discard must keep the autosave");
-        assert_eq!(
-            std::fs::read(&auto).expect("read autosave after failure"),
-            before,
-            "a failed discard must not rewrite the autosave"
-        );
     }
 
     #[test]

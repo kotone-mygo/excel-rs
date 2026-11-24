@@ -8,7 +8,9 @@
 //! `[mode][vim:on] sheet!A1 [i/n]` 仍由 `ui::draw_main` 組，`ui` 不認識本模組。
 //!
 //! 這裡只收「有事實來源、需要順序與預算、或多處重複」的文案；`&mut self` 方法與閉包裡
-//! 的 inline 一句話（`已撤回`、`已複製 N 格`、存檔 ack）留在呼叫點。依賴方向：
+//! 的 inline 一句話（`已撤回`、`已複製 N 格`、`自動暫存失敗：<原因>`）留在呼叫點。
+//! 存檔／另存的 ack 因為共用同一個清除失敗加註且帶著 `save` 的事實，自 #205 起也
+//! 住在這裡。依賴方向：
 //! `status → {admission, document, encoding, fill, format, formula, load,
 //! model, save}`；`app → status`；本模組不依 `app`／`ui`／`io`（三條守門測試
 //! 釘住）。
@@ -206,6 +208,28 @@ pub(crate) fn save_refusal(refusal: SaveRefusal) -> String {
             format!("{}：{}", SAVE_TARGET_REASON, path.display())
         }
         SaveRefusal::EncodingNotApplicableCsv => "編碼只適用於 CSV 檔".to_string(),
+    }
+}
+
+/// 存檔成功的狀態列（#192、#205）：`已存檔 <路徑>`；新目標的暫存檔清不掉
+/// 時加註 `（暫存檔清除失敗）`，仍算成功（#153、ADR-0053 §2）。
+pub(crate) fn saved(target: &Path, clear_failed: bool) -> String {
+    with_autosave_clear_note("已存檔", target, clear_failed)
+}
+
+/// 另存成功的狀態列（#155、#205）：`已另存 <路徑>`；來源或目標的暫存檔
+/// 任一清不掉時加註（ADR-0053 §2）——來源那個也要看得見，留著會讓下次開
+/// 主檔再問一次還原，但目標檔已經寫出，所以是加註不是失敗。
+pub(crate) fn saved_as(target: &Path, clear_failed: bool) -> String {
+    with_autosave_clear_note("已另存", target, clear_failed)
+}
+
+/// 寫出成功的兩句共用形狀：動詞、路徑與可選的清除失敗加註。
+fn with_autosave_clear_note(verb: &str, target: &Path, clear_failed: bool) -> String {
+    if clear_failed {
+        format!("{verb} {}（暫存檔清除失敗）", target.display())
+    } else {
+        format!("{verb} {}", target.display())
     }
 }
 
@@ -952,6 +976,17 @@ mod tests {
             "every fixed sentence shape is in the table"
         );
         assert_eq!(widest, 66, "the widest fixed sentence stays at 66 columns");
+    }
+
+    #[test]
+    fn save_acks_add_the_clear_note_only_when_a_clear_failed() {
+        // #205：`已存檔`／`已另存` 的形狀逐字沿用，加註只在暫存檔清不掉時
+        // 出現；路徑是使用者資料，所以不進寬度表。
+        let path = Path::new("book.xlsx");
+        assert_eq!(saved(path, false), "已存檔 book.xlsx");
+        assert_eq!(saved(path, true), "已存檔 book.xlsx（暫存檔清除失敗）");
+        assert_eq!(saved_as(path, false), "已另存 book.xlsx");
+        assert_eq!(saved_as(path, true), "已另存 book.xlsx（暫存檔清除失敗）");
     }
 
     #[test]

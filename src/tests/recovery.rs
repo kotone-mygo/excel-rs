@@ -1045,6 +1045,62 @@ fn save_as_failure_keeps_the_input_row_and_keeps_the_text() {
     assert!(!auto.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stuck_source_autosave_lands_the_save_as_with_a_note() {
+    // #205／ADR-0053 §2：來源（原始主檔）的暫存檔清不掉是「成功＋加註」。
+    // 目標檔已經寫出、內容安全；報失敗只會讓使用者重試同一個寫出。唯讀目錄
+    // 讓刪除失敗，載入只需要讀，所以另存照樣寫得出來。
+    use std::os::unix::fs::PermissionsExt;
+    let log = LogSandbox::new();
+    let source = TempDir::new("recovery-save-as-stuck-source");
+    let (main, auto) = crashed_pair(&source, "saved", "recovered");
+    let target_dir = TempDir::new("recovery-save-as-stuck-source-target");
+    let target = target_dir.join("report.recovered.xlsx");
+    let prefill = format!("{}.recovered.xlsx", source.join("report").display());
+    let mut h = Harness::new(200, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", main.display())));
+    assert!(!h.press(KeyCode::Char('s')));
+    clear_save_as_input(&mut h, &prefill);
+    type_str(&mut h, &target.display().to_string());
+    let mut perms = std::fs::metadata(source.path())
+        .expect("source dir metadata")
+        .permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(source.path(), perms).expect("make the source dir read-only");
+
+    assert!(!h.press(KeyCode::Enter));
+    h.render();
+    let screen = compact(&h.buffer_text());
+
+    assert!(
+        !screen.contains("當機還原"),
+        "a stuck source autosave still closes the modal: {screen}"
+    );
+    assert!(target.exists(), "the target must be written");
+    let saved = crate::io::load_workbook(&target).expect("the target must be readable");
+    assert_eq!(
+        saved.sheets[0].get(0, 0).value,
+        Value::Text("recovered".to_string())
+    );
+    assert_eq!(h.state.save_target(), Some(target.as_path()));
+    assert!(
+        !h.state.is_dirty(),
+        "the write still lands a clean baseline"
+    );
+    assert_eq!(
+        h.state.status(),
+        Some(format!("已另存 {}（暫存檔清除失敗）", target.display()).as_str()),
+        "a stuck source autosave is a note, not a failure"
+    );
+    assert!(auto.exists(), "the stuck autosave stays where it was");
+    let log_text = log.text();
+    assert!(
+        log_text.contains("暫存檔清除失敗") && log_text.contains(&auto.display().to_string()),
+        "the log line must name the autosave: {log_text}"
+    );
+}
+
 #[test]
 fn escape_returns_to_the_modal_without_writing() {
     let dir = TempDir::new("recovery-save-as-escape");

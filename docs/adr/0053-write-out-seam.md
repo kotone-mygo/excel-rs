@@ -174,3 +174,19 @@ pending 階段又還沒載入主檔，沒有可靠的來源慣例。CSV 目標�
 - `src/tests/document.rs` 不改；`:w` 的既有整句斷言不改。
 - `grep -r apply_recovery src` 為零；`io.rs` 不再有 `RecoveryChoice`。
 - 不做 pty：畫面沒變（唯一的新文字是清除失敗的加註，與 `:w` 的後綴同形）。
+
+## 修訂（落地，#205，2026-11-24）
+
+三件實作時的事實，設計不變：
+
+- `io::save_workbook` 失去最後一個 production 呼叫端（另存改走寫出值），只剩
+  `src/tests/document.rs` 的行為契約在用，因此只編進測試建置。
+- `IoError::Read` 隨 `apply_recovery` 的 `Discard` 分支一起刪除（唯一使用者），
+  `io` 的 `IoError` 只剩寫出。
+- §7 的「刻意變更只有兩處」沒有另外列出兩個文字變化，兩者都是 §2／§3 更具體
+  規定的結果：另存的**目標**暫存檔清不掉現在也在狀態列加註（原本只 log；§2
+  的「任一失敗加註」），另存的格式拒絕改走 `status::save_refusal`，因此訊息
+  帶上路徑（§3 第一步）。
+
+存檔／另存的 ack 搬進 `status`（`saved`／`saved_as`）：兩處共用同一個加註且
+帶著 `Saved` 的事實，符合 ADR-0052 §2 的搬遷判準（見其 #205 修訂）。

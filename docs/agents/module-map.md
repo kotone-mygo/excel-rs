@@ -39,8 +39,8 @@ offset does not. Rules about *how* to change a seam live in
 | `admission.rs` | Path + intent → executable plan or structured refusal. | `admit`, `admit_startup`, `Intent`, `Admitted`, `Refusal` |
 | `path.rs` | Effective file name and missing-parent questions. | `has_file_name`, `missing_parent` |
 | `format.rs` | Extension → format, expected container, save-target boundary. | `Format`, `Container`, `is_save_target`, `SAVE_TARGET_REASON` |
-| `save.rs` | One `:w`: decide, then write. Refusal precedes disclosure. | `SavePlan`, `prepare`, `Prepared`, `SaveRefusal`, `SaveDisclosure`, `Loss`, `Saved` |
-| `io.rs` | The disk: dispatch, sniffing, writing, autosave, recovery. | `load_workbook`, `load_workbook_with_encoding`, `save_workbook`, `Writer`, `IoError`, `autosave_path_for`, `check_recovery`, `apply_recovery` |
+| `save.rs` | One write-out: decide (`prepare`), then write (`WriteJob`). Refusal precedes disclosure. | `SavePlan`, `prepare`, `Prepared`, `SaveRefusal`, `SaveDisclosure`, `Loss`, `WriteJob`, `Written`, `Saved` |
+| `io.rs` | The disk: dispatch, sniffing, writing, autosave, recovery. | `load_workbook`, `load_workbook_with_encoding`, `save_workbook_with`, `Writer`, `IoError`, `autosave_path_for`, `clear_autosave_at`, `check_recovery` |
 | `load.rs` | Load seam: `Source` contract, assembly policy, read errors. | `Source`, `assemble`, `Loaded`, `LoadSummary`, `MergeSupport`, `StyleSupport`, `MergeSummary`, `StyleSummary`, `load_formula_cell` |
 | `csv.rs` | CSV source: rows, field classification, truncation, write convention. | `CsvSource`, `read_rows`, `CsvRows`, `CsvLimits`, `CsvError` |
 | `encoding.rs` | Encoding labels, aliases, detection, write conventions. | `FileEncoding`, `EncodingChoice`, `WriteConvention`, `EncodingOutcome`, `detect` |
@@ -54,7 +54,7 @@ offset does not. Rules about *how* to change a seam live in
 | `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_rows_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. | `RowDisplay`, `frozen_row`, `spill_texts` |
-| `status.rs` | Status-message text: envelope, the order of several facts, the sentences and the width budget. Pure text — no log, clock, filesystem or `ui`; `app` keeps the sink. | `opened`, `recovered`, `admission_refusal`, `save_refusal`, `save_disclosure`, `source_disclosure`, `csv_loss`, `fill_refusal`, `merge`, `frozen`, `unmerge`, `landed_error`, `unsupported_reveal`, `name_list`, `with_disclosure`, `merge_clip_note`, `SAVE_*` |
+| `status.rs` | Status-message text: envelope, the order of several facts, the sentences and the width budget. Pure text — no log, clock, filesystem or `ui`; `app` keeps the sink. | `opened`, `recovered`, `admission_refusal`, `save_refusal`, `saved`, `saved_as`, `save_disclosure`, `source_disclosure`, `csv_loss`, `fill_refusal`, `merge`, `frozen`, `unmerge`, `landed_error`, `unsupported_reveal`, `name_list`, `with_disclosure`, `merge_clip_note`, `SAVE_*` |
 
 ## Tests
 
@@ -74,10 +74,12 @@ the action dispatch → `AppState::commit` → `commit::stale_diff` → `formula
 → `io::load_workbook` → `load::assemble` + one `load::Source` → `Document`.
 
 **Saving** — `AppState::exec_command` → `exec_save` → `save::SavePlan::prepare` →
-`io::save_workbook_with` → `Document::record_write`.
+`save::WriteJob::write` (`io::save_workbook_with`, then `io::clear_autosave_at`) →
+`Document::record_write` → `save::WriteJob::finish`.
 
-**Recovery** — `io::check_recovery` → `AppState`'s recovery modal →
-`io::apply_recovery` with a `RecoveryChoice`.
+**Recovery** — `io::check_recovery` → `AppState`'s recovery modal → `r` is
+`io::load_workbook`, `d` is `apply_admitted_now`, `s` is `WriteJob` →
+`Install::saved_as`.
 
 **A frame** — `AppState::render_frame` → `draw_to` → `ui::viewport::derive` (once
 per frame) → one `ui::row::RowDisplay` → `ui::draw`.

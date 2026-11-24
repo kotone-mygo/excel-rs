@@ -283,6 +283,20 @@ pub(crate) struct Saved {
     pub(crate) previous_cleanup_failed: Option<(PathBuf, String)>,
 }
 
+impl Saved {
+    /// 兩個暫存檔清除失敗的事實（暫存檔路徑＋原因）：`:w` 與另存都寫 log。
+    pub(crate) fn clear_failures(&self) -> impl Iterator<Item = &(PathBuf, String)> {
+        self.previous_cleanup_failed
+            .iter()
+            .chain(self.autosave_clear_failed.iter())
+    }
+
+    /// 任一暫存檔清不掉（另存的加註用；`:w` 的加註只看新目標）。
+    pub(crate) fn any_clear_failed(&self) -> bool {
+        self.autosave_clear_failed.is_some() || self.previous_cleanup_failed.is_some()
+    }
+}
+
 impl SavePlan {
     /// 判定這次 `:w`（#192、ADR-0042 §4）。
     ///
