@@ -238,6 +238,28 @@ def case(s, check):
         check(f"the covered row A{row} is blank", screen.cell("A", row) == "", screen)
     check("a plain cell beside the merges is unaffected", screen.cell("B", 2) == "42", screen)
 
+    # Width sharing (ADR-0038 revision 2026-11-24): `>` on a merged anchor takes
+    # one step in every column of the region, not only in A; `<` takes it back.
+    # Column-header offsets carry the proof: B moves by A's step, C by A+B's,
+    # D by the whole region's.
+    before = screen.columns()
+    s.keys(">")
+    screen = _wait_status(s, "合併欄寬 39")
+    widened = screen.columns()
+    check(
+        "`>` widens every column of the merge by one",
+        (
+            widened["B"] - before["B"],
+            widened["C"] - before["C"],
+            widened["D"] - before["D"],
+        )
+        == (1, 2, 3),
+        screen,
+    )
+    s.keys("<")
+    screen = _wait_status(s, "合併欄寬 36")
+    check("`<` takes the same step back", screen.columns() == before, screen)
+
     # Navigation: leaving an anchor skips the region, arriving from the far
     # side or on a covered cell snaps back to the anchor.
     s.keys("l")

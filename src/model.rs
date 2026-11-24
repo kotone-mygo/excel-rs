@@ -1332,6 +1332,33 @@ impl Worksheet {
         Ok(next)
     }
 
+    /// 查詢合併區域內每欄各加 `delta` 後的合併欄寬（各欄欄寬之和）：只套用
+    /// 夾取規則、不寫入。`merge` 必須是 [`Self::merges`] 裡的區域；本函式只依
+    /// 矩形逐欄計算，不回頭查登記。供命令在建標籤時預覽結果，實際寫入仍走
+    /// [`Self::adjust_merge_col_width`]。
+    pub fn adjusted_merge_col_width(&self, merge: MergeRect, delta: isize) -> usize {
+        (merge.left..=merge.right)
+            .map(|col| {
+                self.adjusted_col_width(col, delta)
+                    .unwrap_or_else(|_| self.col_width(col)) as usize
+            })
+            .sum()
+    }
+
+    /// 調合併區域的欄寬：區域內每一欄各加 `delta`、各自下限夾取，回傳新的
+    /// 合併欄寬（ADR-0038 修訂，2026-11-24）。
+    pub fn adjust_merge_col_width(
+        &mut self,
+        merge: MergeRect,
+        delta: isize,
+    ) -> Result<usize, ModelError> {
+        let next = self.adjusted_merge_col_width(merge, delta);
+        for col in merge.left..=merge.right {
+            let _ = self.adjust_col_width(col, delta)?;
+        }
+        Ok(next)
+    }
+
     /// 調列高（回傳新高）。
     pub fn adjust_row_height(&mut self, row: usize, delta: isize) -> Result<u16, ModelError> {
         let next = self.adjusted_row_height(row, delta)?;
@@ -2652,6 +2679,33 @@ mod tests {
         // 超長字串情境：200 欄寬亦允許。
         ws.set_col_width(0, 200).unwrap();
         assert_eq!(ws.col_width(0), 200);
+    }
+
+    #[test]
+    fn merged_col_width_steps_every_column_and_clamps_at_the_floor() {
+        // ADR-0038 修訂（2026-11-24）：合併區域的欄寬以「每欄各 ±1」分攤，
+        // 預覽與實際套用走同一個夾取規則。
+        let mut ws = Worksheet::new("S");
+        let merge = MergeRect::new(0, 0, 0, 2);
+        ws.set_col_width(1, MIN_COL_WIDTH).unwrap();
+
+        // 12 + 4 + 12 = 28；各加一：13 + 5 + 13 = 31。
+        assert_eq!(ws.adjusted_merge_col_width(merge, 1), 31);
+        assert_eq!(
+            ws.col_width(0),
+            DEFAULT_COL_WIDTH,
+            "the query writes nothing"
+        );
+        assert_eq!(ws.adjust_merge_col_width(merge, 1).unwrap(), 31);
+        assert_eq!(ws.col_width(0), 13);
+        assert_eq!(ws.col_width(1), 5);
+        assert_eq!(ws.col_width(2), 13);
+
+        // 減一百：每欄各自夾到 4，總寬 12。
+        assert_eq!(ws.adjust_merge_col_width(merge, -100).unwrap(), 12);
+        assert_eq!(ws.col_width(0), MIN_COL_WIDTH);
+        assert_eq!(ws.col_width(1), MIN_COL_WIDTH);
+        assert_eq!(ws.col_width(2), MIN_COL_WIDTH);
     }
 
     #[test]

@@ -2898,3 +2898,179 @@ fn visual_paste_expansion_that_reaches_covered_cells_is_refused() {
     assert_eq!(h.state.clipboard(), before_clip.as_ref());
     assert_eq!(h.state.cell_text(0, 0), "", "nothing may land");
 }
+
+// ---- 欄寬：合併區域每欄各一（ADR-0038 修訂，2026-11-24） ----
+
+#[test]
+fn widening_a_merged_region_takes_one_step_in_every_column() {
+    // 游標只能停在錨點（§5），`>` 過去因此只動錨點那一欄。定案規則：區域內
+    // 每一欄各 ±1，合併欄寬因此 ±n。三欄都是預設 12：36 → 13+13+13 = 39。
+    let path = write_merge_fixture("widen_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('>'));
+
+    assert_eq!(h.state.col_width(0), 13);
+    assert_eq!(h.state.col_width(1), 13);
+    assert_eq!(h.state.col_width(2), 13);
+    assert_eq!(h.state.col_width(3), 12, "columns outside the region stay");
+    assert_eq!(h.state.status(), Some("合併欄寬 39"));
+}
+
+#[test]
+fn narrowing_a_merged_region_takes_one_step_in_every_column() {
+    let path = write_merge_fixture("narrow_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('<'));
+
+    assert_eq!(h.state.col_width(0), 11);
+    assert_eq!(h.state.col_width(1), 11);
+    assert_eq!(h.state.col_width(2), 11);
+    assert_eq!(h.state.status(), Some("合併欄寬 33"));
+}
+
+#[test]
+fn one_undo_restores_every_column_of_the_region() {
+    // 區域是一次提交：undo 必須把三欄一起還原，不是逐欄一件事。
+    let path = write_merge_fixture("undo_merge_width.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('>'));
+    assert_eq!(h.state.undo_depth(), 1, "one commit for the whole region");
+    assert_eq!(
+        h.state.last_undo_label(),
+        Some("合併欄寬 39"),
+        "the undo label names the merged width"
+    );
+    h.press(KeyCode::Char('u'));
+
+    assert_eq!(h.state.col_width(0), 12);
+    assert_eq!(h.state.col_width(1), 12);
+    assert_eq!(h.state.col_width(2), 12);
+    assert_eq!(h.state.undo_depth(), 0);
+}
+
+#[test]
+fn narrowing_clamps_each_column_at_the_minimum() {
+    // B 欄已在 MIN_COL_WIDTH（4）：能縮的縮、已在底的不動，合併欄寬因此
+    // 只減 2（12+4+12 = 28 → 11+4+11 = 26）。
+    let path = write_merge_fixture("clamp_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    h.stage_col_width(1, 4);
+
+    h.press(KeyCode::Char('<'));
+
+    assert_eq!(h.state.col_width(0), 11);
+    assert_eq!(h.state.col_width(1), 4, "already at the floor");
+    assert_eq!(h.state.col_width(2), 11);
+    assert_eq!(h.state.status(), Some("合併欄寬 26"));
+}
+
+#[test]
+fn narrowing_a_region_already_at_the_minimum_pushes_no_undo() {
+    let path = write_merge_fixture("floor_merge.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+    for col in 0..=2 {
+        h.stage_col_width(col, 4);
+    }
+
+    h.press(KeyCode::Char('<'));
+
+    assert_eq!(h.state.col_width(0), 4);
+    assert_eq!(h.state.col_width(1), 4);
+    assert_eq!(h.state.col_width(2), 4);
+    assert_eq!(
+        h.state.undo_depth(),
+        0,
+        "an unchanged workbook is no change"
+    );
+}
+
+#[test]
+fn a_single_column_merge_keeps_the_plain_column_sentence() {
+    // 直合併 A1:A4 只有一欄：作用對象就是那一欄，句子與行為逐字不變。
+    let path = write_merge_fixture("single_col_merge.xlsx", &[(0, 0, 3, 0, "Tall")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('>'));
+
+    assert_eq!(h.state.col_width(0), 13);
+    assert_eq!(h.state.col_width(1), 12);
+    assert_eq!(h.state.status(), Some("欄寬 13"));
+}
+
+#[test]
+fn dot_repeats_the_region_rule_at_the_region_under_the_cursor() {
+    // `.` 重播的是命令不是效果：在新位置重新推導游標所在的區域（ADR-0017）。
+    let path = write_merge_fixture(
+        "dot_merge_width.xlsx",
+        &[(0, 0, 0, 2, "One"), (0, 4, 0, 6, "Two")],
+        &[],
+    );
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('>'));
+    h.press(KeyCode::Char('l'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 4),
+        "the cursor leaves the first region"
+    );
+    h.press(KeyCode::Char('.'));
+
+    assert_eq!(h.state.col_width(0), 13, "the first region keeps its step");
+    assert_eq!(h.state.col_width(4), 13);
+    assert_eq!(h.state.col_width(5), 13);
+    assert_eq!(h.state.col_width(6), 13);
+}
+
+#[test]
+fn visual_width_command_acts_on_the_region_and_leaves_visual() {
+    let path = write_merge_fixture("visual_merge_width.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('v'));
+    assert_eq!(h.state.mode(), Mode::Visual);
+    h.press(KeyCode::Char('>'));
+
+    assert_eq!(h.state.mode(), Mode::Normal);
+    assert_eq!(h.state.col_width(0), 13);
+    assert_eq!(h.state.col_width(1), 13);
+    assert_eq!(h.state.col_width(2), 13);
+    assert_eq!(h.state.status(), Some("合併欄寬 39"));
+}
+
+#[test]
+fn a_selection_wider_than_the_region_widens_only_the_cursor_column() {
+    // 選取足跡 A1:D1 蓋到合併，但游標在 D1：作用對象是游標所在的那一欄。
+    // Visual 多欄加寬不在這條規則（ADR-0038 修訂）。
+    let path = write_merge_fixture("visual_wide_width.xlsx", &[(0, 0, 0, 2, "Title")], &[]);
+    let mut h = open_fixture(&path);
+    let _ = std::fs::remove_file(&path);
+
+    h.press(KeyCode::Char('v'));
+    h.press(KeyCode::Char('l'));
+    assert_eq!(
+        h.state.cursor(),
+        (0, 3),
+        "the anchor skips the whole region"
+    );
+    assert_eq!(h.state.selection_footprint().bounds(), (0, 0, 0, 3));
+    h.press(KeyCode::Char('>'));
+
+    assert_eq!(h.state.col_width(3), 13, "only the cursor column moves");
+    assert_eq!(h.state.col_width(0), 12);
+    assert_eq!(h.state.col_width(1), 12);
+    assert_eq!(h.state.col_width(2), 12);
+    assert_eq!(h.state.status(), Some("欄寬 13"));
+}

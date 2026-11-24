@@ -968,14 +968,14 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Visual 與剪貼結構",
             key: ">",
             action: "加寬",
-            desc: "游標欄加寬",
+            desc: "游標欄加寬（合併區域每欄各加一）",
             needs_vim: true,
         },
         KeybindingEntry {
             group: "Visual 與剪貼結構",
             key: "<",
             action: "收窄",
-            desc: "游標欄收窄",
+            desc: "游標欄收窄（合併區域每欄各減一）",
             needs_vim: true,
         },
         KeybindingEntry {

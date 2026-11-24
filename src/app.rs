@@ -2704,22 +2704,57 @@ impl AppState {
         )
     }
 
-    /// 加寬游標欄。
+    /// 加寬游標欄；游標落在多欄合併區域時，區域內每一欄各加一。
     pub fn widen_col(&mut self) -> Commit {
-        let c = self.cursor_col;
-        let width = self.workbook().sheets[self.sheet()]
-            .adjusted_col_width(c, 1)
-            .unwrap_or_else(|_| self.workbook().sheets[self.sheet()].col_width(c));
-        self.adjust_col_width(c, 1, width)
+        self.adjust_width_at_cursor(1)
     }
 
-    /// 收窄游標欄。
+    /// 收窄游標欄；游標落在多欄合併區域時，區域內每一欄各減一。
     pub fn narrow_col(&mut self) -> Commit {
-        let c = self.cursor_col;
-        let width = self.workbook().sheets[self.sheet()]
-            .adjusted_col_width(c, -1)
-            .unwrap_or_else(|_| self.workbook().sheets[self.sheet()].col_width(c));
-        self.adjust_col_width(c, -1, width)
+        self.adjust_width_at_cursor(-1)
+    }
+
+    /// 欄寬命令的共用分流：游標所在的多欄合併區域走區域路徑，否則只動游標欄。
+    fn adjust_width_at_cursor(&mut self, delta: isize) -> Commit {
+        if let Some(merge) = self.multi_column_merge_at_cursor() {
+            return self.adjust_merged_col_width(merge, delta);
+        }
+        let col = self.cursor_col;
+        let sheet = self.sheet();
+        let width = self.workbook().sheets[sheet]
+            .adjusted_col_width(col, delta)
+            .unwrap_or_else(|_| self.workbook().sheets[sheet].col_width(col));
+        self.adjust_col_width(col, delta, width)
+    }
+
+    /// 游標所在的多欄合併區域；非合併格與單欄合併都回 `None`——它們的作用
+    /// 對象就是那一欄，句子也維持 `欄寬 <w>`（ADR-0038 修訂，2026-11-24）。
+    fn multi_column_merge_at_cursor(&self) -> Option<MergeRect> {
+        self.workbook().sheets[self.sheet()]
+            .merge_at(self.cursor_row, self.cursor_col)
+            .filter(|merge| merge.left != merge.right)
+    }
+
+    /// 合併區域的欄寬命令：區域內每一欄各加 `delta`（各自下限夾取），一筆提交。
+    ///
+    /// 合併欄寬以「每欄各 ±1」分攤，不是把 ±1 平均分給各欄：n 欄分攤 1 的
+    /// 整數餘數永遠落在同一欄，與改動前的行為無從區分。
+    fn adjust_merged_col_width(&mut self, merge: MergeRect, delta: isize) -> Commit {
+        let sheet = self.sheet();
+        let total = self.workbook().sheets[sheet].adjusted_merge_col_width(merge, delta);
+        self.commit(format!("合併欄寬 {total}"), Report::None, move |state| {
+            let outcome = match state.document.workbook_mut().sheets[sheet]
+                .adjust_merge_col_width(merge, delta)
+            {
+                Ok(total) => {
+                    state.set_status(format!("合併欄寬 {total}"));
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            state.exit_visual();
+            outcome
+        })
     }
 
     /// 欄寬命令共同路徑：提交接縫內調整，標籤為調整後的寬度。
