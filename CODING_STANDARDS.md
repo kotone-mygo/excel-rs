@@ -310,6 +310,36 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   protocol itself (parity, single open, resize reclamp), not a second copy of
   the screen assertions.
 
+## Status messages (`src/status.rs`)
+
+- Status-line copy that carries another module's fact, needs an envelope or an
+  order between several facts, needs a width budget, or appears at more than
+  one call site lives in `status.rs` and only there. The module takes facts
+  and returns the sentence (`String` or `&'static str`); it never takes
+  `&mut self`, logs, reads the clock or the filesystem, and it does not know
+  `ui` (the line head `[mode][vim:on] sheet!A1 [i/n]` stays in
+  `ui::draw_main`) or `app` (`status_has_no_app_dependency`,
+  `status_has_no_ui_dependency`, `status_has_no_side_effects`, which also
+  forbids `crate::io`).
+- `app` keeps the sink: `set_status`／`report_error`／`set_skipped_status`, the
+  `status_message` field, `status()` and the log side effects. Domain modules
+  keep returning facts, not sentences; an error type's `Display` is the
+  stderr/log channel, not a status message.
+- A one-line message with no foreign fact and a single call site stays there
+  (`已撤回`, `已複製 N 格`, save/autosave acks, the `:q` refusals). `StyleKind`'s copy
+  methods stay too: `noun` also feeds commit labels, so moving them would make
+  history depend on the copy module.
+- Width is a test-time budget, not runtime truncation. `status.rs::tests` holds
+  the `(sentence, sample input, limit)` table for fixed-text shapes; a limit is
+  today's measured width and may only shrink. User data (paths, sheet names,
+  queries, function names, list lengths) is not in the table, and numbers are
+  substituted at the model bounds (`MAX_ROWS`／`MAX_COLS`) as the worst case.
+  CSV-loss sentences are capped at 70 columns (ADR-0049 §7) and source
+  disclosures at 66 (the 34-column prefix plus the sentence fits 100).
+- Put the sentence test next to the sentence, not in `src/tests/`: the
+  behaviour tests already pin every message through the status line, so the
+  module test pins only the shape and the budget.
+
 ## Test surface（測試面）
 
 - Behavior tests live in the crate-root `#[cfg(test)]` `tests` module

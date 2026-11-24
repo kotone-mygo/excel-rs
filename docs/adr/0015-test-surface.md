@@ -90,3 +90,12 @@ Status: accepted（#203：說明覆蓋的 `help_visible()`／`help_scroll()`／
 tuple；`cursor()`／`cursor_a1()`／`selection()` 與其餘觀察查詢不變。改名是為了讓
 `GLOSSARY.md` 的 **選取足跡** 有對應的程式名字，語意（原始選取經合併擴張到固定點）
 不變。上方原決策保留為歷史記錄。
+
+## 後續（#204）
+
+2026-11-24：`app` 的 `#[cfg(test)] mod messages`（7 個測試，釘住狀態列句子）自
+893fab5 起是第二個內部測試模組，違反上方「只保留一個最小內部 seam、不得再新增
+測試」的決策，且沒有 ADR 修訂記錄。#204／ADR-0052 把句子搬進 `src/status.rs` 之
+後，那 6 個句子測試與新增的寬度表、三條守門測試都住在 `status.rs::tests`；第 7 個
+測私有 `AppState::parse_colour_spec` 的色名測試刪除，改寫成 `:fg`／`:bg` 的命令層
+表驅動測試。`app` 回到只剩 `mod seam` 的狀態。上方原決策保留為歷史記錄。

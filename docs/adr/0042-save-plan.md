@@ -95,8 +95,10 @@ CSV 沒有損失時仍然記下世代（今天的行為）：claim 發生在計�
 ### 5. 文案留在邊緣
 
 - `SaveRefusal`、`Loss`、`SourceDisclosure` 都是事實；三句重建文案與八句 CSV 文案
-  留在 `app`（`source_disclosure_message`、新的 `csv_loss_message`）。狀態列、
-  後綴與 log 行同樣留在 app。
+  住在 `status::source_disclosure`／`status::csv_loss`；`SaveDisclosure` 的
+  envelope（`save_disclosure_message`）留在 `app`。狀態列、後綴與 log 行同樣留在
+  呼叫端。（2026-11-24 修訂：本段原文是「文案留在 `app`」；#204／ADR-0052 之後
+  句子歸 `status`，`save` 仍只回事實，`app` 仍負責 sink、後綴與 log。）
 - `Loss` 保留計數（`formulas`／`other_sheets`／`merged`），不是八變體 enum：八句的
   順序與壓縮是 100 欄預算問題（ADR-0037），不是判定問題；計數也讓判定層測試能
   斷言 `formulas == 2`，不必黏文案。

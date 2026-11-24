@@ -54,6 +54,7 @@ offset does not. Rules about *how* to change a seam live in
 | `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_rows_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. | `RowDisplay`, `frozen_row`, `spill_texts` |
+| `status.rs` | Status-message text: envelope, the order of several facts, the sentences and the width budget. Pure text — no log, clock, filesystem or `ui`; `app` keeps the sink. | `opened`, `recovered`, `admission_refusal`, `save_refusal`, `save_disclosure`, `source_disclosure`, `csv_loss`, `fill_refusal`, `merge`, `frozen`, `unmerge`, `landed_error`, `unsupported_reveal`, `name_list`, `with_disclosure`, `merge_clip_note`, `SAVE_*` |
 
 ## Tests
 
@@ -87,7 +88,9 @@ per frame) → one `ui::row::RowDisplay` → `ui::draw`.
 `ui` → `model`/`vim`/`editor`/`text`;
 `editor` → `model`/`vim`/`text`; `document` → `model`/`commit`/`encoding`;
 `commit` → `model`; `fill` → `model`/`formula`/`std`; `marks` → `std` only;
-`load` → neither `io` nor a format module; `model` → `std` only. Each edge is
+`status` → `admission`/`document`/`encoding`/`fill`/`format`/`formula`/`load`/`model`/`save`
+(never `app`, `ui` or `io`); `load` → neither `io` nor a format module;
+`model` → `std` only. Each edge is
 pinned by a named test to grep: `load_has_no_format_dependency`,
 `model_has_no_sibling_dependency`, `commit_has_no_sibling_dependency`,
 `editor_has_no_sibling_dependency`,
@@ -95,7 +98,8 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 `structural_has_no_forbidden_sibling_dependency`,
 `marks_has_no_forbidden_sibling_dependency`,
 `overlay_has_no_app_dependency`, `ui_has_no_overlay_dependency`,
-`test_support_has_no_format_dependency`.
+`status_has_no_app_dependency`, `status_has_no_ui_dependency`,
+`status_has_no_side_effects`, `test_support_has_no_format_dependency`.
 
 ## Adding things
 
@@ -104,7 +108,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 | A new input format | a `load::Source` impl beside the format, one row in `io`'s dispatcher, `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` answer (the match has no `_` arm), the dispatch and commit in `app.rs` |
 | A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`) |
-| A user-facing sentence | the module owning the fact (`save.rs`, `io.rs`, `admission.rs`), then the pinning test in `src/tests/` |
+| A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
 | A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`) — no new `AppState` field |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |
 | Save behaviour | `save.rs` (ADR-0042) and `Document::record_write` |
