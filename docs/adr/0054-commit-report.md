@@ -2,7 +2,7 @@
 
 Status: accepted（2026-11-24 定案；由 `/grill-with-docs` 的兩輪問答收斂；對
 2026-11-23 架構檢視候選 4「One owner for the after-commit phase」的回答。
-**本 ADR 只記錄決定：未開票、未實作。**）
+同日落地，未開票；落地的事實見 §修訂。）
 
 ## 背景
 
@@ -156,11 +156,40 @@ no-op 不是提交，三處留在呼叫端：`confirm_range_edit` 的 `已套用
 - 架構檢視候選 5（reader 表）、6（重播）。
 - runtime 截斷、pty 案例。
 
-## 實作未排程
+## 驗收（落地，2026-11-24）
 
-**沒有開票、沒有排程。** 落地時要守住的驗收條件：
+- `./scripts/check.sh` 綠（fmt、clippy `-D warnings`、1,482 個 bin 測試與
+  15 個 CLI 測試、scripts 自測）。
+- 既有整句斷言與 `status_text` 子串斷言一字不改；`ui.rs` 零改動，不做 pty。
+- `grep -rn CommitOutcome src` 為零；`commit_reporting` 不存在；
+  `status::with_disclosure` 在 `app` 只剩一個呼叫點（`write_report`）。
+- `Report::None` 在 16 個既有 `commit` 呼叫點（另加 `mod seam` 的 1 個測試
+  呼叫）。
 
-- `./scripts/check.sh` 綠；既有整句斷言與 `status_text` 子串斷言一字不改。
-- `grep -rn CommitOutcome src` 為零；`with_disclosure` 只剩一個呼叫點（接縫內）。
-- `Report::None` 在 16 個 `commit` 呼叫點；`commit_reporting` 不存在。
-- 不做 pty：渲染路徑沒動（`ui.rs` 零改動），整句斷言與 100 欄測試已是契約。
+## 修訂（落地，2026-11-24）
+
+落地時的事實與更正，設計不變：
+
+- **行數沒有下降**：`app.rs` 淨 +43 行（+269／−226）。範圍統計與單格落格確實
+  從呼叫端消失，但接縫長出 `Report`、`write_report`、`report_landed` 三個具名
+  構造；§Consequences 的「淨減 60–80 行」是高估。降的是擁有者數量（三個寫者
+  → 一個、`with_disclosure` 三個呼叫點 → 一個），不是行數。
+- **單格與範圍沒有共用同一個掃描函式**：`Single` 走 `status::landed_error`
+  （`formula::unsupported_cause`，要函數／名稱之別與 3 個名字上限），
+  `Range` 走 `report_landed`（跨格去重、同時寫逐格 `WARN`）。共用的是判準
+  （`formula` 的未支援名字表）與 `push_unique_name`；§4 的「共用同一段」讀成
+  共用判準。
+- **`status::range_applied` 依 §3 落地**，句子與信封逐字不變；`status.rs::tests`
+  補了兩個模組測試（錯誤／精度損失的組合、名字清單的「等」上限）。跨格去重由
+  既有的 `a_range_edit_of_only_unsupported_formulas_counts_them_as_unsupported`
+  釘住，不是新增測試。寬度表補了兩個無名字形（17、59 欄；名字清單是使用者
+  資料，不進表），`cases.len()` 33 → 35。
+- **§2 的「唯一的寫者」有一個既有例外**：單格確認在提交成功且精度損失時，
+  `confirm_edit` 會再寫一則「精度損失：已存 …（原 …）」。那是確認路徑的提示、
+  不是提交回報，仍可能蓋掉接縫寫的揭露行；本輪凍結，未改。§2 讀成「提交回報
+  只有一個擁有者」。
+- **§2 的步驟順序**實際是「偵測 → `push_history` → `write_report`（先寫揭露
+  log，再組線與落格 log）」，與原文的「揭露偵測（`reveal.log()`）→ 組線 →
+  入歷史」不符；使用者可見的 log 順序不變。
+- `UnsupportedReveal::detect` 的參數 `reported_by_caller` 改為 `excluded`：
+  回報者已從呼叫端換成接縫（§1）；`GLOSSARY.md` 的〈重算揭露〉同步改詞。

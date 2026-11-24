@@ -349,7 +349,7 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `with_disclosure` itself; a no-op (no commit) keeps its own line at the call
   site (`已套用 0 格`). The single-cell and range-edit sentences are different
   facts (landed error vs recalc disclosure), so both shapes live in `status`
-  and the seam picks by mode. See ADR-0054 (not implemented yet).
+  and the seam picks by mode. See ADR-0054.
 
 ## Test surface（測試面）
 

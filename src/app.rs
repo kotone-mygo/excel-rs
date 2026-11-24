@@ -613,9 +613,9 @@ struct UnsupportedReveal {
 impl UnsupportedReveal {
     /// 由提交前後活頁簿推導；沒有可揭露的格回 `None`。
     ///
-    /// `reported_by_caller` 是呼叫端自己會回報錯誤的格（單格編輯／範圍
-    /// 編輯）；那些格不重複計數。
-    fn detect(before: &Workbook, after: &Workbook, reported_by_caller: &[Address]) -> Option<Self> {
+    /// `excluded` 是提交回報涵蓋的格（[`Report`] 帶的那一份）；那些格由
+    /// 回報自己處理，不重複進揭露（ADR-0054）。
+    fn detect(before: &Workbook, after: &Workbook, excluded: &[Address]) -> Option<Self> {
         let mut cells = Vec::new();
         for (sheet, after_sheet) in after.sheets.iter().enumerate() {
             // 表可能剛改名：先以表名配對；改名不改索引，名字配不到才退回同
@@ -633,7 +633,7 @@ impl UnsupportedReveal {
             flips.sort_unstable_by_key(|(position, _)| *position);
             for ((row, col), cell) in flips {
                 let addr = Address::new(sheet, row, col);
-                if reported_by_caller.contains(&addr) {
+                if excluded.contains(&addr) {
                     continue;
                 }
                 let Some(formula) = &cell.formula else {
@@ -685,19 +685,84 @@ impl UnsupportedReveal {
     }
 }
 
-/// 一次提交的結果：可觀測統計與本輪揭露文案。
-#[derive(Default)]
-struct CommitOutcome {
-    /// 提交統計（對外仍然是 [`Commit`]）。
-    commit: Commit,
-    /// 本輪揭露的狀態列文案；沒有可揭露的格為 `None`。
-    disclosure: Option<String>,
+/// 一次提交的回報範圍：這次提交要不要對它寫的格說話，以及怎麼說（ADR-0054）。
+///
+/// `None`：只報命令自己的狀態與重算揭露（結構調整、貼上、樣式、工作表命令）。
+/// `Single`：單格編輯——落格錯誤用指名句，成功則不出聲。
+/// `Range`：範圍編輯——錯誤併成「已套用 N 格（…）」，沒有可報的事也有一行。
+enum Report {
+    None,
+    Single(Address),
+    Range {
+        /// 這次提交實際改變的格；同時是重算揭露的排除集。
+        cells: Vec<Address>,
+        /// 落格前算出的精度損失格數。
+        precision: usize,
+    },
+}
+
+impl Report {
+    /// 這次提交回報的格；`None` 沒有。
+    fn cells(&self) -> &[Address] {
+        match self {
+            Self::None => &[],
+            Self::Single(addr) => std::slice::from_ref(addr),
+            Self::Range { cells, .. } => cells,
+        }
+    }
+}
+
+/// 一次範圍提交的落格統計（[`report_landed`]）。
+struct LandedScan {
+    /// 落格後是錯誤值的格數。
+    errors: usize,
+    /// 錯誤格全是未支援名字時的名字清單（去重、書寫順序）。
+    unsupported: Option<Vec<String>>,
 }
 
 /// 依書寫順序收集名字，大小寫無關去重（#157、#158）。
 fn push_unique_name(names: &mut Vec<String>, name: &str) {
     if !names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
         names.push(name.to_string());
+    }
+}
+
+/// 範圍編輯的落格統計（#109、#157、#158）：逐格寫 `WARN`，回傳錯誤格數與
+/// 未支援名字；錯誤格**全部**是未支援名字時才有名字清單，供
+/// [`status::range_applied`] 改詞。
+fn report_landed(workbook: &Workbook, cells: &[Address]) -> LandedScan {
+    let mut errors = 0usize;
+    let mut unsupported_only = true;
+    let mut unsupported: Vec<String> = Vec::new();
+    for addr in cells {
+        let cell = workbook.sheets[addr.sheet].get(addr.row, addr.col);
+        let Value::Error(error) = &cell.value else {
+            continue;
+        };
+        errors += 1;
+        append_log_line(&format!(
+            "WARN 範圍編輯 ({},{})：公式錯誤 {error}",
+            addr.row, addr.col
+        ));
+        let names: Vec<String> = if matches!(error, CellError::Name) {
+            cell.formula
+                .as_ref()
+                .map(|formula| formula::unsupported_names(formula.as_str()))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if names.is_empty() {
+            unsupported_only = false;
+            continue;
+        }
+        for name in names {
+            push_unique_name(&mut unsupported, &name);
+        }
+    }
+    LandedScan {
+        errors,
+        unsupported: (errors > 0 && unsupported_only).then_some(unsupported),
     }
 }
 
@@ -1847,7 +1912,7 @@ impl AppState {
     ) -> Commit {
         let (rows, cols) = (clip.rows, clip.cols);
         let sheet = self.sheet();
-        let committed = self.commit(format!("剪下 {rows}x{cols}"), move |state| {
+        let committed = self.commit(format!("剪下 {rows}x{cols}"), Report::None, move |state| {
             state.document.workbook_mut().sheets[sheet].clear_range(t, l, b, r);
             state.set_status(format!(
                 "已剪下 {rows}x{cols}{}",
@@ -1872,7 +1937,7 @@ impl AppState {
     /// 並報錯，不寫入、不入歷史（ADR-0038 §3）。
     fn merge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
         let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
-        self.commit("合併", move |state| {
+        self.commit("合併", Report::None, move |state| {
             let sheet = state.sheet();
             match state.document.workbook_mut().merge_selection(sheet, rect) {
                 Ok(Some(applied)) => {
@@ -1895,7 +1960,7 @@ impl AppState {
     /// 不入歷史，只揭露沒有合併。
     fn unmerge_bounds(&mut self, bounds: (usize, usize, usize, usize)) -> Commit {
         let rect = MergeRect::new(bounds.0, bounds.1, bounds.2, bounds.3);
-        self.commit("取消合併", move |state| {
+        self.commit("取消合併", Report::None, move |state| {
             let sheet = state.sheet();
             let removed = match state.document.workbook_mut().sheets.get_mut(sheet) {
                 Some(worksheet) if rect.top == rect.bottom && rect.left == rect.right => worksheet
@@ -1940,7 +2005,7 @@ impl AppState {
                 let message = status::frozen(frozen);
                 // 跨線合併由 `model` 拒絕（[`crate::model::ModelError::FreezeCut`]），
                 // 提交接縫還原快照並把區域顯示在狀態列。
-                self.commit("凍結窗格", move |state| {
+                self.commit("凍結窗格", Report::None, move |state| {
                     state.document.workbook_mut().sheets[sheet]
                         .set_frozen(frozen)
                         .map_err(|error| error.to_string())?;
@@ -1949,7 +2014,7 @@ impl AppState {
                 });
             }
             "off" => {
-                self.commit("取消凍結", move |state| {
+                self.commit("取消凍結", Report::None, move |state| {
                     state.document.workbook_mut().sheets[sheet]
                         .set_frozen(FrozenPanes::NONE)
                         .map_err(|error| error.to_string())?;
@@ -2112,7 +2177,7 @@ impl AppState {
             Some(_) => kind.set_status(&a1),
             None => kind.cleared_status(&a1),
         };
-        self.commit(kind.noun(), move |state| {
+        self.commit(kind.noun(), Report::None, move |state| {
             for (row, col) in targets {
                 let mut cell = state.workbook().sheets[sheet].get(row, col);
                 kind.apply(&mut cell, colour);
@@ -2311,7 +2376,7 @@ impl AppState {
             (region.blocks_across * clip_cols).min(MAX_COLS.saturating_sub(region.left));
         let label = format!("貼上 {} 格", label_rows * label_cols);
         let sheet = self.sheet();
-        self.commit(label, move |state| {
+        self.commit(label, Report::None, move |state| {
             let mut skipped = 0usize;
             let mut pasted = 0usize;
             for block_row in 0..region.blocks_down {
@@ -2374,7 +2439,7 @@ impl AppState {
         let n = plan.cells.len();
         let rewritten = plan.rewritten;
         let skipped = plan.skipped;
-        self.commit(format!("填滿 {n} 格"), move |state| {
+        self.commit(format!("填滿 {n} 格"), Report::None, move |state| {
             for (row, col, cell) in plan.cells {
                 state.document.workbook_mut().sheets[sheet]
                     .set(row, col, cell)
@@ -2433,7 +2498,7 @@ impl AppState {
 
     /// 四個列／欄命令的共同路徑：提交接縫、游標／錨點、狀態與 Visual 收尾。
     fn apply_structural(&mut self, change: StructuralChange, label: &str, status: &str) -> Commit {
-        self.commit(label, move |state| {
+        self.commit(label, Report::None, move |state| {
             let outcome = match structural::apply(state.document.workbook_mut(), change) {
                 Ok(shift) => {
                     state.apply_shift(&shift);
@@ -2525,7 +2590,7 @@ impl AppState {
     /// 欄寬命令共同路徑：提交接縫內調整，標籤為調整後的寬度。
     fn adjust_col_width(&mut self, col: usize, delta: isize, width: u16) -> Commit {
         let sheet = self.sheet();
-        self.commit(format!("欄寬 {width}"), move |state| {
+        self.commit(format!("欄寬 {width}"), Report::None, move |state| {
             let outcome =
                 match state.document.workbook_mut().sheets[sheet].adjust_col_width(col, delta) {
                     Ok(w) => {
@@ -2658,7 +2723,7 @@ impl AppState {
         };
         let status = label.clone();
         let sheet = self.sheet();
-        self.commit(label, move |state| {
+        self.commit(label, Report::None, move |state| {
             let outcome = if changed.is_empty() {
                 state.set_status("欄寬未變".to_string());
                 Ok(())
@@ -2703,7 +2768,7 @@ impl AppState {
     /// 列高命令共同路徑：提交接縫內調整，標籤為調整後的高度。
     fn adjust_row_height(&mut self, row: usize, delta: isize, height: u16) -> Commit {
         let sheet = self.sheet();
-        self.commit(format!("列高 {height}"), move |state| {
+        self.commit(format!("列高 {height}"), Report::None, move |state| {
             let outcome =
                 match state.document.workbook_mut().sheets[sheet].adjust_row_height(row, delta) {
                     Ok(h) => {
@@ -2765,29 +2830,14 @@ impl AppState {
     /// 提交接縫：所有會進復原棧的命令唯一入口。
     ///
     /// 前快照 → 命令閉包 → 由前後快照差分陳舊集 → 重算一次 → 後快照 →
-    /// 差分與游標有變才推歷史 → 更新未存檔快取。空差分（欄寬／列高或真
-    /// no-op）不重算；重算後仍以完整快照（活頁簿、工作表、游標）決定是否
-    /// 入棧。閉包回傳 `Err` 時還原前快照並在狀態列報錯，回傳空 [`Commit`]：
-    /// 命令失敗不得留下部分改動（ADR-0013）。
-    fn commit<F>(&mut self, label: impl Into<String>, command: F) -> Commit
-    where
-        F: FnOnce(&mut AppState) -> Result<(), String>,
-    {
-        self.commit_reporting(label, &[], command).commit
-    }
-
-    /// [`AppState::commit`] 的完整版本：重算後揭露未支援函數造成的 `#NAME?`
-    /// （#157）。
+    /// 差分與游標有變才推歷史 → 更新未存檔快取 → 寫一則提交回報（ADR-0054）。
+    /// 空差分（欄寬／列高或真 no-op）不重算；重算後仍以完整快照（活頁簿、工作表、
+    /// 游標）決定是否入棧。閉包回傳 `Err` 時還原前快照並在狀態列報錯，回傳空
+    /// [`Commit`]：命令失敗不得留下部分改動（ADR-0013）。
     ///
-    /// `self_reported` 是呼叫端自己會回報錯誤的格（單格編輯／範圍編輯），
-    /// 不重複計入揭露；這是回報責任的分工，不是陳舊集的第二個答案。
-    /// 回傳本輪揭露文案，呼叫端之後要覆寫狀態列時可接回同一行。
-    fn commit_reporting<F>(
-        &mut self,
-        label: impl Into<String>,
-        self_reported: &[Address],
-        command: F,
-    ) -> CommitOutcome
+    /// `report` 決定這次提交要不要對它寫的格說話（[`Report`]）；重算揭露與
+    /// 落格錯誤的文案、log 都由接縫組並寫，呼叫端不再自己 append。
+    fn commit<F>(&mut self, label: impl Into<String>, report: Report, command: F) -> Commit
     where
         F: FnOnce(&mut AppState) -> Result<(), String>,
     {
@@ -2797,7 +2847,7 @@ impl AppState {
         if let Err(error) = command(self) {
             self.restore_workbook_and_cursor(&before);
             self.report_error(error);
-            return CommitOutcome::default();
+            return Commit::default();
         }
         let stale = commit::stale_diff(&before.workbook, self.workbook());
         // #162：只有顯示文字可能改變的提交才換內容世代；欄寬／列高與
@@ -2820,48 +2870,104 @@ impl AppState {
                 }
                 self.document.refresh_dirty();
                 let pushed = self.push_history(label, before);
-                return CommitOutcome {
-                    commit: Commit {
-                        evaluated: 0,
-                        circ: 0,
-                        pushed,
-                    },
-                    disclosure: None,
+                return Commit {
+                    evaluated: 0,
+                    circ: 0,
+                    pushed,
                 };
             }
             // 活頁簿完全相同＝不是一次變更。結構命令在空白表仍會依位移搬
             // 游標；還原它，游標移動本身不得推歷史。
             self.restore_sheet_and_cursor(&before);
-            return CommitOutcome::default();
+            return Commit::default();
         }
         let mut seed: HashSet<Address> = stale.seed(self.workbook()).into_iter().collect();
         let stats = crate::formula::recalc(self.document.workbook_mut(), &mut seed);
         // 揭露由前後快照推導（不動 recalc 簽名）；必須在 `push_history`
         // 取走前快照之前完成。
-        let reveal = UnsupportedReveal::detect(&before.workbook, self.workbook(), self_reported);
+        let reveal = UnsupportedReveal::detect(&before.workbook, self.workbook(), report.cells());
         self.document.refresh_dirty();
         let pushed = self.push_history(label, before);
-        let disclosure = reveal.as_ref().map(|reveal| {
+        self.write_report(report, reveal, status_before);
+        Commit {
+            evaluated: stats.evaluated,
+            circ: stats.circ,
+            pushed,
+        }
+    }
+
+    /// 寫一則提交回報：base ＋ 重算揭露（[`Report`]、ADR-0054）。
+    ///
+    /// 揭露的 log 先寫（逐格 `WARN 重算 …`），落格錯誤的 log 後寫——與 #157
+    /// 起的順序相同。`None` 以命令自己設的狀態當 base；`Single`／`Range` 的
+    /// base 由接縫決定，閉包在這兩個模式不設狀態。組句只有這一個地方。
+    fn write_report(
+        &mut self,
+        report: Report,
+        reveal: Option<UnsupportedReveal>,
+        status_before: Option<String>,
+    ) {
+        let disclosure = reveal.map(|reveal| {
             reveal.log(self.workbook());
-            let disclosure = status::unsupported_reveal(reveal.cells.len(), &reveal.names);
-            // 命令已設狀態（例如「已插入一列」「工作表 Data」）時接在後面，
-            // 一則訊息講完整次提交，不逐格洗版。
-            let command_reported = self.status_message.as_ref() != status_before.as_ref();
-            match self.status_message.take() {
-                Some(base) if command_reported => {
-                    self.set_status(status::with_disclosure(&base, &disclosure));
-                }
-                _ => self.set_status(disclosure.clone()),
-            }
-            disclosure
+            status::unsupported_reveal(reveal.cells.len(), &reveal.names)
         });
-        CommitOutcome {
-            commit: Commit {
-                evaluated: stats.evaluated,
-                circ: stats.circ,
-                pushed,
-            },
-            disclosure,
+        // 沒有揭露就沒有第二個寫者：命令自己設的狀態已在閉包裡寫過（§2）。
+        if disclosure.is_none() && matches!(&report, Report::None) {
+            return;
+        }
+        // 落格錯誤走 `report_error`（狀態列＋log），其餘走 `set_status`。
+        enum Sink {
+            Status,
+            Error,
+        }
+        let (base, sink) = match report {
+            Report::None => {
+                // 命令自己已設的新狀態才是 base；沒揭露就不動狀態列。
+                let command_reported = self.status_message.as_ref() != status_before.as_ref();
+                let base = if command_reported {
+                    self.status_message.clone()
+                } else {
+                    None
+                };
+                (base, Sink::Status)
+            }
+            Report::Single(addr) => {
+                // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫
+                // 完成）。這格由本模式自行回報，不重複進揭露的計數；同一輪
+                // 其它格有揭露時接在同一行。
+                let cell = self.workbook().sheets[addr.sheet].get(addr.row, addr.col);
+                let base = match &cell.value {
+                    Value::Error(error) => Some(status::landed_error(error, &cell)),
+                    _ => None,
+                };
+                let sink = if base.is_some() {
+                    Sink::Error
+                } else {
+                    Sink::Status
+                };
+                (base, sink)
+            }
+            Report::Range { cells, precision } => {
+                let landed = report_landed(self.workbook(), &cells);
+                let base = status::range_applied(
+                    cells.len(),
+                    landed.errors,
+                    landed.unsupported.as_deref(),
+                    precision,
+                );
+                (Some(base), Sink::Status)
+            }
+        };
+        let line = match (base, disclosure) {
+            (Some(base), Some(disclosure)) => status::with_disclosure(&base, &disclosure),
+            (Some(base), None) => base,
+            (None, Some(disclosure)) => disclosure,
+            // 沒有可報的事：成功的單格編輯與無揭露的安靜提交都不動狀態列。
+            (None, None) => return,
+        };
+        match sink {
+            Sink::Status => self.set_status(line),
+            Sink::Error => self.report_error(line),
         }
     }
 
@@ -3261,19 +3367,23 @@ impl AppState {
     pub fn add_sheet(&mut self, name: impl Into<String>) -> Commit {
         let name_str = name.into();
         let status = format!("工作表 {name_str}");
-        self.commit(format!("新增工作表 {name_str}"), move |state| {
-            let idx = match state.document.workbook_mut().add_sheet(name_str) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    return Err(e.to_string());
-                }
-            };
-            state.document.select_sheet(idx);
-            state.exit_visual();
-            state.snap_cursor_to_anchor();
-            state.set_status(status);
-            Ok(())
-        })
+        self.commit(
+            format!("新增工作表 {name_str}"),
+            Report::None,
+            move |state| {
+                let idx = match state.document.workbook_mut().add_sheet(name_str) {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        return Err(e.to_string());
+                    }
+                };
+                state.document.select_sheet(idx);
+                state.exit_visual();
+                state.snap_cursor_to_anchor();
+                state.set_status(status);
+                Ok(())
+            },
+        )
     }
 
     /// 工作表改名（接縫改寫全簿前綴；違規則報錯）。
@@ -3282,76 +3392,85 @@ impl AppState {
     pub fn rename_sheet(&mut self, index: usize, new_name: impl Into<String>) -> Commit {
         let new_str = new_name.into();
         let status = format!("工作表 {new_str}");
-        self.commit(format!("改名工作表 {new_str}"), move |state| {
-            let old_name = state
-                .workbook()
-                .sheets
-                .get(index)
-                .map(|sheet| sheet.name.clone())
-                .unwrap_or_default();
-            let outcome = match structural::rename_sheet(
-                state.document.workbook_mut(),
-                index,
-                new_str.clone(),
-            ) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    return Err(e.to_string());
-                }
-            };
-            state.marks.rename_sheet(&old_name, &new_str);
-            state.set_skipped_status(&status, outcome.skipped);
-            Ok(())
-        })
+        self.commit(
+            format!("改名工作表 {new_str}"),
+            Report::None,
+            move |state| {
+                let old_name = state
+                    .workbook()
+                    .sheets
+                    .get(index)
+                    .map(|sheet| sheet.name.clone())
+                    .unwrap_or_default();
+                let outcome = match structural::rename_sheet(
+                    state.document.workbook_mut(),
+                    index,
+                    new_str.clone(),
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        return Err(e.to_string());
+                    }
+                };
+                state.marks.rename_sheet(&old_name, &new_str);
+                state.set_skipped_status(&status, outcome.skipped);
+                Ok(())
+            },
+        )
     }
 
     /// 刪除工作表（末表拒絕；殘留參照重算轉 `#REF!`）。
     ///
     /// 成功後該表上的書籤一併消失（#195）：清單不列死目標。
     pub fn delete_sheet(&mut self, index: usize) -> Commit {
-        self.commit(format!("刪除工作表 {}", index + 1), move |state| {
-            let removed = state
-                .workbook()
-                .sheets
-                .get(index)
-                .map(|sheet| sheet.name.clone());
-            if let Err(e) = state.document.workbook_mut().remove_sheet(index) {
-                return Err(e.to_string());
-            }
-            if let Some(name) = removed {
-                state.marks.drop_sheet(&name);
-            }
-            let active = state.sheet();
-            let new_active = if active == index {
-                // 刪作用中：停在同索引（已滑入下一表）或末表。
-                if active >= state.document.sheet_count() {
-                    state.document.sheet_count().saturating_sub(1)
+        self.commit(
+            format!("刪除工作表 {}", index + 1),
+            Report::None,
+            move |state| {
+                let removed = state
+                    .workbook()
+                    .sheets
+                    .get(index)
+                    .map(|sheet| sheet.name.clone());
+                if let Err(e) = state.document.workbook_mut().remove_sheet(index) {
+                    return Err(e.to_string());
+                }
+                if let Some(name) = removed {
+                    state.marks.drop_sheet(&name);
+                }
+                let active = state.sheet();
+                let new_active = if active == index {
+                    // 刪作用中：停在同索引（已滑入下一表）或末表。
+                    if active >= state.document.sheet_count() {
+                        state.document.sheet_count().saturating_sub(1)
+                    } else {
+                        active
+                    }
+                } else if active > index {
+                    active - 1
                 } else {
                     active
-                }
-            } else if active > index {
-                active - 1
-            } else {
-                active
-            };
-            state.document.select_sheet(new_active);
-            state.snap_cursor_to_anchor();
-            state.exit_visual();
-            let name = state
-                .workbook()
-                .sheets
-                .get(state.sheet())
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
-            state.set_status(format!("工作表 {name}"));
-            Ok(())
-        })
+                };
+                state.document.select_sheet(new_active);
+                state.snap_cursor_to_anchor();
+                state.exit_visual();
+                let name = state
+                    .workbook()
+                    .sheets
+                    .get(state.sheet())
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                state.set_status(format!("工作表 {name}"));
+                Ok(())
+            },
+        )
     }
 
     /// 工作表重排（`from` 移到 `to`；作用中工作表跟著移到新索引）。
     pub fn move_sheet(&mut self, from: usize, to: usize) -> Commit {
         self.commit(
             format!("移動工作表 {}->{}", from + 1, to + 1),
+            Report::None,
             move |state| {
                 if let Err(e) = state.document.workbook_mut().move_sheet(from, to) {
                     return Err(e.to_string());
@@ -3482,8 +3601,9 @@ impl AppState {
         committed
     }
 
-    /// 落格共用路徑（`confirm_edit` 與重播）：no-op 檢查、提交、確認鍵移動、
-    /// Insert 收尾與公式錯誤回報。
+    /// 落格共用路徑（`confirm_edit` 與重播）：no-op 檢查、提交、確認鍵移動與
+    /// Insert 收尾；落格錯誤的狀態列與 log 由接縫依 [`Report::Single`] 回報
+    /// （ADR-0054）。
     ///
     /// 無變更（同值或同公式原文）不推歷史，但仍清編輯器並套用移動；重播
     /// 路徑本來就在 Normal，收尾為 no-op。失敗時活頁簿不變、編輯器保留。
@@ -3511,7 +3631,7 @@ impl AppState {
         let sheet = self.sheet();
         let row = self.cursor_row;
         let col = self.cursor_col;
-        let outcome = self.commit_reporting(format!("編輯 {a1}"), &[addr], move |state| {
+        self.commit(format!("編輯 {a1}"), Report::Single(addr), move |state| {
             state.document.workbook_mut().sheets[sheet]
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
@@ -3522,21 +3642,7 @@ impl AppState {
                 state.move_cursor(drow, dcol);
             }
             Ok(())
-        });
-        // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫完成）。
-        // 這格由本路徑自行回報，所以不進接縫的揭露計數；同一輪其它格有
-        // 揭露時接在同一行。`#NAME?` 若是未支援名字造成的，文案指名函數與存檔
-        // 承諾（#158），其餘錯誤沿用泛用的一行。
-        let cur = self.workbook().sheets[addr.sheet].get(addr.row, addr.col);
-        if let crate::model::Value::Error(e) = &cur.value {
-            let base = status::landed_error(e, &cur);
-            let message = match &outcome.disclosure {
-                Some(disclosure) => status::with_disclosure(&base, disclosure),
-                None => base,
-            };
-            self.report_error(message);
-        }
-        outcome.commit
+        })
     }
 
     /// 範圍編輯的逐格結果（確認與重播共用）：真會改變的格與精度損失格數。
@@ -3587,9 +3693,10 @@ impl AppState {
     /// `block` 是已夾進表內的目標區域；`finish` 在整區落格成功後（或整區
     /// no-op 時）執行，負責確認路徑的清編輯器、退選取與確認鍵移動。no-op
     /// 不提交、不設「已套用」狀態、不記錄重播（重播暫存器由呼叫端決定）。
-    /// 成功才依落格後的值統計公式錯誤並設狀態；失敗時接縫回滾，`finish`
-    /// 不執行、區域不留下部分結果。回傳（提交結果、實際變更格數）；變更
-    /// 格數 0 即 no-op，確認路徑據此補上 `已套用 0 格`。
+    /// 成功才由接縫依 [`Report::Range`] 統計落格錯誤與精度損失並設狀態
+    /// （ADR-0054）；失敗時接縫回滾，`finish` 不執行、區域不留下部分結果。
+    /// 回傳（提交結果、實際變更格數）；變更格數 0 即 no-op，確認路徑據此
+    /// 補上 `已套用 0 格`。
     fn apply_range_edit(
         &mut self,
         block: RangeBlock,
@@ -3607,16 +3714,14 @@ impl AppState {
             return (Commit::default(), 0);
         }
 
-        let addresses: Vec<(usize, usize)> =
-            changes.iter().map(|(row, col, _)| (*row, *col)).collect();
-        let label = format!("範圍編輯 {rows}x{cols}");
         let sheet = self.sheet();
-        // 這些格由下面的逐格錯誤統計自行回報，不重複進揭露計數（#157）。
-        let reported: Vec<Address> = addresses
+        let label = format!("範圍編輯 {rows}x{cols}");
+        // 這些格由接縫的落格統計回報，同時不重複進揭露的計數（#157）。
+        let cells: Vec<Address> = changes
             .iter()
-            .map(|(row, col)| Address::new(sheet, *row, *col))
+            .map(|(row, col, _)| Address::new(sheet, *row, *col))
             .collect();
-        let outcome = self.commit_reporting(label, &reported, move |state| {
+        let committed = self.commit(label, Report::Range { cells, precision }, move |state| {
             for (row, col, cell) in &changes {
                 state.document.workbook_mut().sheets[sheet]
                     .set(*row, *col, cell.clone())
@@ -3626,64 +3731,6 @@ impl AppState {
             finish(state);
             Ok(())
         });
-        let committed = outcome.commit;
-        if !committed.pushed {
-            return (committed, n);
-        }
-        // 落格後的值才是最終值（重算已由接縫完成）：錯誤逐筆寫 log。
-        let mut errors = 0usize;
-        // 錯誤格全是未支援名字造成的 `#NAME?` 時，統計改用與揭露同一組詞
-        // （#158）；只要有一格是別的錯誤，就維持泛用的公式錯誤統計。
-        let mut unsupported_only = true;
-        let mut unsupported: Vec<String> = Vec::new();
-        for (row, col) in &addresses {
-            let cell = self.workbook().sheets[self.sheet()].get(*row, *col);
-            let crate::model::Value::Error(e) = &cell.value else {
-                continue;
-            };
-            errors += 1;
-            append_log_line(&format!("WARN 範圍編輯 ({row},{col})：公式錯誤 {e}"));
-            let names: Vec<String> = if matches!(e, CellError::Name) {
-                cell.formula
-                    .as_ref()
-                    .map(|formula| formula::unsupported_names(formula.as_str()))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if names.is_empty() {
-                unsupported_only = false;
-                continue;
-            }
-            for name in names {
-                push_unique_name(&mut unsupported, &name);
-            }
-        }
-        let mut notes = Vec::new();
-        if errors > 0 {
-            if unsupported_only {
-                notes.push(format!(
-                    "{errors} 格公式不支援：{}",
-                    status::name_list(&unsupported)
-                ));
-            } else {
-                notes.push(format!("{errors} 格公式錯誤"));
-            }
-        }
-        if precision > 0 {
-            notes.push(format!("{precision} 格精度損失"));
-        }
-        let status = if notes.is_empty() {
-            format!("已套用 {n} 格")
-        } else {
-            format!("已套用 {n} 格（{}）", notes.join("、"))
-        };
-        // 相依格的重算揭露接在同一行，不讓「已套用」洗掉它（#157）。
-        let status = match &outcome.disclosure {
-            Some(disclosure) => status::with_disclosure(&status, disclosure),
-            None => status,
-        };
-        self.set_status(status);
         (committed, n)
     }
 
@@ -5761,7 +5808,7 @@ mod seam {
         let before = state.workbook_snapshot();
         let dirty_before = state.is_dirty();
 
-        let failed = state.commit("測試失敗", |state| {
+        let failed = state.commit("測試失敗", Report::None, |state| {
             state.document.workbook_mut().sheets[0]
                 .set(0, 0, ModelCell::from_input("mutated"))
                 .expect("in-bounds mutation");

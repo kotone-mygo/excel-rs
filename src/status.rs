@@ -441,6 +441,34 @@ pub(crate) fn with_disclosure(base: &str, disclosure: &str) -> String {
     format!("{base}；{disclosure}")
 }
 
+/// 範圍編輯的狀態列一句（#109、#157）：`已套用 N 格（錯誤、精度損失）`。
+///
+/// `n` 是實際改變的格數；`errors` 是落格錯誤的格數；`unsupported` 在錯誤格
+/// **全部**是未支援名字時給出名字清單（去重、保留書寫順序），否則錯誤用泛用
+/// 統計；`precision` 是精度損失的格數。沒有任何 note 時不加括號。
+pub(crate) fn range_applied(
+    n: usize,
+    errors: usize,
+    unsupported: Option<&[String]>,
+    precision: usize,
+) -> String {
+    let mut notes = Vec::new();
+    if errors > 0 {
+        match unsupported {
+            Some(names) => notes.push(format!("{errors} 格公式不支援：{}", name_list(names))),
+            None => notes.push(format!("{errors} 格公式錯誤")),
+        }
+    }
+    if precision > 0 {
+        notes.push(format!("{precision} 格精度損失"));
+    }
+    if notes.is_empty() {
+        format!("已套用 {n} 格")
+    } else {
+        format!("已套用 {n} 格（{}）", notes.join("、"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,6 +988,18 @@ mod tests {
             save_refusal(SaveRefusal::NoTarget),
             29,
         ));
+        // ADR-0054 §3：範圍編輯的「已套用」有兩個固定形狀；名字清單是使用者
+        // 資料，不進表。
+        cases.push((
+            "range applied".to_string(),
+            range_applied(MAX_ROWS, 0, None, 0),
+            17,
+        ));
+        cases.push((
+            "range applied errors and precision".to_string(),
+            range_applied(MAX_ROWS, MAX_ROWS, None, MAX_ROWS),
+            59,
+        ));
 
         let mut widest = 0;
         for (name, sentence, limit) in &cases {
@@ -972,10 +1012,42 @@ mod tests {
         }
         assert_eq!(
             cases.len(),
-            33,
+            35,
             "every fixed sentence shape is in the table"
         );
         assert_eq!(widest, 66, "the widest fixed sentence stays at 66 columns");
+    }
+
+    #[test]
+    fn range_applied_summarizes_errors_and_precision() {
+        // #109／#157：範圍編輯的「已套用」只有這一句；錯誤統計與精度損失
+        // 依序接在括號裡，兩者都沒有時不加括號。
+        assert_eq!(range_applied(6, 0, None, 0), "已套用 6 格");
+        assert_eq!(range_applied(2, 1, None, 0), "已套用 2 格（1 格公式錯誤）");
+        assert_eq!(range_applied(2, 0, None, 1), "已套用 2 格（1 格精度損失）");
+        assert_eq!(
+            range_applied(2, 1, None, 1),
+            "已套用 2 格（1 格公式錯誤、1 格精度損失）"
+        );
+    }
+
+    #[test]
+    fn range_applied_names_unsupported_functions_and_caps_the_list() {
+        // #157：錯誤格全是未支援名字時改詞，名字沿用 `name_list` 的
+        // 「最多 3 個＋等」規則。
+        let one = ["VLOOKUP".to_string()];
+        assert_eq!(
+            range_applied(2, 2, Some(&one), 0),
+            "已套用 2 格（2 格公式不支援：VLOOKUP）"
+        );
+        let many: Vec<String> = ["SUMIF", "VLOOKUP", "TEXTJOIN", "IFNA"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            range_applied(4, 4, Some(&many), 0),
+            "已套用 4 格（4 格公式不支援：SUMIF、VLOOKUP、TEXTJOIN 等）"
+        );
     }
 
     #[test]
