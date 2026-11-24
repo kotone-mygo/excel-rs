@@ -1,6 +1,7 @@
 # 讀取接縫：Workbook 組裝政策與格式來源分離
 
-Status: accepted（實作見 #130；來源合約於 #190 擴充，見 ADR-0041）
+Status: accepted（實作見 #130；來源合約於 #190 擴充，見 ADR-0041；格式→讀取器的
+表格住處由 ADR-0055 修訂，2026-11-24）
 
 `io` 同時是磁碟邊界與讀取分派器，而 Workbook 的組裝政策散在四處：xlsx、xls、xlsb、ods 各自做「表名單為空→`Workbook::new()`」「`> MAX_SHEETS` 拒絕」「單表讀取失敗留空表」「`LoadSummary` 累加」。xls、xlsb、ods 反過來 import `io::{IoError, LoadSummary, open_reader, load_formula_cell}`，而 `io` 又在讀取時呼叫它們：adapter 依賴呼叫它的分派器。xlsx 與 CSV 的 loader 更直接住在 `src/io.rs` 裡。
 
@@ -12,7 +13,7 @@ Status: accepted（實作見 #130；來源合約於 #190 擴充，見 ADR-0041�
 
 - **模組與依賴**：新增 `src/load.rs`，持有 `Source`、`SheetLoad`、`Loaded`、`assemble`、`LoadSummary`、`CsvTruncation`、`LoadError`、`load_formula_cell`、`data_to_value`、`data_ref_to_value`、`open_reader`、`classify_reader_error`、`too_many_sheets_error`。新增 `src/xlsx.rs`，把 xlsx source 搬出 `io`；CSV source 進 `src/csv.rs`；xls／xlsb／ods 留在原檔改成 source 型別。依賴方向固定為 `io → {load, 各格式 source}`、`各格式 source → load`、`load → {model, formula, text}`；`load` 不得 import `io` 或任何格式模組，以 `load_has_no_format_dependency` 釘住。這個方向只約束生產碼：格式模組的 `#[cfg(test)]` 仍可 import `crate::io` 的 fixture helper、寫入器與分派入口，直到 card 02 的 test-support 整併。xlsx 的串流路徑與直接 `Formula::new` 留在 xlsx source（ADR-0025）。
 - **來源合約**：拉式、兩個方法。`fn sheet_names(&mut self) -> Vec<String>`；`fn read_sheet(&mut self, name: &str) -> Result<SheetLoad, LoadError>`，`SheetLoad { worksheet: Worksheet, summary: LoadSummary }`。來源只回一張表，不能回 `Workbook`、不能自己套 cap 或空簿兜底。`assemble(&mut dyn Source)` 依序：表名單空→`Workbook::new()`；`> MAX_SHEETS`→`too_many_sheets_error`；逐表 `read_sheet`，`Err`（單表失敗用 `LoadError::Sheet` 這個無 payload 的訊號）留一張同名的空表、`Ok` 收下該表並把它的 summary merge 進總摘要。摘要合併＝`dropped_formulas` 相加、`truncation` 旗標 OR；容忍的 rollback 因此由型別保證，失敗的表不會洩漏計數。
-- **分派與嗅探**：`io::load_workbook_with_summary` 依 `Format::from_path` 建 source、交給 `assemble`；非 CSV 在開 reader 前先做檔首容器比對，失敗後才把 `Parse` 升級成 `Mismatch`（ADR-0028 的規則不變）。CSV 維持不在分派前嗅探，二進位防呆留在 `csv::read_rows`。`io::load_workbook` 保留為回傳 `Workbook` 的薄包裝，供 recovery 與既有測試。
+- **分派與嗅探**：`io::load_workbook_with_summary` 依 `Format::from_path` 建 source、交給 `assemble`；非 CSV 在開 reader 前先做檔首容器比對，失敗後才把 `Parse` 升級成 `Mismatch`（ADR-0028 的規則不變）。CSV 維持不在分派前嗅探，二進位防呆留在 `csv::read_rows`。`io::load_workbook` 保留為回傳 `Workbook` 的薄包裝，供 recovery 與既有測試。（2026-11-24 修訂：格式→讀取器的表搬進 `format::Format::reader`，`io` 仍擁有開檔、嗅探與 mismatch 升級；見 ADR-0055。）
 - **錯誤**：`LoadError` 擁有讀取分類（`Read`／`Sheet`／`Parse`／`Password`／`CsvNotUtf8`／`Mismatch` 與 `log_detail`）；`io::IoError` 收斂成寫入與檔案清理（`Write`／`Read`），不再有活頁簿讀取變體。`apply_recovery` 回 `RecoveryError { Load(LoadError), Io(IoError) }`，`Display` 轉內層，既有字串不變；三選行為不變。
 - **公式**：非 xlsx 的公式正規化後一律走 `load::load_formula_cell`（空字串、正規化失敗、parse 失敗→只有值並計數）；xlsx 保留串流與直接 `Formula::new`，不經過守門（ADR-0025、ADR-0028）。`SheetLoad` 的 summary 讓 dropped 計數跟著表回傳，失敗的表不計入。
 - **CSV**：`CsvSource::open(path, limits)` 在開檔時 parse 並建好唯一一張表（檔名去副檔名、清掉非法字元、截到 31 字），`read_sheet` 交出該表與 truncation；production 的 limits 仍是模型上限，測試可注入小上限。CSV 的空檔仍是一張以檔名命名的表，不是 `Workbook::new()` 的 `Sheet1`（ADR-0020）。
@@ -36,7 +37,7 @@ Status: accepted（實作見 #130；來源合約於 #190 擴充，見 ADR-0041�
 
 - 刪除：`io::{load_csv_workbook, csv_sheet_name, load_xlsx_workbook}` 與四份組裝政策；`io::IoError` 的讀取變體搬進 `LoadError`；xlsx 第二道空檢查；ods 的 `Value::Empty` 跳過。舊入口不得與新入口並存。
 - ADR-0028 的實作名稱（`io::load_xlsx_workbook`、`io::load_csv_workbook`、`io::load_formula_cell`）與「`io` 模組的 loader 單元測試」位置由本 ADR 修訂；它的決策（副檔名分派、cap 在讀取前、非 xlsx 公式守門、三級錯誤、唯讀邊界）全部不變。
-- 下一個格式的代價是一個 source 型別（`sheet_names`＋`read_sheet`）加一列分派；它拿不到 cap、空簿兜底或摘要合併，也不該拿。
+- 下一個格式的代價是一個 source 型別（`sheet_names`＋`read_sheet`）加一列分派；它拿不到 cap、空簿兜底或摘要合併，也不該拿。（2026-11-24 修訂：那一列現在是 `Format::reader` 的一列，漏了編不過；見 ADR-0055。）
 - `io` 變薄：分派、嗅探、mismatch 升級、寫入、autosave、復原；讀取分類與 helper 在 `load`。
 - `apply_recovery` 的錯誤型別變成 `RecoveryError`；三選的使用者可見字串不變。
 - 測試面：`load` 的政策套件用 `FakeSource`，不需要 fixture；格式的 fixture 測試仍是接線契約。card 02 的測試拆分與 test-support 整併不在本 ADR。
