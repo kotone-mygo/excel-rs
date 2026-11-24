@@ -22,6 +22,7 @@ mod path;
 mod prefix;
 mod save;
 mod selection;
+mod status;
 mod structural;
 #[cfg(test)]
 mod test_support;

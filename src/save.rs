@@ -33,7 +33,7 @@ pub(crate) struct SaveRequest {
     pub(crate) encoding: Option<FileEncoding>,
 }
 
-/// 存檔被拒的原因（#192）：句子由 `app` 組，逐字沿用既有文案。
+/// 存檔被拒的原因（#192）：句子由 `status` 組，逐字沿用既有文案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SaveRefusal {
     /// 請求與文件都沒有存檔目標。
@@ -64,7 +64,7 @@ pub(crate) enum Prepared {
 pub(crate) enum SaveDisclosure {
     /// 來源的事實（三句重建文案）。
     Source(SourceDisclosure),
-    /// CSV 寫出會丟掉的內容（八句文案由 `app` 依事實組）。
+    /// CSV 寫出會丟掉的內容（八句文案由 `status` 依事實組）。
     Content(Loss),
 }
 

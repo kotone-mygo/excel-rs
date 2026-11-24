@@ -389,10 +389,10 @@ fn release_runbook_quotes_every_source_disclosure_verbatim() {
     // 驗收會去找一段永遠不會出現的字。這裡釘住逐字引用。
     let runbook = include_str!("../../docs/release.md");
     for sentence in [
-        crate::app::SAVE_KEEP_MERGES_AND_STYLES,
-        crate::app::SAVE_PARTIAL_MERGES,
-        crate::app::SAVE_KEEP_MERGES_NO_STYLES,
-        crate::app::SAVE_DROP_MERGES_AND_STYLES,
+        crate::status::SAVE_KEEP_MERGES_AND_STYLES,
+        crate::status::SAVE_PARTIAL_MERGES,
+        crate::status::SAVE_KEEP_MERGES_NO_STYLES,
+        crate::status::SAVE_DROP_MERGES_AND_STYLES,
     ] {
         assert!(
             runbook.contains(sentence),

@@ -598,7 +598,7 @@ fn source_disclosure_is_not_written_to_the_log() {
 
     type_cmd_warns_source_disclosure(&mut h, "w");
     assert_eq!(
-        log.lines_with(crate::app::SAVE_KEEP_MERGES_AND_STYLES),
+        log.lines_with(crate::status::SAVE_KEEP_MERGES_AND_STYLES),
         0,
         "the warning is not an error and must not enter the log:\n{}",
         log.text()

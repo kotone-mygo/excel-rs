@@ -373,19 +373,19 @@ pub(crate) fn type_cmd(h: &mut Harness, s: &str) -> bool {
 ///
 /// 呼叫端負責「不寫檔」與檔案內容的斷言；這裡只釘住命令結果與揭露文字。
 pub(crate) fn type_cmd_warns_source_disclosure(h: &mut Harness, s: &str) {
-    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_KEEP_MERGES_AND_STYLES);
+    type_cmd_warns_source_disclosure_with(h, s, crate::status::SAVE_KEEP_MERGES_AND_STYLES);
 }
 
 /// 從不讀合併的來源（xlsb／ods）載入的文件的第一次存檔（#169、#200）：
 /// 顯示「來源的合併與填色都不保留」版。
 pub(crate) fn type_cmd_warns_source_disclosure_without_merges(h: &mut Harness, s: &str) {
-    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_DROP_MERGES_AND_STYLES);
+    type_cmd_warns_source_disclosure_with(h, s, crate::status::SAVE_DROP_MERGES_AND_STYLES);
 }
 
 /// 從讀得到合併但讀不到填色的來源（xls）載入的文件的第一次存檔（#200）：
 /// 顯示「不保留來源填色」版。
 pub(crate) fn type_cmd_warns_source_disclosure_without_styles(h: &mut Harness, s: &str) {
-    type_cmd_warns_source_disclosure_with(h, s, crate::app::SAVE_KEEP_MERGES_NO_STYLES);
+    type_cmd_warns_source_disclosure_with(h, s, crate::status::SAVE_KEEP_MERGES_NO_STYLES);
 }
 
 /// 第一次存檔只顯示給定的來源存檔揭露（重建版）：不離開、不寫檔。

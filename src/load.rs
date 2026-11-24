@@ -269,7 +269,7 @@ pub(crate) struct CsvTruncation {
 
 /// 開啟後的載入摘要（#124）：CSV 截斷與未載入的公式格數。
 ///
-/// `app` 的狀態列組裝只看這個型別；#126–#128 的 reader 用
+/// `status` 的開檔句只看這個型別；#126–#128 的 reader 用
 /// [`load_formula_cell`] 填 `dropped_formulas`，不必各自回傳旗標。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LoadSummary {

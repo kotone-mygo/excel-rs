@@ -78,6 +78,32 @@ fn fg_accepts_case_insensitive_names_hex_with_or_without_hash() {
 }
 
 #[test]
+fn fg_every_colour_name_lands_the_documented_rgb() {
+    // #204：原本釘在 `AppState::parse_colour_spec` 的色名表改由命令層釘住——
+    // 九個色名的逐字 RGB 是使用者看到的結果，不是私有 helper 的形狀。
+    let names = [
+        ("red", 0xC00000),
+        ("orange", 0xC55A11),
+        ("yellow", 0x9C6500),
+        ("green", 0x548235),
+        ("blue", 0x0070C0),
+        ("purple", 0x7030A0),
+        ("gray", 0x595959),
+        ("black", 0x000000),
+        ("white", 0xFFFFFF),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (name, rgb) in names {
+        type_cmd(&mut h, &format!("fg {name}"));
+        assert_eq!(
+            h.state.cell_font_colour(0, 0),
+            Some(FontColour::from_rgb(rgb)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn fg_none_clears_a_visual_selection() {
     // US5：`:fg none` 清除選取內的字色；成功後退 Visual。
     let mut h = Harness::new(80, 20);

@@ -9,7 +9,7 @@
 //! 消耗或認領，成功寫出後由 [`Document::record_write`] 結算。所以「換文件
 //! 忘了換基準」是編譯錯誤，不是安靜的漂移。
 //!
-//! 揭露只存事實、不存句子（文案留在畫面層）：[`SourceDisclosure`] 屬於
+//! 揭露只存事實、不存句子（文案由 `status` 組）：[`SourceDisclosure`] 屬於
 //! 文件（每份文件一次，版本由安裝時的事實定案），內容的揭露屬於內容
 //! （以 `content_revision` 為鍵，內容一變就重新計算；同一份內容只說一次）。
 //!
@@ -301,7 +301,7 @@ impl Document {
 
     /// 取出並消耗來源的事實（顯示即消耗：第一次 `:w` 只揭露、不寫）。
     ///
-    /// xlsx 家族目標的路徑由畫面層決定文案；`Document` 只回事實。
+    /// xlsx 家族目標的揭露文案由 `status` 組；`Document` 只回事實。
     pub(crate) fn take_source_disclosure(&mut self) -> Option<SourceDisclosure> {
         self.source_disclosure.take()
     }

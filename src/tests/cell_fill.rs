@@ -70,6 +70,26 @@ fn bg_accepts_case_insensitive_names_hex_with_or_without_hash() {
 }
 
 #[test]
+fn bg_every_colour_name_lands_the_documented_rgb() {
+    // #204：原本釘在 `AppState::parse_colour_spec` 的色名表改由命令層釘住——
+    // 七個色名的逐字 RGB 是使用者看到的結果，不是私有 helper 的形狀。
+    let names = [
+        ("red", 0xFFC7CE),
+        ("orange", 0xFCE4D6),
+        ("yellow", 0xFFEB9C),
+        ("green", 0xC6EFCE),
+        ("blue", 0xBDD7EE),
+        ("purple", 0xD9D2E9),
+        ("gray", 0xD9D9D9),
+    ];
+    let mut h = Harness::new(80, 20);
+    for (name, rgb) in names {
+        type_cmd(&mut h, &format!("bg {name}"));
+        assert_eq!(h.state.cell_fill(0, 0), Some(Fill::from_rgb(rgb)), "{name}");
+    }
+}
+
+#[test]
 fn bg_none_clears_a_visual_selection() {
     // US3：`:bg none` 清除選取內的填色；成功後退 Visual。
     let mut h = Harness::new(80, 20);

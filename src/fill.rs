@@ -1,7 +1,8 @@
 //! 填滿：以選取沿軸前端的格為種子，把延伸結果寫進其餘格（#194、ADR-0043）。
 //!
 //! 本模組只做規劃：給定工作表與已擴張的選取矩形，回傳每個目標格要寫的
-//! [`Cell`]、改寫格數與無法解析的公式數。文案與提交留在 `app`（ADR-0040 §4）。
+//! [`Cell`]、改寫格數與無法解析的公式數。提交留在 `app`，文案由 `status` 組
+//! （ADR-0040 §4、ADR-0052）。
 //! 依賴方向：`fill` → `model`／`formula`／`std`；不碰 `app`／`io`／`ui`／
 //! `vim`／`document`／`load`／`save`／`structural`，由
 //! `fill_has_no_forbidden_sibling_dependency` 釘住。
@@ -29,7 +30,7 @@ pub(crate) struct FillPlan {
     pub(crate) skipped: usize,
 }
 
-/// 填滿的拒絕原因；使用者可見文案由 `app` 擁有。
+/// 填滿的拒絕原因；使用者可見文案由 `status` 擁有（ADR-0052）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FillRefusal {
     /// 選取不是單欄或單列。

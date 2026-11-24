@@ -68,7 +68,7 @@ fn open_status(path: &std::path::Path) -> String {
 #[test]
 fn colon_e_status_assembles_open_notices_in_order() {
     // #124（app seam）：提示只有一組括號、以 `；` 分隔，未載入公式在唯讀
-    // 提示之前；xlsx 不加提示。直接呼叫 `opened_status` 是測試私有 helper
+    // 提示之前；xlsx 不加提示。直接呼叫 `status::opened` 是測試私有 helper
     // （CODING_STANDARDS「never promote a private helper for a test」），
     // 這裡改由 `:e` 驅動，只斷言使用者看得到的狀態列。
     use crate::format::READ_ONLY_SAVE_HINT;
