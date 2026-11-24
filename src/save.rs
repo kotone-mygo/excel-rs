@@ -1,12 +1,17 @@
-//! 存檔計畫（#192、ADR-0042）：一次 `:w` 的判定與寫出。
+//! 存檔計畫（#192、ADR-0042）與寫出值（#205、ADR-0053）：一次寫出的判定、
+//! 寫出與清理。
 //!
 //! 判定與寫出分成兩段，順序是型別上的不變量而不是註解：
 //!
-//! - [`SavePlan::prepare`] 解析目標、判拒絕、建 writer、決定揭露，回
-//!   [`Prepared`]。拒絕在任何揭露被消耗之前；`Prepared::Disclosed` 不帶可
-//!   執行的計畫，`Ready` 只能由下一次 `prepare` 產生。
-//! - [`SavePlan::execute`] 依序寫檔 → 清該目標的暫存檔 → 記錄寫出 → 清舊
-//!   目標的暫存檔，回 [`Saved`]。主檔失敗即 `Err`，後面三步都不發生。
+//! - [`SavePlan::prepare`] 解析目標、交給 [`WriteJob::for_path`] 判拒絕與建
+//!   writer、決定揭露，回 [`Prepared`]。拒絕在任何揭露被消耗之前；
+//!   `Prepared::Disclosed` 不帶可執行的計畫，`Ready` 只能由下一次 `prepare`
+//!   產生。
+//! - [`WriteJob::write`] 寫檔 → 清該目標的暫存檔；[`WriteJob::finish`] 清舊
+//!   目標的暫存檔。主檔失敗即 `Err`，兩次清除都不發生；清除失敗只回報事實。
+//! - [`SavePlan::execute`] 把兩者接上結算：`write` → `record_write` → `finish`。
+//!   復原另存是同一對方法的第二個 adapter（`:w` 是第一個），以「安裝新文件」
+//!   代替記錄寫出。
 //!
 //! 文案、狀態列、自動暫存時鐘與 `:wq` 的離開判定留在 `app`：這裡只回事實
 //! （[`SaveRefusal`]、[`SaveDisclosure`]、[`Saved`]）。`io` 的 writer 是值
@@ -18,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::document::{Document, SourceDisclosure, WriteKind};
-use crate::encoding::FileEncoding;
+use crate::encoding::{FileEncoding, WriteConvention};
 use crate::format::Format;
 use crate::io::{self, IoError, Writer};
 use crate::model::Workbook;
@@ -128,30 +133,152 @@ impl Loss {
     }
 }
 
-/// 可執行的存檔計畫（#192）：目標、writer、內容世代與舊目標。
+/// 一次寫出（#205、ADR-0053 §1）：目標、writer、這次實際使用的慣例與舊目標。
+///
+/// 建構規則就是 ADR-0042 §4 的第 2–3 步：格式拒絕 → `++enc` 適用拒絕 → 把
+/// 編碼折進慣例 → 建 writer。[`SavePlan::execute`] 與復原另存是它的兩個
+/// adapter，差別只在結算：記錄寫出，或安裝一份新文件。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WriteJob {
+    /// 這次寫出的路徑。
+    target: PathBuf,
+    /// 依值分派的 writer（CSV 帶工作表與慣例）。
+    writer: Writer,
+    /// 這次實際使用的寫出慣例（CSV 已折過 `++enc`）。
+    convention: WriteConvention,
+    /// 寫出前的存檔目標；不同才清它的暫存檔。
+    previous_target: Option<PathBuf>,
+}
+
+impl WriteJob {
+    /// 由目標與參數建一次寫出（#205、ADR-0042 §4）。
+    ///
+    /// `sheet` 與 `convention` 是呼叫端給的來源事實（`:w` 取文件的作用中工作
+    /// 表與慣例，另存取預設）；`encoding` 只在 CSV 目標上折進慣例。格式拒絕
+    /// 先於 `++enc` 適用拒絕，結果由呼叫端顯示。
+    pub(crate) fn for_path(
+        target: PathBuf,
+        previous_target: Option<PathBuf>,
+        sheet: usize,
+        convention: WriteConvention,
+        encoding: Option<FileEncoding>,
+    ) -> Result<Self, SaveRefusal> {
+        if !Format::is_save_target(&target) {
+            return Err(SaveRefusal::NotSaveTarget(target));
+        }
+        let is_csv = Format::is_csv(&target);
+        if encoding.is_some() && !is_csv {
+            return Err(SaveRefusal::EncodingNotApplicableCsv);
+        }
+        let convention = match encoding {
+            Some(encoding) => convention.with_encoding(encoding),
+            None => convention,
+        };
+        let writer = if is_csv {
+            Writer::Csv { sheet, convention }
+        } else {
+            Writer::Xlsx
+        };
+        Ok(Self {
+            target,
+            writer,
+            convention,
+            previous_target,
+        })
+    }
+
+    /// 寫出主檔並清新目標的暫存檔（#205、ADR-0042 §2）。
+    ///
+    /// 主檔失敗即 `Err`：不發生任何清除（安全網留給下一次成功存檔）。主檔
+    /// 成功後才清這個目標的暫存檔；清不掉仍算寫出成功，只回報事實。
+    pub(crate) fn write(&self, workbook: &Workbook) -> Result<Written, IoError> {
+        io::save_workbook_with(workbook, &self.target, self.writer)?;
+        let autosave_clear_failed = clear_autosave_fact(&self.target);
+        Ok(Written {
+            target: self.target.clone(),
+            convention: self.convention,
+            autosave_clear_failed,
+        })
+    }
+
+    /// 收尾：舊目標不同才清它的暫存檔（#205、ADR-0042 §2）。
+    ///
+    /// 舊目標的清除失敗只回報事實（呼叫端寫 log），不翻轉已完成的寫出。
+    pub(crate) fn finish(self, written: Written) -> Saved {
+        let previous_cleanup_failed = self
+            .previous_target
+            .filter(|old| old != &written.target)
+            .and_then(|old| clear_autosave_fact(&old));
+        Saved {
+            target: written.target,
+            autosave_clear_failed: written.autosave_clear_failed,
+            previous_cleanup_failed,
+        }
+    }
+
+    /// 這次寫出的是不是 CSV（揭露屬於哪一種的事實查詢）。
+    fn writes_csv(&self) -> bool {
+        matches!(self.writer, Writer::Csv { .. })
+    }
+
+    /// 這次寫出要結算的種類（`Document::record_write` 的 [`WriteKind`]）。
+    fn kind(&self, revision: u64) -> WriteKind {
+        if self.writes_csv() {
+            WriteKind::Csv { revision }
+        } else {
+            WriteKind::Xlsx
+        }
+    }
+}
+
+/// 清一條目標的暫存檔（缺檔視成功）：失敗回（暫存檔路徑，原因）。
+///
+/// 兩個 adapter 的寫出順序共用這一塊：先清新目標，舊目標不同才再清舊目標
+/// （ADR-0042 §2、ADR-0053 §1）。
+fn clear_autosave_fact(target: &Path) -> Option<(PathBuf, String)> {
+    let autosave = io::autosave_path_for(target);
+    match io::clear_autosave_at(&autosave) {
+        Ok(()) => None,
+        Err(err) => Some((autosave, err.to_string())),
+    }
+}
+
+/// 可執行的存檔計畫（#192）：一次寫出與內容世代。
 ///
 /// 只由 [`SavePlan::prepare`] 的 `Ready` 產生；[`SavePlan::execute`] 消耗它，
 /// 所以同一個判定不會被執行兩次。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SavePlan {
-    /// 這次寫出的路徑。
-    target: PathBuf,
-    /// 依值分派的 writer（CSV 帶工作表與慣例）。
-    writer: Writer,
+    /// 這次的寫出值。
+    job: WriteJob,
     /// 這次寫出的內容世代（CSV 的揭露結算用）。
     revision: u64,
-    /// 寫出前的存檔目標；不同才清它的暫存檔。
-    previous_target: Option<PathBuf>,
 }
 
-/// 一次成功寫出的結算事實（#192）：目標、新目標的暫存檔清除失敗原因、
-/// 舊目標的清除失敗（路徑＋原因）。狀態列與 log 行由 `app` 組。
+/// 主檔已寫出的事實（#205）：目標、這次的慣例與新目標暫存檔的清除失敗。
+///
+/// 這是 [`WriteJob::write`] 的產物：寫出已成功，只剩結算（記錄寫出或安裝新
+/// 文件）與清理舊目標。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// 剛寫出的路徑。
+    pub(crate) target: PathBuf,
+    /// 這次實際使用的寫出慣例（結算時交給 `Document::record_write`）。
+    pub(crate) convention: WriteConvention,
+    /// 新目標的暫存檔清除失敗（暫存檔路徑＋原因）；仍算寫出成功。
+    pub(crate) autosave_clear_failed: Option<(PathBuf, String)>,
+}
+
+/// 一次成功寫出的結算事實（#192、#205）：目標與兩個暫存檔清除失敗。
+///
+/// 兩個失敗事實的路徑都是**暫存檔本身**（不是原檔），`app` 因此不必再推導
+/// log 行的路徑（ADR-0053 §3）。狀態列與 log 行由 `app` 組。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Saved {
     /// 剛寫出的路徑（文件已換過去）。
     pub(crate) target: PathBuf,
-    /// 新目標的暫存檔清除失敗原因；仍算存檔成功，只加註。
-    pub(crate) autosave_clear_failed: Option<String>,
+    /// 新目標的暫存檔清除失敗（路徑＋原因）；仍算存檔成功，只加註。
+    pub(crate) autosave_clear_failed: Option<(PathBuf, String)>,
     /// 舊目標的暫存檔清除失敗（路徑＋原因）；只寫 log。
     pub(crate) previous_cleanup_failed: Option<(PathBuf, String)>,
 }
@@ -159,9 +286,10 @@ pub(crate) struct Saved {
 impl SavePlan {
     /// 判定這次 `:w`（#192、ADR-0042 §4）。
     ///
-    /// 順序就是不變量：解析目標 → 格式拒絕 → `++enc` 適用拒絕 → 建 writer
-    /// → 揭露。被拒的目標因此不會消耗任何揭露。CSV 無損時仍然記下內容世代
-    /// （`claim` 在計算之前），與今天相同：內容一變才重新計算。
+    /// 順序就是不變量：解析目標 → [`WriteJob::for_path`]（格式拒絕 → `++enc`
+    /// 適用拒絕 → 建 writer）→ 揭露。被拒的目標因此不會消耗任何揭露。CSV
+    /// 無損時仍然記下內容世代（`claim` 在計算之前），與今天相同：內容一變
+    /// 才重新計算。
     pub(crate) fn prepare(
         document: &mut Document,
         request: SaveRequest,
@@ -173,26 +301,17 @@ impl SavePlan {
         else {
             return Prepared::Refused(SaveRefusal::NoTarget);
         };
-        if !Format::is_save_target(&target) {
-            return Prepared::Refused(SaveRefusal::NotSaveTarget(target));
-        }
-        let is_csv = Format::is_csv(&target);
-        if request.encoding.is_some() && !is_csv {
-            return Prepared::Refused(SaveRefusal::EncodingNotApplicableCsv);
-        }
-        let writer = if is_csv {
-            let convention = match request.encoding {
-                Some(encoding) => document.write_convention().with_encoding(encoding),
-                None => document.write_convention(),
-            };
-            Writer::Csv {
-                sheet: document.sheet(),
-                convention,
-            }
-        } else {
-            Writer::Xlsx
+        let job = match WriteJob::for_path(
+            target,
+            document.save_target().map(Path::to_path_buf),
+            document.sheet(),
+            document.write_convention(),
+            request.encoding,
+        ) {
+            Ok(job) => job,
+            Err(refusal) => return Prepared::Refused(refusal),
         };
-        if is_csv {
+        if job.writes_csv() {
             // 先認領世代再算損失：無損的存檔也記下這次的內容。
             if document.claim_content_disclosure(content_revision) {
                 let loss = Loss::of(document.workbook(), document.sheet());
@@ -204,47 +323,26 @@ impl SavePlan {
             return Prepared::Disclosed(SaveDisclosure::Source(disclosure));
         }
         Prepared::Ready(Self {
-            target,
-            writer,
+            job,
             revision: content_revision,
-            previous_target: document.save_target().map(Path::to_path_buf),
         })
     }
 
-    /// 寫出、結算與清理（#192、ADR-0042 §2）。
+    /// `:w` 的寫出、結算與清理（#192、#205、ADR-0042 §2）。
     ///
-    /// 主檔寫入失敗回 [`Err`]：基準、存檔目標、慣例、揭露與新舊暫存檔都不
-    /// 動（安全網留給下一次成功存檔）。主檔成功後才清該目標的暫存檔；清除
-    /// 失敗不翻轉結果，只回報原因。`record_write` 夾在兩次清除之間：檔案
-    /// 存了但基準沒動的狀態不可能被呼叫端造出來。
+    /// 寫出與兩次清除都在 [`WriteJob`]，這裡只負責把結算夾進去：
+    /// `record_write` 發生在 [`WriteJob::write`] 之後、[`WriteJob::finish`]
+    /// 之前，所以檔案存了但基準沒動的狀態不可能被呼叫端造出來。主檔寫入失敗
+    /// 回 [`Err`]：基準、存檔目標、慣例、揭露與新舊暫存檔都不動（安全網留給
+    /// 下一次成功存檔）。
     pub(crate) fn execute(self, document: &mut Document) -> Result<Saved, IoError> {
-        io::save_workbook_with(document.workbook(), &self.target, self.writer)?;
-        let autosave_clear_failed = io::clear_autosave(&self.target)
-            .err()
-            .map(|err| err.to_string());
-        let (convention, kind) = match self.writer {
-            Writer::Csv { convention, .. } => (
-                convention,
-                WriteKind::Csv {
-                    revision: self.revision,
-                },
-            ),
-            Writer::Xlsx => (document.write_convention(), WriteKind::Xlsx),
-        };
-        document.record_write(&self.target, convention, kind);
-        // 存檔目標改變：舊目標的暫存檔一併清掉；刪不掉只回報給 app 寫 log。
-        let previous_cleanup_failed = self
-            .previous_target
-            .filter(|old| old != &self.target)
-            .and_then(|old| match io::clear_autosave(&old) {
-                Ok(()) => None,
-                Err(err) => Some((old, err.to_string())),
-            });
-        Ok(Saved {
-            target: self.target,
-            autosave_clear_failed,
-            previous_cleanup_failed,
-        })
+        let SavePlan { job, revision } = self;
+        let written = job.write(document.workbook())?;
+        let kind = job.kind(revision);
+        // `record_write` 仍夾在兩次清除之間（ADR-0042 §2）：寫出已發生、新
+        // 目標的暫存檔已清，舊目標的清除只在結算之後。
+        document.record_write(&written.target, written.convention, kind);
+        Ok(job.finish(written))
     }
 }
 
@@ -442,6 +540,34 @@ mod tests {
     }
 
     #[test]
+    fn for_path_refuses_the_format_before_the_encoding_applicability() {
+        // #205／ADR-0042 §4 的第 2–3 步：建構規則先判格式、再判 `++enc` 的
+        // 適用性，所以打錯副檔名又帶 `++enc` 時撞到的是格式那句。
+        let dir = TempDir::new("write-job-refusal-order");
+        let notes = dir.join("notes.txt");
+        assert_eq!(
+            WriteJob::for_path(
+                notes.clone(),
+                None,
+                0,
+                WriteConvention::default(),
+                Some(FileEncoding::Big5),
+            ),
+            Err(SaveRefusal::NotSaveTarget(notes))
+        );
+        assert_eq!(
+            WriteJob::for_path(
+                dir.join("out.xlsx"),
+                None,
+                0,
+                WriteConvention::default(),
+                Some(FileEncoding::Big5),
+            ),
+            Err(SaveRefusal::EncodingNotApplicableCsv)
+        );
+    }
+
+    #[test]
     fn encoding_override_folds_into_the_csv_writer() {
         // #192 / ADR-0042 §4：`++enc` 只換編碼，BOM 與換行不動；它折進
         // `Writer::Csv.convention`，不另外傳。
@@ -464,9 +590,9 @@ mod tests {
                 Prepared::Ready(plan) => plan,
                 other => panic!("a lossless CSV must be ready, got {other:?}"),
             };
-        assert_eq!(plan.target, out);
+        assert_eq!(plan.job.target, out);
         assert_eq!(
-            plan.writer,
+            plan.job.writer,
             Writer::Csv {
                 sheet: 0,
                 convention: WriteConvention {
@@ -494,10 +620,10 @@ mod tests {
             Prepared::Ready(plan) => plan,
             other => panic!("the second prepare must be ready, got {other:?}"),
         };
-        assert_eq!(plan.target, csv);
+        assert_eq!(plan.job.target, csv);
         assert_eq!(plan.revision, 7);
-        assert_eq!(plan.previous_target, Some(csv.clone()));
-        assert!(matches!(plan.writer, Writer::Csv { sheet: 0, .. }));
+        assert_eq!(plan.job.previous_target, Some(csv.clone()));
+        assert!(matches!(plan.job.writer, Writer::Csv { sheet: 0, .. }));
     }
 
     #[test]
@@ -673,6 +799,74 @@ mod tests {
     }
 
     #[test]
+    fn write_clears_the_target_before_finish_and_the_old_target_after() {
+        // #205／ADR-0053 §1：`write` 清新目標的暫存檔，舊目標是 `finish` 的
+        // 事——順序因此在介面上看得見：`write` 之後舊目標的暫存檔還在。
+        let dir = TempDir::new("write-job-sequence");
+        let old = dir.join("old.xlsx");
+        let new = dir.join("new.xlsx");
+        seed_autosave(&old);
+        seed_autosave(&new);
+        let job = WriteJob::for_path(
+            new.clone(),
+            Some(old.clone()),
+            0,
+            WriteConvention::default(),
+            None,
+        )
+        .expect("an xlsx target is a save target");
+
+        let written = job
+            .write(&plain_workbook())
+            .expect("the write must succeed");
+
+        assert!(new.exists(), "the main file must be written");
+        assert_eq!(written.target, new);
+        assert_eq!(written.convention, WriteConvention::default());
+        assert_eq!(written.autosave_clear_failed, None);
+        assert!(
+            !autosave(&new).exists(),
+            "write clears the new target's autosave"
+        );
+        assert!(
+            autosave(&old).exists(),
+            "the old target's autosave is finish's job, not write's"
+        );
+
+        let saved = job.finish(written);
+
+        assert_eq!(saved.target, new);
+        assert_eq!(saved.autosave_clear_failed, None);
+        assert_eq!(saved.previous_cleanup_failed, None);
+        assert!(
+            !autosave(&old).exists(),
+            "finish clears the old target's autosave"
+        );
+    }
+
+    #[test]
+    fn write_reports_a_target_clear_failure_as_a_fact_not_an_error() {
+        // #205／ADR-0053 §2：主檔寫成、暫存檔清不掉 → `Ok` 加一個事實
+        // （暫存檔路徑＋原因）；這是另存「成功＋加註」與 `:w`「加註」的依據。
+        let dir = TempDir::new("write-job-clear-failure");
+        let target = dir.join("book.xlsx");
+        block_autosave(&target);
+        let job = WriteJob::for_path(target.clone(), None, 0, WriteConvention::default(), None)
+            .expect("an xlsx target is a save target");
+
+        let written = job
+            .write(&plain_workbook())
+            .expect("the main write succeeds");
+
+        assert!(target.exists(), "the clear failure must not undo the write");
+        let (path, reason) = written
+            .autosave_clear_failed
+            .expect("the clear failure must be reported");
+        assert_eq!(path, autosave(&target));
+        assert!(reason.contains("寫入失敗"), "unexpected reason: {reason}");
+    }
+
+    #[test]
     fn save_clears_autosave_after_a_successful_write() {
         // #192 / ADR-0042 §2：寫檔 → 清新目標暫存檔 → record_write →
         // 清舊目標暫存檔。目標換過去、基準更新、兩個暫存檔都消失。
@@ -785,10 +979,14 @@ mod tests {
             .execute(&mut document)
             .expect("the main write succeeds");
 
-        let reason = saved
+        let (autosave_path, reason) = saved
             .autosave_clear_failed
-            .as_deref()
             .expect("the clear failure must be reported");
+        assert_eq!(
+            autosave_path,
+            autosave(&new),
+            "the fact carries the autosave path, not the original"
+        );
         assert!(reason.contains("寫入失敗"), "unexpected reason: {reason}");
         assert_eq!(saved.previous_cleanup_failed, None);
         assert!(new.exists(), "the main file must still be written");
@@ -861,7 +1059,11 @@ mod tests {
         let (path, reason) = saved
             .previous_cleanup_failed
             .expect("the old cleanup failure must be reported");
-        assert_eq!(path, old);
+        assert_eq!(
+            path,
+            autosave(&old),
+            "the fact carries the autosave path, not the original"
+        );
         assert!(reason.contains("寫入失敗"), "unexpected reason: {reason}");
         assert!(!document.is_dirty());
         assert_eq!(document.save_target(), Some(new.as_path()));

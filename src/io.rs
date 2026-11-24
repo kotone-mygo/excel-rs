@@ -753,8 +753,15 @@ pub fn save_autosave(workbook: &Workbook, original: &Path) -> Result<PathBuf, Io
 
 /// 正常存檔後刪除 autosave（缺檔視成功，不報錯）。
 pub fn clear_autosave(original: &Path) -> Result<(), IoError> {
-    let dst = autosave_path_for(original);
-    match std::fs::remove_file(&dst) {
+    clear_autosave_at(&autosave_path_for(original))
+}
+
+/// 刪除一條已解析的暫存檔路徑（缺檔視成功，不報錯）。
+///
+/// 寫出接縫回報的失敗事實要帶**暫存檔本身**的路徑（#205、ADR-0053 §3），
+/// 所以清除的單位是那條路徑，不是它對應的原檔。
+pub(crate) fn clear_autosave_at(autosave: &Path) -> Result<(), IoError> {
+    match std::fs::remove_file(autosave) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(IoError::Write(e.to_string())),

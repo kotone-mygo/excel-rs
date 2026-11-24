@@ -152,11 +152,14 @@ enum SaveEdge {
     Refused,
 }
 
-/// 暫存檔清除失敗的 log 行（#153）：`clear_autosave_at` 與存檔結算共用。
-fn log_autosave_clear_failure(path: &Path, reason: &str) {
+/// 暫存檔清除失敗的 log 行（#153）：`clear_target_autosave` 與存檔結算共用。
+///
+/// `autosave` 是暫存檔本身的路徑：寫出接縫的失敗事實已經帶著它
+/// （#205、ADR-0053 §3），這裡不再從原檔推導。
+fn log_autosave_clear_failure(autosave: &Path, reason: &str) {
     append_log_line(&format!(
         "WARN 暫存檔清除失敗：{}：{reason}",
-        crate::io::autosave_path_for(path).display()
+        autosave.display()
     ));
 }
 
@@ -4050,14 +4053,17 @@ impl AppState {
     /// 刪除目前存檔目標的暫存檔；刪不掉只寫 log，不翻轉已完成的動作（#153）。
     fn clear_current_autosave(&self) {
         if let Some(path) = self.document.save_target() {
-            self.clear_autosave_at(path);
+            self.clear_target_autosave(path);
         }
     }
 
     /// 刪除指定目標的暫存檔；缺檔視成功，失敗只寫 log（#153）。
-    fn clear_autosave_at(&self, path: &Path) {
-        if let Err(err) = crate::io::clear_autosave(path) {
-            log_autosave_clear_failure(path, &err.to_string());
+    ///
+    /// 這是文件生命週期那一側的清除入口（`:q`、`:q!`、強制換文件、丟棄）；
+    /// 寫出耦合的兩處由 `save::WriteJob` 自己負責（ADR-0053）。
+    fn clear_target_autosave(&self, target: &Path) {
+        if let Err(err) = crate::io::clear_autosave(target) {
+            log_autosave_clear_failure(&crate::io::autosave_path_for(target), &err.to_string());
         }
     }
 
@@ -4105,8 +4111,8 @@ impl AppState {
         self.autosave_unnamed_prompted = false;
         match &saved.autosave_clear_failed {
             None => self.set_status(format!("已存檔 {}", saved.target.display())),
-            Some(reason) => {
-                log_autosave_clear_failure(&saved.target, reason);
+            Some((autosave, reason)) => {
+                log_autosave_clear_failure(autosave, reason);
                 self.set_status(format!(
                     "已存檔 {}（暫存檔清除失敗）",
                     saved.target.display()
@@ -4237,7 +4243,7 @@ impl AppState {
         if forced == Forced::Yes
             && let Some(path) = discarded
         {
-            self.clear_autosave_at(&path);
+            self.clear_target_autosave(&path);
         }
     }
 
@@ -5125,7 +5131,7 @@ impl AppState {
             Ok(()) => {
                 self.recovery = None;
                 // 主檔已載入成功才刪暫存檔；刪不掉只寫 log，不翻轉結果。
-                self.clear_autosave_at(&target);
+                self.clear_target_autosave(&target);
             }
             Err(err) => self.fail_recovery(format!("開啟失敗：{}：{err}", target.display())),
         }
@@ -5232,7 +5238,7 @@ impl AppState {
                 );
                 // 規則同 `:w <新路徑>`：成功後清該目標自己的暫存檔（剛寫出的
                 // 內容才是最新）；被丟棄文件的暫存檔由強制安裝清（#155）。
-                self.clear_autosave_at(&target);
+                self.clear_target_autosave(&target);
                 self.set_status(format!("已另存 {}", target.display()));
             }
             Err(err) => self.fail_recovery(format!("另存失敗：{err}")),
