@@ -43,8 +43,9 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   match has no `_` arm, so a new action must answer. One
   `record(Option<Repeat>, Commit)` per entry point writes the register after
   the commit (`commit.pushed`, or `Repeat::records_when_noop` for the style
-  commands). A command never records itself, and a replay path never calls
-  `record`.
+  commands). The dispatchers record from `repeat_form`; a command that is
+  its own entry point (`:merge`/`:unmerge`, `:bg`/`:fg`, the Insert
+  confirms) calls `record` itself. A replay path never calls `record`.
 - `resolve` is the only consume point. `Absolute` stays `Option<usize>`, so
   `None` still means "to the edge" for `G`/`gg`; `go_absolute(to_bottom,
   count)` never re-reads the prefix.

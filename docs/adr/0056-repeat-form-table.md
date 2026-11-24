@@ -69,10 +69,10 @@ ADR-0052 與 ADR-0054 兩次把候選 6 列進非範圍；候選 4（提交回�
 fn repeat_form(&self, state: &AppState) -> Option<Repeat>
 ```
 
-兩者都是窮盡 match、沒有 `_` arm，與 `count_use` 同一個 impl。dispatch 在執行
-前算一次（`let form = action.and_then(|a| a.repeat_form(self));`），執行後交給
-§2 的規則；match 的每個 arm 改成回傳 `Commit`，不提交的 arm 回
-`Commit::default()`。
+兩者都是窮盡 match、沒有 `_` arm，強度與 `count_use` 相同（impl 住 `app`，
+見 §4）。dispatch 在執行前算一次（`let form = action.and_then(|a|
+a.repeat_form(self));`），執行時把落地的 [`Commit`] 收進一個區域變數（不提交
+的路徑不動它），尾端一次交給 §2 的規則。
 
 `None` 是明確答案，不是沒答：`NormalAction::Repeat`（`.`）回 `None`（重播
 不記）；進入 Insert 的五個動作回 `None`（變更在確認時才落地，§3）；填滿
@@ -138,8 +138,8 @@ fn record(&mut self, repeat: Option<Repeat>, commit: Commit) {
 不引入檢視草圖的 `Command { action, repeat, count_use }`。count 是鍵的軸
 （`NormalAction` 只有 3 個動作吃 count；`:merge`／`:unmerge` 可重播卻沒有
 count），合成一列會讓 33 個不變更或不可重播的 arm 重抄同一格 count 分類。
-一張表回答兩個問題（`count_use` 與 `repeat_form`）、都在同一個 impl，不硬湊成
-一個 struct。
+兩題兩答（`count_use` 住 `vim`、`repeat_form` 住 `app`，因為後者要
+`&AppState`），不硬湊成一個 struct。
 
 ### 6. 正名
 
@@ -167,8 +167,9 @@ count），合成一列會讓 33 個不變更或不可重播的 arm 重抄同一
 
 ## 測試
 
-- 48 條 `.` 測試、66 次按鍵、約 1,470 行全部不改：它們是行為契約，重排記錄點
-  不該讓任何一條動。`all_sixteen_commands_go_through_commit`
+- 48 條 `.` 測試、66 次按鍵、約 1,470 行：斷言一字不改（只有兩行註解跟著 §6
+  正名），它們是行為契約，重排記錄點不該讓任何一條動。
+  `all_sixteen_commands_go_through_commit`
   （`src/tests/history.rs:543`）也不改。
 - 不新增表驅動測試：窮盡性由無 `_` arm 的編譯器釘住（同 ADR-0055 對
   `Format::reader` 的立場），內容由既有 48 條釘住。樣式的「no-op 也記」由
@@ -216,7 +217,7 @@ count），合成一列會讓 33 個不變更或不可重播的 arm 重抄同一
 - 文件：本 ADR；ADR-0017 的 Status 加註「記錄點由 ADR-0056 修訂」；ADR-0048／
   0049 不改（只換識別字）。`docs/agents/module-map.md` 的「A normal-mode
   command」與「A `:` command」兩列、`CODING_STANDARDS.md` §Numeric prefix 的
-  count 規則旁，都已同步（不再有「尚未落地」的註記）。`GLOSSARY.md` 不動：
+  count 規則旁，都已同步。`GLOSSARY.md` 不動：〈重複〉已定義，正名只是讓
   〈重複〉已定義，正名只是讓識別字對上〈填色〉〈字色〉。
 - 落地：同日完成，未開票；§後記記錄落地的事實。
 
@@ -240,9 +241,12 @@ count），合成一列會讓 33 個不變更或不可重播的 arm 重抄同一
 - 實作修正（設計不變）：`exec_style` 回 `Option<Commit>` 而不是 `Commit`——入口
   要分得出「沒嘗試」（裸命令、解析失敗、目標全為覆蓋格）與「嘗試了但 no-op」；
   前者不記、後者記，§3 的列因此寫成 `exec_command` 的 `:bg`／`:fg`。
-- 測試：48 條 `.`（含兩條「重播不重新記錄」與三條樣式 no-op）一字不改、全綠；
-  `./scripts/check.sh` 綠（1,483 個 bin 測試、15 個 CLI 測試、scripts 自測）；
-  畫面文字不變，未跑 pty。
+- 後續整理（`445da97`）：`clip_rect` 讓 `copy_bounds` 與 `cut_form_size` 共用合
+  併收斂規則；dispatch／第二鍵的 `Commit` 累加器與 §1 的寫法對齊；重複的
+  `apply_second_key` doc 行移除。
+- 測試：48 條 `.`（含兩條「重播不重新記錄」與三條樣式 no-op）斷言不改、全綠
+  （只有兩行註解跟著正名）；`./scripts/check.sh` 綠（1,483 個 bin 測試、15 個
+  CLI 測試、scripts 自測）；畫面文字不變，未跑 pty。
 - 文件同步：`docs/agents/module-map.md` 的兩列、`CODING_STANDARDS.md`
   §Numeric prefix（`Times` 與新規則）；ADR-0017 的 Status 加註「記錄點由本 ADR
   修訂」。
