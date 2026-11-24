@@ -66,9 +66,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   module supplies sheet names and one sheet at a time through `load::Source`;
   it must not build a `Workbook` or re-check the cap.
 - A new format is one source (`sheet_names` + `read_sheet` + `merge_support`)
-  and one row in the `io` dispatcher. `read_sheet` returning `Err` (currently
-  `LoadError::Sheet`) means "blank this sheet", not "fail the open"; per-sheet
-  tolerance is the shell's decision.
+  and one row in `Format::reader` (the match has no `_` arm); `io` grows a
+  dispatch arm only when the format needs a new reader. `read_sheet` returning
+  `Err` (currently `LoadError::Sheet`) means "blank this sheet", not "fail the
+  open"; per-sheet tolerance is the shell's decision.
 - A source declares its own style capability through `style_support` (#200,
   #201): it is required, and only xlsx answers `Reads`. Fill and font-colour
   read failures and bbox-scan skips share per-sheet counters in

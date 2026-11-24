@@ -2,7 +2,7 @@
 
 Status: accepted（2026-11-24 定案；由 `/grill-with-docs` 的兩輪問答收斂；對
 2026-11-23 架構檢視候選 5「Put the reader table under the compiler」的回答。
-未開票、未落地；落地時的義務見 §Consequences。）
+同日落地，未開票；落地的事實見 §後記。）
 
 ## 背景
 
@@ -150,3 +150,16 @@ loaded.map_err(|error| escalate_container_mismatch(error, format, contradicted))
   `io` 的呼叫端選定；沒有 `_` 吞掉格式的問題。
 - **`Format::from_path` 的 if 鏈**：維持現狀。未知副檔名回 `Unknown` 是行為
   （#123 US7），不是缺口。
+
+## 後記（落地，2026-11-24）
+
+- `57227fa`：`format::Reader` 五個 unit variant 與十二列的 `Format::reader`；
+  `io` 的分派換成五臂 match，`load_non_csv` 與 `_` 刪除；
+  `reader_follows_the_extension` 釘住十二列（十四條路徑，含大小寫與未知副檔名）。
+- `5eac1a9`：五個 `.and_then(|mut source| assemble(&mut source))` 收成
+  `io::assemble_source`；行為不變，錯誤仍經 `escalate_container_mismatch`。
+- 文件同步：`docs/agents/module-map.md` 的 `format.rs`／`io.rs` 兩列與
+  "A new input format" 列，以及 `CODING_STANDARDS.md` §Load seam 的
+  「one row in the `io` dispatcher」。§Consequences 只點到 `CODING_STANDARDS.md:89`；
+  同一條規則在 §Load seam 那段還有一份，code review 抓到後一起改。
+
