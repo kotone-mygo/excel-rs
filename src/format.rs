@@ -1,6 +1,6 @@
 //! 副檔名分派與唯讀邊界（#124、#166）：一處回答「這個路徑是什麼格式、預期
-//! 什麼容器、能不能當存檔目標」。`io` 的讀取與寫出分派、`app` 的存檔與新檔
-//! 守衛、`cli` 的啟動解析與說明文字都只讀這裡。
+//! 什麼容器、由哪個讀取器讀、能不能當存檔目標」（ADR-0055）。`io` 的讀取與
+//! 寫出分派、`app` 的存檔與新檔守衛、`cli` 的啟動解析與說明文字都只讀這裡。
 
 use std::path::Path;
 
@@ -77,6 +77,25 @@ pub(crate) enum Format {
     Unknown,
 }
 
+/// 讀取器（ADR-0055）：這個格式由哪一個 source 讀；值只是標籤。
+///
+/// `Format → Reader` 是格式知識；開檔、`load::Source` 的建構與 `CsvLimits`
+/// 留在 `io`。多個格式可以共用一個讀取器：xlsx 家族（含未知副檔名的 OOXML
+/// 嘗試）共用 [`Reader::Xlsx`]，xls 家族共用 [`Reader::Xls`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// 自寫 CSV reader（`csv::CsvSource`）。
+    Csv,
+    /// xlsx 串流 reader（`xlsx::XlsxSource`）；xlsx 家族與未知副檔名。
+    Xlsx,
+    /// calamine `Xls` reader（`xls::XlsSource`）；xls 家族。
+    Xls,
+    /// calamine `Xlsb` reader（`xlsb::XlsbSource`）。
+    Xlsb,
+    /// calamine `Ods` reader（`ods::OdsSource`）。
+    Ods,
+}
+
 impl Format {
     /// CSV 的格式標籤（#125）：既有「內容不是 CSV」訊息用大寫。
     pub(crate) const CSV_LABEL: &'static str = "CSV";
@@ -147,6 +166,23 @@ impl Format {
             Self::Ods => Some("ods"),
             Self::Csv => Some(Self::CSV_LABEL),
             Self::Unknown => None,
+        }
+    }
+
+    /// 這個格式由哪個讀取器讀（ADR-0055）：12 個變體 → 5 個讀取器，沒有 `_`。
+    ///
+    /// 這是「誰會讀它」的唯一答案；`io` 只負責開檔、嗅探與 mismatch 升級。
+    /// 家族分組與 [`Self::expected_container`] 刻意不同：`Xlsb`／`Ods` 的
+    /// 容器是 ZIP，但用的是自己的讀取器。
+    pub(crate) fn reader(self) -> Reader {
+        match self {
+            Self::Xlsx | Self::Xlsm | Self::Xltx | Self::Xltm | Self::Xlam | Self::Unknown => {
+                Reader::Xlsx
+            }
+            Self::Xls | Self::Xlt | Self::Xla => Reader::Xls,
+            Self::Xlsb => Reader::Xlsb,
+            Self::Ods => Reader::Ods,
+            Self::Csv => Reader::Csv,
         }
     }
 
@@ -239,6 +275,25 @@ mod tests {
         assert_eq!(format("a.csv").expected_container(), Some(Container::Text));
         assert_eq!(format("a.dat").expected_container(), None);
         assert_eq!(format("a").expected_container(), None);
+    }
+
+    #[test]
+    fn reader_follows_the_extension() {
+        // ADR-0055：xlsx 家族共用 xlsx reader（未知副檔名也當 OOXML 試）；
+        // xls 家族、xlsb、ods 與 csv 各一個。這張表漏一列就編不過，
+        // 測試釘住的是每一列的內容。
+        for path in [
+            "a.xlsx", "a.xlsm", "a.xltx", "a.xltm", "a.xlam", "a.dat", "a",
+        ] {
+            assert_eq!(format(path).reader(), Reader::Xlsx, "{path}");
+        }
+        for path in ["a.xls", "a.XLT", "a.xla"] {
+            assert_eq!(format(path).reader(), Reader::Xls, "{path}");
+        }
+        assert_eq!(format("a.xlsb").reader(), Reader::Xlsb);
+        assert_eq!(format("a.ods").reader(), Reader::Ods);
+        assert_eq!(format("a.csv").reader(), Reader::Csv);
+        assert_eq!(format("A.CSV").reader(), Reader::Csv);
     }
 
     #[test]

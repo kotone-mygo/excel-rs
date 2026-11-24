@@ -4,7 +4,8 @@
 //! [`crate::load`]：每個格式只提供一個 source（表名＋單表 Cells），
 //! `assemble` 負責空簿兜底、`MAX_SHEETS`、單表容忍與摘要合併（ADR-0029）。
 //!
-//! - 讀：依副檔名分派（#124、ADR-0028）；CSV、xls 家族、xlsb、ods 與 xlsx
+//! - 讀：依副檔名分派（#124、ADR-0028）；格式→讀取器的表在
+//!   [`FileFormat::reader`]（ADR-0055），CSV、xls 家族、xlsb、ods 與 xlsx
 //!   各有一個 source，未知副檔名照舊當 OOXML 試。分派前讀檔首判容器只是
 //!   reader 失敗後的備援選擇器，不是硬閘門（#125）。
 //! - 寫：`io::Writer` 是值（#192、ADR-0042）。`.xlsx` 用 rust_xlsxwriter 全新
@@ -25,7 +26,7 @@ use rust_xlsxwriter::{
 
 use crate::csv::CsvLimits;
 use crate::encoding::{EncodingChoice, WriteConvention};
-use crate::format::{Container, Format as FileFormat};
+use crate::format::{Container, Format as FileFormat, Reader};
 use crate::load::{LoadError, Loaded, assemble};
 use crate::model::{
     Address, Formula, MAX_COLS, MAX_MERGED_AREA, MAX_ROWS, Value, Workbook, Worksheet,
@@ -125,53 +126,47 @@ pub(crate) fn load_workbook_with_summary(path: &Path) -> Result<Loaded, LoadErro
 /// 讀取檔案成工作簿 + 載入摘要，CSV 依 `encoding` 解碼（#138）。
 ///
 /// 編碼只是讀取參數：不進 `admission`、不是文件狀態、不影響另存 xlsx。
+/// 讀取器由 [`FileFormat::reader`] 決定（ADR-0055）；這裡只負責開檔、嗅探與
+/// mismatch 升級。
 pub(crate) fn load_workbook_with_encoding(
     path: &Path,
     encoding: EncodingChoice,
 ) -> Result<Loaded, LoadError> {
     let format = FileFormat::from_path(path);
-    if format == FileFormat::Csv {
-        let mut source = crate::csv::CsvSource::open(
+    let reader = format.reader();
+    // #125：交給 reader 前先看檔首容器，但只記下「與副檔名預期矛盾」這個
+    // 事實；它是失敗後的備援選擇器，不是硬閘門。加密的 OOXML 本身就是 OLE
+    // 容器，必須先讓 reader 有機會回報密碼。CSV 不在分派前嗅探（ADR-0029）：
+    // 它的二進位防呆留在 `csv::read_rows`。
+    let contradicted = if reader == Reader::Csv {
+        None
+    } else {
+        contradictory_container(path, format)?
+    };
+    let loaded = match reader {
+        Reader::Csv => crate::csv::CsvSource::open(
             path,
             CsvLimits {
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
             encoding,
-        )?;
-        return assemble(&mut source);
-    }
-    // #125：交給 reader 前先看檔首容器，但只記下「與副檔名預期矛盾」這個
-    // 事實；它是失敗後的備援選擇器，不是硬閘門。加密的 OOXML 本身就是 OLE
-    // 容器，必須先讓 reader 有機會回報密碼。
-    let contradicted = contradictory_container(path, format)?;
-    load_non_csv(format, path)
-        .map_err(|error| escalate_container_mismatch(error, format, contradicted))
-}
-
-/// 非 CSV 的副檔名 → source，再交給 [`assemble`]。
-///
-/// 每個格式的 source 只提供表名與 Cells；組裝政策不在這裡，也不在格式模組
-/// （#130）。
-fn load_non_csv(format: FileFormat, path: &Path) -> Result<Loaded, LoadError> {
-    match format {
-        FileFormat::Xls | FileFormat::Xlt | FileFormat::Xla => {
-            let mut source = crate::xls::XlsSource::open(path)?;
-            assemble(&mut source)
+        )
+        .and_then(|mut source| assemble(&mut source)),
+        Reader::Xlsx => {
+            crate::xlsx::XlsxSource::open(path).and_then(|mut source| assemble(&mut source))
         }
-        FileFormat::Xlsb => {
-            let mut source = crate::xlsb::XlsbSource::open(path)?;
-            assemble(&mut source)
+        Reader::Xls => {
+            crate::xls::XlsSource::open(path).and_then(|mut source| assemble(&mut source))
         }
-        FileFormat::Ods => {
-            let mut source = crate::ods::OdsSource::open(path)?;
-            assemble(&mut source)
+        Reader::Xlsb => {
+            crate::xlsb::XlsbSource::open(path).and_then(|mut source| assemble(&mut source))
         }
-        _ => {
-            let mut source = crate::xlsx::XlsxSource::open(path)?;
-            assemble(&mut source)
+        Reader::Ods => {
+            crate::ods::OdsSource::open(path).and_then(|mut source| assemble(&mut source))
         }
-    }
+    };
+    loaded.map_err(|error| escalate_container_mismatch(error, format, contradicted))
 }
 
 /// 檔首 `Container::HEAD_LEN` bytes 判容器（#125）：與 `csv` 的二進位防呆共用同一個

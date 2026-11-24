@@ -38,9 +38,9 @@ offset does not. Rules about *how* to change a seam live in
 | `document.rs` | The one document: identity, save target, write convention, saved baseline, disclosures. | `Document`, `Install`, `SourceDisclosure`, `WriteKind` |
 | `admission.rs` | Path + intent → executable plan or structured refusal. | `admit`, `admit_startup`, `Intent`, `Admitted`, `Refusal` |
 | `path.rs` | Effective file name and missing-parent questions. | `has_file_name`, `missing_parent` |
-| `format.rs` | Extension → format, expected container, save-target boundary. | `Format`, `Container`, `is_save_target`, `SAVE_TARGET_REASON` |
+| `format.rs` | Extension → format, expected container, format → reader, save-target boundary; leaf (`std` only). | `Format`, `Reader`, `Container`, `is_save_target`, `SAVE_TARGET_REASON` |
 | `save.rs` | One write-out: decide (`prepare`), then write (`WriteJob`). Refusal precedes disclosure. | `SavePlan`, `prepare`, `Prepared`, `SaveRefusal`, `SaveDisclosure`, `Loss`, `WriteJob`, `Written`, `Saved` |
-| `io.rs` | The disk: dispatch, sniffing, writing, autosave, recovery. | `load_workbook`, `load_workbook_with_encoding`, `save_workbook_with`, `Writer`, `IoError`, `autosave_path_for`, `clear_autosave_at`, `check_recovery` |
+| `io.rs` | The disk: dispatch sequence (open, sniff, escalate), writing, autosave, recovery. | `load_workbook`, `load_workbook_with_encoding`, `save_workbook_with`, `Writer`, `IoError`, `autosave_path_for`, `clear_autosave_at`, `check_recovery` |
 | `load.rs` | Load seam: `Source` contract, assembly policy, read errors. | `Source`, `assemble`, `Loaded`, `LoadSummary`, `MergeSupport`, `StyleSupport`, `MergeSummary`, `StyleSummary`, `load_formula_cell` |
 | `csv.rs` | CSV source: rows, field classification, truncation, write convention. | `CsvSource`, `read_rows`, `CsvRows`, `CsvLimits`, `CsvError` |
 | `encoding.rs` | Encoding labels, aliases, detection, write conventions. | `FileEncoding`, `EncodingChoice`, `WriteConvention`, `EncodingOutcome`, `detect` |
@@ -107,7 +107,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 
 | Task | Start at |
 |---|---|
-| A new input format | a `load::Source` impl beside the format, one row in `io`'s dispatcher, `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
+| A new input format | a `load::Source` impl beside the format, one row in `Format::reader` (the match has no `_` arm), `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` answer (the match has no `_` arm), the dispatch and commit in `app.rs` |
 | A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |

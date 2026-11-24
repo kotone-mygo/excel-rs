@@ -86,9 +86,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   pins it. The sheet cap is checked before any sheet is read. This direction
   applies to production code; format tests get their fixtures from
   `crate::test_support` (#131), not from `io`.
-- `io` owns extension dispatch, container sniffing, mismatch escalation,
-  writing, autosave and recovery. Read errors are `load::LoadError`; write and
-  filesystem-cleanup errors are `io::IoError`.
+- `io` owns the dispatch sequence: opening the reader that `Format::reader`
+  names, container sniffing, and mismatch escalation; plus writing, autosave
+  and recovery. The format → reader table lives in `format` (ADR-0055). Read
+  errors are `load::LoadError`; write and filesystem-cleanup errors are
+  `io::IoError`.
 
 ## Document admission (`src/admission.rs`)
 
