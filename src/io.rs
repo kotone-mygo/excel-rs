@@ -27,7 +27,7 @@ use rust_xlsxwriter::{
 use crate::csv::CsvLimits;
 use crate::encoding::{EncodingChoice, WriteConvention};
 use crate::format::{Container, Format as FileFormat, Reader};
-use crate::load::{LoadError, Loaded, assemble};
+use crate::load::{LoadError, Loaded, Source, assemble};
 use crate::model::{
     Address, Formula, MAX_COLS, MAX_MERGED_AREA, MAX_ROWS, Value, Workbook, Worksheet,
 };
@@ -144,29 +144,26 @@ pub(crate) fn load_workbook_with_encoding(
         contradictory_container(path, format)?
     };
     let loaded = match reader {
-        Reader::Csv => crate::csv::CsvSource::open(
+        Reader::Csv => assemble_source(crate::csv::CsvSource::open(
             path,
             CsvLimits {
                 rows: MAX_ROWS,
                 cols: MAX_COLS,
             },
             encoding,
-        )
-        .and_then(|mut source| assemble(&mut source)),
-        Reader::Xlsx => {
-            crate::xlsx::XlsxSource::open(path).and_then(|mut source| assemble(&mut source))
-        }
-        Reader::Xls => {
-            crate::xls::XlsSource::open(path).and_then(|mut source| assemble(&mut source))
-        }
-        Reader::Xlsb => {
-            crate::xlsb::XlsbSource::open(path).and_then(|mut source| assemble(&mut source))
-        }
-        Reader::Ods => {
-            crate::ods::OdsSource::open(path).and_then(|mut source| assemble(&mut source))
-        }
+        )),
+        Reader::Xlsx => assemble_source(crate::xlsx::XlsxSource::open(path)),
+        Reader::Xls => assemble_source(crate::xls::XlsSource::open(path)),
+        Reader::Xlsb => assemble_source(crate::xlsb::XlsbSource::open(path)),
+        Reader::Ods => assemble_source(crate::ods::OdsSource::open(path)),
     };
     loaded.map_err(|error| escalate_container_mismatch(error, format, contradicted))
+}
+
+/// 開好的 reader → [`assemble`]：五個讀取器共用的剩下兩步（ADR-0055）。
+fn assemble_source<S: Source>(source: Result<S, LoadError>) -> Result<Loaded, LoadError> {
+    let mut source = source?;
+    assemble(&mut source)
 }
 
 /// 檔首 `Container::HEAD_LEN` bytes 判容器（#125）：與 `csv` 的二進位防呆共用同一個
