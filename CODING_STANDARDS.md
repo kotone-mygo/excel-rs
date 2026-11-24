@@ -342,6 +342,14 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - Put the sentence test next to the sentence, not in `src/tests/`: the
   behaviour tests already pin every message through the status line, so the
   module test pins only the shape and the budget.
+- Commit reporting belongs to the commit seam, not to the caller: `commit`
+  takes a `Report` (`None`／`Single`／`Range`) that names the cells the commit
+  reports on, composes the base line plus the recalc disclosure once, writes
+  the status line and the logs, and returns `Commit`. A caller never appends
+  `with_disclosure` itself; a no-op (no commit) keeps its own line at the call
+  site (`已套用 0 格`). The single-cell and range-edit sentences are different
+  facts (landed error vs recalc disclosure), so both shapes live in `status`
+  and the seam picks by mode. See ADR-0054 (not implemented yet).
 
 ## Test surface（測試面）
 
