@@ -199,7 +199,7 @@ fn dot_repeats_bg_on_the_current_selection() {
 
 #[test]
 fn a_noop_bg_still_becomes_the_replay_command() {
-    // #200：`:bg` 成功即記 Repeat::Fill，即使目標已是同色；否則 `.` 會重播
+    // #200：`:bg` 成功即記 Repeat::FillColour，即使目標已是同色；否則 `.` 會重播
     // 更早的另一個動作（這裡先 `>` 加寬欄，再用 no-op 填色蓋掉它）。
     let mut h = Harness::new(80, 20);
     h.state.place_cursor(0, 0);

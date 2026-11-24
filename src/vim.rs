@@ -126,7 +126,7 @@ pub enum NormalAction {
     /// `Ctrl-R` 重做（#19；vim 開關無關）。
     Redo,
     /// `.` 重播上次變更（#86；僅 Normal，需 vim 開啟）。
-    Repeat,
+    RepeatLast,
 }
 
 impl NormalAction {
@@ -135,7 +135,7 @@ impl NormalAction {
     /// match 不得有 `_` arm：新增動作時必須回答 count 用途。
     pub fn count_use(self) -> CountUse {
         match self {
-            Self::Move(..) | Self::WordNext | Self::WordPrev => CountUse::Repeat,
+            Self::Move(..) | Self::WordNext | Self::WordPrev => CountUse::Times,
             Self::GoBottom => CountUse::Absolute,
             Self::FirstG
             | Self::FirstR
@@ -173,7 +173,7 @@ impl NormalAction {
             | Self::ToggleVim
             | Self::Undo
             | Self::Redo
-            | Self::Repeat => CountUse::Discard,
+            | Self::RepeatLast => CountUse::Discard,
         }
     }
 }
@@ -560,7 +560,7 @@ pub fn translate_normal(
         KeyCode::Char('n') => Some(NormalAction::SearchNext),
         KeyCode::Char('N') => Some(NormalAction::SearchPrev),
         // `.` 只在 Normal 重播（Visual 下忽略；#86、ADR-0017）。
-        KeyCode::Char('.') if mode == Mode::Normal => Some(NormalAction::Repeat),
+        KeyCode::Char('.') if mode == Mode::Normal => Some(NormalAction::RepeatLast),
         _ => None,
     }
 }
@@ -2554,7 +2554,7 @@ mod tests {
                 NormalAction::ToggleVim => has("Ctrl-Alt-O"),
                 NormalAction::Undo => has("u"),
                 NormalAction::Redo => has("Ctrl-R"),
-                NormalAction::Repeat => has("."),
+                NormalAction::RepeatLast => has("."),
             }
         }
         for a in [
@@ -2598,7 +2598,7 @@ mod tests {
             NormalAction::ToggleVim,
             NormalAction::Undo,
             NormalAction::Redo,
-            NormalAction::Repeat,
+            NormalAction::RepeatLast,
         ] {
             assert!(
                 normal_covered(a, entries),

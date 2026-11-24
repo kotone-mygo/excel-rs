@@ -32,11 +32,19 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   the two input seams do — `handle_key`, and `handle_mouse` through its
   `mouse_*` helpers.
 - Count use is data on the action. `NormalAction::count_use` and
-  `SecondKeyAction::count_use` return `Repeat`, `Absolute`, `Pending` or
+  `SecondKeyAction::count_use` return `Times`, `Absolute`, `Pending` or
   `Discard`, and one `NumericPrefix::resolve` applies it per input event:
   the dispatcher does it once before its match, the second-key block once
   before `apply_second_key`. The match has no `_` arm, so a new action that
   does not answer the count question fails to compile.
+- Repeat is data on the action too (ADR-0056).
+  `NormalAction::repeat_form` and `SecondKeyAction::repeat_form` return the
+  `Repeat` form or `None`, computed from state before the command runs; the
+  match has no `_` arm, so a new action must answer. One
+  `record(Option<Repeat>, Commit)` per entry point writes the register after
+  the commit (`commit.pushed`, or `Repeat::records_when_noop` for the style
+  commands). A command never records itself, and a replay path never calls
+  `record`.
 - `resolve` is the only consume point. `Absolute` stays `Option<usize>`, so
   `None` still means "to the edge" for `G`/`gg`; `go_absolute(to_bottom,
   count)` never re-reads the prefix.

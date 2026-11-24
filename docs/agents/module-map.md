@@ -108,8 +108,8 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 | Task | Start at |
 |---|---|
 | A new input format | a `load::Source` impl beside the format, one row in `Format::reader` (the match has no `_` arm), `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
-| A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` answer (the match has no `_` arm), the dispatch and commit in `app.rs` |
-| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`) |
+| A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` and `repeat_form` answer (both matches have no `_` arm), the dispatch and commit in `app.rs`, and one `record` call at the dispatcher tail for a repeatable change (ADR-0056) |
+| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`); a repeatable one calls `record` itself (ADR-0056) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
 | A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`) — no new `AppState` field |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |

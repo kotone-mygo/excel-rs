@@ -26,7 +26,7 @@ pub enum PendingKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountUse {
     /// 重複執行 N 次（無數字時 1 次）。
-    Repeat,
+    Times,
     /// 當成 1-based 絕對位置（無數字時走到邊）。
     Absolute,
     /// 保留給第二鍵（`g`／`r`／`c`／`m`／`'`）。
@@ -82,10 +82,10 @@ impl NumericPrefix {
 
     /// 依用途消費待定數字（唯一消費點）。
     ///
-    /// `Repeat` 帶預設 1、`Absolute` 原樣、`Pending` 保留、`Discard` 丟棄。
+    /// `Times` 帶預設 1、`Absolute` 原樣、`Pending` 保留、`Discard` 丟棄。
     pub fn resolve(&mut self, usage: CountUse) -> Option<usize> {
         match usage {
-            CountUse::Repeat => Some(self.count.take().unwrap_or(1)),
+            CountUse::Times => Some(self.count.take().unwrap_or(1)),
             CountUse::Absolute => self.count.take(),
             CountUse::Pending => None,
             CountUse::Discard => {
@@ -186,9 +186,9 @@ mod tests {
     #[test]
     fn resolve_applies_the_declared_count_use() {
         let mut p = NumericPrefix::default();
-        assert_eq!(p.resolve(CountUse::Repeat), Some(1));
+        assert_eq!(p.resolve(CountUse::Times), Some(1));
         p.push_digit('3');
-        assert_eq!(p.resolve(CountUse::Repeat), Some(3));
+        assert_eq!(p.resolve(CountUse::Times), Some(3));
         assert_eq!(p.count(), None);
 
         p.push_digit('4');

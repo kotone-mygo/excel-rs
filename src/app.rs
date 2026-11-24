@@ -335,9 +335,10 @@ struct EditRepeat {
 /// 可重播的變更（`.`；ADR-0017）。
 ///
 /// 只記命令與重播所需的上下文，不記座標效果：重播一律在當前游標位置
-/// 重新求值（位置語意）。記錄點在命令本身（剪下、編輯落格）或按鍵層
-/// （列／欄插入側、`g=` 欄數）；只有真的推入復原紀錄的變更才更新暫存器
-/// （無效命令與 no-op 不覆寫）。
+/// 重新求值（位置語意）。形式由 [`NormalAction::repeat_form`]／
+/// [`SecondKeyAction::repeat_form`] 在執行前提供，或由確認路徑自己組；一律
+/// 經 [`AppState::record`] 寫入暫存器（ADR-0056）。推入復原紀錄才記錄，
+/// 樣式命令是例外（[`Repeat::records_when_noop`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Repeat {
     /// 剪下；`rows`/`cols` 為上次選取尺寸，重播以當前格為左上（越界夾取）。
@@ -376,9 +377,9 @@ enum Repeat {
     Edit(EditRepeat),
     /// 填色：記原始色彩規格（色名／hex／`none`），重播時重新解析並套到
     /// 目前的選取（ADR-0017「重播命令，不重播效果」；#200）。
-    Fill { spec: String },
+    FillColour { spec: String },
     /// 字色：記原始色彩規格，重播時重新解析並套到目前的選取（#201）。
-    Font { spec: String },
+    FontColour { spec: String },
     /// 範圍編輯：矩形尺寸、插入段與插入側（`Before`＝`i`、`After`＝`a`）。
     ///
     /// 重播以當前格為左上、尺寸夾到表內，並以同一條逐格規則重新求值
@@ -393,6 +394,124 @@ enum Repeat {
         /// 插入段落在每格錨定內容的哪一側。
         side: Side,
     },
+}
+
+impl Repeat {
+    /// 這個形式在「成功但沒有改動」時仍要更新暫存器嗎？（ADR-0048／0049）
+    ///
+    /// 窮盡 match、沒有 `_` arm：新的形式必須回答。一般變更只在推入復原
+    /// 紀錄時記錄；樣式命令是例外——`:bg`／`:fg` 成功後 `.` 應重播這一次的
+    /// 規格，而不是更早的另一個命令。
+    fn records_when_noop(&self) -> bool {
+        match self {
+            Self::FillColour { .. } | Self::FontColour { .. } => true,
+            Self::Cut { .. }
+            | Self::Paste { .. }
+            | Self::Merge { .. }
+            | Self::Unmerge { .. }
+            | Self::WidenCol
+            | Self::NarrowCol
+            | Self::TallerRow
+            | Self::ShorterRow
+            | Self::Autofit { .. }
+            | Self::InsertRow { .. }
+            | Self::DeleteRow
+            | Self::InsertCol { .. }
+            | Self::DeleteCol
+            | Self::Edit(..)
+            | Self::RangeEdit { .. } => false,
+        }
+    }
+}
+
+impl NormalAction {
+    /// 這個動作的重複形式（ADR-0056）。
+    ///
+    /// 分派在執行前算一次，執行後連同 [`Commit`] 交給
+    /// [`AppState::record`]。窮盡 match、沒有 `_` arm：新動作必須回答「可
+    /// 不可重播、重播要什麼上下文」，強度同 [`NormalAction::count_use`]。
+    /// `None` 是明確答案——不變更的動作、`.` 自己（重播不重新記錄）、進入
+    /// Insert 的五個動作（變更在確認時才落地，見
+    /// [`AppState::confirm_edit`]）與填滿（需要 Visual，ADR-0043）。
+    fn repeat_form(&self, state: &AppState) -> Option<Repeat> {
+        match self {
+            Self::Cut => {
+                let (rows, cols) = state.cut_form_size();
+                Some(Repeat::Cut { rows, cols })
+            }
+            Self::Paste => {
+                let (region_rows, region_cols) = state.paste_form_size()?;
+                Some(Repeat::Paste {
+                    region_rows,
+                    region_cols,
+                })
+            }
+            Self::MergeSelection => {
+                let (rows, cols) = state.selection_form_size();
+                Some(Repeat::Merge { rows, cols })
+            }
+            Self::UnmergeAtCursor => Some(Repeat::Unmerge { rows: 1, cols: 1 }),
+            Self::WidenCol => Some(Repeat::WidenCol),
+            Self::NarrowCol => Some(Repeat::NarrowCol),
+            Self::TallerRow => Some(Repeat::TallerRow),
+            Self::ShorterRow => Some(Repeat::ShorterRow),
+            Self::Move(..)
+            | Self::FirstG
+            | Self::GoBottom
+            | Self::RowStart
+            | Self::RowEnd
+            | Self::WordNext
+            | Self::WordPrev
+            | Self::HalfUp
+            | Self::HalfDown
+            | Self::EnterInsertHead
+            | Self::EnterInsertTail
+            | Self::ClearAndEdit
+            | Self::RangeInsertHead
+            | Self::RangeInsertTail
+            | Self::EnterVisual
+            | Self::ExitVisual
+            | Self::Yank
+            | Self::FillSelection
+            | Self::FirstR
+            | Self::FirstC
+            | Self::FirstM
+            | Self::FirstQuote
+            | Self::FirstBacktick
+            | Self::ToggleWrap
+            | Self::EnterCommand
+            | Self::EnterSearch
+            | Self::SearchNext
+            | Self::SearchPrev
+            | Self::ToggleSearchCase
+            | Self::ToggleVim
+            | Self::Undo
+            | Self::Redo
+            | Self::RepeatLast => None,
+        }
+    }
+}
+
+impl SecondKeyAction {
+    /// 第二鍵命令的重複形式（ADR-0056）；`None` 是導覽與切表。
+    fn repeat_form(&self, state: &AppState) -> Option<Repeat> {
+        match self {
+            Self::AutoFit => {
+                let (left, right) = state.autofit_target_bounds();
+                Some(Repeat::Autofit {
+                    cols: right - left + 1,
+                })
+            }
+            Self::InsertRowBefore => Some(Repeat::InsertRow { side: Side::Before }),
+            Self::InsertRowAfter => Some(Repeat::InsertRow { side: Side::After }),
+            Self::DeleteRow => Some(Repeat::DeleteRow),
+            Self::InsertColBefore => Some(Repeat::InsertCol { side: Side::Before }),
+            Self::InsertColAfter => Some(Repeat::InsertCol { side: Side::After }),
+            Self::DeleteCol => Some(Repeat::DeleteCol),
+            Self::GoTop | Self::NextSheet | Self::PrevSheet => None,
+            Self::SetMark(..) | Self::JumpMark(..) => None,
+        }
+    }
 }
 
 /// `:bg`／`:fg` 共用的樣式維度（#200、#201）。
@@ -464,13 +583,13 @@ impl StyleKind {
         }
     }
 
-    /// 成功命令要記下的重播（no-op 也記）。
+    /// 這個樣式命令的重複形式；no-op 是否也記由 `records_when_noop` 決定。
     fn repeat(self, spec: &str) -> Repeat {
         match self {
-            Self::Fill => Repeat::Fill {
+            Self::Fill => Repeat::FillColour {
                 spec: spec.to_string(),
             },
-            Self::Font => Repeat::Font {
+            Self::Font => Repeat::FontColour {
                 spec: spec.to_string(),
             },
         }
@@ -1528,14 +1647,46 @@ impl AppState {
         self.move_cursor_to(r, self.cursor_col);
     }
 
-    /// 記下可重播的變更（`.`；ADR-0017）。
+    /// 記下這次提交的重複形式（ADR-0056 的唯一記錄規則）。
     ///
-    /// 只有真的推入復原紀錄才算一次變更：無效命令、no-op 與只動游標的
-    /// 路徑不覆寫既有暫存器（Vim 的 no-op 也不更新 dot register）。
-    fn remember(&mut self, repeat: Repeat, commit: Commit) {
-        if commit.pushed {
+    /// 只有真的推入復原紀錄才算一次變更（Vim 的 no-op 也不更新 dot
+    /// register）；填色／字色是例外：成功（含目標已是同色）就更新，否則
+    /// `.` 會重播更早的另一個命令（ADR-0048／0049）。重播路徑不呼叫這個
+    /// 方法，所以 `.` 不會重新記錄（ADR-0017）。
+    fn record(&mut self, repeat: Option<Repeat>, commit: Commit) {
+        let Some(repeat) = repeat else { return };
+        if commit.pushed || repeat.records_when_noop() {
             self.repeat = Some(repeat);
         }
+    }
+
+    /// 剪下形式要記的尺寸：選取足跡，或「選取正好是一整塊合併」的錨點
+    /// 1×1——與 [`AppState::copy_bounds`] 的剪貼簿尺寸同一條規則
+    /// （ADR-0056）。
+    fn cut_form_size(&self) -> (usize, usize) {
+        let (top, left, bottom, right) = self.selection_footprint().bounds();
+        let rect = MergeRect::new(top, left, bottom, right);
+        let sheet = &self.workbook().sheets[self.sheet()];
+        if sheet.merges().contains(&rect) {
+            (1, 1)
+        } else {
+            (bottom - top + 1, right - left + 1)
+        }
+    }
+
+    /// 貼上形式要記的目標尺寸：Visual 記選取、其餘記剪貼簿；沒有剪貼簿就
+    /// 沒有形式（命令必定失敗，不記一個沒落地的尺寸）。
+    fn paste_form_size(&self) -> Option<(usize, usize)> {
+        match self.mode {
+            Mode::Visual => Some(self.selection_form_size()),
+            _ => self.clipboard.as_ref().map(|clip| (clip.rows, clip.cols)),
+        }
+    }
+
+    /// 選取足跡的尺寸（合併、取消合併的重播上下文；ADR-0056）。
+    fn selection_form_size(&self) -> (usize, usize) {
+        let (top, left, bottom, right) = self.selection_footprint().bounds();
+        (bottom - top + 1, right - left + 1)
     }
 
     /// 絕對列跳轉（`G`/`gg` 共用：有數字到第 N 列 1-based，無則到邊）。
@@ -1878,17 +2029,15 @@ impl AppState {
         self.mode = Mode::Normal;
     }
 
-    /// `d` 剪下：複製後清空來源，後復位；成功才更新重複暫存器。
+    /// `d` 剪下：複製後清空來源，後復位。
     ///
     /// 合併區域的錨點被清空、區域本身保留（ADR-0038 §5）；剪貼簿幾何與
-    /// [`AppState::yank`] 相同，重播也以同一組尺寸清同一塊（#172）。
+    /// [`AppState::yank`] 相同，重播也以同一組尺寸清同一塊（#172）。重播
+    /// 形式由按鍵表提供（ADR-0056）。
     pub fn cut(&mut self) -> Commit {
         let (t, l, b, r) = self.selection_footprint().bounds();
         let (clip, intersects_merge) = self.copy_bounds(t, l, b, r);
-        let (rows, cols) = (clip.rows, clip.cols);
-        let committed = self.cut_with(t, l, b, r, clip, intersects_merge);
-        self.remember(Repeat::Cut { rows, cols }, committed);
-        committed
+        self.cut_with(t, l, b, r, clip, intersects_merge)
     }
 
     /// 剪下指定範圍（游標不動；Visual 收尾共用）。
@@ -2094,39 +2243,41 @@ impl AppState {
     /// 目標是 `bounds`（`:bg`／`:fg` 從 Visual 進入時的命令列快照），沒有快照
     /// 時用 [`AppState::selection_footprint`]：視覺選取或游標格，兩者都已併入
     /// 相交的合併區域。合併的覆蓋格略過，因此合併區域只由錨點上色。`spec`
-    /// 為 `None` 時只報告游標格目前的樣式，不改動。`record` 讓 `.` 重播不
-    /// 重新記錄（ADR-0017）。
+    /// 為 `None` 時只報告游標格目前的樣式，不改動。回傳這次提交；重播的
+    /// 記錄由入口決定（ADR-0056）。
     ///
     /// 失敗（未知顏色、格式錯、目標全為覆蓋格）在提交接縫之前返回：不動
     /// 任何格、不入歷史、不動選取。
-    fn exec_bg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>, record: bool) {
-        self.exec_style(StyleKind::Fill, spec, bounds, record);
+    fn exec_bg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>) -> Option<Commit> {
+        self.exec_style(StyleKind::Fill, spec, bounds)
     }
 
     /// 命令列 `:fg <spec>`：把選取足跡設上字色，`none` 回自動前景（#201）。
     ///
     /// 目標、覆蓋格與失敗規則與 `:bg` 相同；字色規格另有九色色名表。
-    fn exec_fg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>, record: bool) {
-        self.exec_style(StyleKind::Font, spec, bounds, record);
+    fn exec_fg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>) -> Option<Commit> {
+        self.exec_style(StyleKind::Font, spec, bounds)
     }
 
-    /// `:bg`／`:fg` 共用的套用路徑：解析、求目標、提交與重播（#200、#201）。
+    /// `:bg`／`:fg` 共用的套用路徑：解析、求目標與提交（#200、#201）。
+    ///
+    /// 回傳這次提交；`None` 表示命令沒有嘗試變更（裸命令只報告、解析失敗
+    /// 或目標全為覆蓋格），入口因此不記錄重播（ADR-0056）。
     fn exec_style(
         &mut self,
         kind: StyleKind,
         spec: Option<&str>,
         bounds: Option<MergeRect>,
-        record: bool,
-    ) {
+    ) -> Option<Commit> {
         let Some(spec) = spec else {
             self.report_cursor_style(kind);
-            return;
+            return None;
         };
         let colour = match kind.parse(spec) {
             Ok(colour) => colour,
             Err(message) => {
                 self.report_error(message);
-                return;
+                return None;
             }
         };
         let (top, left, bottom, right) = match bounds {
@@ -2162,22 +2313,21 @@ impl AppState {
             // 「設定」在目標全為覆蓋格時是錯誤，清除且沒有樣式可清是成功。
             if colour.is_some() {
                 self.report_error(format!("{}目標都是合併覆蓋格", kind.noun()));
-            } else {
-                // 沒有樣式可清：成功但不提交、不入歷史；`.` 仍可重播這個清除
-                // 命令。
-                self.exit_visual();
-                self.mode = Mode::Normal;
-                self.set_status(kind.cleared_status(&a1));
-                self.remember_repeat(kind.repeat(spec), record);
+                return None;
             }
-            return;
+            // 沒有樣式可清：成功但不提交、不入歷史；`.` 仍可重播這個清除
+            // 命令（交回空提交，入口依 `records_when_noop` 記錄；ADR-0056）。
+            self.exit_visual();
+            self.mode = Mode::Normal;
+            self.set_status(kind.cleared_status(&a1));
+            return Some(Commit::default());
         }
         let sheet = self.sheet();
         let status = match colour {
             Some(_) => kind.set_status(&a1),
             None => kind.cleared_status(&a1),
         };
-        self.commit(kind.noun(), Report::None, move |state| {
+        let committed = self.commit(kind.noun(), Report::None, move |state| {
             for (row, col) in targets {
                 let mut cell = state.workbook().sheets[sheet].get(row, col);
                 kind.apply(&mut cell, colour);
@@ -2191,19 +2341,9 @@ impl AppState {
             Ok(())
         });
         // #200／#201：成功即記重播，no-op（目標已是同色）也算——否則 `.` 會
-        // 重播更早的另一個動作。ADR-0017 的「重播命令，不重播效果」不變。
-        self.remember_repeat(kind.repeat(spec), record);
-    }
-
-    /// 記下（或跳過）一次成功的樣式重播（#200、#201）。
-    ///
-    /// 一般的 [`AppState::remember`] 只在推了歷史時記錄；填色與字色的 no-op
-    /// 仍是成功命令，spec 要求成功後記重播，所以這裡不看 `commit.pushed`。
-    /// `record` 為 `false` 的是 `.` 自己的重播路徑。
-    fn remember_repeat(&mut self, repeat: Repeat, record: bool) {
-        if record {
-            self.repeat = Some(repeat);
-        }
+        // 重播更早的另一個動作；記錄由入口依 `Repeat::records_when_noop` 決定
+        // （ADR-0056）。ADR-0017 的「重播命令，不重播效果」不變。
+        Some(committed)
     }
 
     /// 裸 `:bg`／`:fg`：報告游標格目前的樣式（#200、#201）。
@@ -2234,7 +2374,7 @@ impl AppState {
             bounds.right - bounds.left + 1,
         );
         let commit = self.merge_bounds((bounds.top, bounds.left, bounds.bottom, bounds.right));
-        self.remember(Repeat::Merge { rows, cols }, commit);
+        self.record(Some(Repeat::Merge { rows, cols }), commit);
     }
 
     /// 命令列 `:unmerge`：Visual 移除所有相交區域，Normal 移除所在區域（#170）。
@@ -2250,7 +2390,7 @@ impl AppState {
         );
         let (rows, cols) = (bottom - top + 1, right - left + 1);
         let commit = self.unmerge_bounds((top, left, bottom, right));
-        self.remember(Repeat::Unmerge { rows, cols }, commit);
+        self.record(Some(Repeat::Unmerge { rows, cols }), commit);
     }
 
     /// 規劃一次貼上（`p`／`P` 與 `.` 共用；ADR-0021）：取一次剪貼簿、依
@@ -2336,8 +2476,8 @@ impl AppState {
     /// `p` 貼上：Normal 以格游標為左上貼整塊剪貼簿；Visual 以正規化選取
     /// 為貼上區域，依逐軸尺寸規則重複或擴張（ADR-0021）。
     ///
-    /// 成功推入復原紀錄時，把貼上區域尺寸記進重複暫存器（Normal 記剪貼簿、
-    /// Visual 記選取），供 `.` 在當前格重播同一尺寸（ADR-0017）。
+    /// 重播形式由按鍵表提供（Normal 記剪貼簿尺寸、Visual 記選取，ADR-0017、
+    /// ADR-0056），`.` 在當前格重播同一尺寸。
     pub fn paste(&mut self) -> Commit {
         // 目標區域：Visual 是正規化選取；Normal 的區域尺寸就是剪貼簿本身。
         let (top, left, size) = match self.mode {
@@ -2350,15 +2490,7 @@ impl AppState {
         let Some((region, clip)) = self.paste_region(top, left, size) else {
             return Commit::default();
         };
-        let committed = self.paste_area(region, clip);
-        self.remember(
-            Repeat::Paste {
-                region_rows: region.rows,
-                region_cols: region.cols,
-            },
-            committed,
-        );
-        committed
+        self.paste_area(region, clip)
     }
 
     /// 執行一次貼上（`p`／`P` 與 `.` 共用；ADR-0021）：呼叫端先用
@@ -3147,8 +3279,12 @@ impl AppState {
                 self.delete_col_at(self.cursor_col);
             }
             Repeat::Edit(edit) => self.repeat_edit(&edit),
-            Repeat::Fill { spec } => self.exec_bg(Some(&spec), None, false),
-            Repeat::Font { spec } => self.exec_fg(Some(&spec), None, false),
+            Repeat::FillColour { spec } => {
+                self.exec_bg(Some(&spec), None);
+            }
+            Repeat::FontColour { spec } => {
+                self.exec_fg(Some(&spec), None);
+            }
             Repeat::RangeEdit {
                 rows,
                 cols,
@@ -3582,22 +3718,20 @@ impl AppState {
         let row = self.cursor_row;
         let col = self.cursor_col;
         let committed = self.commit_cell(cell, drow, dcol);
-        if committed.pushed {
-            if loses_precision {
-                let stored = self.workbook().sheets[self.sheet()].get(row, col).value;
-                self.set_status(format!("精度損失：已存 {stored}（原 {text}）"));
-            }
-            self.remember(
-                Repeat::Edit(EditRepeat {
-                    text,
-                    drow,
-                    dcol,
-                    row,
-                    col,
-                }),
-                committed,
-            );
+        if committed.pushed && loses_precision {
+            let stored = self.workbook().sheets[self.sheet()].get(row, col).value;
+            self.set_status(format!("精度損失：已存 {stored}（原 {text}）"));
         }
+        self.record(
+            Some(Repeat::Edit(EditRepeat {
+                text,
+                drow,
+                dcol,
+                row,
+                col,
+            })),
+            committed,
+        );
         committed
     }
 
@@ -3770,13 +3904,13 @@ impl AppState {
         } else {
             Side::After
         };
-        self.remember(
-            Repeat::RangeEdit {
+        self.record(
+            Some(Repeat::RangeEdit {
                 rows,
                 cols,
                 text: inserted,
                 side,
-            },
+            }),
             committed,
         );
         committed
@@ -4606,9 +4740,9 @@ impl AppState {
                     StyleKind::Font
                 };
                 if rest.is_empty() {
-                    self.exec_style(kind, None, cmdline_bounds, false);
-                } else {
-                    self.exec_style(kind, Some(&rest), cmdline_bounds, true);
+                    self.exec_style(kind, None, cmdline_bounds);
+                } else if let Some(committed) = self.exec_style(kind, Some(&rest), cmdline_bounds) {
+                    self.record(Some(kind.repeat(&rest)), committed);
                 }
                 false
             }
@@ -4779,11 +4913,14 @@ impl AppState {
     /// [`AppState::go_absolute`]、`FirstG`／`FirstR`／`FirstC` 保留，其餘與
     /// 未映射鍵丟棄。
     ///
-    /// 可重播的變更在執行後經 [`AppState::remember`] 記錄（只有推入復原紀錄才
-    /// 更新）；`.` 由 [`AppState::repeat_last`] 在當前位置重播（ADR-0017）。
+    /// 重複形式由 [`NormalAction::repeat_form`] 在執行前算好，執行後連同
+    /// [`Commit`] 交給 [`AppState::record`]（ADR-0056）；`.` 由
+    /// [`AppState::repeat_last`] 在當前位置重播（ADR-0017）。
     fn dispatch_normal_action(&mut self, action: Option<NormalAction>) {
         let usage = action.map_or(CountUse::Discard, NormalAction::count_use);
         let count = self.prefix.resolve(usage);
+        let repeat = action.and_then(|action| action.repeat_form(self));
+        let mut commit = Commit::default();
         match action {
             Some(NormalAction::Move(dr, dc)) => {
                 self.move_cursor_repeat(dr, dc, count.unwrap_or(1));
@@ -4804,14 +4941,8 @@ impl AppState {
             Some(NormalAction::EnterVisual) => self.enter_visual(),
             Some(NormalAction::ExitVisual) => self.exit_visual(),
             Some(NormalAction::Yank) => self.yank(),
-            Some(NormalAction::Cut) => {
-                // `cut` 自己記錄選取尺寸（命令本身知道，重播走 `cut_range` 不再記錄）。
-                self.cut();
-            }
-            Some(NormalAction::Paste) => {
-                // `paste` 自己記錄貼上區域尺寸（命令本身知道；重播不再記錄）。
-                self.paste();
-            }
+            Some(NormalAction::Cut) => commit = self.cut(),
+            Some(NormalAction::Paste) => commit = self.paste(),
             Some(NormalAction::FillSelection) => {
                 // 填滿需要選取，只在 Normal 重播的 `.` 不得記住它（ADR-0017）。
                 let (top, left, bottom, right) = self.selection_footprint().bounds();
@@ -4819,14 +4950,7 @@ impl AppState {
             }
             Some(NormalAction::MergeSelection) => {
                 let (top, left, bottom, right) = self.selection_footprint().bounds();
-                let commit = self.merge_bounds((top, left, bottom, right));
-                self.remember(
-                    Repeat::Merge {
-                        rows: bottom - top + 1,
-                        cols: right - left + 1,
-                    },
-                    commit,
-                );
+                commit = self.merge_bounds((top, left, bottom, right));
             }
             Some(NormalAction::UnmergeAtCursor) => {
                 let bounds = (
@@ -4835,8 +4959,7 @@ impl AppState {
                     self.cursor_row,
                     self.cursor_col,
                 );
-                let commit = self.unmerge_bounds(bounds);
-                self.remember(Repeat::Unmerge { rows: 1, cols: 1 }, commit);
+                commit = self.unmerge_bounds(bounds);
             }
             Some(NormalAction::FirstR) => self.prefix.arm(PendingKey::R),
             Some(NormalAction::FirstC) => self.prefix.arm(PendingKey::C),
@@ -4844,22 +4967,10 @@ impl AppState {
             Some(NormalAction::FirstQuote) | Some(NormalAction::FirstBacktick) => {
                 self.prefix.arm(PendingKey::Jump)
             }
-            Some(NormalAction::WidenCol) => {
-                let commit = self.widen_col();
-                self.remember(Repeat::WidenCol, commit);
-            }
-            Some(NormalAction::NarrowCol) => {
-                let commit = self.narrow_col();
-                self.remember(Repeat::NarrowCol, commit);
-            }
-            Some(NormalAction::TallerRow) => {
-                let commit = self.taller_row();
-                self.remember(Repeat::TallerRow, commit);
-            }
-            Some(NormalAction::ShorterRow) => {
-                let commit = self.shorter_row();
-                self.remember(Repeat::ShorterRow, commit);
-            }
+            Some(NormalAction::WidenCol) => commit = self.widen_col(),
+            Some(NormalAction::NarrowCol) => commit = self.narrow_col(),
+            Some(NormalAction::TallerRow) => commit = self.taller_row(),
+            Some(NormalAction::ShorterRow) => commit = self.shorter_row(),
             Some(NormalAction::ToggleWrap) => self.toggle_wrap(),
             Some(NormalAction::EnterCommand) => self.enter_command(),
             Some(NormalAction::EnterSearch) => self.enter_search(),
@@ -4870,55 +4981,38 @@ impl AppState {
             Some(NormalAction::ToggleVim) => {}
             Some(NormalAction::Undo) => self.undo(),
             Some(NormalAction::Redo) => self.redo(),
-            Some(NormalAction::Repeat) => self.repeat_last(),
+            Some(NormalAction::RepeatLast) => self.repeat_last(),
             None => {}
         }
+        self.record(repeat, commit);
     }
-
     /// 套用第二鍵命令（`g`／`r`／`c`）：count 已由 [`NumericPrefix::resolve`] 消費。
+    /// 套用第二鍵命令（`g`／`r`／`c`）：count 已由 [`NumericPrefix::resolve`] 消費。
+    ///
+    /// 重複形式由 [`SecondKeyAction::repeat_form`] 在執行前算好，執行後交給
+    /// [`AppState::record`]（ADR-0056）。
     fn apply_second_key(&mut self, action: SecondKeyAction, count: Option<usize>) {
+        let repeat = action.repeat_form(self);
+        let mut commit = Commit::default();
         match action {
             SecondKeyAction::GoTop => self.go_absolute(false, count),
             SecondKeyAction::NextSheet => self.next_sheet(),
             SecondKeyAction::PrevSheet => self.prev_sheet(),
             SecondKeyAction::AutoFit => {
                 let (left, right) = self.autofit_target_bounds();
-                let commit = self.autofit_columns(left, right);
-                self.remember(
-                    Repeat::Autofit {
-                        cols: right - left + 1,
-                    },
-                    commit,
-                );
+                commit = self.autofit_columns(left, right);
             }
-            SecondKeyAction::InsertRowBefore => {
-                let commit = self.insert_row_side(Side::Before);
-                self.remember(Repeat::InsertRow { side: Side::Before }, commit);
-            }
-            SecondKeyAction::InsertRowAfter => {
-                let commit = self.insert_row_side(Side::After);
-                self.remember(Repeat::InsertRow { side: Side::After }, commit);
-            }
-            SecondKeyAction::DeleteRow => {
-                let commit = self.delete_row_at(self.cursor_row);
-                self.remember(Repeat::DeleteRow, commit);
-            }
-            SecondKeyAction::InsertColBefore => {
-                let commit = self.insert_col_side(Side::Before);
-                self.remember(Repeat::InsertCol { side: Side::Before }, commit);
-            }
-            SecondKeyAction::InsertColAfter => {
-                let commit = self.insert_col_side(Side::After);
-                self.remember(Repeat::InsertCol { side: Side::After }, commit);
-            }
-            SecondKeyAction::DeleteCol => {
-                let commit = self.delete_col_at(self.cursor_col);
-                self.remember(Repeat::DeleteCol, commit);
-            }
+            SecondKeyAction::InsertRowBefore => commit = self.insert_row_side(Side::Before),
+            SecondKeyAction::InsertRowAfter => commit = self.insert_row_side(Side::After),
+            SecondKeyAction::DeleteRow => commit = self.delete_row_at(self.cursor_row),
+            SecondKeyAction::InsertColBefore => commit = self.insert_col_side(Side::Before),
+            SecondKeyAction::InsertColAfter => commit = self.insert_col_side(Side::After),
+            SecondKeyAction::DeleteCol => commit = self.delete_col_at(self.cursor_col),
             // 書籤是導覽：不提交、不進 undo、不動未存檔變更（#195、ADR-0044 §4）。
             SecondKeyAction::SetMark(letter) => self.set_mark(letter),
             SecondKeyAction::JumpMark(letter) => self.jump_to_mark(letter),
         }
+        self.record(repeat, commit);
     }
 
     /// 處理單鍵；回傳 `true` 表示離開主迴圈（`:q`/`:wq`/`Ctrl-C`，裸 `q` 無動作）。

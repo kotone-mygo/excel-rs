@@ -285,7 +285,7 @@ fn dot_repeats_fg_on_the_current_selection() {
 
 #[test]
 fn a_noop_fg_still_becomes_the_replay_command() {
-    // 成功即記 Repeat::Font，即使目標已是同色；no-op 不推歷史。
+    // 成功即記 Repeat::FontColour，即使目標已是同色；no-op 不推歷史。
     let mut h = Harness::new(80, 20);
     h.state.place_cursor(0, 0);
     type_cmd(&mut h, "fg red");
