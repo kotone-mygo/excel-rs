@@ -1660,18 +1660,11 @@ impl AppState {
         }
     }
 
-    /// 剪下形式要記的尺寸：選取足跡，或「選取正好是一整塊合併」的錨點
-    /// 1×1——與 [`AppState::copy_bounds`] 的剪貼簿尺寸同一條規則
-    /// （ADR-0056）。
+    /// 剪下形式要記的尺寸：剪貼簿幾何（與 [`AppState::copy_bounds`] 同一條
+    /// 合併收斂規則；ADR-0056）。
     fn cut_form_size(&self) -> (usize, usize) {
-        let (top, left, bottom, right) = self.selection_footprint().bounds();
-        let rect = MergeRect::new(top, left, bottom, right);
-        let sheet = &self.workbook().sheets[self.sheet()];
-        if sheet.merges().contains(&rect) {
-            (1, 1)
-        } else {
-            (bottom - top + 1, right - left + 1)
-        }
+        let (top, left, bottom, right) = self.clip_rect(self.selection_footprint().bounds());
+        (bottom - top + 1, right - left + 1)
     }
 
     /// 貼上形式要記的目標尺寸：Visual 記選取、其餘記剪貼簿；沒有剪貼簿就
@@ -1993,6 +1986,20 @@ impl AppState {
     ///
     /// 回傳剪貼簿與「選取碰到合併」旗標；後者只供狀態列的「不含合併」尾註
     /// （剪貼簿本身不含任何合併資料）。
+    /// 剪貼簿幾何的矩形：選取正好是一整塊合併時收成錨點 1×1（#172）。
+    ///
+    /// `y`／`d` 的剪貼簿與 `.` 重播的剪下尺寸共用這一條規則，避免兩份各自
+    /// 演化（ADR-0056）。
+    fn clip_rect(&self, bounds: (usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+        let (top, left, bottom, right) = bounds;
+        let sheet = &self.workbook().sheets[self.sheet()];
+        let rect = MergeRect::new(top, left, bottom, right);
+        match sheet.merges().iter().find(|merge| **merge == rect) {
+            Some(merge) => (merge.top, merge.left, merge.top, merge.left),
+            None => bounds,
+        }
+    }
+
     fn copy_bounds(
         &self,
         top: usize,
@@ -2003,11 +2010,7 @@ impl AppState {
         let sheet = &self.workbook().sheets[self.sheet()];
         let bounds = MergeRect::new(top, left, bottom, right);
         let intersects = sheet.merges().iter().any(|merge| merge.intersects(&bounds));
-        let (top, left, bottom, right) = match sheet.merges().iter().find(|merge| **merge == bounds)
-        {
-            Some(merge) => (merge.top, merge.left, merge.top, merge.left),
-            None => (top, left, bottom, right),
-        };
+        let (top, left, bottom, right) = self.clip_rect((top, left, bottom, right));
         (sheet.copy_range(top, left, bottom, right), intersects)
     }
 
@@ -4986,7 +4989,7 @@ impl AppState {
         }
         self.record(repeat, commit);
     }
-    /// 套用第二鍵命令（`g`／`r`／`c`）：count 已由 [`NumericPrefix::resolve`] 消費。
+
     /// 套用第二鍵命令（`g`／`r`／`c`）：count 已由 [`NumericPrefix::resolve`] 消費。
     ///
     /// 重複形式由 [`SecondKeyAction::repeat_form`] 在執行前算好，執行後交給
