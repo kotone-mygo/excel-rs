@@ -66,6 +66,10 @@ Status: accepted（2026-11-17 定案；由 `/grill-with-docs` 對 2026-11-16 架
   就會造出「檔案存了但基準沒動」的狀態；`Ready` 只能由 `prepare` 產生，`execute`
   是唯一出口。
 
+（2026-11-24 修訂：ADR-0053 把「寫檔 → 清新目標 → 清舊目標」抽成 `WriteJob`，
+`execute` 與復原另存是它的兩個 adapter；`record_write` 仍在兩次清除之間，另存以
+「安裝新文件」代替 `record_write`。`Saved` 的兩個失敗事實改帶暫存檔路徑。）
+
 ### 3. writer 是值，`io` 自己守存檔格式
 
 - `io::Writer { Xlsx, Csv { sheet, convention } }` 定義在 `io`：依賴方向只有
@@ -92,6 +96,9 @@ Status: accepted（2026-11-17 定案；由 `/grill-with-docs` 對 2026-11-16 架
 CSV 沒有損失時仍然記下世代（今天的行為）：claim 發生在計算之前，內容一變才重新
 計算。
 
+（2026-11-24 修訂：ADR-0053 把第 2–3 步搬進 `WriteJob::for_path`；順序不變，另存
+也走同一個建構規則。`prepare` 只留目標解析、揭露與內容世代。）
+
 ### 5. 文案留在邊緣
 
 - `SaveRefusal`、`Loss`、`SourceDisclosure` 都是事實；三句重建文案與八句 CSV 文案
@@ -114,6 +121,9 @@ CSV 沒有損失時仍然記下世代（今天的行為）：claim 發生在計�
   app，且只在 `Wrote` 後（ADR-0040 §1：時鐘與工作階段記憶不是文件識別）。
 - `AppState::save()` 是旁路：它跳過揭露直接寫，並在 `record_write` 裡清掉來源事實。
   留著就是下一個靜默吞揭露的地方。
+
+（2026-11-24 修訂：復原另存自 ADR-0053 起走同一個寫出值，但仍不經 `prepare`／
+計畫；`:w` 的入口與 `SaveEdge` 不變。）
 
 ### 7. 行為凍結
 
@@ -158,6 +168,8 @@ CSV 沒有損失時仍然記下世代（今天的行為）：claim 發生在計�
 
 - 復原「另存」（`io::apply_recovery`）進計畫：它寫完就安裝成新文件，結算走
   `Install::saved_as`，沒有揭露序列。
+（2026-11-24 修訂：ADR-0053 讓另存接上 `WriteJob`，仍不進計畫；`io::apply_recovery`
+隨之退休。）
 - 自動暫存 tick 與其檔案命名（不是存檔）。
 - `:new`／啟動缺檔的 admission（`admission::Refusal` 不動）。
 - 新的存檔格式、匯出、`++enc` 以外的選項。
