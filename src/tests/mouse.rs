@@ -283,9 +283,12 @@ fn insert_entry_restores_follow_after_horizontal_free_scroll() {
         text.contains("0123456789AB"),
         "A1 must show the editing head:\n{text}"
     );
-    assert!(
-        !text.contains("CDEFGHIJKL"),
-        "the first visible empty column must not show the model tail:\n{text}"
+    // 編輯窗格把緩衝鋪過整列（ADR-0058）：字只出現一次，不會既有模型續段又有
+    // 窗格切片。
+    assert_eq!(
+        text.matches("0123456789AB").count(),
+        1,
+        "the buffer must render once, not model-then-pane:\n{text}"
     );
 }
 

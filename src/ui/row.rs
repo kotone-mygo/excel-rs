@@ -1,17 +1,17 @@
 //! 一列在畫面上要顯示的文字：離屏前綴、溢出切片、折行截斷（ADR-0030）。
 //!
 //! `ui::draw` 每幀建一次 [`RowDisplay`]，逐列取回每個可見欄（凍結欄 + 可捲動
-//! 欄）的最終文字；`draw` 只留樣式、表格與模式覆蓋（游標 paint 渲染、範圍編輯
+//! 欄）的最終文字；`draw` 只留樣式、表格與模式覆蓋（窗格覆蓋、範圍編輯
 //! 預覽），並在兩段之間插入分割線欄。視窗、欄寬預算、可見行預算、顯示列高與
 //! 折行文字仍由 [`crate::ui::viewport::derive`] 每幀推導（ADR-0011），本模組只
 //! 做「取切片、截斷、串接」，不重算折行、不動 model。
 //!
-//! 依賴方向：`ui::row` 只依 `model`、`editor` 的 `Paint`、共用 `text` 與
-//! `ui::viewport` 的切片型別，不依 `app`。
+//! 依賴方向：`ui::row` 只依 `model`、共用 `text` 與 `ui::viewport` 的切片
+//! 型別，不依 `app`。編輯中的窗格（ADR-0058）在 `ui::draw` 逐列覆蓋，本模組
+//! 不認識編輯器。
 
 use std::ops::Range;
 
-use crate::editor::Paint;
 use crate::model::{DEFAULT_COL_WIDTH, MAX_COLS, MergeRect, Worksheet};
 use crate::text::{display_width, split_at_display_width};
 
@@ -21,7 +21,7 @@ use super::viewport::{Slice, painted_end};
 /// 當幀的列顯示推導器：每幀建一次，逐列取文字。
 ///
 /// 每幀只推導一次的輸入都在 [`RowDisplay::new`] 結算：可見欄範圍
-/// （[`RowDisplay::cols`]）、溢出掃描的左下界（#118）與呼叫端給的編輯格 paint。
+/// （[`RowDisplay::cols`]）與溢出掃描的左下界（#118）。
 pub struct RowDisplay<'a> {
     /// 作用中工作表。
     sheet: &'a Worksheet,
@@ -29,10 +29,10 @@ pub struct RowDisplay<'a> {
     slice: &'a Slice,
     /// 格游標（列、欄）。
     cursor: (usize, usize),
+    /// 游標格是否正在編輯（Insert）：編輯格的字由窗格畫，自己不參與逐欄組字。
+    editing: bool,
     /// Visual 選取矩形（上、左、下、右；含作用格），`None` 表示沒有選取。
     selection: Option<(usize, usize, usize, usize)>,
-    /// 編輯列的 paint（僅游標列在切片內且 Insert 時為 `Some`）。
-    paint: Option<&'a Paint>,
     /// 實際繪製的凍結欄範圍（`0..frozen_cols`；無凍結或尾端被裁時可空）。
     frozen_cols: Range<usize>,
     /// 可捲動段前綴的硬邊界（設定的凍結欄數）。
@@ -49,14 +49,12 @@ pub struct RowDisplay<'a> {
 impl<'a> RowDisplay<'a> {
     /// 由當幀切片與作用中事實建推導器。
     ///
-    /// `paint` 由呼叫端每幀算一次（與游標格繪製共用同一份結果）；本模組不碰
-    /// 編輯器，只拿它的截斷頭當編輯格的溢出輸入。
     pub fn new(
         sheet: &'a Worksheet,
         slice: &'a Slice,
         cursor: (usize, usize),
+        editing: bool,
         selection: Option<(usize, usize, usize, usize)>,
-        paint: Option<&'a Paint>,
     ) -> RowDisplay<'a> {
         let left = slice.viewport.left;
         let frozen_cols = 0..slice.viewport.frozen_cols.min(MAX_COLS);
@@ -72,8 +70,8 @@ impl<'a> RowDisplay<'a> {
             sheet,
             slice,
             cursor,
+            editing,
             selection,
-            paint,
             frozen_cols,
             frozen_floor,
             cols,
@@ -97,8 +95,7 @@ impl<'a> RowDisplay<'a> {
     ///
     /// 長度與順序對齊「凍結欄 + 可捲動欄」的串接；呼叫端在兩段之間插入分割
     /// 線格。折行列取前 `height` 行、以 `\n` 串接；非折行列走離屏前綴＋溢出
-    /// 顯示。編輯游標格回傳 paint 的截斷頭（供溢出長度計算），繪製仍由呼叫端
-    /// 換成 paint 的可見硬行。
+    /// 顯示。編輯中的窗格覆蓋由呼叫端逐列處理（ADR-0058），本模組照常組字。
     pub fn row(&self, offset: usize) -> Vec<String> {
         let layout = &self.slice.rows[offset];
         let row = self.slice.viewport.top + offset;
@@ -166,8 +163,6 @@ impl<'a> RowDisplay<'a> {
             actives.push(active);
         }
         for col in cols.clone() {
-            // 編輯中游標格以 paint 的截斷頭參與溢出長度計算（格內捲動：不外溢），
-            // 繪製時再換為 paint 的可見硬行。
             let text = self.display_text(row, col);
             debug_assert!(
                 !text.contains('\n'),
@@ -190,15 +185,13 @@ impl<'a> RowDisplay<'a> {
         spill_row_display(&texts, &widths, &actives, &members).split_off(prefix_len)
     }
 
-    /// 本列某格的顯示來源：編輯中游標格取 paint 截斷頭，其餘取模型顯示文字。
+    /// 本列某格的顯示來源：模型的顯示文字。
     ///
-    /// 可見欄與離屏前綴共用同一份規則（#133）：編輯格在視窗左側外時，若
-    /// 前綴改讀模型文字，可見空欄會顯示模型續段，與可見編輯格的行為不一致。
+    /// 編輯中的游標格回空字串：它的字由窗格（ADR-0058）逐列畫，若照模型原文
+    /// 組字，超出窗格範圍的續段（尤其是文字沒碰到的右鄰）會露出已確認的內容。
     fn display_text(&self, row: usize, col: usize) -> String {
-        if (row, col) == self.cursor
-            && let Some(paint) = self.paint
-        {
-            return paint.head.clone();
+        if self.editing && (row, col) == self.cursor {
+            return String::new();
         }
         cell_text(&self.sheet.get(row, col))
     }
@@ -447,22 +440,6 @@ mod tests {
         ws.used_range().map(|(_, left, _, _)| left)
     }
 
-    /// 超寬來源 A1 與編輯截斷頭 `hi`：兩條編輯格溢出測試共用（#133）。
-    fn wide_source_with_edit_head() -> (Worksheet, Paint) {
-        let mut ws = Worksheet::new("S");
-        ws.set(
-            0,
-            0,
-            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        )
-        .unwrap();
-        let paint = Paint {
-            head: "hi".to_string(),
-            lines: Vec::new(),
-        };
-        (ws, paint)
-    }
-
     #[test]
     fn prefix_middle_slice_uses_absolute_positions() {
         let mut ws = Worksheet::new("S");
@@ -474,7 +451,7 @@ mod tests {
         .unwrap();
         // 來源 A 欄在左緣外、B 欄空；可見從 C 起，C 應是絕對位置的中間切片。
         let slice = flat(0, 2, 4, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
         assert_eq!(
             out,
             vec![
@@ -500,7 +477,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 2, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
         assert_eq!(out, vec![String::new(), String::new(), String::new()]);
     }
 
@@ -515,11 +492,32 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 2, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (0, 0), false, None).row(0);
         assert_eq!(
             out,
             vec!["OPQRSTUVWXYZ".to_string(), String::new(), String::new()]
         );
+    }
+
+    #[test]
+    fn editing_cell_composes_to_empty_and_never_spills() {
+        // Insert 中游標格的字由窗格畫（ADR-0058）：這裡回空字串，模型的原文
+        // 不得從窗格蓋不到的地方（文字沒碰到的右鄰）溢出去。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 0, 3, 1);
+        let out = RowDisplay::new(&ws, &slice, (0, 0), true, None).row(0);
+        assert_eq!(out, vec![String::new(); 3]);
+
+        // 右鄰自己的內容照常顯示（窗格沒碰到它）。
+        ws.set(0, 1, Cell::from_input("keep")).unwrap();
+        let out = RowDisplay::new(&ws, &slice, (0, 0), true, None).row(0);
+        assert_eq!(out[1], "keep");
     }
 
     #[test]
@@ -533,7 +531,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 0, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (0, 0), false, None).row(0);
         assert_eq!(
             out,
             vec![
@@ -555,7 +553,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 2, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 1), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (0, 1), false, None).row(0);
         assert_eq!(out, vec![String::new(), String::new(), String::new()]);
     }
 
@@ -565,23 +563,11 @@ mod tests {
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("123456789012")).unwrap();
         let slice = flat(0, 0, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (2, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (2, 0), false, None).row(0);
         assert_eq!(
             out,
             vec!["123456789012".to_string(), String::new(), String::new()]
         );
-    }
-
-    #[test]
-    fn editing_head_replaces_model_text() {
-        // 編輯格以 paint 截斷頭參與溢出，模型原文不外溢。
-        let (ws, paint) = wide_source_with_edit_head();
-        let slice = flat(0, 0, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
-        assert_eq!(out, vec!["hi".to_string(), String::new(), String::new()]);
-        // 對照：沒有 paint 時模型文字照常溢出。
-        let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
-        assert_eq!(spilled[1], "CDEFGHIJKLMN");
     }
 
     #[test]
@@ -597,7 +583,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 2, 2, 2, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
         assert_eq!(
             out,
             vec![
@@ -609,7 +595,7 @@ mod tests {
         );
         // 對照：同樣四欄但不凍結時，A 會一路溢出到 C、D。
         let plain = flat(0, 0, 4, 1);
-        let spilled = RowDisplay::new(&ws, &plain, (9, 0), None, None).row(0);
+        let spilled = RowDisplay::new(&ws, &plain, (9, 0), false, None).row(0);
         assert_eq!(
             spilled[2], "OPQRSTUVWXYZ",
             "without a divider the spill goes on"
@@ -629,7 +615,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 3, 2, 2, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
         assert_eq!(
             out,
             vec![
@@ -653,7 +639,7 @@ mod tests {
                 Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
             )
             .unwrap();
-        let out = RowDisplay::new(&frozen_source, &slice, (9, 0), None, None).row(0);
+        let out = RowDisplay::new(&frozen_source, &slice, (9, 0), false, None).row(0);
         assert_eq!(
             out,
             vec![
@@ -678,7 +664,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 2, 2, 1, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
         assert_eq!(
             out,
             vec![String::new(), String::new(), String::new()],
@@ -693,21 +679,8 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 3, 2, 0, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
         assert_eq!(out[0], "CDEFGHIJKLMN", "hidden scrollable C still feeds D");
-    }
-
-    #[test]
-    fn offscreen_editing_cursor_prefix_uses_paint_head() {
-        // 游標格捲出左緣且正在編輯（#133）：離屏前綴也取 paint 截斷頭，
-        // 模型原文不得從編輯格溢進可見空欄。
-        let (ws, paint) = wide_source_with_edit_head();
-        let slice = flat(0, 2, 4, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), None, Some(&paint)).row(0);
-        assert_eq!(out, vec![String::new(); 4]);
-        // 對照：沒有 paint 時模型文字仍會越過左緣溢進 C 欄。
-        let spilled = RowDisplay::new(&ws, &slice, (0, 0), None, None).row(0);
-        assert_eq!(spilled[0], "OPQRSTUVWXYZ");
     }
 
     #[test]
@@ -739,7 +712,7 @@ mod tests {
                 ]),
             }],
         };
-        let out = RowDisplay::new(&ws, &slice, (9, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
         assert_eq!(
             out,
             vec!["a\nb".to_string(), "d".to_string(), String::new()]
@@ -756,7 +729,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 0, 2, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
         assert_eq!(
             out,
             vec!["0123456789AB".to_string(), "CDEFGHIJKLMN".to_string()]
@@ -772,7 +745,7 @@ mod tests {
             ws.set_col_width(col, 5).unwrap();
         }
         let slice = flat(0, 1, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), None, None).row(0);
+        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
         assert_eq!(
             out,
             vec!["測試".to_string(), "長文".to_string(), "本內".to_string()]
@@ -783,7 +756,7 @@ mod tests {
     fn cols_is_the_clamped_visible_range() {
         let ws = Worksheet::new("S");
         let slice = flat(0, MAX_COLS - 2, 8, 0);
-        let display = RowDisplay::new(&ws, &slice, (0, 0), None, None);
+        let display = RowDisplay::new(&ws, &slice, (0, 0), false, None);
         assert_eq!(display.cols(), (MAX_COLS - 2)..MAX_COLS);
     }
 

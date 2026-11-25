@@ -9,6 +9,7 @@
 //! [`OverlayRender`]）定義在本層，`overlay` 模組單向取用，`ui` 不依賴
 //! `overlay`（ADR-0051 §4）。
 
+pub mod pane;
 pub mod row;
 pub mod viewport;
 
@@ -21,12 +22,13 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{CursorCell, Editor, Paint, compose};
-use crate::model::{Cell as ModelCell, Fill, FontColour, MergeRect, Workbook, col_name};
+use crate::editor::{Editor, compose};
+use crate::model::{Cell as ModelCell, Fill, FontColour, MergeRect, Workbook, Worksheet, col_name};
 use crate::selection::SelectionFootprint;
 use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
 
+use self::pane::PaneSlices;
 use self::viewport::{COLUMN_SPACING, Slice};
 
 /// 行首欄寬（列號欄，`Table` 第一欄 `Length(5)`）。
@@ -38,7 +40,8 @@ pub const DIVIDER_W: u16 = 1;
 /// 固定開銷（行首欄 + 外框）。
 pub const GRID_OVERHEAD_W: u16 = ROW_HEADER_W + TABLE_BORDER_W;
 
-/// 硬換行佔位字形：作用格的 paint 與範圍編輯的單列預覽共用（顯示寬 1）。
+/// 硬換行佔位字形：範圍編輯的單列預覽使用（顯示寬 1）。Edit 的 `⏎` 佔位
+/// 已由 ADR-0058 退場。
 const BREAK_GLYPH: &str = "⏎";
 
 /// 凍結分割線字形（#198）：垂直線、水平線、交角。
@@ -155,6 +158,8 @@ pub struct RenderState<'a> {
     pub hint_line: String,
     /// 當幀視窗與列切片（由 `app` 每幀推導一次，ADR-0011）。
     pub slice: &'a Slice,
+    /// 自動換行（`W`）；決定編輯窗格的寬度（ADR-0058 §2）。
+    pub wrap: bool,
     /// Insert 編輯器（`mode == Insert` 時 `Some`，否則 `None`）。
     pub editor: Option<&'a Editor>,
     /// 範圍編輯矩形（上、左、下、右；`mode == Insert` 且有範圍時 `Some`，#110 預覽用）。
@@ -168,7 +173,7 @@ pub struct RenderState<'a> {
     /// 要畫出來的命中格（列主序；由 `app` 快取，#162；Esc 清除後給空，#202）。
     ///
     /// `ui` 只對視窗內命中格套用底色；集合本身不在此重算，也不改寬度、
-    /// 溢出顯示、自動換行或格內捲動。
+    /// 溢出顯示、自動換行或編輯窗格。
     pub hits: &'a [(usize, usize)],
     /// 未存檔變更（狀態列尾 ` [+]` 標記）。
     pub unsaved: bool,
@@ -235,7 +240,7 @@ fn cursor_line(
 
 /// 命令列／搜尋列的游標文字：游標處反白（原型已驗證做法）。
 ///
-/// Insert 編輯格的游標改由編輯器的 paint 結果繪製（`paint_text`），本函式
+/// Insert edit 的游標改由編輯窗格繪製（`pane_caret_text`），本函式
 /// 只剩命令列／搜尋狀態列使用。
 pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> {
     use ratatui::style::{Color, Style};
@@ -259,39 +264,30 @@ pub fn edit_line(chars: &[char], cursor: usize) -> ratatui::text::Line<'static> 
     cursor_line(&before, cell, &after)
 }
 
-/// 編輯器 paint → ratatui 文字：非游標行原樣；游標行拆成
-/// 「前段、反白游標格、後段」。反白游標格是字元、文末反白空白或硬換行 `⏎`。
-fn paint_text(paint: &Paint) -> ratatui::text::Text<'static> {
+/// 窗格欄在一個繪製列上的文字：文字游標所在的字元畫成反白塊（文末則畫
+/// 反白空白），其餘畫面列原樣。
+fn pane_caret_text(lines: &[String], line: usize, col: usize) -> ratatui::text::Text<'static> {
     use ratatui::style::{Color, Style};
     use ratatui::text::{Line, Span, Text};
 
     let reverse = Style::default().bg(Color::White).fg(Color::Black);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(paint.lines.len());
-    for line in &paint.lines {
-        match &line.cursor {
-            None => lines.push(Line::raw(line.text.clone())),
-            Some(CursorCell::Char(i)) => {
-                let before: String = line.text.chars().take(*i).collect();
-                let mut rest = line.text.chars().skip(*i);
-                let cell = match rest.next() {
-                    Some(ch) => Span::styled(ch.to_string(), reverse),
-                    // 游標在該行最後一字之後：畫反白空白（文末）。
-                    None => Span::styled(" ".to_string(), Style::default().bg(Color::White)),
-                };
-                let after: String = rest.collect();
-                lines.push(cursor_line(&before, cell, &after));
-            }
-            Some(CursorCell::Break) => {
-                // 編輯器已為它保留 1 格寬度（`hard_break_glyph_is_one_cell_wide`）。
-                lines.push(cursor_line(
-                    &line.text,
-                    Span::styled(BREAK_GLYPH.to_string(), reverse),
-                    "",
-                ));
-            }
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+    for (index, text) in lines.iter().enumerate() {
+        if index != line {
+            out.push(Line::raw(text.clone()));
+            continue;
         }
+        let before: String = text.chars().take(col).collect();
+        let mut rest = text.chars().skip(col);
+        let cell = match rest.next() {
+            Some(ch) => Span::styled(ch.to_string(), reverse),
+            // 游標在該行最後一字之後：畫反白空白（文末）。
+            None => Span::styled(" ".to_string(), Style::default().bg(Color::White)),
+        };
+        let after: String = rest.collect();
+        out.push(cursor_line(&before, cell, &after));
     }
-    Text::from(lines)
+    Text::from(out)
 }
 
 /// 字串版硬行切分（保留尾端空行），供折行與自動適寬共用。
@@ -397,6 +393,104 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     }
 }
 
+/// 當幀編輯窗格的幾何：可見欄槽位範圍、各欄寬、繪製列範圍與高度（ADR-0058）。
+struct PaneGeometry {
+    /// 窗格覆蓋的可見欄槽位範圍（對齊 `visible_cols` 的索引）。
+    cols: std::ops::Range<usize>,
+    /// 窗格各欄的顯示寬，左到右。
+    widths: Vec<u16>,
+    /// 窗格第一條畫面列所在的繪製列 offset。
+    row_start: usize,
+    /// 窗格最後一列的下一列 offset（同一段）。
+    row_end: usize,
+    /// 窗格高度（還能畫幾條畫面列；見下方預算說明）。
+    height: usize,
+    /// 窗格寬（顯示欄數）。
+    width: usize,
+}
+
+/// 由當幀切片、游標與換行設定推導編輯窗格幾何（ADR-0058 §2、§6）。
+///
+/// 欄：`W` 關閉時從編輯欄鋪到同一段的可見右緣；`W` 開啟或範圍編輯的作用格
+/// 只到該格（合併錨點為整個區域）的右緣。列：一律到同一段的最後一條畫面列，
+/// 範圍編輯的作用格只佔本列（預覽不參與版面，ADR-0023）。
+/// 游標列或游標欄不在當幀切片裡時回 `None`（防禦：`app` 保證跟隨）。
+fn pane_geometry(
+    sheet: &Worksheet,
+    slice: &Slice,
+    cursor: (usize, usize),
+    wrap: bool,
+    range_edit: bool,
+    visible_cols: &[usize],
+) -> Option<PaneGeometry> {
+    use std::ops::Range;
+
+    let (row, col) = cursor;
+    let frozen_rows = slice.frozen.len();
+    let frozen_cols = slice.viewport.frozen_cols;
+    let mut row_start = None;
+    for offset in 0..slice.data_row_count() {
+        let drawn = slice.data_row(offset)?;
+        if drawn.row == row && drawn.frozen == (row < frozen_rows) {
+            row_start = Some(offset);
+            break;
+        }
+    }
+    let row_start = row_start?;
+    // 向右：換行格與範圍編輯的作用格都只到本格（矩形內其他格的預覽不被蓋掉，
+    // ADR-0023）；其餘鋪到同一段的可見右緣。向下：範圍編輯只佔本列（版面不動），
+    // 其餘到同一段的最後一條畫面列。
+    let row_end = if range_edit {
+        row_start + 1
+    } else if row < frozen_rows {
+        frozen_rows
+    } else {
+        slice.data_row_count()
+    };
+    // 窗格高度是「還能畫幾條畫面列」，不是各列列高相加：列高各自封頂在行預算，
+    // 相加可能超過畫面（矮終端時 ratatui 只畫得下前面幾條）。可捲動段的預算
+    // 是 `viewport.lines` 扣掉上方已用掉的列；凍結段沒有同一份預算，取列高和。
+    let rows_from_start = (row_start..row_end)
+        .filter_map(|offset| slice.data_row(offset).map(|drawn| drawn.layout.height));
+    let sum_from_start = rows_from_start.sum::<usize>().max(1);
+    let height = if row < frozen_rows {
+        sum_from_start
+    } else {
+        let above: usize = (frozen_rows..row_start)
+            .filter_map(|offset| slice.data_row(offset).map(|drawn| drawn.layout.height))
+            .sum();
+        sum_from_start.min(slice.viewport.lines.saturating_sub(above).max(1))
+    };
+    let first = visible_cols.iter().position(|&c| c == col)?;
+    let segment_end = if col < frozen_cols {
+        frozen_cols.min(visible_cols.len())
+    } else {
+        visible_cols.len()
+    };
+    let end = if wrap || range_edit {
+        let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
+        visible_cols[first..segment_end]
+            .iter()
+            .position(|&c| c > right)
+            .map_or(segment_end, |index| first + index)
+    } else {
+        segment_end
+    };
+    let widths: Vec<u16> = visible_cols[first..end]
+        .iter()
+        .map(|&c| sheet.col_width(c))
+        .collect();
+    let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
+    Some(PaneGeometry {
+        cols: Range { start: first, end },
+        widths,
+        row_start,
+        row_end,
+        height,
+        width,
+    })
+}
+
 /// grid 與狀態列（一般畫面）；覆蓋層由 [`draw`] 在其上疊加。
 fn draw_main(frame: &mut Frame, state: &RenderState) {
     let area = frame.area();
@@ -406,8 +500,6 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         .sheet
         .min(state.workbook.sheets.len().saturating_sub(1));
     // 視窗與列切片由 `app` 每幀推導一次（ADR-0011）；此處只畫，不重算、不夾取。
-    let viewport = state.slice.viewport;
-    let top = viewport.top;
     let sheet = &state.workbook.sheets[si];
     let sheet_total = state.workbook.sheet_count();
     let sheet_name: &str = state
@@ -433,23 +525,13 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         })
     });
 
-    // 編輯列的 paint 每幀只算一次：列的溢出長度（head）與格內繪製共用同一份。
-    let paint = state.editor.and_then(|editor| {
-        let height = if state.cursor_row < viewport.frozen_rows {
-            state.slice.frozen.get(state.cursor_row)?.height
-        } else {
-            let offset = state.cursor_row.checked_sub(top)?;
-            state.slice.rows.get(offset)?.height
-        };
-        Some(editor.paint(sheet.col_width(state.cursor_col) as usize, height))
-    });
     // 每列顯示文字由 `ui::row` 每幀推導一次（ADR-0030）；本層只做樣式與模式覆蓋。
     let display = row::RowDisplay::new(
         sheet,
         state.slice,
         (state.cursor_row, state.cursor_col),
+        state.editor.is_some(),
         Some(state.footprint.bounds()),
-        paint.as_ref(),
     );
     let frozen_cols = display.frozen_cols();
     let cols = display.cols();
@@ -457,6 +539,25 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     let frozen_len = frozen_cols.len();
     // 可見欄的串接順序：凍結欄、分割線欄、可捲動欄（2×2 由串接自然形成）。
     let visible_cols: Vec<usize> = frozen_cols.chain(cols).collect();
+
+    // 編輯窗格（ADR-0058）：寬度看換行設定、範圍到編輯格所在的段；每幀算一次。
+    let pane_geom = state.editor.and_then(|_| {
+        pane_geometry(
+            sheet,
+            state.slice,
+            (state.cursor_row, state.cursor_col),
+            state.wrap,
+            state.range_edit.is_some(),
+            &visible_cols,
+        )
+    });
+    let pane_slices = match (&pane_geom, state.editor) {
+        (Some(geom), Some(editor)) => Some(PaneSlices::new(
+            &editor.paint(geom.width, geom.height),
+            &geom.widths,
+        )),
+        _ => None,
+    };
 
     let mut header = vec![CellWidget::from("")];
     for (index, c) in visible_cols.iter().copied().enumerate() {
@@ -484,6 +585,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     let frozen_rows = state.slice.frozen.len();
     let has_row_divider = state.slice.has_row_divider();
     let data_rows = state.slice.data_row_count();
+    let mut pane_line = 0usize;
     for offset in 0..data_rows {
         if has_row_divider && offset == frozen_rows {
             table_rows.push(divider_row());
@@ -500,6 +602,22 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             display.frozen_row(offset)
         } else {
             display.row(offset - frozen_rows)
+        };
+        // 窗格覆蓋本列嗎：列在窗格範圍內，而且還有窗格行可放（ADR-0058）。
+        // `reach` 是這幾條畫面列蓋到的欄數：文字沒碰到的欄看得到自己的內容。
+        let (covered, reach) = match (&pane_slices, &pane_geom) {
+            (Some(slices), Some(geom)) => {
+                let covered = offset >= geom.row_start
+                    && offset < geom.row_end
+                    && pane_line < slices.line_count();
+                let reach = if covered {
+                    slices.reach(pane_line, h)
+                } else {
+                    0
+                };
+                (covered, reach)
+            }
+            _ => (false, 0),
         };
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
@@ -538,7 +656,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             // 改用屬性提示，前景仍是格自己的字色／自動前景。沒有樣式的格維持
             // 既有樣式（游標藍底、選取黃底、命中綠底）。
             //
-            // Insert 的編輯格例外：文字游標由編輯器的 paint 畫成白底方塊，
+            // Insert 的編輯格例外：文字游標由編輯窗格畫成白底方塊，
             // 有樣式的格若再套整格提示，REVERSED 會把方塊變成黑底、和反轉後
             // 的底色一起消失；BOLD／UNDERLINED 也會替整個編輯格加底線。編輯格
             // 因此只留格自己的底色與字色（游標塊自己的前景優先）。
@@ -565,12 +683,24 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                     style.bg(SEARCH_HIT_BG).fg(SEARCH_HIT_FG)
                 };
             }
-            // Insert 編輯格：垂直窗、逐硬行捲動與反白游標格全部取自 paint。
-            if at_cursor
-                && editing_row
-                && let Some(paint) = paint.as_ref()
+            // 編輯窗格（ADR-0058）：窗格覆蓋的畫面列改由窗格切片組字——被蓋住
+            // 的格不得露出自己的內容；文字游標落在文字真正的螢幕位置。
+            if let (Some(slices), Some(geom)) = (&pane_slices, &pane_geom)
+                && covered
+                && index >= geom.cols.start
+                && index - geom.cols.start < reach
             {
-                cells.push(CellWidget::from(paint_text(paint)).style(style));
+                let slot = index - geom.cols.start;
+                let lines = slices.column_lines(pane_line, h, slot);
+                let caret = slices.cursor().and_then(|(line, caret_slot, col)| {
+                    (caret_slot == slot && (pane_line..pane_line + h).contains(&line))
+                        .then(|| (line - pane_line, col))
+                });
+                let widget = match caret {
+                    Some((line, col)) => CellWidget::from(pane_caret_text(&lines, line, col)),
+                    None => CellWidget::from(lines.join("\n")),
+                };
+                cells.push(widget.style(style));
                 continue;
             }
             // 範圍編輯預覽（#110）：矩形內非作用格改顯示確認後會寫進去的原始
@@ -595,6 +725,9 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 continue;
             }
             cells.push(CellWidget::from(text).style(style));
+        }
+        if covered {
+            pane_line += h;
         }
         table_rows.push(Row::new(cells).height(h as u16));
     }
@@ -1469,71 +1602,42 @@ mod tests {
     }
 
     #[test]
-    fn paint_converts_to_plain_and_reverse_video_lines() {
-        use crate::editor::{CursorCell, Paint, PaintLine};
+    fn pane_caret_text_styles_only_the_cursor_cell() {
         use ratatui::style::{Color, Style};
 
-        let paint = Paint {
-            head: String::new(),
-            lines: vec![
-                PaintLine {
-                    text: "plain".to_string(),
-                    cursor: None,
-                },
-                PaintLine {
-                    text: "hello".to_string(),
-                    cursor: Some(CursorCell::Char(2)),
-                },
-                PaintLine {
-                    text: "abc".to_string(),
-                    cursor: Some(CursorCell::Char(3)),
-                },
-                PaintLine {
-                    text: "line".to_string(),
-                    cursor: Some(CursorCell::Break),
-                },
-                PaintLine {
-                    text: String::new(),
-                    cursor: Some(CursorCell::Char(0)),
-                },
-            ],
-        };
-        let text = paint_text(&paint);
-        assert_eq!(text.lines.len(), paint.lines.len());
+        let lines = vec![
+            "plain".to_string(),
+            "hello".to_string(),
+            "abc".to_string(),
+            String::new(),
+        ];
         let styled = Style::default().bg(Color::White).fg(Color::Black);
 
-        // 非游標行原樣輸出。
+        // 游標在中段：前段、反白字元、後段；其他列原樣輸出。
+        let text = pane_caret_text(&lines, 1, 2);
+        assert_eq!(text.lines.len(), lines.len());
         let spans = &text.lines[0].spans;
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].content.as_ref(), "plain");
         assert_eq!(spans[0].style, Style::default());
-
-        // 行中游標：前段、反白字元、後段。
         let spans = &text.lines[1].spans;
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0].content.as_ref(), "he");
-        assert_eq!(spans[0].style, Style::default());
         assert_eq!(spans[1].content.as_ref(), "l");
         assert_eq!(spans[1].style, styled);
         assert_eq!(spans[2].content.as_ref(), "lo");
-        assert_eq!(spans[2].style, Style::default());
 
         // 文末游標：反白空白（不帶前景色）。
+        let text = pane_caret_text(&lines, 2, 3);
         let spans = &text.lines[2].spans;
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].content.as_ref(), "abc");
         assert_eq!(spans[1].content.as_ref(), " ");
         assert_eq!(spans[1].style, Style::default().bg(Color::White));
 
-        // 硬換行：反白 `⏎` 接在可見行文字之後。
-        let spans = &text.lines[3].spans;
-        assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].content.as_ref(), "line");
-        assert_eq!(spans[1].content.as_ref(), "⏎");
-        assert_eq!(spans[1].style, styled);
-
         // 空行游標：只有反白空白。
-        let spans = &text.lines[4].spans;
+        let text = pane_caret_text(&lines, 3, 0);
+        let spans = &text.lines[3].spans;
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].content.as_ref(), " ");
         assert_eq!(spans[0].style, Style::default().bg(Color::White));

@@ -5906,6 +5906,7 @@ impl AppState {
             formula_line: self.formula_line_text(),
             hint_line: self.hint_line_text(),
             slice: &slice,
+            wrap: self.wrap_enabled,
             editor: self.editor.as_ref(),
             range_edit: self
                 .range_edit

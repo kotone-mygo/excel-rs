@@ -46,6 +46,35 @@ pub(crate) fn split_at_display_width(s: &str, max_width: usize) -> (String, Stri
     }
 }
 
+/// 一條硬行依顯示寬折成多條字串；寬字不切半、寬 0 原樣一條。
+///
+/// `wrap_cell_text`（`ui::viewport`）與編輯窗格（`editor`）共用這一條：折行的
+/// 語意只能有一份（ADR-0058）。
+pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut rest = text.to_string();
+    while !rest.is_empty() {
+        let (head, tail) = split_at_display_width(&rest, width);
+        if head.is_empty() {
+            // 行首放不下寬字：整字成行，保證進展。
+            let ch = rest.chars().next().expect("non-empty rest has a char");
+            let len = ch.len_utf8();
+            lines.push(rest[..len].to_string());
+            rest = rest[len..].to_string();
+        } else {
+            lines.push(head);
+            rest = tail;
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

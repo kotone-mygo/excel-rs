@@ -768,24 +768,19 @@ fn editing_a_multi_row_merge_anchor_suspends_cross_row_display() {
         y2 + 1,
         "covered rows keep the ordinary W-on measurement (one line)"
     );
-    let (ax, _) = screen_cell(&h, "A", "2");
-    let (bx, _) = screen_cell(&h, "B", "2");
-    for y in y2..=y3 {
-        for x in [ax, bx] {
-            assert_eq!(
-                h.terminal.backend().buffer()[(x, y)].symbol(),
-                " ",
-                "covered row line y={y} must stay blank"
-            );
-        }
-    }
+    // 版面暫停（每列一列高），但顯示由編輯窗格負責（ADR-0058）：折行的續行
+    // 蓋過覆蓋列，看起來和穩定狀態的跨列分配一樣，只是來源是窗格。
     assert!(
         screen_row(&h, y1).contains("0123456789AB"),
         "the anchor row shows the edit buffer"
     );
     assert!(
-        !h.buffer_text().contains("CDEFGHIJKLMN"),
-        "the stable band slices are gone while editing"
+        screen_row(&h, y2).contains("CDEFGHIJKLMN"),
+        "the wrapped buffer continues over the first covered row"
+    );
+    assert!(
+        screen_row(&h, y3).contains("OPQRSTUV"),
+        "and over the second covered row"
     );
 
     h.press_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -833,9 +828,16 @@ fn confirming_a_multi_row_merge_edit_restores_cross_row_allocation() {
     }
     h.paste(text);
     h.render();
+    // 編輯中的顯示由編輯窗格負責（ADR-0058）：文字折在錨點列自己的列高裡，
+    // 覆蓋列照舊空白——跨列分配仍然暫停，只是編輯中的那一份現在完整可見。
     assert!(
-        !h.buffer_text().contains("CDEFGHIJKLMN"),
-        "while editing, the covered rows carry no anchor-text slice"
+        h.buffer_text().contains("CDEFGHIJKLMN"),
+        "the wrapped buffer is visible while editing"
+    );
+    assert_eq!(
+        cell_symbol(&h, "A", "2"),
+        "C",
+        "the pane continues on the first covered row"
     );
 
     h.press(KeyCode::Enter);

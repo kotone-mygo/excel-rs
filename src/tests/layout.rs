@@ -318,8 +318,9 @@ fn wrap_all_types_wrap_with_same_rule() {
 }
 
 #[test]
-fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
-    // 編輯中格維持單行格內捲動；確認後回到折行顯示。
+fn wrap_editing_cell_wraps_at_the_cell_width_and_confirm_returns_to_wrap() {
+    // W 開：編輯顯示依格寬折行、列高撐到折行數（ADR-0058 §2、§5），不再是
+    // 單行水平捲動窗；確認後回到同一份折行顯示。
     let mut h = Harness::new(80, 20);
     put_text(&mut h, 0, 0, "hello world long text");
     h.press(KeyCode::Char('W'));
@@ -336,7 +337,7 @@ fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
         .unwrap_or_else(|| panic!("must show row2:\n{text}"));
     assert_eq!(w1, w0 + 2, "wrapped row must occupy 2 lines:\n{text}");
 
-    // 文尾進入編輯並加字：格內捲動只顯單行（尾部可見，頭部捲出）。
+    // 文尾進入編輯並加字：格寬 12 折行，游標所在條可見。
     h.press(KeyCode::Char('a'));
     assert_eq!(h.state.mode(), crate::vim::Mode::Insert);
     type_str(&mut h, "0123456789");
@@ -351,14 +352,18 @@ fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
         .iter()
         .position(|l| l.contains("│2 "))
         .unwrap_or_else(|| panic!("editing must show row2:\n{editing}"));
-    assert_eq!(e0 + 1, e1, "editing row must stay single line:\n{editing}");
-    assert!(
-        editing.contains("456789"),
-        "editing must scroll tail into view:\n{editing}"
+    assert_eq!(
+        e0 + 3,
+        e1,
+        "editing row must grow to the wrapped height:\n{editing}"
     );
     assert!(
-        !editing.contains("hello world"),
-        "editing must scroll head out (single-line window):\n{editing}"
+        editing.contains("hello world"),
+        "the buffer head stays visible (no horizontal window):\n{editing}"
+    );
+    assert!(
+        editing.contains("3456789"),
+        "the buffer tail stays visible:\n{editing}"
     );
 
     // 確認後回到折行顯示（31 字佔 3 列）。
@@ -379,7 +384,6 @@ fn wrap_editing_cell_stays_single_line_and_confirm_returns_to_wrap() {
     assert_eq!(d1, d0 + 3, "confirmed long text must wrap 3 lines:\n{done}");
     assert!(done.contains("3456789"), "must show wrap tail:\n{done}");
 }
-
 #[test]
 fn wrap_short_window_cap_shrinks_with_vis_lines() {
     // 上限跟著可見行數縮小：同內容高視窗看全，矮視窗截斷。

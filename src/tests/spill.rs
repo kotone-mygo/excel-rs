@@ -637,8 +637,8 @@ mod spill_left_tests {
 
     #[test]
     fn spill_off_left_insert_key_restores_follow_before_paint() {
-        // #133：可達路徑——滾輪把 A1 捲出左緣後按 `i`／`a`，下一幀跟隨把
-        // 游標欄拉回畫面；編輯格顯示 paint，第一個可見空欄不得有模型續段。
+        // #133 的可達路徑：滾輪把 A1 捲出左緣後按 `i`／`a`，下一幀跟隨把游標欄
+        // 拉回畫面，編輯窗格從 A 起排、把整條緩衝鋪出來（ADR-0058）。
         for key in ['i', 'a'] {
             let mut h = Harness::new(100, 20);
             put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
@@ -659,17 +659,18 @@ mod spill_left_tests {
             let line = row_line(&text, 0);
             assert!(
                 line.contains("hi"),
-                "`{key}` must render the edit buffer:\n{text}"
+                "`{key}` must render the composed buffer from column A:\n{text}"
             );
             assert!(
-                !line.contains("CDEFGHIJKL"),
-                "`{key}` must not leak the model tail into the next column:\n{text}"
+                line.contains("YZ"),
+                "`{key}` must show the buffer tail (the pane wraps):\n{text}"
             );
         }
     }
-
     #[test]
-    fn spill_off_left_insert_edit_line_does_not_leak_buffer() {
+    fn spill_off_left_insert_edit_pane_replaces_the_edit_cell() {
+        // 編輯中的空欄（C1）由窗格接管：整條緩衝鋪在 C、D 上，模型文字不得
+        // 同時出現；左邊 A1 的溢出照常停在編輯格前（它是作用中格）。
         let mut h = Harness::new(100, 20);
         put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         h.place_cursor(0, 2);
@@ -682,23 +683,26 @@ mod spill_left_tests {
         let line = row_line(&text, 0);
         assert!(
             line.contains("CDEFGHIJKLMN"),
-            "spill may fill columns before the editing cell:\n{text}"
+            "the left neighbor's spill still fills its own column:\n{text}"
         );
         assert!(
-            line.contains("LONGTEXT"),
-            "edit cell must show its in-cell scroll window:\n{text}"
+            line.contains("EDITBUFFERLO"),
+            "the pane renders the buffer from the editing column:\n{text}"
+        );
+        assert!(
+            line.contains("NGTEXT"),
+            "the buffer continues into the next column (no in-cell window):\n{text}"
         );
         assert_eq!(
-            line.matches("LONGTEXT").count(),
+            line.matches("EDITBUFFERLO").count(),
             1,
-            "edit buffer must render only in its own cell:\n{text}"
+            "the buffer must render once:\n{text}"
         );
         assert!(
             !line.contains("CDEFGHIJKLMNOP"),
-            "editing active cell must stop spill after its left neighbor:\n{text}"
+            "the active editing cell stops the left neighbor's spill:\n{text}"
         );
     }
-
     #[test]
     fn spill_off_left_borrowed_cells_keep_inactive_style() {
         let mut h = Harness::new(100, 20);

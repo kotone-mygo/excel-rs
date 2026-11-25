@@ -909,7 +909,8 @@ fn range_edit_preview_shows_composed_text() {
     assert!(row2.contains("betay"), "`a` must append to A2:\n{row2}");
     assert!(row2.contains("42y"), "`a` must append to B2:\n{row2}");
 
-    // 作用格的 `⏎` 佔位照一般 Insert；矩形內其他格仍顯示預覽。
+    // 作用格走編輯窗格：格內換行是一條短行（不再有 `⏎` 佔位）；矩形內其他
+    // 格仍顯示預覽（窗格寬度只到作用格，ADR-0058）。
     let mut t = Harness::new(80, 20);
     put_cell(&mut t, 0, 0, "ab\ncd");
     put_cell(&mut t, 0, 1, "z");
@@ -921,14 +922,21 @@ fn range_edit_preview_shows_composed_text() {
     t.press(KeyCode::Right);
     t.press(KeyCode::Right);
     t.render();
-    let row = screen_row(&t, screen_cell(&t, "A", "1").1);
+    let top = screen_cell(&t, "A", "1").1;
+    let head = screen_row(&t, top);
+    let tail = screen_row(&t, top + 1);
+    assert!(head.contains("ab"), "head hard line must render:\n{head}");
     assert!(
-        row.contains("ab⏎"),
-        "active cell must keep the break placeholder:\n{row}"
+        tail.contains("cd"),
+        "the break must be a second pane line:\n{tail}"
     );
     assert!(
-        row.contains("z"),
-        "non-active cell must stay visible:\n{row}"
+        !head.contains('⏎'),
+        "the break placeholder is gone (ADR-0058 §8):\n{head}"
+    );
+    assert!(
+        head.contains("z"),
+        "non-active cell must stay visible:\n{head}"
     );
 }
 

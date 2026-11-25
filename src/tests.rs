@@ -8,6 +8,7 @@
 //! - `navigation` — cursor motion, jumps, used range, word motions, half-page.
 //! - `mouse` — clicks, wheel, follow, drag selection.
 //! - `layout` — wrap, row height, autofit.
+//! - `edit_pane` — the Insert edit pane: overdraw, reach, wrap, caret (ADR-0058).
 //! - `marks` — named marks: set, jump, structure, lifecycle, list, status tag (#195).
 //! - `sheets` — the worksheet list: rows, cursor, `Enter` switch (#206).
 //! - `merge` — merged regions: load, display, navigation, authoring, status, ranges.
@@ -38,6 +39,7 @@ mod cell_fill;
 mod cell_font;
 mod cmdline;
 mod document;
+mod edit_pane;
 mod fill;
 mod formula_rows;
 mod freeze;

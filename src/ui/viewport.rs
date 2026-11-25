@@ -856,9 +856,8 @@ impl<'a> MeasurementSession<'a> {
     /// 區塊內一列的基準列高：不含任何活動區塊的錨點文字。同一會話每列至多算
     /// 一次（#178 的驗收條件）；尚未量測的列先補基準（①）。
     ///
-    /// - W 開：其他欄位的折行數（至少 1），封頂可見行數（ADR-0004）。
-    /// - W 關的編輯列：只看緩衝硬行數（ADR-0009），鄰欄不參與。
-    /// - W 關：存量列高是地板，加上其他欄位的折行數，封頂可見行數（ADR-0009）。
+    /// - W 開：各欄折行數（至少 1），封頂可見行數（ADR-0004）。
+    /// - W 關：存量列高是地板，加上各欄折行數，封頂可見行數（ADR-0009）。
     fn baseline_height(&self, row: usize, blocks: &[Block]) -> usize {
         self.ensure_baseline(row, blocks);
         self.record(row).baseline
@@ -869,7 +868,6 @@ impl<'a> MeasurementSession<'a> {
         row_display_height(
             per_col,
             self.sheet.row_height(row) as usize,
-            self.edit_for(row),
             self.wrap_enabled,
             self.lines,
         )
@@ -883,8 +881,7 @@ impl<'a> MeasurementSession<'a> {
     ///
     /// - `W` 開啟：`min(各欄折行/硬行數最大值, lines)`（存量列高不參與，沿用 ADR-0004）。
     /// - `W` 關閉且含格內換行：`min(max(存量列高, 行數), lines)`；存量列高是地板，不壓縮。
-    /// - `W` 關閉的編輯列：只看編輯緩衝硬行數（`max(存量列高, 硬行數)`），
-    ///   不因同列鄰格折行而再增高（ADR-0009）；鄰格在列高內截斷。
+    /// - `W` 關閉的編輯列：與其他列同一條公式——緩衝當已確認內容折行（ADR-0058）。
     /// - 其餘（非內容驅動）：存量列高（即使超過 `lines`，沿用 ADR-0005 的置頂裁剪降級）。
     ///
     /// 非區塊列不在任何區塊裡，基準列高就是顯示列高（沒有成長可分配）。
@@ -902,7 +899,7 @@ impl<'a> MeasurementSession<'a> {
             };
         }
         let per_col = self.baseline_columns(row, &[]);
-        let height = row_display_height(&per_col, stored, edit, self.wrap_enabled, self.lines);
+        let height = row_display_height(&per_col, stored, self.wrap_enabled, self.lines);
         MeasuredRow {
             baseline: height,
             height,
@@ -1145,24 +1142,20 @@ fn row_has_hard_break(
 /// 單列本體（[`MeasurementSession::measure_row`]）與區塊列的基準列高共用這條
 /// 公式：
 ///
-/// - `W` 開啟：各欄折行／硬行數最大值（至少 1），封頂 `lines`（ADR-0004）。
-/// - `W` 關閉的編輯列：只看編輯緩衝硬行數與存量列高的較大者，封頂 `lines`
-///   （ADR-0009），鄰欄折行不參與。
-/// - 其餘 `W` 關閉：存量列高是地板，加上各欄折行數，封頂 `lines`（ADR-0009）。
+/// - `W` 開啟：各欄折行數最大值（至少 1），封頂 `lines`（ADR-0004）。
+/// - `W` 關閉：存量列高是地板，加上各欄折行數，封頂 `lines`（ADR-0009）。
+///
+/// 編輯列沒有特例：編輯器交給 `wrapped_columns_in` 的是「緩衝當已確認內容」
+/// 的折行（ADR-0058 §5），所以游標列與其他列同一條公式，確認時列高不跳動。
 fn row_display_height(
     per_col: &[Vec<String>],
     stored: usize,
-    edit: Option<&EditRow>,
     wrap_enabled: bool,
     lines: usize,
 ) -> usize {
     if !wrap_enabled {
-        if let Some(edit) = edit {
-            wrap_display_height(stored.max(edit.lines.len()), lines)
-        } else {
-            let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
-            wrap_display_height(needed, lines)
-        }
+        let needed = per_col.iter().map(Vec::len).fold(stored, usize::max);
+        wrap_display_height(needed, lines)
     } else {
         let needed = per_col.iter().map(Vec::len).fold(1, usize::max);
         wrap_display_height(needed, lines)
@@ -1196,6 +1189,11 @@ fn merge_wrapped_lines(sheet: &Worksheet, merge: &MergeRect) -> Vec<String> {
         &cell_text(&sheet.get(merge.top, merge.left)),
         merge_usable_width(sheet, merge),
     )
+}
+
+/// 編輯欄的折行：緩衝當已確認內容（先切硬行、再依可用寬折行，ADR-0058 §5）。
+fn edit_wrapped_lines(edit: &EditRow, width: usize) -> Vec<String> {
+    wrap_cell_text(&edit.lines.join("\n"), width)
 }
 
 /// 折行後第 `offset` 格之後、寬 `width` 的切片（寬字不切半）。
@@ -1269,7 +1267,11 @@ fn wrapped_columns_in(
     if merges.is_empty() {
         return (left..end)
             .map(|col| match edit {
-                Some(edit) if edit.col == col => edit.lines.clone(),
+                // 編輯欄以「緩衝當已確認內容」量測（ADR-0058 §5）：硬行先切、
+                // 再依欄寬折行，與同列其他欄同一條規則。
+                Some(edit) if edit.col == col => {
+                    wrap_cell_text(&edit.lines.join("\n"), sheet.col_width(col) as usize)
+                }
                 _ => wrap_cell_text(
                     &cell_text(&sheet.get(row, col)),
                     sheet.col_width(col) as usize,
@@ -1282,7 +1284,9 @@ fn wrapped_columns_in(
     while col < end {
         let Some(merge) = MergeRect::covering(&merges, row, col) else {
             per_col.push(match edit {
-                Some(edit) if edit.col == col => edit.lines.clone(),
+                Some(edit) if edit.col == col => {
+                    wrap_cell_text(&edit.lines.join("\n"), sheet.col_width(col) as usize)
+                }
                 _ => wrap_cell_text(
                     &cell_text(&sheet.get(row, col)),
                     sheet.col_width(col) as usize,
@@ -1301,13 +1305,20 @@ fn wrapped_columns_in(
             && edit.col == merge.left
             && merge.left == col
         {
-            // 編輯中的錨點與一般編輯格同語意：逐硬行、不折行；覆蓋欄空白。
-            for c in col..=last {
-                per_col.push(if c == merge.left {
-                    edit.lines.clone()
-                } else {
-                    vec![String::new(); edit.lines.len()]
-                });
+            // 編輯中的錨點：單列區域與一般格同語意（ADR-0058 §5），緩衝依合併
+            // 寬折行後逐欄切片，列高跟著折行數走。多列區域仍只看緩衝硬行數：
+            // 跨列分配在編輯中暫停（ADR-0039），列高不該隨折行數長。
+            if merge.top == merge.bottom {
+                let lines = edit_wrapped_lines(edit, merge_usable_width(sheet, &merge));
+                per_col.extend(column_slices(sheet, &lines, col, last, 0));
+            } else {
+                for c in col..=last {
+                    per_col.push(if c == merge.left {
+                        edit.lines.clone()
+                    } else {
+                        vec![String::new(); edit.lines.len()]
+                    });
+                }
             }
         } else {
             let lines = merge_wrapped_lines(sheet, &merge);
@@ -1606,28 +1617,7 @@ fn cursor_row_visible(
 pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for hard in hard_line_slices(text) {
-        if hard.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        if col_width == 0 {
-            lines.push(hard.to_string());
-            continue;
-        }
-        let mut rest = hard.to_string();
-        while !rest.is_empty() {
-            let (head, tail) = split_at_display_width(&rest, col_width);
-            if head.is_empty() {
-                // 行首仍放不下寬字：整字成行保證進展（欄寬 MIN=4 實務不走到）。
-                let c = rest.chars().next().expect("non-empty rest has a char");
-                let len = c.len_utf8();
-                lines.push(rest[..len].to_string());
-                rest = rest[len..].to_string();
-            } else {
-                lines.push(head);
-                rest = tail;
-            }
-        }
+        lines.extend(crate::text::wrap_line(hard, col_width));
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -2043,24 +2033,41 @@ mod tests {
     }
 
     #[test]
-    fn edit_row_height_ignores_neighbor_wrap_when_w_off() {
+    fn edit_row_height_matches_the_committed_row_while_editing() {
         use crate::model::Cell;
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("plain")).unwrap();
+        // 鄰欄含六條硬行：確認後那一列本來就是六行高，編輯中不得縮短
+        // （ADR-0058 §5：編輯列以「緩衝當已確認內容」計高，進出 Insert 不跳）。
         ws.set(0, 1, Cell::from_input("a\nb\nc\nd\ne\nf")).unwrap();
         let edit = EditRow {
             col: 0,
             lines: vec!["x".to_string(), "y".to_string(), "z".to_string()],
         };
-        // 編輯列高只取緩衝硬行數；鄰格折行不把它推到 6。
+        for wrap in [false, true] {
+            assert_eq!(
+                row_height(&ws, vp(0, 8, 10), 0, wrap, Some(&edit)).display_height(),
+                Some(6),
+                "wrap={wrap}: 編輯列與非編輯列同一條公式"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_row_height_wraps_the_buffer_at_the_column_width() {
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input("plain")).unwrap();
+        ws.set_col_width(0, 8).unwrap();
+        // 緩衝兩條硬行，其中一條長過欄寬：W 關閉時含格內換行的列照常折行
+        // （ADR-0009），所以編輯列是三行高，不是硬行數的二。
+        let edit = EditRow {
+            col: 0,
+            lines: vec!["0123456789ABCDEF".to_string(), "x".to_string()],
+        };
         assert_eq!(
             row_height(&ws, vp(0, 8, 10), 0, false, Some(&edit)).display_height(),
             Some(3)
-        );
-        // W 開啟時仍取全列內容高度。
-        assert_eq!(
-            row_height(&ws, vp(0, 8, 10), 0, true, Some(&edit)).display_height(),
-            Some(6)
         );
     }
 
