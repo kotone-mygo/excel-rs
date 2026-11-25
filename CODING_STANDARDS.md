@@ -204,18 +204,18 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 ## Row display (`src/ui/row.rs`)
 
 - Visible-row text composition lives only in `RowDisplay`: the off-screen
-  prefix scan, spill slicing, wrapped-row truncation and the editor head used
-  as spill input. `draw` owns styles, the table and the mode overlays (cursor
-  paint, range preview); it must not scan the sheet for prefixes, call the
-  spill algorithm, or index `layout.wrapped` itself (ADR-0030).
+  prefix scan, spill slicing and wrapped-row truncation. `draw` owns styles,
+  the table and the mode overlays (edit-pane overlay, range preview); it must
+  not scan the sheet for prefixes, call the spill algorithm, or index
+  `layout.wrapped` itself (ADR-0030).
 - One `RowDisplay` per frame. `frozen_cols()` is the frozen visible range and
   `cols()` the scrollable one; together, with the divider column that `draw`
   inserts between them, they compose the header, the table constraints and the
   row texts (#198). `used_left` is derived once and only when the viewport
   origin is not zero (`used_range()` is O(used cells), #118).
 - `spill_row_display` and `spill_scan_start` are private to the module and
-  their unit tests live next to them. `draw` passes the editor `Paint` in once
-  per frame; `ui::row` must not depend on `app` or on `Editor`.
+  their unit tests live next to them. `ui::row` must not depend on `app` or on
+  `Editor`.
 - A borrowed continuation cell keeps its own (inactive) style. The source's
   cursor/selection style never bleeds into it; do not reintroduce a style
   backtrace over the spill source. A merged region is the exception: `draw`
@@ -227,12 +227,13 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   (`SelectionFootprint::contains`, #187), which already covers every merged
   region the selection touches.
 - Row text is display text, not value text: keep `super::cell_text` as the one
-  mapper. The editing cursor cell is the one override: use `Paint::head` for it
-  in both the visible and the off-screen prefix paths (#133), so model text
-  never spills out of an editing cell. Non-wrapped row text must not contain a
-  hard break, and the spill input arrays must stay aligned (debug assertions in
-  the module). Wrapped rows cannot carry an off-screen prefix: the wrapped
-  branch returns before the prefix scan.
+  mapper. The editing cursor cell is the one override: it composes to the empty
+  string, because `draw` replaces it with the edit pane's slices
+  (`ui::pane::PaneSlices`, ADR-0058); letting the model text through would spill
+  the committed value past the pane's reach. Non-wrapped row text must not
+  contain a hard break, and the spill input arrays must stay aligned (debug
+  assertions in the module). Wrapped rows cannot carry an off-screen prefix: the
+  wrapped branch returns before the prefix scan.
 
 ## Viewport measurement (`src/ui/viewport.rs`)
 

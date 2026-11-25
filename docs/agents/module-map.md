@@ -24,7 +24,7 @@ offset does not. Rules about *how* to change a seam live in
 | `model.rs` | Workbook, worksheet, address, cell, fill, font colour, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Fill`, `FontColour`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
 | `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
 | `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
-| `editor.rs` | Insert-mode buffer, text cursor, in-cell geometry. | `Editor`, `EditRow`, `Paint`, `compose`, `ApplyOutcome` |
+| `editor.rs` | Insert-mode buffer, text cursor, edit-pane geometry (wrap, vertical window, caret). | `Editor`, `EditRow`, `Pane`, `PaneCursor`, `compose`, `ApplyOutcome` |
 | `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff, style diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed`, `styles_changed` |
 | `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
 | `selection.rs` | The selection resolved to a rectangle. | `SelectionFootprint` |
@@ -51,9 +51,10 @@ offset does not. Rules about *how* to change a seam live in
 | Module | Job | Reach for |
 |---|---|---|
 | `overlay.rs` | Full-screen overlay protocol: one open at a time, prior-state snapshot, per-frame geometry and clamping, one key spec per overlay. | `Overlay`, `Spec`, `Row`, `Geometry`, `Before`, `Outcome`, `layout`, `handle_key`, `handle_wheel` |
-| `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
+| `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `pane_geometry`, `pane_caret_text`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_rows_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. | `RowDisplay`, `frozen_row`, `spill_texts` |
+| `ui/pane.rs` | Edit pane → screen cells: per-column slices, which rows/columns the text reaches, caret slot (ADR-0058). | `PaneSlices`, `column_lines`, `reach`, `cursor` |
 | `status.rs` | Status-message text: envelope, the order of several facts, the sentences and the width budget. Pure text — no log, clock, filesystem or `ui`; `app` keeps the sink. | `opened`, `recovered`, `admission_refusal`, `save_refusal`, `saved`, `saved_as`, `save_disclosure`, `source_disclosure`, `csv_loss`, `fill_refusal`, `merge`, `frozen`, `unmerge`, `landed_error`, `unsupported_reveal`, `name_list`, `with_disclosure`, `merge_clip_note`, `SAVE_*` |
 
 ## Tests
@@ -82,7 +83,8 @@ the action dispatch → `AppState::commit` → `commit::stale_diff` → `formula
 `Install::saved_as`.
 
 **A frame** — `AppState::render_frame` → `draw_to` → `ui::viewport::derive` (once
-per frame) → one `ui::row::RowDisplay` → `ui::draw`.
+per frame) → one `ui::row::RowDisplay` → `ui::pane::PaneSlices` (only while
+editing) → `ui::draw`.
 
 ## Dependency direction
 
