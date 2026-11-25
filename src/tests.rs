@@ -9,6 +9,7 @@
 //! - `mouse` — clicks, wheel, follow, drag selection.
 //! - `layout` — wrap, row height, autofit.
 //! - `marks` — named marks: set, jump, structure, lifecycle, list, status tag (#195).
+//! - `sheets` — the worksheet list: rows, cursor, `Enter` switch (#206).
 //! - `merge` — merged regions: load, display, navigation, authoring, status, ranges.
 //! - `input` — Insert, multiline, formula recalc, precision, quote prefix.
 //! - `open` — multi-format open, failures, `:e`/`:new`, CSV, ODS.
@@ -55,6 +56,7 @@ mod prefix;
 mod range_edit;
 mod recovery;
 mod search;
+mod sheets;
 mod spill;
 mod structure;
 mod unsupported;

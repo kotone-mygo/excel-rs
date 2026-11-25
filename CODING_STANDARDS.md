@@ -285,16 +285,21 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 
 ## Overlay (`src/overlay.rs`)
 
-- One protocol owns every full-screen overlay (help, formula cheat sheet, marks
-  list): open state, prior-interaction snapshot, offsets, the list cursor,
-  per-frame geometry and clamping, keys and the wheel. `AppState` keeps one
+- One protocol owns every full-screen overlay (help, formula cheat sheet,
+  marks list, sheet list): open state, prior-interaction snapshot, offsets,
+  the list cursor, per-frame geometry and clamping, keys and the wheel. `AppState` keeps one
   `overlay: Overlay` field; never re-derive "which overlay is open" from
   booleans, and never add a second `*_visible` flag.
 - An overlay's differences are data: one `Spec` (key rows plus `open_in`,
-  `h_limit`, `header_rows`, `list_cursor`) in `overlay.rs` and one
-  `OverlayKind` variant in `ui.rs`. A fourth overlay is that spec, its kind,
-  its draw fn, its two content sites in `draw_to` (length and lines) and one
-  open site — not new `AppState` fields or another clamp helper.
+  `h_limit`, `header_rows`, `list_cursor`, `preview`) in `overlay.rs` and one
+  `OverlayKind` variant in `ui.rs`. `preview` decides the reserved row, not
+  the presence of a cursor. Two list specs with the same key semantics share
+  one key table on purpose (`MARKS` and `SHEETS` share `LIST_KEYS`): that is
+  not the "unify the grammars" mistake in the bullet below, because both are
+  `Bare` and a change to either is a change to both. A fifth overlay is that
+  spec, its kind, its draw fn, its two content sites in `draw_to` (length and
+  lines) and one open site — not new `AppState` fields or another clamp
+  helper.
 - `layout(area, content_len)` runs once per frame in `draw_to` and is the only
   place that derives the limits and re-clamps after a resize (including the
   list cursor's reveal). Key actions only step within the stored limits, and a
@@ -307,8 +312,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   grammars differ on purpose (`Bare` ignores Shift, `Plain` requires no
   modifier at all), and the module parity test pins every difference. Do not
   merge or "unify" rows; changing one is its own ticket.
-- `open` takes the prior snapshot and the list length; only a spec with
-  `list_cursor` gets a cursor, and an empty list has none. `handle_key` closes
+- `open` takes the prior snapshot, the list length and an optional initial
+  cursor; only a spec with `list_cursor` gets a cursor and an empty list has
+  none. The start index is per-open input, not `Spec` data (`None` = first
+  row, `Some(i)` = that row, clamped by `open` itself) — a second setter is
+  the thing to avoid. `handle_key` closes
   the module first and hands the prior snapshot back (`Outcome::Closed` /
   `Outcome::Jump`); `app` restores the snapshot and only then jumps, so a
   cross-sheet status line is never covered (ADR-0045 §5).

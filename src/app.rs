@@ -1770,7 +1770,7 @@ impl AppState {
         self.mode == Mode::Visual && self.anchor.is_some()
     }
 
-    /// 開啟一個全螢幕覆蓋（`?`／`F1`／`:help`／`:marks` 共用）。
+    /// 開啟一個全螢幕覆蓋（`?`／`F1`／`:help`／`:marks`／`:sheets` 共用）。
     ///
     /// 單一開啟（已開著任何覆蓋就拒絕）與各覆蓋的開啟模式都由模組的
     /// `Spec::open_in` 判定；這裡只把開啟前的互動狀態與清單項目數交給
@@ -1782,13 +1782,15 @@ impl AppState {
             cursor: (self.cursor_row, self.cursor_col),
             anchor: self.anchor,
         };
-        // 清單游標只在有書籤時存在（空清單沒有游標，ADR-0045 §1）；其餘
-        // 覆蓋沒有清單，這個數字不用。
-        let list_len = match kind {
-            OverlayKind::Marks => self.marks.len(),
-            OverlayKind::Help | OverlayKind::CheatSheet => 0,
+        // 清單游標只在清單非空時存在（空清單沒有游標，ADR-0045 §1）；其餘
+        // 覆蓋沒有清單，這個數字不用。工作表清單的游標起點是作用中那張
+        // （#206），書籤清單落在第一個。
+        let (list_len, initial_cursor) = match kind {
+            OverlayKind::Marks => (self.marks.len(), None),
+            OverlayKind::Sheets => (self.workbook().sheet_count(), Some(self.sheet())),
+            OverlayKind::Help | OverlayKind::CheatSheet => (0, None),
         };
-        self.overlay.open(kind, before, list_len)
+        self.overlay.open(kind, before, list_len, initial_cursor)
     }
 
     /// 關閉覆蓋並還原開啟前的模式、格游標與選取錨點（模組已先關閉自己）。
@@ -1804,12 +1806,25 @@ impl AppState {
     /// 清單的 `Enter` 由模組先關閉自己再回傳列索引，這裡還原快照後才跳轉
     /// （ADR-0045 §5 先關後跳：跨表的狀態訊息不被覆蓋蓋住）。
     fn handle_overlay_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        // `Outcome::Jump` 只交回列索引，由「哪一種清單」解釋它（書籤＝字母、
+        // 工作表＝表序）；模組關閉後問不到種類，所以先記下來（#206）。
+        let kind = self.overlay.kind();
         match self.overlay.handle_key(code, mods) {
             None => {}
             Some(Outcome::Closed(before)) => self.restore_overlay(before),
             Some(Outcome::Jump { index, before }) => {
                 self.restore_overlay(before);
-                self.activate_mark(index);
+                match kind {
+                    Some(OverlayKind::Marks) => self.activate_mark(index),
+                    Some(OverlayKind::Sheets) => {
+                        // 在作用中那張按 `Enter` 只關清單：不重選、不重報（#206）。
+                        if index != self.sheet() {
+                            self.switch_to_sheet(index);
+                        }
+                    }
+                    // 一覽與速查沒有 `Activate` 列，模組不會回 `Jump`。
+                    Some(OverlayKind::Help | OverlayKind::CheatSheet) | None => {}
+                }
             }
         }
     }
@@ -1823,11 +1838,24 @@ impl AppState {
         self.open_overlay(OverlayKind::Help);
     }
 
-    /// 開啟書籤清單覆蓋（`:marks`；#195 全螢幕覆蓋、#196 可導覽）。
+    /// 工作表清單內容（活頁簿順序；#206）。
     ///
-    /// 每次開啟都落在字母序第一個書籤、視窗由頂開始；空清單沒有游標。
-    fn open_marks(&mut self) {
-        self.open_overlay(OverlayKind::Marks);
+    /// 每列 `記號＋序號` 右對齊到 3 欄、名稱從第 5 欄起；序號是狀態列
+    /// `[i/n]` 的同一組 1 基編號，作用中那張的記號是 `*`（其餘空白），
+    /// 所以游標離開作用中那列時仍看得出哪張是作用中的表。清單只回答「哪
+    /// 幾張、哪張是作用中的」，不帶使用範圍。
+    fn sheet_lines(&self) -> Vec<String> {
+        let active = self.sheet();
+        self.workbook()
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(index, sheet)| {
+                let mark = if index == active { '*' } else { ' ' };
+                let label = format!("{mark}{}", index + 1);
+                format!("{label:>3}  {}", sheet.name)
+            })
+            .collect()
     }
 
     /// 書籤清單內容（依字母序 `a  Sheet2!C5`；空清單一行 `沒有書籤`；#195）。
@@ -4691,12 +4719,15 @@ impl AppState {
         }
     }
 
-    /// `:marks`（#195）：開唯讀書籤清單；有參數是用法錯誤。
-    fn exec_marks(&mut self, rest: &str) {
+    /// 開一場唯讀清單（`:marks`／`:sheets`；#195／#206）；有參數是用法錯誤。
+    ///
+    /// 游標起點由 [`Self::open_overlay`] 依種類決定（書籤清單落在第一個、
+    /// 工作表清單落在作用中那張），這裡只決定開不開。
+    fn exec_list(&mut self, kind: OverlayKind, rest: &str, usage: &str) {
         if rest.is_empty() {
-            self.open_marks();
+            self.open_overlay(kind);
         } else {
-            self.report_error("用法：:marks（無參數）".to_string());
+            self.report_error(usage.to_string());
         }
     }
 
@@ -4851,6 +4882,11 @@ impl AppState {
                 self.exec_sheet_move(&rest);
                 false
             }
+            // #206：`:sheets` 是唯讀導覽清單；帶參數一律用法錯誤。
+            ColonCommand::Sheets => {
+                self.exec_list(OverlayKind::Sheets, &rest, "用法：:sheets（無參數）");
+                false
+            }
             ColonCommand::Mark => {
                 self.exec_mark(&rest);
                 false
@@ -4860,7 +4896,7 @@ impl AppState {
                 false
             }
             ColonCommand::Marks => {
-                self.exec_marks(&rest);
+                self.exec_list(OverlayKind::Marks, &rest, "用法：:marks（無參數）");
                 false
             }
             ColonCommand::Autofit => {
@@ -5766,24 +5802,14 @@ impl AppState {
         // 覆蓋的內容與量測（ADR-0051 §2）：速查與清單的內容只在該覆蓋開著
         // 時推導一次（真相源是公式模組與 `app`；一覽的列由 `ui` 自己組）。
         let kind = self.overlay.kind();
-        // #85：速查內容的真相源是公式模組（表與錯誤說明）。
-        let cheat_sheet_lines: Vec<String> = if kind == Some(OverlayKind::CheatSheet) {
-            formula::cheat_sheet_lines()
-        } else {
-            Vec::new()
-        };
-        // #195／#196：書籤清單的字母序與空清單文案在 `app`（`ui` 只排版、
-        // 上色與截斷）。
-        let marks_lines: Vec<String> = if kind == Some(OverlayKind::Marks) {
-            self.marks_lines()
-        } else {
-            Vec::new()
-        };
-        // 開著的那一個覆蓋的內容；一覽的列由 `ui` 自己組，行數取自目錄。
-        let lines: &[String] = match kind {
-            Some(OverlayKind::CheatSheet) => &cheat_sheet_lines,
-            Some(OverlayKind::Marks) => &marks_lines,
-            Some(OverlayKind::Help) | None => &[],
+        // 開著的那一個覆蓋的內容：一覽的列由 `ui` 自己組（行數取自目錄）、
+        // 速查的真相源是公式模組、兩份清單的列在 `app`（`ui` 只排版、上色
+        // 與截斷）。沒開覆蓋時是空的。
+        let lines: Vec<String> = match kind {
+            Some(OverlayKind::CheatSheet) => formula::cheat_sheet_lines(),
+            Some(OverlayKind::Marks) => self.marks_lines(),
+            Some(OverlayKind::Sheets) => self.sheet_lines(),
+            Some(OverlayKind::Help) | None => Vec::new(),
         };
         let content_len = match kind {
             Some(OverlayKind::Help) => crate::ui::help_total_lines(),
@@ -5792,8 +5818,8 @@ impl AppState {
         // 每幀一次量測與夾取：可見列數、垂直／水平上限與縮放後的重夾取
         // （含書籤清單的 reveal）都只在 `layout` 這一處。
         self.overlay.layout(area, content_len);
-        // #196：預覽與可見列共用同一個 predicate（`reserved` ＝ 有清單
-        // 游標）；預覽文字仍由 `app` 組、`ui` 截斷與排版。
+        // #196：預覽與可見列共用同一個 predicate（`reserved` ＝ 這份規格要
+        // 預覽、且有清單游標）；預覽文字仍由 `app` 組、`ui` 截斷與排版。
         let marks_preview = if self.overlay.geometry().reserved {
             self.marks_preview_text()
         } else {
@@ -5874,7 +5900,7 @@ impl AppState {
             unsaved: self.is_dirty(),
             overlay: kind.map(|kind| crate::ui::OverlayRender {
                 kind,
-                lines,
+                lines: &lines,
                 scroll: self.overlay.scroll(),
                 h_offset: self.overlay.h_offset(),
                 cursor: self.overlay.cursor(),

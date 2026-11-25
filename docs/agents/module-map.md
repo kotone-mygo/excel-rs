@@ -111,7 +111,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` and `repeat_form` answer (both matches have no `_` arm), the dispatch and commit in `app.rs`, and one `record` call at the dispatcher tail for a repeatable change (ADR-0056) |
 | A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`); a repeatable one calls `record` itself (ADR-0056) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
-| A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`) — no new `AppState` field |
+| A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`／`preview`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`); a list with a cursor also answers `open`'s initial-cursor argument in `open_overlay` — no new `AppState` field |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |
 | Save behaviour | `save.rs` (ADR-0042) and `Document::record_write` |
 | A test | `src/tests/<area>.rs` opening with `// ---- name（#issue） ----`, helpers in `test_support.rs` |

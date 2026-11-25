@@ -1,9 +1,9 @@
 //! 全螢幕覆蓋協定：一次只開一個、開啟前快照、每幀幾何與夾取、每份規格
-//! 一張鍵表。
+//! 一張鍵表（兩份清單共用同一張）。
 //!
-//! 三個覆蓋 —— 按鍵綁定一覽、公式速查、書籤清單 —— 的差異收在三份
-//! [`Spec`] 資料；狀態、開啟／關閉、捲動、游標、夾取與按鍵處理只有這一條
-//! 路徑（ADR-0051）。`ui` 仍只排版：框、列內容與純幾何函式留在 `ui`，
+//! 四個覆蓋 —— 按鍵綁定一覽、公式速查、書籤清單、工作表清單 —— 的差異收
+//! 在四份 [`Spec`] 資料；狀態、開啟／關閉、捲動、游標、夾取與按鍵處理只有
+//! 這一條路徑（ADR-0051）。`ui` 仍只排版：框、列內容與純幾何函式留在 `ui`，
 //! 本模組單向取用，`ui` 不依賴本模組。
 
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -37,7 +37,7 @@ pub struct Geometry {
     pub max_scroll: usize,
     /// 水平偏移上限（只有一覽非 0；放得下時 0）。
     pub max_h_offset: usize,
-    /// footer 上方是否保留一列（只有書籤清單有清單游標時）。
+    /// footer 上方是否保留一列（清單的規格要預覽、且有清單游標時）。
     pub reserved: bool,
 }
 
@@ -131,8 +131,13 @@ pub struct Spec {
     pub h_limit: fn(usize) -> usize,
     /// 依框內寬算出的框內固定表頭列數。
     pub header_rows: fn(usize) -> usize,
-    /// 是否有清單游標（只有書籤清單有；空清單仍然沒有游標）。
+    /// 是否有清單游標（清單類才有；空清單仍然沒有游標）。
     pub list_cursor: bool,
+    /// footer 上方是否留一列附加列（只有書籤清單的顯示文字預覽有）。
+    ///
+    /// 與 [`Self::list_cursor`] 分開：工作表清單有游標，但沒有東西要預覽
+    /// （ADR-0051 修訂）。
+    pub preview: bool,
 }
 
 /// 按鍵綁定一覽的鍵表（`?`／`:help`；#21／#23／#199）。
@@ -184,11 +189,12 @@ const CHEAT_SHEET_KEYS: &[Row] = &[
     Row::new(Mods::Bare, KeyCode::PageUp, Action::Half(-1)),
 ];
 
-/// 書籤清單的鍵表（`:marks`；#195／#196）。
+/// 清單類覆蓋的鍵表（`:marks`／`:sheets`；#195／#196／#206）。
 ///
 /// 只排除 Ctrl／Alt，Shift 不看（`Q`／`J`／`K`、`Ctrl-Shift-D`／`U` 都吃）；
-/// 沒有水平與首尾的列（ADR-0051 附錄 A）。
-const MARKS_KEYS: &[Row] = &[
+/// 沒有水平與首尾的列（ADR-0051 附錄 A）。兩份規格共用同一張表，差異只有
+/// 游標起點與要不要附加列。
+const LIST_KEYS: &[Row] = &[
     Row::new(Mods::Bare, KeyCode::Esc, Action::Close),
     Row::new(Mods::Bare, KeyCode::Char('q'), Action::Close),
     Row::new(Mods::Bare, KeyCode::Char('Q'), Action::Close),
@@ -214,6 +220,7 @@ const HELP: Spec = Spec {
     h_limit: crate::ui::help_max_h_offset,
     header_rows: crate::ui::help_legend_rows,
     list_cursor: false,
+    preview: false,
 };
 
 /// 公式速查：命令列／搜尋輸入以外都能開（含 Insert；#85）。
@@ -223,15 +230,29 @@ const CHEAT_SHEET: Spec = Spec {
     h_limit: |_| 0,
     header_rows: |_| 0,
     list_cursor: false,
+    preview: false,
 };
 
 /// 書籤清單：任何模式都能開（`:marks` 執行前一律先回 Normal；#195）。
 const MARKS: Spec = Spec {
     open_in: |_| true,
-    keys: MARKS_KEYS,
+    keys: LIST_KEYS,
     h_limit: |_| 0,
     header_rows: |_| 0,
     list_cursor: true,
+    preview: true,
+};
+
+/// 工作表清單：任何模式都能開（`:sheets` 執行前一律先回 Normal；#206）。
+///
+/// 與書籤清單同一張鍵表，但游標由 `open` 的起始索引決定、且沒有附加列。
+const SHEETS: Spec = Spec {
+    open_in: |_| true,
+    keys: LIST_KEYS,
+    h_limit: |_| 0,
+    header_rows: |_| 0,
+    list_cursor: true,
+    preview: false,
 };
 
 impl OverlayKind {
@@ -241,6 +262,7 @@ impl OverlayKind {
             Self::Help => &HELP,
             Self::CheatSheet => &CHEAT_SHEET,
             Self::Marks => &MARKS,
+            Self::Sheets => &SHEETS,
         }
     }
 }
@@ -250,8 +272,8 @@ impl OverlayKind {
 pub enum Outcome {
     /// 覆蓋已關閉：還原這份開啟前快照。
     Closed(Before),
-    /// 清單 `Enter`：覆蓋已關閉；先還原快照、再跳轉到第 `index` 個書籤
-    /// （ADR-0045 §5 先關後跳）。
+    /// 清單 `Enter`：覆蓋已關閉；先還原快照、再把第 `index` 列交給 `app`
+    /// 解釋（書籤＝跳回字母、工作表＝切換表；ADR-0045 §5 先關後跳）。
     Jump {
         /// 被啟動的內容列索引（清單游標）。
         index: usize,
@@ -276,7 +298,7 @@ pub struct Overlay {
     scroll: usize,
     /// 水平偏移（只有一覽會非 0）。
     h_offset: usize,
-    /// 清單游標（只有書籤清單有；空清單 `None`）。
+    /// 清單游標（清單類才有；空清單 `None`）。
     cursor: Option<usize>,
     /// `g` 待續（只有一覽的鍵表有 `g`；每個鍵都會消費它）。
     pending_g: bool,
@@ -305,7 +327,7 @@ impl Overlay {
         self.h_offset
     }
 
-    /// 清單游標（只有書籤清單開著時可能有）。
+    /// 清單游標（清單類開著時可能有）。
     pub fn cursor(&self) -> Option<usize> {
         self.cursor
     }
@@ -320,10 +342,18 @@ impl Overlay {
     ///
     /// `before` 是開啟前的互動狀態（模式、格游標、選取錨點），關閉時由
     /// [`Outcome`] 交回 `app` 還原。`list_len` 是清單項目數，只有
-    /// [`Spec::list_cursor`] 的規格用得到（清單非空時游標落在第一個；
-    /// 其餘覆蓋傳 0）。成功一律由頂開始、清 `g` 待續、幾何回到不可捲動的
-    /// 預設。
-    pub fn open(&mut self, kind: OverlayKind, before: Before, list_len: usize) -> bool {
+    /// [`Spec::list_cursor`] 的規格用得到（其餘覆蓋傳 0）。
+    /// `initial_cursor` 是清單游標的起點：`None` 落在第一個（書籤清單），
+    /// `Some(index)` 讓清單從指定的那一列開始（工作表清單＝作用中的表），
+    /// 越界夾回尾端（ADR-0051 修訂）。成功一律由頂開始、清 `g` 待續、
+    /// 幾何回到不可捲動的預設。
+    pub fn open(
+        &mut self,
+        kind: OverlayKind,
+        before: Before,
+        list_len: usize,
+        initial_cursor: Option<usize>,
+    ) -> bool {
         if self.kind.is_some() {
             return false;
         }
@@ -338,7 +368,11 @@ impl Overlay {
         self.content_len = list_len;
         self.scroll = 0;
         self.h_offset = 0;
-        self.cursor = (spec.list_cursor && list_len > 0).then_some(0);
+        self.cursor = if spec.list_cursor && list_len > 0 {
+            Some(initial_cursor.unwrap_or(0).min(list_len - 1))
+        } else {
+            None
+        };
         self.pending_g = false;
         true
     }
@@ -348,7 +382,7 @@ impl Overlay {
     /// `content_len` 是這一幀的內容行數（一覽
     /// [`crate::ui::help_total_lines`]、速查與清單為各自的 `lines.len()`）。
     /// 可見列數由 [`Spec::header_rows`]（一覽的固定圖例）與 `reserved`
-    /// （有清單游標時 footer 上方留一列預覽）推導；之後按鍵與繪製唯讀。
+    /// （清單有預覽時 footer 上方留一列）推導；之後按鍵與繪製唯讀。
     /// 沒有覆蓋時不量測。
     pub fn layout(&mut self, area: Rect, content_len: usize) {
         let Some(kind) = self.kind else {
@@ -356,7 +390,9 @@ impl Overlay {
         };
         let spec = kind.spec();
         let inner_width = ui::overlay_inner_width(area.width);
-        let reserved = self.cursor.is_some();
+        // 附加列（footer 上方那一列）是規格資料：有游標不等於有東西要預覽
+        // （工作表清單有游標、沒有預覽；ADR-0051 修訂）。
+        let reserved = self.cursor.is_some() && spec.preview;
         let visible =
             ui::overlay_content_lines(area.height, (spec.header_rows)(inner_width), reserved);
         self.content_len = content_len;
@@ -552,7 +588,7 @@ mod tests {
     fn opened(kind: OverlayKind, content_len: usize) -> Overlay {
         let mut overlay = Overlay::default();
         assert!(
-            overlay.open(kind, before(Mode::Normal), content_len),
+            overlay.open(kind, before(Mode::Normal), content_len, None),
             "the {kind:?} overlay must open from Normal"
         );
         overlay
@@ -587,8 +623,9 @@ mod tests {
 
     #[test]
     fn key_specs_pin_the_three_modifier_grammars() {
-        // ADR-0051 附錄 A 的 parity 矩陣：三份鍵表逐列凍結，差異必須看得見。
-        // 每一列是（鍵, 修飾, 一覽, 速查, 清單）；`None` ＝ 吞掉。
+        // ADR-0051 附錄 A 的 parity 矩陣：每份鍵表逐列凍結，差異必須看得見。
+        // 每一列是（鍵, 修飾, 一覽, 速查, 清單, 工作表清單）；`None` ＝ 吞掉。
+        // 兩份清單共用同一張表，所以後兩欄逐列相同。
         use Action::*;
         const CLOSE: Option<Action> = Some(Close);
         const DOWN: Option<Action> = Some(Line(1));
@@ -606,42 +643,78 @@ mod tests {
             Option<Action>,
             Option<Action>,
             Option<Action>,
+            Option<Action>,
         );
         let matrix: &[Case] = &[
             // 關閉鍵：一覽與清單不看 Shift，速查要求完全無修飾。
-            (KeyCode::Esc, NONE, CLOSE, CLOSE, CLOSE),
-            (KeyCode::Esc, SHIFT, CLOSE, None, CLOSE),
-            (KeyCode::Esc, CTRL, None, None, None),
-            (KeyCode::Char('?'), NONE, CLOSE, None, None),
-            (KeyCode::Char('q'), NONE, CLOSE, CLOSE, CLOSE),
-            (KeyCode::Char('Q'), NONE, CLOSE, None, CLOSE),
-            (KeyCode::F(1), NONE, None, CLOSE, None),
+            (KeyCode::Esc, NONE, CLOSE, CLOSE, CLOSE, CLOSE),
+            (KeyCode::Esc, SHIFT, CLOSE, None, CLOSE, CLOSE),
+            (KeyCode::Esc, CTRL, None, None, None, None),
+            (KeyCode::Char('?'), NONE, CLOSE, None, None, None),
+            (KeyCode::Char('q'), NONE, CLOSE, CLOSE, CLOSE, CLOSE),
+            (KeyCode::Char('Q'), NONE, CLOSE, None, CLOSE, CLOSE),
+            (KeyCode::F(1), NONE, None, CLOSE, None, None),
             // 逐列：一覽與清單接受 Shift 大小寫，速查只認小寫。
-            (KeyCode::Char('j'), NONE, DOWN, DOWN, DOWN),
-            (KeyCode::Char('J'), NONE, DOWN, None, DOWN),
-            (KeyCode::Char('K'), NONE, UP, None, UP),
-            (KeyCode::Down, NONE, DOWN, DOWN, DOWN),
-            (KeyCode::Up, SHIFT, UP, UP, UP),
+            (KeyCode::Char('j'), NONE, DOWN, DOWN, DOWN, DOWN),
+            (KeyCode::Char('J'), NONE, DOWN, None, DOWN, DOWN),
+            (KeyCode::Char('K'), NONE, UP, None, UP, UP),
+            (KeyCode::Down, NONE, DOWN, DOWN, DOWN, DOWN),
+            (KeyCode::Up, SHIFT, UP, UP, UP, UP),
             // 半頁：速查的 `Ctrl-D`／`Ctrl-U` 另外排除 Shift，其餘不看。
-            (KeyCode::Char('d'), CTRL, HALF_DOWN, HALF_DOWN, HALF_DOWN),
-            (KeyCode::Char('D'), CTRL, HALF_DOWN, None, HALF_DOWN),
-            (KeyCode::Char('u'), CTRL_SHIFT, HALF_UP, None, HALF_UP),
-            (KeyCode::PageDown, NONE, HALF_DOWN, HALF_DOWN, HALF_DOWN),
-            (KeyCode::PageUp, SHIFT, HALF_UP, HALF_UP, HALF_UP),
+            (
+                KeyCode::Char('d'),
+                CTRL,
+                HALF_DOWN,
+                HALF_DOWN,
+                HALF_DOWN,
+                HALF_DOWN,
+            ),
+            (
+                KeyCode::Char('D'),
+                CTRL,
+                HALF_DOWN,
+                None,
+                HALF_DOWN,
+                HALF_DOWN,
+            ),
+            (
+                KeyCode::Char('u'),
+                CTRL_SHIFT,
+                HALF_UP,
+                None,
+                HALF_UP,
+                HALF_UP,
+            ),
+            (
+                KeyCode::PageDown,
+                NONE,
+                HALF_DOWN,
+                HALF_DOWN,
+                HALF_DOWN,
+                HALF_DOWN,
+            ),
+            (KeyCode::PageUp, SHIFT, HALF_UP, HALF_UP, HALF_UP, HALF_UP),
             // 首尾與水平只有一覽有。
-            (KeyCode::Char('g'), NONE, PEND_G, None, None),
-            (KeyCode::Char('G'), NONE, BOTTOM, None, None),
-            (KeyCode::Char('h'), NONE, LEFT, None, None),
-            (KeyCode::Char('L'), NONE, RIGHT, None, None),
-            (KeyCode::Left, NONE, LEFT, None, None),
-            (KeyCode::Right, SHIFT, RIGHT, None, None),
+            (KeyCode::Char('g'), NONE, PEND_G, None, None, None),
+            (KeyCode::Char('G'), NONE, BOTTOM, None, None, None),
+            (KeyCode::Char('h'), NONE, LEFT, None, None, None),
+            (KeyCode::Char('L'), NONE, RIGHT, None, None, None),
+            (KeyCode::Left, NONE, LEFT, None, None, None),
+            (KeyCode::Right, SHIFT, RIGHT, None, None, None),
             // `Enter` 只在清單有作用。
-            (KeyCode::Enter, NONE, None, None, ACTIVATE),
+            (KeyCode::Enter, NONE, None, None, ACTIVATE, ACTIVATE),
             // 其他鍵一律吞掉（Alt 也一樣）。
-            (KeyCode::Char('x'), NONE, None, None, None),
-            (KeyCode::Char('j'), KeyModifiers::ALT, None, None, None),
+            (KeyCode::Char('x'), NONE, None, None, None, None),
+            (
+                KeyCode::Char('j'),
+                KeyModifiers::ALT,
+                None,
+                None,
+                None,
+                None,
+            ),
         ];
-        for (code, mods, help, cheat_sheet, marks) in matrix {
+        for (code, mods, help, cheat_sheet, marks, sheets) in matrix {
             assert_eq!(
                 action(OverlayKind::Help, *code, *mods),
                 *help,
@@ -657,6 +730,11 @@ mod tests {
                 *marks,
                 "marks list key {code:?}+{mods:?}"
             );
+            assert_eq!(
+                action(OverlayKind::Sheets, *code, *mods),
+                *sheets,
+                "sheet list key {code:?}+{mods:?}"
+            );
         }
     }
 
@@ -668,9 +746,10 @@ mod tests {
             OverlayKind::Help,
             OverlayKind::CheatSheet,
             OverlayKind::Marks,
+            OverlayKind::Sheets,
         ] {
             assert!(
-                !overlay.open(kind, before(Mode::Normal), 1),
+                !overlay.open(kind, before(Mode::Normal), 1, None),
                 "{kind:?} must not replace the open help overlay"
             );
         }
@@ -678,14 +757,16 @@ mod tests {
 
         // 開啟條件：一覽 Normal／Visual、速查命令列以外、清單恆可。
         let mut fresh = Overlay::default();
-        assert!(!fresh.open(OverlayKind::Help, before(Mode::Insert), 0));
-        assert!(fresh.open(OverlayKind::Help, before(Mode::Visual), 0));
+        assert!(!fresh.open(OverlayKind::Help, before(Mode::Insert), 0, None));
+        assert!(fresh.open(OverlayKind::Help, before(Mode::Visual), 0, None));
         let mut fresh = Overlay::default();
-        assert!(!fresh.open(OverlayKind::CheatSheet, before(Mode::CommandLine), 0));
-        assert!(!fresh.open(OverlayKind::CheatSheet, before(Mode::Search), 0));
-        assert!(fresh.open(OverlayKind::CheatSheet, before(Mode::Insert), 0));
+        assert!(!fresh.open(OverlayKind::CheatSheet, before(Mode::CommandLine), 0, None));
+        assert!(!fresh.open(OverlayKind::CheatSheet, before(Mode::Search), 0, None));
+        assert!(fresh.open(OverlayKind::CheatSheet, before(Mode::Insert), 0, None));
         let mut fresh = Overlay::default();
-        assert!(fresh.open(OverlayKind::Marks, before(Mode::Normal), 0));
+        assert!(fresh.open(OverlayKind::Marks, before(Mode::Normal), 0, None));
+        let mut fresh = Overlay::default();
+        assert!(fresh.open(OverlayKind::Sheets, before(Mode::Normal), 0, None));
     }
 
     #[test]
@@ -702,7 +783,7 @@ mod tests {
             Some(Outcome::Closed(_))
         ));
         assert_eq!(overlay.cursor(), None, "closing drops the list cursor");
-        assert!(overlay.open(OverlayKind::Marks, before(Mode::Normal), 3));
+        assert!(overlay.open(OverlayKind::Marks, before(Mode::Normal), 3, None));
         assert_eq!(overlay.cursor(), Some(0));
         assert_eq!(overlay.scroll(), 0);
 
@@ -836,6 +917,56 @@ mod tests {
         );
         overlay.handle_key(KeyCode::Char('g'), NONE);
         assert_eq!(overlay.scroll(), 0, "a fresh gg still tops");
+    }
+
+    #[test]
+    fn a_list_without_a_preview_reserves_no_extra_row() {
+        // 工作表清單有清單游標，但沒有東西要預覽（ADR-0051 修訂）：附加列
+        // 不能從「有游標」推導，否則 footer 上方會留下一格空白、可見列也
+        // 少一列。
+        let mut sheets = opened(OverlayKind::Sheets, 3);
+        sheets.layout(Rect::new(0, 0, 80, 20), 3);
+        assert_eq!(
+            sheets.cursor(),
+            Some(0),
+            "no start index means the first row"
+        );
+        assert!(!sheets.geometry().reserved, "no preview row is reserved");
+
+        let mut marks = opened(OverlayKind::Marks, 3);
+        marks.layout(Rect::new(0, 0, 80, 20), 3);
+        assert!(marks.geometry().reserved, "the marks preview row stays");
+        assert_eq!(
+            sheets.geometry().visible,
+            marks.geometry().visible + 1,
+            "dropping the preview row gives the content one more line"
+        );
+    }
+
+    #[test]
+    fn the_initial_cursor_is_spec_data_and_clamps() {
+        // 工作表清單從作用中那張開始（#206）。
+        let mut overlay = Overlay::default();
+        assert!(overlay.open(OverlayKind::Sheets, before(Mode::Normal), 3, Some(2)));
+        assert_eq!(overlay.cursor(), Some(2));
+
+        // 越界夾回尾端，不 panic。
+        let mut overlay = Overlay::default();
+        assert!(overlay.open(OverlayKind::Sheets, before(Mode::Normal), 3, Some(99)));
+        assert_eq!(overlay.cursor(), Some(2));
+
+        // `None` 仍是第一個（書籤清單的既有行為）。
+        let mut overlay = Overlay::default();
+        assert!(overlay.open(OverlayKind::Marks, before(Mode::Normal), 3, None));
+        assert_eq!(overlay.cursor(), Some(0));
+
+        // 空清單沒有游標；沒有清單游標的規格忽略起點。
+        let mut overlay = Overlay::default();
+        assert!(overlay.open(OverlayKind::Sheets, before(Mode::Normal), 0, Some(5)));
+        assert_eq!(overlay.cursor(), None);
+        let mut overlay = Overlay::default();
+        assert!(overlay.open(OverlayKind::Help, before(Mode::Normal), 0, Some(5)));
+        assert_eq!(overlay.cursor(), None);
     }
 
     #[test]

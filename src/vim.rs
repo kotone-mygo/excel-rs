@@ -637,6 +637,8 @@ pub(crate) enum ColonCommand {
     SheetDelete,
     /// `:sheetmove`
     SheetMove,
+    /// `:sheets`
+    Sheets,
     /// `:mark <a-z>`
     Mark,
     /// `:delmark <a-z>`
@@ -663,6 +665,7 @@ impl ColonCommand {
         Self::SheetRename,
         Self::SheetDelete,
         Self::SheetMove,
+        Self::Sheets,
         Self::Mark,
         Self::Delmark,
         Self::Marks,
@@ -700,6 +703,7 @@ impl ColonCommand {
             "sheetrename" => Self::SheetRename,
             "sheetdelete" => Self::SheetDelete,
             "sheetmove" => Self::SheetMove,
+            "sheets" => Self::Sheets,
             "mark" => Self::Mark,
             "delmark" => Self::Delmark,
             "marks" => Self::Marks,
@@ -736,6 +740,7 @@ impl ColonCommand {
             Self::SheetRename => ":sheetrename",
             Self::SheetDelete => ":sheetdelete",
             Self::SheetMove => ":sheetmove",
+            Self::Sheets => ":sheets",
             Self::Mark => ":mark",
             Self::Delmark => ":delmark",
             Self::Marks => ":marks",
@@ -1347,6 +1352,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: ":sheetmove",
             action: "移動工作表",
             desc: "<起點> <終點>；1 基",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":sheets",
+            action: "列出工作表",
+            desc: "清單；Enter 切換工作表",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -2460,14 +2472,15 @@ mod tests {
         }
         assert_eq!(
             entries.len(),
-            100,
-            "#199 目錄共 97 條，#200 加 :bg、#201 加 :fg、#202 加清除命中高亮"
+            101,
+            "#199 目錄共 97 條，#200 加 :bg、#201 加 :fg、#202 加清除命中高亮、\
+             #206 加 :sheets"
         );
         let counts: Vec<usize> = HELP_GROUPS
             .iter()
             .map(|g| entries.iter().filter(|e| e.group == *g).count())
             .collect();
-        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 26, 3]);
+        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 27, 3]);
         // 「一覽內」與「當機還原（提示時）」的新條目（#199）。
         for k in ["j／k", "h／l", "Ctrl-D／U", "gg／G"] {
             assert!(has(k), "help directory must contain overlay key {k}");

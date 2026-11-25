@@ -105,6 +105,8 @@ pub enum OverlayKind {
     CheatSheet,
     /// 書籤清單（`:marks`；#195／#196）。
     Marks,
+    /// 工作表清單（`:sheets`；#206）。
+    Sheets,
 }
 
 /// 覆蓋的渲染輸入（`app` 每幀組一次，`ui` 只按 [`OverlayKind`] 排版）。
@@ -121,7 +123,7 @@ pub struct OverlayRender<'a> {
     pub scroll: usize,
     /// 水平偏移（只有一覽非 0；`layout` 已夾取）。
     pub h_offset: usize,
-    /// 清單游標（只有書籤清單有）。
+    /// 清單游標（清單類才有）。
     pub cursor: Option<usize>,
     /// footer 上方的預覽列（只有書籤清單有；不含 `預覽：` 標籤）。
     pub preview: Option<&'a str>,
@@ -362,7 +364,7 @@ pub(crate) fn grid_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
 
 /// 繪製整個畫面：上方面板為 grid，下方一列為狀態列。
 ///
-/// 全螢幕覆蓋（一覽／公式速查／書籤清單）優先且與當機還原 modal 互斥；
+/// 全螢幕覆蓋（一覽／公式速查／清單）優先且與當機還原 modal 互斥；
 /// 一次只開一個覆蓋由 `overlay` 模組保證，這裡只按種類選排版器。modal 疊在
 /// 一般畫面上，只有一條畫幀路徑（#154、#195）。
 pub fn draw(frame: &mut Frame, state: &RenderState) {
@@ -382,6 +384,10 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
                 overlay.cursor,
                 overlay.preview,
             ),
+            // 工作表清單覆蓋（#206）：同一個清單排版，沒有附加列。
+            OverlayKind::Sheets => {
+                draw_sheets(frame, overlay.lines, overlay.scroll, overlay.cursor)
+            }
         }
         return;
     }
@@ -1067,6 +1073,56 @@ pub const MARKS_BLOCK_TITLE: &str = "書籤 (j/k 移動，Enter 跳轉)";
 /// 書籤清單預覽列標籤（#196）：預覽的是顯示文字，不是檔案內容。
 const MARKS_PREVIEW_LABEL: &str = "預覽：";
 
+/// 工作表清單覆蓋框標題（#206）：內容行由 `app` 產生，框與標題屬渲染層。
+pub const SHEETS_BLOCK_TITLE: &str = "工作表 (j/k 移動，Enter 切換)";
+
+/// 清單類的列與游標反白（書籤清單、工作表清單共用；#196／#206）。
+///
+/// 游標列整列白底黑字並補滿框內寬，行首不加記號（ADR-0045 §3）。
+fn list_lines(
+    lines: &[String],
+    cursor: Option<usize>,
+    inner_width: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::{Line, Span};
+
+    let cursor_style = Style::default().bg(Color::White).fg(Color::Black);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if cursor == Some(index) {
+                let padding = inner_width.saturating_sub(display_width(line));
+                Line::from(Span::styled(
+                    format!("{line}{}", " ".repeat(padding)),
+                    cursor_style,
+                ))
+            } else {
+                Line::from(line.clone())
+            }
+        })
+        .collect()
+}
+
+/// 工作表清單覆蓋（#206）：只排版、上色與截斷。
+///
+/// 內容行由 `app` 依活頁簿順序推導後經 [`OverlayRender::lines`] 傳入；沒有
+/// 附加列（列上沒有東西可預覽），因此 `draw_overlay` 的 `reserved` 永遠是
+/// `None`。行偏移夾取於 `0..=overlay_max_scroll(總行, 清單可見)`，超界不
+/// panic；框內最後一列固定為 [`OVERLAY_FOOTER`]（#107）。
+pub fn draw_sheets(frame: &mut Frame, lines: &[String], scroll: usize, cursor: Option<usize>) {
+    let inner_width = usize::from(frame.area().width.saturating_sub(2));
+    // 工作表名稱沒有長度上限（`validate_sheet_name` 只擋空字串與保留字元），
+    // 所以列文字在這裡以顯示寬截斷成 `…`（一覽與清單的清單列原本都短到
+    // 不必截斷；工作表名是第一個例子）。
+    let truncated: Vec<String> = lines
+        .iter()
+        .map(|line| truncate_to_display_width(line, inner_width))
+        .collect();
+    let lines = list_lines(&truncated, cursor, inner_width);
+    draw_overlay(frame, SHEETS_BLOCK_TITLE, &lines, scroll, &[], None);
+}
+
 /// 書籤清單覆蓋（#195／#196）：只排版、上色與截斷。
 ///
 /// 內容行由 `app` 依字母序推導後經 [`OverlayRender::lines`] 傳入；游標
@@ -1081,25 +1137,8 @@ pub fn draw_marks(
     cursor: Option<usize>,
     preview: Option<&str>,
 ) {
-    use ratatui::text::{Line, Span};
-
     let inner_width = usize::from(frame.area().width.saturating_sub(2));
-    let cursor_style = Style::default().bg(Color::White).fg(Color::Black);
-    let lines: Vec<Line> = lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            if cursor == Some(index) {
-                let padding = inner_width.saturating_sub(display_width(line));
-                Line::from(Span::styled(
-                    format!("{line}{}", " ".repeat(padding)),
-                    cursor_style,
-                ))
-            } else {
-                Line::from(line.clone())
-            }
-        })
-        .collect();
+    let lines = list_lines(lines, cursor, inner_width);
     let reserved =
         preview.map(|text| format!("{MARKS_PREVIEW_LABEL}{}", text.replace('\n', BREAK_GLYPH)));
     draw_overlay(
@@ -1331,8 +1370,8 @@ mod tests {
 
     #[test]
     fn help_total_lines_counts_groups_entries_and_blank_separators() {
-        // 8 群 + 100 條 + 7 個群間空行；圖例與 footer 不計（#199、#200、#202）。
-        assert_eq!(help_total_lines(), 115);
+        // 8 群 + 101 條 + 7 個群間空行；圖例與 footer 不計（#199、#200、#202、#206）。
+        assert_eq!(help_total_lines(), 116);
     }
 
     #[test]
