@@ -1809,10 +1809,17 @@ impl AppState {
         // `Outcome::Jump` 只交回列索引，由「哪一種清單」解釋它（書籤＝字母、
         // 工作表＝表序）；模組關閉後問不到種類，所以先記下來（#206）。
         let kind = self.overlay.kind();
-        match self.overlay.handle_key(code, mods) {
-            None => {}
-            Some(Outcome::Closed(before)) => self.restore_overlay(before),
-            Some(Outcome::Jump { index, before }) => {
+        if let Some(outcome) = self.overlay.handle_key(code, mods) {
+            self.apply_overlay_outcome(kind, outcome);
+        }
+    }
+
+    /// 覆蓋交回的結果（鍵盤與清單點擊共用，ADR-0057）：關閉先還原快照，
+    /// 啟動再由種類解釋——書籤跳回、工作表切換，都在清單關閉之後（#206）。
+    fn apply_overlay_outcome(&mut self, kind: Option<OverlayKind>, outcome: Outcome) {
+        match outcome {
+            Outcome::Closed(before) => self.restore_overlay(before),
+            Outcome::Jump { index, before } => {
                 self.restore_overlay(before);
                 match kind {
                     Some(OverlayKind::Marks) => self.activate_mark(index),
@@ -5499,8 +5506,9 @@ impl AppState {
     ///
     /// 優先序比照 [`AppState::handle_key`]：覆蓋 → 命令列／搜尋 → Insert →
     /// grid。覆蓋開著時垂直滾輪走覆蓋自己的動作（一次 3 行；書籤清單是
-    /// 移動清單游標，其餘是捲動偏移），點擊等其他事件一律不作用（不關閉、
-    /// 不移游標、不改捲動）；命令列／搜尋輸入與 Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
+    /// 移動清單游標，其餘是捲動偏移）；清單類的左鍵點列移動清單游標、點到
+    /// 已在游標上的列等於 `Enter`（ADR-0057），其餘事件仍不作用（不關閉、
+    /// 不改捲動）；命令列／搜尋輸入與 Insert 中滾輪無效。左鍵按下移動格游標（#104）、拖曳建立 Visual 選取（#105）、
     /// 放開收合單格選取；滾輪自由捲動視窗（#106，含終端機原生水平事件）。
     /// 滑鼠事件永不進 `.` 重播、不寫 `Repeat`、不進復原棧。
     pub fn handle_mouse(&mut self, event: MouseEvent) {
@@ -5519,10 +5527,18 @@ impl AppState {
             return;
         }
         // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪走覆蓋的
-        // 動作詞彙，其餘滑鼠事件一律忽略。
+        // 動作詞彙；清單類的左鍵點列移動清單游標、點已選列＝Enter
+        // （ADR-0057）；其餘滑鼠事件一律忽略。
         if self.overlay.is_open() {
             if let Some(dir) = vertical_wheel_direction(event.kind) {
                 self.overlay.handle_wheel(dir);
+            } else if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                // `Jump` 只交回列索引，由「哪一種清單」解釋它；模組關閉後
+                // 問不到種類，所以先記下來（同 `handle_overlay_key`，#206）。
+                let kind = self.overlay.kind();
+                if let Some(outcome) = self.overlay.handle_click(event.column, event.row) {
+                    self.apply_overlay_outcome(kind, outcome);
+                }
             }
             return;
         }

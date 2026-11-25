@@ -81,6 +81,31 @@ def case(s, check):
     check("Enter reports the cross-sheet jump", "工作表 Sheet1" in screen.status(), screen)
     check("Enter lands on the marked cell", "Sheet1!B2◆b" in screen.status(), screen)
 
+    # --- mouse: click moves the list cursor, clicking the cursor row jumps --
+    s.keys("k")  # leave the marked cell so the click-jump is observable
+    time.sleep(0.3)
+    s.keys(":", "m", "a", "r", "k", "s", "Enter")
+    time.sleep(0.4)
+    screen = s.screen()
+    check("the reopened list starts on the first mark", "預覽：10" in str(screen), screen)
+
+    s.click(10, 2)  # screen row 2 is the second list row (mark b)
+    time.sleep(0.4)
+    screen = s.screen()
+    text = str(screen)
+    check("a click moves the list cursor", "預覽：beta" in text, screen)
+    check("the click keeps the list open", "書籤 (j/k" in text, screen)
+
+    s.click(10, 2)
+    time.sleep(0.4)
+    screen = s.screen()
+    check("the second click closes the list", "書籤 (j/k" not in str(screen), screen)
+    check(
+        "the second click jumps to the mark",
+        "Sheet1!B2◆b" in screen.status(),
+        screen,
+    )
+
     s.keys(":", "q", "!", "Enter")
     time.sleep(0.5)
     check(":q! leaves the process", not s.running())

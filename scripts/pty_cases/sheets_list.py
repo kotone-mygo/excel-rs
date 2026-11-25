@@ -76,6 +76,36 @@ def case(s, check):
     check("Esc closes the list", "工作表 (j/k" not in str(screen), screen)
     check("Esc leaves the sheet alone", "[2/3]" in screen.status(), screen)
 
+    # --- mouse: click moves the cursor, the second click switches ----------
+    s.keys(":", "s", "h", "e", "e", "t", "s", "Enter")
+    time.sleep(0.4)
+    screen = s.screen()
+    check(
+        "the reopened list starts on the active sheet",
+        " *2  Data" in str(screen),
+        screen,
+    )
+
+    s.click(10, 1)  # first list row = Sheet1
+    time.sleep(0.4)
+    screen = s.screen()
+    check(
+        "a click moves the cursor and keeps the list open",
+        "工作表 (j/k" in str(screen),
+        screen,
+    )
+
+    s.click(10, 1)
+    time.sleep(0.4)
+    screen = s.screen()
+    check("the second click closes the list", "工作表 (j/k" not in str(screen), screen)
+    check(
+        "the second click switches to the clicked sheet",
+        "工作表 Sheet1" in screen.status(),
+        screen,
+    )
+    check("the axis moved to the first sheet", "[1/3]" in screen.status(), screen)
+
     s.keys(":", "q", "!", "Enter")
     time.sleep(0.5)
     check(":q! leaves the process", not s.running())

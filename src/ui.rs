@@ -1215,11 +1215,8 @@ fn draw_overlay(
         height: rows.header,
         ..inner
     };
-    let content_area = Rect {
-        y: inner.y + rows.header,
-        height: rows.content,
-        ..inner
-    };
+    // ADR-0057：內容區與命中（`overlay::layout`）共用同一個推導。
+    let content_area = overlay_content_rect(area, header.len(), reserved.is_some());
     let reserved_area = Rect {
         y: inner.y + rows.header + rows.content,
         height: rows.reserved,
@@ -1266,6 +1263,22 @@ pub fn overlay_content_lines(area_height: u16, header_rows: usize, reserved: boo
             .content
             .max(1),
     )
+}
+
+/// 全螢幕覆蓋的內容區矩形（螢幕座標；高可以是 0；ADR-0057）。
+///
+/// 與 [`draw_overlay`] 共用 [`overlay_rows`] 的推導，所以「畫在哪幾列」與
+/// 「點哪幾列算命中」不會是兩份排版常數。左右各讓一欄邊框、footer 讓一列、
+/// 表頭依 `header_rows` 讓位；預覽的附加列在內容之下、footer 之上，不屬於
+/// 這個矩形（點它不算點到清單列）。
+pub fn overlay_content_rect(area: Rect, header_rows: usize, reserved: bool) -> Rect {
+    let rows = overlay_rows(area.height, header_rows, reserved);
+    Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1).saturating_add(rows.header),
+        width: area.width.saturating_sub(2),
+        height: rows.content,
+    }
 }
 
 /// 依顯示寬截斷並以 `…` 收尾（#196 預覽列用；寬字元不拆）。
@@ -1333,6 +1346,48 @@ mod tests {
         // #199：一覽固定圖例佔用內容預算一列（或兩列）。
         assert_eq!(overlay_content_lines(20, 1, false), 16);
         assert_eq!(overlay_content_lines(20, 2, false), 15);
+    }
+
+    #[test]
+    fn overlay_content_rect_is_the_drawn_content_area() {
+        // ADR-0057：命中與繪製共用這一個推導；高度是「畫出來的列數」，
+        // 不是 `overlay_content_lines` 的 `.max(1)`。
+        let list = Rect::new(0, 0, 80, 20);
+        assert_eq!(
+            overlay_content_rect(list, 0, false),
+            Rect::new(1, 1, 78, 17),
+            "80×20 list: inner rows 1..18 minus the footer row"
+        );
+        assert_eq!(
+            overlay_content_rect(list, 0, true),
+            Rect::new(1, 1, 78, 16),
+            "the bookmark preview row sits below the content, above the footer"
+        );
+        assert_eq!(
+            overlay_content_rect(list, 1, false),
+            Rect::new(1, 2, 78, 16),
+            "the help legend pushes the content down one row"
+        );
+        assert_eq!(
+            overlay_content_rect(Rect::new(5, 3, 80, 20), 0, false),
+            Rect::new(6, 4, 78, 17)
+        );
+        // 矮終端機：只剩 footer 時內容區是 0 列（命中不得落到 footer 上）。
+        assert_eq!(
+            overlay_content_rect(Rect::new(0, 0, 80, 3), 0, false),
+            Rect::new(1, 1, 78, 0)
+        );
+        assert_eq!(
+            overlay_content_rect(Rect::new(0, 0, 80, 2), 0, false),
+            Rect::new(1, 1, 78, 0)
+        );
+        // 兩份推導的關係：內容列數 ≥1 時兩者相同，矮到 0 時只有命中看得到 0。
+        for height in [4, 5, 10, 20, 40] {
+            assert_eq!(
+                usize::from(overlay_content_rect(Rect::new(0, 0, 80, height), 0, true).height),
+                overlay_content_lines(height, 0, true)
+            );
+        }
     }
 
     #[test]

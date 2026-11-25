@@ -39,6 +39,11 @@ pub struct Geometry {
     pub max_h_offset: usize,
     /// footer 上方是否保留一列（清單的規格要預覽、且有清單游標時）。
     pub reserved: bool,
+    /// 內容區在畫面上的矩形（左右邊框內、footer 之上；高可以為 0）。
+    ///
+    /// 命中（[`Overlay::handle_click`]）用它，不是 [`Self::visible`]：
+    /// 後者有 1 的下限，矮到只剩 footer 時仍說「可見 1 列」（ADR-0057）。
+    pub content: Rect,
 }
 
 impl Default for Geometry {
@@ -50,6 +55,7 @@ impl Default for Geometry {
             max_scroll: 0,
             max_h_offset: 0,
             reserved: false,
+            content: Rect::default(),
         }
     }
 }
@@ -393,14 +399,15 @@ impl Overlay {
         // 附加列（footer 上方那一列）是規格資料：有游標不等於有東西要預覽
         // （工作表清單有游標、沒有預覽；ADR-0051 修訂）。
         let reserved = self.cursor.is_some() && spec.preview;
-        let visible =
-            ui::overlay_content_lines(area.height, (spec.header_rows)(inner_width), reserved);
+        let header_rows = (spec.header_rows)(inner_width);
+        let visible = ui::overlay_content_lines(area.height, header_rows, reserved);
         self.content_len = content_len;
         self.geometry = Geometry {
             visible,
             max_scroll: ui::overlay_max_scroll(content_len, visible),
             max_h_offset: (spec.h_limit)(inner_width),
             reserved,
+            content: ui::overlay_content_rect(area, header_rows, reserved),
         };
         self.clamp();
     }
@@ -423,6 +430,33 @@ impl Overlay {
             .iter()
             .find(|row| row.key == code && row.mods.matches(mods))?;
         self.act(row.action)
+    }
+
+    /// 清單的滑鼠左鍵（ADR-0057）：點列移動游標，點到已在游標上的列
+    /// 等於 `Enter`。回傳型別與 [`Self::handle_key`] 相同：`None` ＝沒命中或
+    /// 只移動游標，`Some(Outcome::Jump)` ＝啟動（模組已先關閉自己）。
+    ///
+    /// 命中區是 [`Geometry::content`]（畫出來的內容列、左右邊框內；點框線、
+    /// footer、書籤預覽列與末項以下的空白都不作用）；索引＝`scroll` + 可見列
+    /// 序。非清單類與空清單沒有游標，一律不作用——守門是游標不是
+    /// `content_len`（空清單仍有一列「沒有書籤」）。
+    pub fn handle_click(&mut self, column: u16, row: u16) -> Option<Outcome> {
+        let cursor = self.cursor?;
+        let content = self.geometry.content;
+        let right = content.x.saturating_add(content.width);
+        let bottom = content.y.saturating_add(content.height);
+        if column < content.x || column >= right || row < content.y || row >= bottom {
+            return None;
+        }
+        let index = self.scroll.saturating_add(usize::from(row - content.y));
+        if index >= self.content_len {
+            return None;
+        }
+        if index == cursor {
+            return self.activate();
+        }
+        self.set_cursor(index);
+        None
     }
 
     /// 垂直滾輪：一次 [`WHEEL_STEP`] 行，`dir` 正下負上。
@@ -522,6 +556,16 @@ impl Overlay {
         };
         let last = self.content_len.saturating_sub(1);
         self.cursor = Some(stepped_offset(cursor, delta, last));
+        self.clamp();
+    }
+
+    /// 把清單游標放到第 `index` 列（兩端夾取；偏移只由 reveal 推導）。
+    fn set_cursor(&mut self, index: usize) {
+        if self.cursor.is_none() {
+            return;
+        }
+        let last = self.content_len.saturating_sub(1);
+        self.cursor = Some(index.min(last));
         self.clamp();
     }
 
@@ -806,6 +850,121 @@ mod tests {
         assert_eq!(overlay.scroll(), 0, "no layout, no scroll");
         assert_eq!(overlay.h_offset(), 0, "no layout, no horizontal shift");
         assert!(overlay.geometry().max_scroll == 0 && overlay.geometry().max_h_offset == 0);
+    }
+
+    #[test]
+    fn geometry_carries_the_drawn_content_rect() {
+        // ADR-0057：內容區矩形與繪製同源（`ui::overlay_content_rect`），
+        // 命中用它；`visible` 仍是「一次能移動幾列」的下限。
+        let mut marks = opened(OverlayKind::Marks, 20);
+        marks.layout(Rect::new(0, 0, 80, 20), 20);
+        assert_eq!(
+            marks.geometry().content,
+            Rect::new(1, 1, 78, 16),
+            "80×20 bookmarks: 18 inner rows - footer - preview row"
+        );
+        let mut sheets = opened(OverlayKind::Sheets, 20);
+        sheets.layout(Rect::new(0, 0, 80, 20), 20);
+        assert_eq!(
+            sheets.geometry().content,
+            Rect::new(1, 1, 78, 17),
+            "the sheet list has no preview row, so it keeps that row"
+        );
+        let mut help = opened(OverlayKind::Help, crate::ui::help_total_lines());
+        help.layout(Rect::new(0, 0, 80, 24), crate::ui::help_total_lines());
+        assert_eq!(
+            help.geometry().content,
+            Rect::new(1, 2, 78, 20),
+            "the legend pushes the content down one row"
+        );
+        // 矮終端機：畫 0 列，但仍保留「一次能移動 1 列」的下限。
+        let mut tiny = opened(OverlayKind::Marks, 20);
+        tiny.layout(Rect::new(0, 0, 80, 3), 20);
+        assert_eq!(tiny.geometry().content.height, 0, "nothing is drawn");
+        assert_eq!(tiny.geometry().visible, 1, "the movement floor stays 1");
+    }
+
+    #[test]
+    fn click_moves_the_list_cursor_and_clicking_the_cursor_row_activates() {
+        // ADR-0057：左鍵點列移動清單游標；點到已在游標上的那一列＝`Enter`
+        // （先關自己，再把列索引交回 `app`）。
+        let mut marks = opened(OverlayKind::Marks, 20);
+        marks.layout(Rect::new(0, 0, 80, 20), 20);
+        // 80×20 的內容區起點是 y=1；點第二個可見列 → 索引 1（游標本來在 0）。
+        assert_eq!(marks.handle_click(10, 2), None);
+        assert_eq!(marks.cursor(), Some(1));
+        assert!(marks.is_open(), "moving the cursor keeps the list open");
+        // 同一列再點一次：啟動。快照與 `Enter` 完全相同。
+        assert_eq!(
+            marks.handle_click(10, 2),
+            Some(Outcome::Jump {
+                index: 1,
+                before: before(Mode::Normal),
+            })
+        );
+        assert!(!marks.is_open(), "activation closes the list first");
+    }
+
+    #[test]
+    fn click_ignores_borders_footer_preview_blank_rows_and_non_lists() {
+        // ADR-0057：只有畫出來的內容列能命中；其餘一律不關、不動、不改捲動。
+        let mut marks = opened(OverlayKind::Marks, 3);
+        marks.layout(Rect::new(0, 0, 80, 20), 3);
+        assert_eq!(
+            marks.geometry().content,
+            Rect::new(1, 1, 78, 16),
+            "the ignore matrix below assumes this layout"
+        );
+        for (column, row) in [
+            (10, 0),  // 上邊框（標題列）
+            (0, 1),   // 左邊框欄
+            (79, 1),  // 右邊框欄
+            (10, 18), // footer（固定說明列）
+            (10, 17), // 書籤預覽列（附加列）
+            (10, 5),  // 末項以下的空白（清單只有 3 列）
+        ] {
+            assert_eq!(
+                marks.handle_click(column, row),
+                None,
+                "({column},{row}) must not hit a list row"
+            );
+            assert_eq!(marks.cursor(), Some(0), "({column},{row}) moved the cursor");
+            assert!(marks.is_open(), "({column},{row}) closed the list");
+        }
+        // 矮終端機：畫 0 列時 footer 與內容區起點重疊，命中也必須是 0 命中。
+        let mut tiny = opened(OverlayKind::Marks, 3);
+        tiny.layout(Rect::new(0, 0, 80, 3), 3);
+        assert_eq!(tiny.handle_click(10, 1), None, "the footer is not a row");
+        assert!(tiny.is_open());
+        // 一覽沒有清單游標。
+        let mut help = laid_out_help();
+        assert_eq!(help.handle_click(10, 3), None);
+        assert!(help.is_open());
+        // 空清單沒有游標（即使 `layout` 之後 `content_len` 是 1）。
+        let mut empty = opened(OverlayKind::Marks, 0);
+        empty.layout(Rect::new(0, 0, 80, 20), 1);
+        assert_eq!(empty.handle_click(10, 1), None);
+        assert!(empty.is_open(), "an empty list stays open on a click");
+    }
+
+    #[test]
+    fn click_maps_visible_rows_through_the_scroll_offset() {
+        // ADR-0057：第 i 個可見列對應 `scroll + i`，不是第 i 個項目。
+        let mut marks = opened(OverlayKind::Marks, 30);
+        marks.layout(Rect::new(0, 0, 80, 20), 30);
+        for _ in 0..20 {
+            marks.handle_key(KeyCode::Char('j'), NONE);
+        }
+        assert_eq!(marks.cursor(), Some(20));
+        assert_eq!(
+            marks.scroll(),
+            5,
+            "visible 16 keeps cursor 20 at the bottom"
+        );
+        // 捲動後的第一個可見列是索引 5。
+        assert_eq!(marks.handle_click(10, 1), None);
+        assert_eq!(marks.cursor(), Some(5));
+        assert_eq!(marks.scroll(), 5, "the clicked row was already visible");
     }
 
     #[test]

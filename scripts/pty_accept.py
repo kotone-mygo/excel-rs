@@ -210,6 +210,24 @@ class Session:
             self._tmux("send-keys", "-t", self.name, "-l", char)
             time.sleep(TYPE_STEP)
 
+    def click(self, column: int, row: int) -> None:
+        """Left-click at 0-based screen `(column, row)`, like `MouseEvent`.
+
+        `send-keys -l` writes the SGR bytes straight into the pane, so tmux's
+        client-to-pane translation never runs: the payload is 1-based and each
+        event must arrive as one complete sequence (a lone ESC turns into an
+        Escape keypress). ADR-0057.
+        """
+        for final in ("M", "m"):
+            self._tmux(
+                "send-keys",
+                "-t",
+                self.name,
+                "-l",
+                f"\x1b[<0;{column + 1};{row + 1}{final}",
+            )
+            time.sleep(KEY_STEP)
+
     def screen(self) -> Screen:
         return Screen(self._tmux("capture-pane", "-p", "-t", self.name).stdout.splitlines())
 

@@ -1656,3 +1656,130 @@ fn mouse_drag_works_with_vim_disabled() {
     assert_eq!(h.state.mode(), Mode::Normal);
     assert_eq!(h.state.selection().anchor, None);
 }
+
+// ---- 清單類覆蓋的點擊（ADR-0057） ----
+
+/// 在 (row, col) 設一個字母書籤（滑鼠測試只透過使用者路徑準備狀態）。
+fn mark_at(h: &mut Harness, letter: char, row: usize, col: usize) {
+    h.place_cursor(row, col);
+    h.press(KeyCode::Char('m'));
+    h.press(KeyCode::Char(letter));
+}
+
+#[test]
+fn list_click_moves_the_list_cursor_and_the_second_click_jumps() {
+    // ADR-0057：清單類覆蓋的列點擊移動清單游標；點到已在游標上的列＝Enter
+    // （先關清單再跳，狀態列看得到目標位址）。
+    let mut h = Harness::new(80, 20);
+    mark_at(&mut h, 'a', 2, 2); // C3
+    mark_at(&mut h, 'b', 5, 3); // D6
+    h.place_cursor(0, 0);
+    assert!(!type_cmd(&mut h, "marks"));
+    h.render();
+    assert_eq!(h.state.overlay().cursor(), Some(0));
+
+    // 清單第二列（螢幕 y=2）＝書籤 b：第一次點只移動游標、不關閉。
+    left_click(&mut h, 10, 2);
+    assert_eq!(
+        h.state.overlay().cursor(),
+        Some(1),
+        "the click moves the list cursor"
+    );
+    assert_eq!(
+        h.state.overlay().kind(),
+        Some(OverlayKind::Marks),
+        "moving the cursor keeps the list open"
+    );
+    assert_eq!(h.state.cursor(), (0, 0), "the grid cursor stays put");
+
+    // 同一列再點一次：等於 Enter。
+    left_click(&mut h, 10, 2);
+    assert_eq!(h.state.overlay().kind(), None, "the second click closes it");
+    assert_eq!(h.state.cursor(), (5, 3), "the jump lands on mark b");
+}
+
+#[test]
+fn sheet_list_click_moves_and_switches_on_the_second_click() {
+    // ADR-0057：工作表清單沒有預覽列；同一組點擊以「仍開著／切換」驗證。
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetnew Data"));
+    assert!(!type_cmd(&mut h, "sheetnew Summary"));
+    assert!(!type_cmd(&mut h, "sheets"));
+    h.render();
+    assert_eq!(
+        h.state.overlay().cursor(),
+        Some(2),
+        "the list starts on the active sheet"
+    );
+
+    // 第一列＝Sheet1（索引 0）：第一次點只移動，不切表。
+    left_click(&mut h, 10, 1);
+    assert_eq!(h.state.overlay().cursor(), Some(0));
+    assert_eq!(
+        h.state.overlay().kind(),
+        Some(OverlayKind::Sheets),
+        "the first click keeps the list open"
+    );
+    assert_eq!(h.state.active_sheet(), 2, "the active sheet is untouched");
+
+    left_click(&mut h, 10, 1);
+    assert_eq!(h.state.overlay().kind(), None);
+    assert_eq!(h.state.active_sheet(), 0);
+    assert_eq!(h.state.status(), Some("工作表 Sheet1"));
+}
+
+#[test]
+fn list_click_ignores_chrome_blank_rows_and_disabled_mouse() {
+    // ADR-0057：只有畫出來的內容列能命中；框線、footer、預覽列、末項以下的
+    // 空白都不關、不動。`:set mouse off` 之後連清單的點擊也不作用。
+    let mut h = Harness::new(80, 20);
+    mark_at(&mut h, 'a', 0, 0);
+    mark_at(&mut h, 'b', 1, 0);
+    assert!(!type_cmd(&mut h, "marks"));
+    h.render();
+    let grid_cursor = h.state.cursor();
+    // 80×20 的書籤清單：內容 y=1..16、預覽列 y=17、footer y=18、下邊框 y=19。
+    for (column, row) in [
+        (10, 0),  // 上邊框與標題
+        (0, 1),   // 左邊框欄
+        (79, 1),  // 右邊框欄
+        (10, 17), // 預覽列
+        (10, 18), // footer
+        (10, 10), // 末項以下的空白（只有 2 個書籤）
+    ] {
+        left_click(&mut h, column, row);
+        assert_eq!(
+            h.state.overlay().cursor(),
+            Some(0),
+            "({column},{row}) moved the list cursor"
+        );
+        assert_eq!(
+            h.state.overlay().kind(),
+            Some(OverlayKind::Marks),
+            "({column},{row}) closed the list"
+        );
+        assert_eq!(
+            h.state.cursor(),
+            grid_cursor,
+            "({column},{row}) moved the grid cursor"
+        );
+    }
+
+    // 關閉滑鼠後，清單中的點擊一律忽略（`:set mouse off` 的降級）。
+    h.press(KeyCode::Esc);
+    assert!(!type_cmd(&mut h, "set mouse off"));
+    assert!(!type_cmd(&mut h, "marks"));
+    h.render();
+    left_click(&mut h, 10, 2);
+    assert_eq!(
+        h.state.overlay().cursor(),
+        Some(0),
+        "mouse off: no movement"
+    );
+    left_click(&mut h, 10, 2);
+    assert_eq!(
+        h.state.overlay().kind(),
+        Some(OverlayKind::Marks),
+        "mouse off: the second click must not activate"
+    );
+}

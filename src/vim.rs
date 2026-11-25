@@ -1358,7 +1358,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "命令區",
             key: ":sheets",
             action: "列出工作表",
-            desc: "清單；Enter 切換工作表",
+            desc: "清單；j/k／點列移動，點已選列＝Enter 切換",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -1379,7 +1379,7 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "命令區",
             key: ":marks",
             action: "書籤清單",
-            desc: "列出書籤；j/k 移動、Enter 跳轉",
+            desc: "清單；j/k／點列移動，點已選列＝Enter 跳轉",
             needs_vim: false,
         },
         KeybindingEntry {
