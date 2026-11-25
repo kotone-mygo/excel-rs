@@ -1806,10 +1806,16 @@ impl AppState {
     /// 清單的 `Enter` 由模組先關閉自己再回傳列索引，這裡還原快照後才跳轉
     /// （ADR-0045 §5 先關後跳：跨表的狀態訊息不被覆蓋蓋住）。
     fn handle_overlay_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        // `Outcome::Jump` 只交回列索引，由「哪一種清單」解釋它（書籤＝字母、
-        // 工作表＝表序）；模組關閉後問不到種類，所以先記下來（#206）。
+        self.dispatch_overlay(|overlay| overlay.handle_key(code, mods));
+    }
+
+    /// 把一個覆蓋輸入交回模組並收尾（鍵盤與清單點擊共用，ADR-0057）。
+    ///
+    /// `Outcome::Jump` 只交回列索引，由「哪一種清單」解釋它（書籤＝字母、
+    /// 工作表＝表序）；模組關閉後問不到種類，所以先記下來（#206）。
+    fn dispatch_overlay(&mut self, input: impl FnOnce(&mut Overlay) -> Option<Outcome>) {
         let kind = self.overlay.kind();
-        if let Some(outcome) = self.overlay.handle_key(code, mods) {
+        if let Some(outcome) = input(&mut self.overlay) {
             self.apply_overlay_outcome(kind, outcome);
         }
     }
@@ -5527,18 +5533,13 @@ impl AppState {
             return;
         }
         // 覆蓋層的優先序與 `handle_key` 相同（#107）：垂直滾輪走覆蓋的
-        // 動作詞彙；清單類的左鍵點列移動清單游標、點已選列＝Enter
+        // 動作詞彙；清單類的左鍵點列移動清單游標、點游標所在列＝Enter
         // （ADR-0057）；其餘滑鼠事件一律忽略。
         if self.overlay.is_open() {
             if let Some(dir) = vertical_wheel_direction(event.kind) {
                 self.overlay.handle_wheel(dir);
             } else if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-                // `Jump` 只交回列索引，由「哪一種清單」解釋它；模組關閉後
-                // 問不到種類，所以先記下來（同 `handle_overlay_key`，#206）。
-                let kind = self.overlay.kind();
-                if let Some(outcome) = self.overlay.handle_click(event.column, event.row) {
-                    self.apply_overlay_outcome(kind, outcome);
-                }
+                self.dispatch_overlay(|overlay| overlay.handle_click(event.column, event.row));
             }
             return;
         }

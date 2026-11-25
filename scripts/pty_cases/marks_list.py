@@ -99,9 +99,13 @@ def case(s, check):
     s.click(10, 2)
     time.sleep(0.4)
     screen = s.screen()
-    check("the second click closes the list", "書籤 (j/k" not in str(screen), screen)
     check(
-        "the second click jumps to the mark",
+        "clicking the cursor row closes the list",
+        "書籤 (j/k" not in str(screen),
+        screen,
+    )
+    check(
+        "clicking the cursor row jumps to the mark",
         "Sheet1!B2◆b" in screen.status(),
         screen,
     )

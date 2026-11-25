@@ -76,7 +76,7 @@ def case(s, check):
     check("Esc closes the list", "工作表 (j/k" not in str(screen), screen)
     check("Esc leaves the sheet alone", "[2/3]" in screen.status(), screen)
 
-    # --- mouse: click moves the cursor, the second click switches ----------
+    # --- mouse: a click moves the cursor; the next Enter follows it ---------
     s.keys(":", "s", "h", "e", "e", "t", "s", "Enter")
     time.sleep(0.4)
     screen = s.screen()
@@ -89,22 +89,69 @@ def case(s, check):
     s.click(10, 1)  # first list row = Sheet1
     time.sleep(0.4)
     screen = s.screen()
-    check(
-        "a click moves the cursor and keeps the list open",
-        "工作表 (j/k" in str(screen),
-        screen,
-    )
-
-    s.click(10, 1)
+    check("a click keeps the list open", "工作表 (j/k" in str(screen), screen)
+    check("a click leaves the status line covered", screen.status() == "", screen)
+    # The click really moved the list cursor: Enter now switches to Sheet1.
+    s.keys("Enter")
     time.sleep(0.4)
     screen = s.screen()
-    check("the second click closes the list", "工作表 (j/k" not in str(screen), screen)
     check(
-        "the second click switches to the clicked sheet",
+        "Enter switches to the sheet the click selected",
         "工作表 Sheet1" in screen.status(),
         screen,
     )
     check("the axis moved to the first sheet", "[1/3]" in screen.status(), screen)
+
+    # --- mouse: clicking the row already under the cursor activates ---------
+    s.keys(":", "s", "h", "e", "e", "t", "s", "Enter")
+    time.sleep(0.4)
+    screen = s.screen()
+    check(
+        "the reopened list starts on the active sheet",
+        " *1  Sheet1" in str(screen),
+        screen,
+    )
+    s.click(10, 1)  # one click on the active row: close only, no re-report
+    time.sleep(0.4)
+    screen = s.screen()
+    check(
+        "one click on the active row closes the list",
+        "工作表 (j/k" not in str(screen),
+        screen,
+    )
+    check(
+        "closing on the active row keeps the same report",
+        "工作表 Sheet1" in screen.status(),
+        screen,
+    )
+    check("the axis stayed on the first sheet", "[1/3]" in screen.status(), screen)
+
+    # --- mouse: two clicks on a non-active row move, then switch -----------
+    s.keys(":", "s", "h", "e", "e", "t", "s", "Enter")
+    time.sleep(0.4)
+    s.click(10, 2)  # second row = Data
+    time.sleep(0.4)
+    screen = s.screen()
+    check("the first click keeps the list open", "工作表 (j/k" in str(screen), screen)
+    check(
+        "the first click leaves the status line covered",
+        screen.status() == "",
+        screen,
+    )
+    s.click(10, 2)
+    time.sleep(0.4)
+    screen = s.screen()
+    check(
+        "clicking the cursor row closes the list",
+        "工作表 (j/k" not in str(screen),
+        screen,
+    )
+    check(
+        "clicking the cursor row switches to Data",
+        "工作表 Data" in screen.status(),
+        screen,
+    )
+    check("the axis moved to the second sheet", "[2/3]" in screen.status(), screen)
 
     s.keys(":", "q", "!", "Enter")
     time.sleep(0.5)

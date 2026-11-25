@@ -455,7 +455,7 @@ impl Overlay {
         if index == cursor {
             return self.activate();
         }
-        self.set_cursor(index);
+        self.place_cursor(index);
         None
     }
 
@@ -555,17 +555,14 @@ impl Overlay {
             return;
         };
         let last = self.content_len.saturating_sub(1);
-        self.cursor = Some(stepped_offset(cursor, delta, last));
-        self.clamp();
+        self.place_cursor(stepped_offset(cursor, delta, last));
     }
 
-    /// 把清單游標放到第 `index` 列（兩端夾取；偏移只由 reveal 推導）。
-    fn set_cursor(&mut self, index: usize) {
-        if self.cursor.is_none() {
-            return;
-        }
-        let last = self.content_len.saturating_sub(1);
-        self.cursor = Some(index.min(last));
+    /// 把清單游標放到 `index`（呼叫端已確認有游標且 `index < content_len`）；
+    /// 偏移只由移動後的 reveal 推導。
+    fn place_cursor(&mut self, index: usize) {
+        debug_assert!(self.cursor.is_some() && index < self.content_len);
+        self.cursor = Some(index);
         self.clamp();
     }
 
@@ -920,6 +917,7 @@ mod tests {
             (0, 1),   // 左邊框欄
             (79, 1),  // 右邊框欄
             (10, 18), // footer（固定說明列）
+            (10, 19), // 下邊框
             (10, 17), // 書籤預覽列（附加列）
             (10, 5),  // 末項以下的空白（清單只有 3 列）
         ] {

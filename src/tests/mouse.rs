@@ -1667,7 +1667,7 @@ fn mark_at(h: &mut Harness, letter: char, row: usize, col: usize) {
 }
 
 #[test]
-fn list_click_moves_the_list_cursor_and_the_second_click_jumps() {
+fn list_click_moves_the_cursor_and_clicking_the_cursor_row_jumps() {
     // ADR-0057：清單類覆蓋的列點擊移動清單游標；點到已在游標上的列＝Enter
     // （先關清單再跳，狀態列看得到目標位址）。
     let mut h = Harness::new(80, 20);
@@ -1699,7 +1699,7 @@ fn list_click_moves_the_list_cursor_and_the_second_click_jumps() {
 }
 
 #[test]
-fn sheet_list_click_moves_and_switches_on_the_second_click() {
+fn sheet_list_click_moves_and_clicking_the_cursor_row_switches() {
     // ADR-0057：工作表清單沒有預覽列；同一組點擊以「仍開著／切換」驗證。
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "sheetnew Data"));
@@ -1726,6 +1726,23 @@ fn sheet_list_click_moves_and_switches_on_the_second_click() {
     assert_eq!(h.state.overlay().kind(), None);
     assert_eq!(h.state.active_sheet(), 0);
     assert_eq!(h.state.status(), Some("工作表 Sheet1"));
+
+    // ADR-0057 §4：清單游標在作用中的那張時，點它只關清單——不重選、不重報。
+    assert!(!type_cmd(&mut h, "sheets"));
+    h.render();
+    assert_eq!(h.state.overlay().cursor(), Some(0));
+    left_click(&mut h, 10, 1);
+    assert_eq!(
+        h.state.overlay().kind(),
+        None,
+        "one click on the active row closes the list"
+    );
+    assert_eq!(h.state.active_sheet(), 0, "the active sheet is unchanged");
+    assert_eq!(
+        h.state.status(),
+        Some("工作表 Sheet1"),
+        "closing on the active row must not re-report it"
+    );
 }
 
 #[test]
@@ -1738,14 +1755,22 @@ fn list_click_ignores_chrome_blank_rows_and_disabled_mouse() {
     assert!(!type_cmd(&mut h, "marks"));
     h.render();
     let grid_cursor = h.state.cursor();
-    // 80×20 的書籤清單：內容 y=1..16、預覽列 y=17、footer y=18、下邊框 y=19。
+    // 版面由 `geometry().content` 推導，不重抄 80×20 的常數（模組測試釘
+    // 住那個矩形，這裡只釘路由）。
+    let content = h.state.overlay().geometry().content;
+    let (left, top) = (content.x, content.y);
+    let (right, bottom) = (
+        content.x + content.width - 1,
+        content.y + content.height - 1,
+    );
     for (column, row) in [
-        (10, 0),  // 上邊框與標題
-        (0, 1),   // 左邊框欄
-        (79, 1),  // 右邊框欄
-        (10, 17), // 預覽列
-        (10, 18), // footer
-        (10, 10), // 末項以下的空白（只有 2 個書籤）
+        (10, top - 1),    // 上邊框與標題
+        (left - 1, top),  // 左邊框欄
+        (right + 1, top), // 右邊框欄
+        (10, bottom + 1), // 預覽列
+        (10, bottom + 2), // footer
+        (10, bottom + 3), // 下邊框
+        (10, top + 8),    // 末項以下的空白（只有 2 個書籤）
     ] {
         left_click(&mut h, column, row);
         assert_eq!(
@@ -1764,6 +1789,21 @@ fn list_click_ignores_chrome_blank_rows_and_disabled_mouse() {
             "({column},{row}) moved the grid cursor"
         );
     }
+
+    // 清單中的其他滑鼠事件仍不作用（ADR-0057 §1：Up、拖曳、移動、右／
+    // 中鍵都不算點擊）。
+    left_up(&mut h, 10, 2);
+    left_drag(&mut h, 10, 2);
+    h.mouse(MouseEventKind::Moved, 10, 2);
+    h.mouse(MouseEventKind::Down(MouseButton::Right), 10, 2);
+    h.mouse(MouseEventKind::Down(MouseButton::Middle), 10, 2);
+    assert_eq!(
+        h.state.overlay().cursor(),
+        Some(0),
+        "other events move nothing"
+    );
+    assert_eq!(h.state.overlay().kind(), Some(OverlayKind::Marks));
+    assert_eq!(h.state.mode(), Mode::Normal, "no drag selection in a list");
 
     // 關閉滑鼠後，清單中的點擊一律忽略（`:set mouse off` 的降級）。
     h.press(KeyCode::Esc);
