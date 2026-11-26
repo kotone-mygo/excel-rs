@@ -21,10 +21,10 @@ offset does not. Rules about *how* to change a seam live in
 
 | Module | Job | Reach for |
 |---|---|---|
-| `model.rs` | Workbook, worksheet, address, cell, fill, font colour, value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `Fill`, `FontColour`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
+| `model.rs` | Workbook, worksheet, address, cell, style (fill, font colour, alignment), value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `CellStyle`, `Fill`, `FontColour`, `Align`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
 | `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
-| `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `normalize_line_endings` |
-| `editor.rs` | Insert-mode buffer, text cursor, edit-pane geometry (wrap, vertical window, caret). | `Editor`, `EditRow`, `Pane`, `PaneCursor`, `compose`, `ApplyOutcome` |
+| `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `align_offset`, `normalize_line_endings` |
+| `editor.rs` | Insert-mode buffer, text cursor, edit-pane geometry (wrap, alignment padding, vertical window, caret). | `Editor`, `EditRow`, `Pane`, `PaneCursor`, `PaneLayout`, `compose`, `ApplyOutcome` |
 | `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff, style diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed`, `styles_changed` |
 | `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
 | `selection.rs` | The selection resolved to a rectangle. | `SelectionFootprint` |
@@ -52,8 +52,8 @@ offset does not. Rules about *how* to change a seam live in
 |---|---|---|
 | `overlay.rs` | Full-screen overlay protocol: one open at a time, prior-state snapshot, per-frame geometry and clamping, one key spec per overlay. | `Overlay`, `Spec`, `Row`, `Geometry`, `Before`, `Outcome`, `layout`, `handle_key`, `handle_wheel` |
 | `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `pane_geometry`, `pane_caret_text`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
-| `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapping, origin, hit test. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `pane_columns`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_lines_budget`, `frozen_cols_budget` |
-| `ui/row.rs` | A visible row's final text: per-segment off-screen prefix, spill, wrap truncation. Each cell carries the column its text was borrowed from (ADR-0059). | `RowDisplay`, `RowCell`, `borrowed_from`, `frozen_row`, `spill_texts` |
+| `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapped-line alignment, origin, hit test, edit-pane columns. | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `pane_columns`, `PaneColumns`, `align_line`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_lines_budget`, `frozen_cols_budget` |
+| `ui/row.rs` | A visible row's final text: run planning (alignment direction, clip-not-shift), per-segment off-screen prefix and suffix, wrap truncation. Each cell carries the column its text was borrowed from (ADR-0059). | `RowDisplay`, `RowCell`, `Slot`, `place_runs`, `borrowed_from`, `frozen_row`, `spill_texts` |
 | `ui/pane.rs` | Edit pane → screen cells: per-column slices, which rows/columns the text reaches, caret slot (ADR-0058). | `PaneSlices`, `column_lines`, `reach`, `cursor` |
 | `status.rs` | Status-message text: envelope, the order of several facts, the sentences and the width budget. Pure text — no log, clock, filesystem or `ui`; `app` keeps the sink. | `opened`, `recovered`, `admission_refusal`, `save_refusal`, `saved`, `saved_as`, `save_disclosure`, `source_disclosure`, `csv_loss`, `fill_refusal`, `merge`, `frozen`, `unmerge`, `landed_error`, `unsupported_reveal`, `name_list`, `with_disclosure`, `merge_clip_note`, `SAVE_*` |
 
@@ -90,7 +90,8 @@ editing) → `ui::draw`.
 
 `app` dispatches everything below it. `overlay` → `ui`/`vim` (never `app`);
 `ui` → `model`/`vim`/`editor`/`text`;
-`editor` → `model`/`vim`/`text`; `document` → `model`/`commit`/`encoding`;
+`editor` → `model`/`vim`/`text`; `text` → `model` (only the `Align` value
+`align_offset` takes); `document` → `model`/`commit`/`encoding`;
 `commit` → `model`; `fill` → `model`/`formula`/`std`; `marks` → `std` only;
 `status` → `admission`/`document`/`encoding`/`fill`/`format`/`formula`/`load`/`model`/`save`
 (never `app`, `ui` or `io`); `load` → neither `io` nor a format module;
@@ -111,7 +112,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 |---|---|
 | A new input format | a `load::Source` impl beside the format, one row in `Format::reader` (the match has no `_` arm), `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` and `repeat_form` answer (both matches have no `_` arm), the dispatch and commit in `app.rs`, and one `record` call at the dispatcher tail for a repeatable change (ADR-0056) |
-| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg` → `exec_style`); a repeatable one calls `record` itself (ADR-0056) |
+| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg`/`:align` → `exec_dimension` with a `StyleDimension`); a repeatable one calls `record` itself (ADR-0056) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
 | A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`／`preview`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`); a list with a cursor also answers `open`'s initial-cursor argument in `open_overlay` — no new `AppState` field |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |

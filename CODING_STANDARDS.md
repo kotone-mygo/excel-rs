@@ -204,18 +204,25 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 ## Row display (`src/ui/row.rs`)
 
 - Visible-row text composition lives only in `RowDisplay`: the off-screen
-  prefix scan, spill slicing and wrapped-row truncation. `draw` owns styles,
-  the table and the mode overlays (edit-pane overlay, range preview); it must
-  not scan the sheet for prefixes, call the spill algorithm, or index
+  prefix/suffix scans, run planning and wrapped-row truncation. `draw` owns
+  styles, the table and the mode overlays (edit-pane overlay, range preview);
+  it must not scan the sheet for prefixes, call the spill algorithm, or index
   `layout.wrapped` itself (ADR-0030).
 - One `RowDisplay` per frame. `frozen_cols()` is the frozen visible range and
   `cols()` the scrollable one; together, with the divider column that `draw`
   inserts between them, they compose the header, the table constraints and the
-  row texts (#198). `used_left` is derived once and only when the viewport
-  origin is not zero (`used_range()` is O(used cells), #118).
-- `spill_row_display` and `spill_scan_start` are private to the module and
-  their unit tests live next to them. `ui::row` must not depend on `app` or on
-  `Editor`.
+  row texts (#198). `used_range()` is derived once per frame and both bounds
+  (`used_left`, `used_right`) feed the scans (`used_range()` is O(used cells),
+  #118; the right bound is what makes ADR-0060's left-spilling runs position
+  faithful).
+- `place_runs` (the run planner) and `spill_scan_start`/`spill_scan_end` are
+  private to the module and their unit tests live next to them. The plan is
+  over **absolute columns**: a run's alignment decides which side it extends,
+  a blocked side clips instead of shifting, and the smaller source column wins
+  when two runs want the same empty column. Alignment padding is inserted into
+  the source's text *before* slicing — never by padding whole cells, because
+  the planner reads per-column `is_empty()`. `ui::row` must not depend on
+  `app` or on `Editor`.
 - A borrowed continuation cell keeps its own (inactive) background and
   highlight: the source's cursor/selection/hit style never bleeds into it; do
   not reintroduce a style backtrace over the spill source. ADR-0059 adds one

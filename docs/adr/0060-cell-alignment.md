@@ -1,7 +1,7 @@
 # 儲存格水平對齊：檔案內容、方向性溢出、對齊格以格寬編輯
 
-Status: accepted（2026-11-26 定案；由 `/grill-with-docs` 的三輪問答收斂。只有決策：
-未實作、未開票。ADR-0049 §1 把 `CellStyle` 的收攏條件定在「第三個樣式維度」，
+Status: accepted（2026-11-26 定案，同日實作完成；由 `/grill-with-docs` 的三輪問答
+收斂。ADR-0049 §1 把 `CellStyle` 的收攏條件定在「第三個樣式維度」，
 本 ADR 兌現它；ADR-0003 的單向溢出、ADR-0008 的位置忠實、ADR-0038 §6 的合併
 邊界、ADR-0046 §5 的凍結邊界、ADR-0058 §2／§11 的編輯窗格與目標欄、ADR-0059 的
 借欄續格字色，都在這裡延伸。）
@@ -303,9 +303,10 @@ ADR-0058 §11 的黏性目標欄**維持「窗格行內的顯示欄」＝畫面�
 - 使用範圍會被只有對齊的格撐大；CSV 輸出與自動適寬必須略過它們
   （`has_formula_or_value` 已擋住 CSV 這一邊）。
 - `ui::row` 的溢出從單趟狀態機（`spill_row_display` ＋ `Spill`）改成 run 規劃＋
-  切片；`prefix` 的角色被吸收；`text` 需要一個「取尾段／取中段窗」的顯示寬度
-  輔助（今日 `viewport::line_slice_at` 是私有版本）。`spill_off_left_*` 那 24 個
-  螢幕測試行為不變，`ui/row.rs` 的 27 個單元測試重寫。
+  切片；`prefix` 的角色被吸收；`spill_scan_end` 與 `used_right` 是新的右側掃描
+  界。`spill_off_left_*` 那 24 個螢幕測試行為不變；`ui/row.rs` 的 27 個單元測試
+  改走一個「全部靠左」的測試轉接器（`spill_row_display` 只剩測試版），期待不變
+  ——它同時證明未設定對齊的列仍走原本的規則。
 - 讀取多一個抽取器與兩圈守衛；寫出多一個 `FormatKey` 維度、`has_style`，八個
   寫出呼叫點改收 `&CellStyle`，`FormatKey` 的快取測試（`src/io.rs:1627`）多一種
   組合。
@@ -353,12 +354,14 @@ Excel general 的「數字靠右」預設；水平縮排、文字旋轉、縮小
   接縫、揭露、游標貼右緣、目標欄），第三輪 Q18（右側位置忠實）。
 - `GLOSSARY.md` 已加〈水平對齊〉與〈溢出側〉，並更新〈檔案內容〉〈使用範圍〉
   〈儲存格〉〈存檔揭露〉〈溢出顯示〉〈阻擋格〉〈借欄續格〉〈自動換行〉〈編輯窗格〉。
-- 只有決策：未實作、未開票。實作時的驗收面記在這裡，給下一個 session：
-  - `./scripts/check.sh` 全綠；行為測試新檔 `src/tests/cell_align.rs`（指令、檔案
-    內容、渲染與方向性溢出、存讀往返、CSV 揭露、編輯窗格），`src/ui/row.rs` 的單元
-    測試改寫，`src/ui/pane.rs` 與 `src/editor.rs` 的窗格測試補對齊格。
-  - PTY rendered-screen case `scripts/pty_cases/cell_align.py`：靠左／置中／靠右
-    各一格、溢出往兩個方向、靠右編輯時游標貼右緣；`./scripts/pty_accept.py`
-    單跑，收尾跑 `./scripts/check_pty.sh`。
-  - `README.md` §已知限制、`docs/agents/module-map.md`，以及 `CODING_STANDARDS.md`
-    若 §Row display 需要增修，同步更新。
+- 實作驗收（2026-11-26）：`./scripts/check.sh` 全綠（`cargo fmt --check`、clippy
+  `-D warnings`、1,597 個測試、`scripts/*_test.py`）；`CellStyle` 純重構、對齊的
+  模型與指令、方向性溢出、對齊的編輯窗格分四個 commit 落地。
+- 行為測試新檔 `src/tests/cell_align.rs`（26 條：指令、檔案內容、渲染與四向溢
+  出、存讀往返、CSV 揭露、編輯窗格），另有 `src/editor.rs` 的窗格對齊與目標欄
+  單元測試、`src/ui/row.rs` 的規劃器轉接器、`src/xlsx.rs`／`src/io.rs`／
+  `src/status.rs` 的抽取器、Format 快取與揭露寬度測試。
+- PTY rendered-screen case `scripts/pty_cases/cell_align.py`（16 項）：
+  `./scripts/pty_accept.py scripts/pty_cases/cell_align.py` 通過。
+- `README.md` §已知限制、`docs/agents/module-map.md`（含 `text` → `model` 的新
+  依賴邊）與 `CODING_STANDARDS.md` §Row display 同步更新。
