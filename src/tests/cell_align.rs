@@ -8,7 +8,7 @@
 use crossterm::event::KeyCode;
 
 use crate::model::{Align, Cell};
-use crate::test_support::{Harness, select_rect, tmp_path, type_cmd};
+use crate::test_support::{Harness, put_text, select_rect, tmp_path, type_cmd};
 use crate::vim::Mode;
 
 // ---- `:align` 指令（ADR-0060） ----
@@ -372,4 +372,233 @@ fn csv_save_discloses_alignment_loss_and_keeps_alignment_only_cells_out_of_the_p
         "the alignment-only cell must not add a row, column or comma"
     );
     let _ = std::fs::remove_file(&path);
+}
+
+// ---- 渲染：對齊與方向性溢出 ----
+
+#[test]
+fn wrap_on_centers_and_right_aligns_each_line_in_the_column() {
+    // ADR-0060 §6：自動換行時每一條折行各自在格寬內對齊。
+    use crate::test_support::{screen_cell, text_x};
+    let mut h = Harness::new(80, 20);
+    h.state.stage_cell(0, 0, Cell::from_input("abcde"));
+    h.press(KeyCode::Char('W')); // 自動換行
+    h.state.place_cursor(0, 0);
+    h.render();
+    let (_, y) = screen_cell(&h, "A", "1");
+    let left = text_x(&h, y, "abcde").expect("the text is on screen");
+
+    type_cmd(&mut h, "align center");
+    h.render();
+    assert_eq!(
+        text_x(&h, y, "abcde"),
+        Some(left + 3),
+        "5 columns centred in a 12-wide column start 3 columns in"
+    );
+
+    type_cmd(&mut h, "align right");
+    h.render();
+    assert_eq!(
+        text_x(&h, y, "abcde"),
+        Some(left + 7),
+        "right-aligned text is flush with the column's right edge"
+    );
+
+    type_cmd(&mut h, "align left");
+    h.render();
+    assert_eq!(text_x(&h, y, "abcde"), Some(left), "left stays flush left");
+}
+
+#[test]
+fn wrap_on_centers_a_merged_anchor_across_the_region_width() {
+    // 合併區域的可用寬是各欄之和：置中要跨整個區域，不是只在錨點欄。
+    use crate::test_support::{screen_cell, text_x};
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, Cell::from_input("abc"));
+    h.press(KeyCode::Char('W'));
+    select_rect(&mut h, 0, 0, 0, 2);
+    type_cmd(&mut h, "merge");
+    h.render();
+    let (_, y) = screen_cell(&h, "A", "1");
+    let left = text_x(&h, y, "abc").expect("the anchor text is on screen");
+
+    type_cmd(&mut h, "align center");
+    h.render();
+    // 36 欄寬的區域放 3 欄的字：置中位移 (36−3)/2 = 16（向下取整）；位移
+    // 落在 B 欄，畫面上再多跨過 A、B 之間那一欄字距（COLUMN_SPACING，不承載
+    // 字形），所以是 +17。
+    assert_eq!(
+        text_x(&h, y, "abc"),
+        Some(left + 17),
+        "the merged anchor centres across A1:C1"
+    );
+}
+#[test]
+fn right_aligned_text_spills_left_and_stays_flush_right() {
+    // ADR-0060 §7：靠右的 run 以格的右緣為錨往左延伸；B 空，字首落在 B 的右側。
+    use crate::test_support::{screen_cell, text_x};
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "0123456789ABCDEF");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let (bx, y) = screen_cell(&h, "B", "1");
+    let (cx, _) = screen_cell(&h, "C", "1");
+    assert_eq!(
+        text_x(&h, y, "0123"),
+        Some(bx + 8),
+        "the 4-character head sits flush against C in the borrowed B column"
+    );
+    assert_eq!(
+        text_x(&h, y, "456789ABCDEF"),
+        Some(cx),
+        "the rest fills C up to its right edge"
+    );
+}
+
+#[test]
+fn centered_text_spills_both_ways() {
+    // 置中以格的中央為錨，兩側各自延伸（ADR-0060 §7）。
+    use crate::test_support::{screen_cell, text_x};
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "0123456789ABCDEF");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align center");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let (bx, y) = screen_cell(&h, "B", "1");
+    let (cx, _) = screen_cell(&h, "C", "1");
+    let (dx, _) = screen_cell(&h, "D", "1");
+    assert_eq!(text_x(&h, y, "01"), Some(bx + 10), "two columns spill left");
+    assert_eq!(
+        text_x(&h, y, "23456789ABCD"),
+        Some(cx),
+        "the middle fills C"
+    );
+    assert_eq!(text_x(&h, y, "EF"), Some(dx), "the tail spills right");
+}
+
+#[test]
+fn a_blocked_side_clips_the_head_without_shifting_the_text() {
+    // 撞到障礙只裁那一側：B 有值 → 字首消失，尾段仍貼齊 C 的右緣。
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "0123456789ABCDEF");
+    put_text(&mut h, 0, 1, "X");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains("456789ABCDEF"),
+        "the tail must stay visible:\n{text}"
+    );
+    assert!(
+        !text.contains("0123"),
+        "the clipped head must not be shifted back into view:\n{text}"
+    );
+}
+
+#[test]
+fn a_center_aligned_text_blocked_on_both_sides_shows_its_middle() {
+    // 兩側都被擋：只顯示中段（兩頭都裁），不加省略號。
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "0123456789ABCDEF");
+    put_text(&mut h, 0, 1, "L");
+    put_text(&mut h, 0, 3, "R");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align center");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains("23456789ABCD"),
+        "C shows the text's middle:\n{text}"
+    );
+}
+
+#[test]
+fn an_empty_active_neighbour_blocks_a_leftward_spill() {
+    // 空的游標格仍阻擋溢出：靠右的 run 不能穿過它。
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "0123456789ABCDEF");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.state.place_cursor(0, 1); // B 是空的游標格
+    h.render();
+    let text = h.buffer_text();
+    assert!(text.contains("456789ABCDEF"), "the tail stays:\n{text}");
+    assert!(
+        !text.contains("0123"),
+        "B's activity clips the head:\n{text}"
+    );
+}
+
+#[test]
+fn a_left_spilling_source_off_the_right_edge_still_shows_its_head() {
+    // ADR-0060 §7 的鏡射：來源在視窗右側外時，可見的是字首段（位置忠實）。
+    let mut h = Harness::new(40, 20);
+    put_text(
+        &mut h,
+        0,
+        4,
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx",
+    );
+    h.state.place_cursor(0, 4);
+    type_cmd(&mut h, "align right");
+    // 游標要離開這條 run 的路徑：空的游標格會阻擋溢出。
+    h.state.place_cursor(2, 0);
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains("0123456789AB"),
+        "the run's head must reach the visible columns:\n{text}"
+    );
+    assert!(
+        !text.contains("hijklmnopqrstuvwx"),
+        "the tail is off screen and must not be shifted in:\n{text}"
+    );
+}
+
+#[test]
+fn the_leftmost_source_wins_when_two_runs_compete_for_a_column() {
+    // ADR-0060 §7 的仲裁：B 同時被 A 的右伸與 C 的左伸需要，來源欄號小的贏。
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, "0123456789abcdefghij");
+    put_text(&mut h, 0, 2, "KLMNOPQRSTuvwxyz0123");
+    h.state.place_cursor(0, 0);
+    type_cmd(&mut h, "align left");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let text = h.buffer_text();
+    assert!(
+        text.contains("cdefghij"),
+        "A's rightward run keeps the borrowed B column:\n{text}"
+    );
+    assert!(
+        text.contains("STuvwxyz0123"),
+        "C's leftward run is clipped at B:\n{text}"
+    );
+}
+
+#[test]
+fn a_right_aligned_merged_anchor_stays_inside_its_region() {
+    // 錨點的 run 不得離開自己的區域：靠右貼齊區域右緣，靠左撞區域左緣就裁。
+    use crate::test_support::{screen_cell, text_x};
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 0, "abc");
+    select_rect(&mut h, 0, 0, 0, 2);
+    type_cmd(&mut h, "merge");
+    type_cmd(&mut h, "align right");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let (cx, y) = screen_cell(&h, "C", "1");
+    assert_eq!(
+        text_x(&h, y, "abc"),
+        Some(cx + 9),
+        "the anchor's text ends at the region's right edge"
+    );
 }

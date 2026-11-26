@@ -12,11 +12,11 @@
 
 use std::ops::Range;
 
-use crate::model::{DEFAULT_COL_WIDTH, MAX_COLS, MergeRect, Worksheet};
+use crate::model::{Align, MAX_COLS, MergeRect, Worksheet};
 use crate::text::{display_width, split_at_display_width};
 
 use super::cell_text;
-use super::viewport::{Slice, painted_end};
+use super::viewport::{Slice, align_offset, painted_end};
 
 /// 一欄最終要顯示的內容（ADR-0059）。
 ///
@@ -64,8 +64,10 @@ pub struct RowDisplay<'a> {
     frozen_floor: usize,
     /// 當幀可捲動欄範圍（`left..min(left + cols, MAX_COLS)`）。
     cols: Range<usize>,
-    /// 使用範圍左緣（只在原點不在最左時求值；#118）。
+    /// 使用範圍左緣（每幀求一次；#118）。
     used_left: Option<usize>,
+    /// 使用範圍右緣（每幀求一次；ADR-0060 §7 的右側反向掃描用它）。
+    used_right: Option<usize>,
 }
 
 impl<'a> RowDisplay<'a> {
@@ -82,11 +84,11 @@ impl<'a> RowDisplay<'a> {
         let frozen_cols = 0..slice.viewport.frozen_cols.min(MAX_COLS);
         let frozen_floor = sheet.frozen().cols().min(MAX_COLS);
         let cols = left..painted_end(left, slice.viewport.cols);
-        // #118：使用範圍左緣每幀只求一次（O(已用格)），且原點在最左時不需要。
-        let used_left = if left > 0 {
-            sheet.used_range().map(|(_, used_left, _, _)| used_left)
-        } else {
-            None
+        // #118／ADR-0060 §7：使用範圍每幀只求一次（O(已用格)），左右兩側的
+        // 離屏掃描共用同一份。
+        let (used_left, used_right) = match sheet.used_range() {
+            Some((_, used_left, _, used_right)) => (Some(used_left), Some(used_right)),
+            None => (None, None),
         };
         RowDisplay {
             sheet,
@@ -98,6 +100,7 @@ impl<'a> RowDisplay<'a> {
             frozen_floor,
             cols,
             used_left,
+            used_right,
         }
     }
 
@@ -155,58 +158,84 @@ impl<'a> RowDisplay<'a> {
         }
 
         let merges: Vec<MergeRect> = self.sheet.merges_in_row(row).collect();
-        let mut texts = self.spill_texts(row, &merges, Vec::new(), self.frozen_cols.clone());
-        // 可捲動段的前綴只往左掃到凍結欄之後，不借用凍結格（ADR-0046 §5）。
+        // 凍結段的兩緣都是硬邊界：不外借、也不被借（ADR-0046 §5）。
+        let mut texts = self.spill_texts(
+            row,
+            &merges,
+            Vec::new(),
+            Vec::new(),
+            self.frozen_cols.clone(),
+        );
+        // 可捲動段的前綴／後綴只掃到自己的段內（ADR-0008、ADR-0060 §7）。
         let prefix = self.prefix(row, &merges);
-        texts.extend(self.spill_texts(row, &merges, prefix, self.cols.clone()));
+        let suffix = self.suffix(row, &merges);
+        texts.extend(self.spill_texts(row, &merges, prefix, suffix, self.cols.clone()));
         texts
     }
 
-    /// 一段可見欄的溢出內容：離屏前綴 + 該段可見欄，逐段各自計算、互不借用。
+    /// 一段可見欄的排版：左側前綴 + 該段可見欄 + 右側後綴，逐段各自計算、
+    /// 互不借用（ADR-0046 §5、ADR-0060 §7）。
     ///
-    /// `prefix` 是該段左側的離屏來源（左到右）；凍結段沒有前綴，其右緣因此
-    /// 自然截斷。一般格與合併區域的溢出阻擋規則沿用 [`spill_row_display`]；
-    /// 借欄續格的來源欄一併帶回（ADR-0059）。
+    /// `prefix`／`suffix` 是段外的鄰接欄（左到右）：來源在那裡時，可見的是
+    /// 它的字中段或字首段，位置忠實（ADR-0008 的鏡射）。回傳只含可見欄。
     fn spill_texts(
         &self,
         row: usize,
         merges: &[MergeRect],
-        prefix: Vec<(String, u16, bool)>,
+        prefix: Vec<Slot>,
+        suffix: Vec<Slot>,
         cols: Range<usize>,
     ) -> Vec<RowCell> {
         if cols.is_empty() {
             return Vec::new();
         }
         let prefix_len = prefix.len();
-        let mut texts = Vec::with_capacity(prefix_len + cols.len());
-        let mut widths = Vec::with_capacity(prefix_len + cols.len());
-        let mut actives = Vec::with_capacity(prefix_len + cols.len());
-        for (text, width, active) in prefix {
-            texts.push(text);
-            widths.push(width);
-            actives.push(active);
-        }
+        let visible_len = cols.len();
+        let mut slots = prefix;
+        slots.reserve(visible_len + suffix.len());
         for col in cols.clone() {
-            let text = self.display_text(row, col);
+            let slot = self.slot_at(row, merges, col);
             debug_assert!(
-                !text.contains('\n'),
+                !slot.text.contains('\n'),
                 "non-wrapped row text must not contain a hard break"
             );
-            texts.push(text);
-            widths.push(self.sheet.col_width(col));
-            actives.push(self.is_active(row, col));
+            slots.push(slot);
         }
-        // 前綴 + 可見欄的合併歸屬（錨點欄；一般格為 None），供溢出阻擋。
+        slots.extend(suffix);
         let first_col = cols.start - prefix_len;
-        let members: Vec<Option<usize>> = (first_col..cols.end)
-            .map(|col| MergeRect::covering(merges, row, col).map(|merge| merge.left))
-            .collect();
-        // 四份輸入等長；長度不一致是模組 bug，不是可容忍的呼叫端錯誤。
-        debug_assert_eq!(texts.len(), widths.len(), "text/width arrays must align");
-        debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
-        debug_assert_eq!(texts.len(), members.len(), "text/region arrays must align");
-        // 前綴只是溢出的前置段，不屬於可見欄輸出。
-        spill_row_display(&texts, &widths, &actives, &members, first_col).split_off(prefix_len)
+        let mut cells = place_runs(&slots, first_col);
+        // 前綴與後綴只是排版的前置／後置段，不屬於可見欄輸出。
+        cells.truncate(prefix_len + visible_len);
+        cells.split_off(prefix_len)
+    }
+
+    /// 一欄的排版輸入：自己的顯示文字、欄寬、對齊可用寬、作用中、合併歸屬
+    /// 與水平對齊（ADR-0060 §6、§7）。
+    fn slot_at(&self, row: usize, merges: &[MergeRect], col: usize) -> Slot {
+        let text = self.display_text(row, col);
+        let width = self.sheet.col_width(col);
+        let region = MergeRect::covering(merges, row, col).map(|merge| merge.left);
+        // 錨點的可用寬是整個區域；覆蓋格與一般格是自己的欄寬。
+        let usable = match (region, MergeRect::covering(merges, row, col)) {
+            (Some(anchor), Some(merge)) if anchor == col => self.merge_width(&merge),
+            _ => width as usize,
+        };
+        Slot {
+            text,
+            width,
+            usable,
+            active: self.is_active(row, col),
+            region,
+            align: self.sheet.get(row, col).style.alignment,
+        }
+    }
+
+    /// 合併區域的可用文字寬：各欄寬之和（與 `viewport::merge_usable_width` 同
+    /// 一個數字；兩邊不能各算一次）。
+    fn merge_width(&self, merge: &MergeRect) -> usize {
+        (merge.left..=merge.right)
+            .map(|col| self.sheet.col_width(col) as usize)
+            .sum()
     }
 
     /// 本列某格的顯示來源：模型的顯示文字。
@@ -225,7 +254,7 @@ impl<'a> RowDisplay<'a> {
     /// 從左緣往左找最近的非空顯示格（或作用中格）：非空格成為候選、空且非
     /// 作用中的欄併入前綴，空的作用中格則阻擋溢出。離屏硬換行（`\n`）不借
     /// 欄：本列不因離屏內容進入折行，前綴整個丟棄。回傳順序為左到右。
-    fn prefix(&self, row: usize, merges: &[MergeRect]) -> Vec<(String, u16, bool)> {
+    fn prefix(&self, row: usize, merges: &[MergeRect]) -> Vec<Slot> {
         let left = self.slice.viewport.left;
         // 凍結欄是硬邊界：可捲動段的前綴不往左掃進凍結段（含被裁掉的
         // 凍結欄，#198）。
@@ -239,36 +268,35 @@ impl<'a> RowDisplay<'a> {
         // 兩者都不在原點左側時 `start == left`，迴圈不做任何事。
         let scan_start = self.scan_start(row).max(floor);
         for col in (scan_start..left.min(MAX_COLS)).rev() {
-            let text = self.display_text(row, col);
-            let active = self.is_active(row, col);
+            let slot = self.slot_at(row, merges, col);
             // 合併區域：錨點可能是來源；覆蓋格只是同一區域的前綴段；空錨點
             // 是結構格，即使沒有文字也阻擋外來溢出（D3）。
             if let Some(merge) = MergeRect::covering(merges, row, col) {
                 if merge.left == col {
-                    if text.is_empty() || text.contains('\n') {
+                    if slot.text.is_empty() || slot.text.contains('\n') {
                         break;
                     }
-                    prefix.push((text, self.sheet.col_width(col), active));
+                    prefix.push(slot);
                     found = true;
                     break;
                 }
-                prefix.push((text, self.sheet.col_width(col), active));
+                prefix.push(slot);
                 continue;
             }
-            if !text.is_empty() {
-                if text.contains('\n') {
+            if !slot.text.is_empty() {
+                if slot.text.contains('\n') {
                     // 離屏硬換行不借欄；本列不進入折行（僅可見欄判定）。
                     break;
                 }
-                prefix.push((text, self.sheet.col_width(col), active));
+                prefix.push(slot);
                 found = true;
                 break;
             }
-            if active {
+            if slot.active {
                 // 空顯示的作用中候選會阻擋溢出，不組成前綴。
                 break;
             }
-            prefix.push((text, self.sheet.col_width(col), active));
+            prefix.push(slot);
         }
         if found {
             // 掃描方向是右到左；溢出演算法需要左到右的前綴。
@@ -277,6 +305,62 @@ impl<'a> RowDisplay<'a> {
         } else {
             Vec::new()
         }
+    }
+
+    /// 段右側的離屏來源（ADR-0060 §7 的鏡射）：從可見右緣往右掃，找最近的
+    /// 顯示文字並把中間的空欄一起帶回（左到右）。
+    ///
+    /// 靠右或置中的 run 會往左延伸：來源捲到視窗右側外時，可見的是字首段，
+    /// 與 `prefix` 處理的另一個方向對稱（ADR-0008）。
+    fn suffix(&self, row: usize, merges: &[MergeRect]) -> Vec<Slot> {
+        let end = self.cols.end;
+        if end >= MAX_COLS {
+            return Vec::new();
+        }
+        let scan_end = self.scan_end(row);
+        let mut suffix = Vec::new();
+        let mut found = false;
+        for col in end..scan_end {
+            let slot = self.slot_at(row, merges, col);
+            if let Some(merge) = MergeRect::covering(merges, row, col) {
+                if merge.left == col {
+                    if slot.text.is_empty() || slot.text.contains('\n') {
+                        break;
+                    }
+                    suffix.push(slot);
+                    found = true;
+                    break;
+                }
+                suffix.push(slot);
+                continue;
+            }
+            if !slot.text.is_empty() {
+                if slot.text.contains('\n') {
+                    break;
+                }
+                suffix.push(slot);
+                found = true;
+                break;
+            }
+            if slot.active {
+                break;
+            }
+            suffix.push(slot);
+        }
+        if found { suffix } else { Vec::new() }
+    }
+
+    /// 本列的離屏掃描右下界（不含；ADR-0060 §7）：使用範圍、游標與選取的
+    /// 最大右緣，夾到 [`MAX_COLS`]。
+    fn scan_end(&self, row: usize) -> usize {
+        spill_scan_end(
+            self.used_right,
+            self.cols.end,
+            row,
+            self.cursor.0,
+            self.cursor.1,
+            self.selection,
+        )
     }
 
     /// 本列的離屏掃描左下界（#118）：使用範圍、游標與選取都已在建構時結算。
@@ -310,99 +394,157 @@ impl<'a> RowDisplay<'a> {
     }
 }
 
-/// 溢出顯示列計算（ADR-0003、ADR-0038 §6、ADR-0059）。
+/// 一條 run 的排版輸入之外，一格在排版時的完整輸入（ADR-0060 §6、§7）。
+struct Slot {
+    /// 本格自己的顯示文字（覆蓋格與空白格是空字串）。
+    text: String,
+    /// 欄寬（顯示欄）。
+    width: u16,
+    /// 對齊的可用寬：一般格是欄寬，合併錨點是整個區域的欄寬和。
+    usable: usize,
+    /// 是否作用中（游標或選取）。
+    active: bool,
+    /// 合併歸屬：錨點欄（一般格 `None`，覆蓋格是自己的錨點欄）。
+    region: Option<usize>,
+    /// 水平對齊；`None` 是未設定（靠左）。
+    align: Option<Align>,
+}
+
+/// 一列文字的最終內容：先算每條 run，再由左往右擺放並裁切
+/// （ADR-0003、ADR-0038 §6、ADR-0059、ADR-0060 §7）。
 ///
-/// - `texts` 為本列可視欄的顯示文字，`widths` 為對應欄寬，
-///   `active` 為該格是否覆蓋溢出（游標／選取／編輯中），`region` 為該欄
-///   所屬合併區域的錨點欄（一般格為 `None`）；四者等長。`first_col` 是
-///   第一個 slot 的絕對欄號，借欄續格的 `borrowed_from` 由它換算。
-/// - 右空（顯示空且非 `active`）則借欄延續，遇阻擋格或視窗右緣硬截斷；CJK
-///   不切半。合併錨點的溢出目標若在同一區域，`active` 不阻擋：整個區域是
-///   一個繪製單位（`ui::draw` 的整區著色），選取／游標樣式不能把錨點文字
-///   提前裁在區域左欄。
-/// - 合併區域是結構邊界：一般格的溢出一律不得進入（左緣阻擋），錨點自己的
-///   文字只能流進同一區域的覆蓋格，並在區域右緣裁剪（D3）。
-/// - 承接格帶回來源欄（`RowCell::borrowed_from`），供 `ui::draw` 取來源字色；
-///   錨點流進自己覆蓋格時來源欄是錨點欄。
-fn spill_row_display(
-    texts: &[String],
-    widths: &[u16],
-    active: &[bool],
-    region: &[Option<usize>],
-    first_col: usize,
-) -> Vec<RowCell> {
-    let n = texts.len();
-    let mut out = vec![RowCell::own(String::new()); n];
-    let mut spill: Option<Spill> = None;
-    for (i, slot) in out.iter_mut().enumerate() {
-        let w = widths.get(i).copied().unwrap_or(DEFAULT_COL_WIDTH) as usize;
-        let is_active = active.get(i).copied().unwrap_or(false);
-        let own_empty = texts.get(i).map(|s| s.is_empty()).unwrap_or(true);
-        if let Some(mut current) = spill.take() {
-            // 承接上游溢出：空，而且目標與來源同屬一個合併歸屬（一般格只能
-            // 進一般格，錨點只能進自己的覆蓋格）。一般格維持 active 阻擋；
-            // 錨點自己的覆蓋格不因 active 阻擋（見函式文件）。被阻擋時這
-            // 一段溢出到此結束，落到下面的自有文字處理。
-            let target_region = region.get(i).copied().flatten();
-            let same_region = current.owner == target_region;
-            let region_owns_target = same_merged_region(current.owner, target_region);
-            if own_empty && same_region && (!is_active || region_owns_target) {
-                let (head, tail) = split_at_display_width(&current.text, w);
-                *slot = RowCell {
-                    text: head,
-                    borrowed_from: Some(current.source),
-                };
-                current.text = tail;
-                if !current.text.is_empty() {
-                    spill = Some(current);
-                }
-                continue;
-            }
-        }
-        let own = texts.get(i).cloned().unwrap_or_default();
-        if display_width(&own) <= w {
-            *slot = RowCell::own(own);
+/// 每條 run 的起點由對齊決定：靠左／未設定往右延伸，靠右往左，置中兩側。
+/// 延伸只借用〈空顯示〉且合併歸屬相同的鄰欄；撞到障礙就從那一側裁掉，文字
+/// 不位移。兩條 run 搶同一格時**來源絕對欄號小的贏**：來源由左往右處理，
+/// 先被佔用的欄不再外借。
+///
+/// `first_col` 是 `slots[0]` 的絕對欄號，用來回填借欄續格的來源欄。回傳與
+/// `slots` 等長，每格恰一個輸出。
+fn place_runs(slots: &[Slot], first_col: usize) -> Vec<RowCell> {
+    let n = slots.len();
+    let mut out: Vec<Option<RowCell>> = vec![None; n];
+    let mut claimed = vec![false; n];
+
+    for i in 0..n {
+        let source = &slots[i];
+        if source.text.is_empty() {
             continue;
         }
-        // 超寬：下一欄可承接才溢出，否則硬截斷。錨點自己的覆蓋格即使
-        // active 仍可承接；一般格的承接格維持 active 阻擋。
-        let own_region = region.get(i).copied().flatten();
-        let next_region = region.get(i + 1).copied().flatten();
-        let region_owns_next = same_merged_region(own_region, next_region);
-        let same_region = own_region == next_region;
-        let next_spillable = i + 1 < n
-            && texts.get(i + 1).map(|s| s.is_empty()).unwrap_or(false)
-            && same_region
-            && (region_owns_next || !active.get(i + 1).copied().unwrap_or(false));
-        let (head, tail) = split_at_display_width(&own, w);
-        *slot = RowCell::own(head);
-        if next_spillable && !tail.is_empty() {
-            spill = Some(Spill {
-                text: tail,
-                owner: own_region,
-                source: first_col + i,
-            });
+        debug_assert!(
+            !source.text.contains('\n'),
+            "run text must not contain a hard break"
+        );
+        let used = display_width(&source.text);
+        let offset = align_offset(source.usable, used, source.align);
+        let need_left = offset.unsigned_abs();
+        let need_right = (offset + used as isize - source.width as isize).max(0) as usize;
+
+        // 往左：整欄吃，湊滿 need_left 或撞到障礙／別條 run 佔住的欄。
+        let mut left: Vec<usize> = Vec::new();
+        let mut left_width = 0usize;
+        let mut k = i;
+        while left_width < need_left && k > 0 {
+            let target = k - 1;
+            if claimed[target] || !can_borrow(&slots[target], source.region) {
+                break;
+            }
+            left_width += slots[target].width as usize;
+            left.push(target);
+            k = target;
         }
+        // 往右：同樣逐欄吃。
+        let mut right: Vec<usize> = Vec::new();
+        let mut right_width = 0usize;
+        let mut k = i + 1;
+        while right_width < need_right && k < n {
+            if claimed[k] || !can_borrow(&slots[k], source.region) {
+                break;
+            }
+            right_width += slots[k].width as usize;
+            right.push(k);
+            k += 1;
+        }
+
+        // 從最左那一欄開始吃字：最左欄的左側空白由起點決定，撞牆時裁字首。
+        let mut rest = source.text.clone();
+        let mut pad = 0usize;
+        match left.last().copied() {
+            Some(first) => {
+                if left_width >= need_left {
+                    pad = left_width - need_left;
+                } else {
+                    // 左側被擋：字的頭被裁掉多少，可見的就是剩下的部分。
+                    rest = split_at_display_width(&rest, need_left - left_width).1;
+                }
+                debug_assert!(pad < slots[first].width as usize);
+            }
+            None if offset > 0 => pad = offset as usize,
+            None if offset < 0 => {
+                rest = split_at_display_width(&rest, need_left).1;
+            }
+            None => {}
+        }
+        if pad > 0 {
+            rest = format!("{}{rest}", " ".repeat(pad));
+        }
+
+        let mut order: Vec<usize> = left.iter().rev().copied().collect();
+        order.push(i);
+        order.extend(right.iter().copied());
+        for &k in &order {
+            let (head, tail) = split_at_display_width(&rest, slots[k].width as usize);
+            out[k] = Some(if k == i {
+                RowCell::own(head)
+            } else {
+                RowCell {
+                    text: head,
+                    borrowed_from: Some(first_col + i),
+                }
+            });
+            claimed[k] = true;
+            rest = tail;
+        }
+        // `rest` 還有剩就是右側被裁掉的字尾：丟棄，不位移（ADR-0060 §7）。
     }
-    out
+
+    out.into_iter()
+        .map(|cell| cell.unwrap_or_else(|| RowCell::own(String::new())))
+        .collect()
 }
 
-/// 正在進行的一段溢出（ADR-0003、ADR-0059）：剩下的文字與它的來源。
-struct Spill {
-    /// 還沒畫出去的文字。
-    text: String,
-    /// 來源的合併歸屬：一般格 `None`，合併錨點 `Some(錨點欄)`。
-    owner: Option<usize>,
-    /// 來源欄（絕對欄號）：承接格用它找字色。
-    source: usize,
-}
-
-/// 目標欄是否屬來源的同一合併區域（兩者都是 `Some` 且錨點欄相同）。
+/// 這一欄能不能承接歸屬為 `owner` 的 run（ADR-0003、ADR-0038 §6）。
 ///
-/// 同區的覆蓋格是區域的一部分，`active` 只影響樣式、不影響錨點文字能否
-/// 流入；一般格（`None`）與跨區組合都不算。
-fn same_merged_region(owner: Option<usize>, target: Option<usize>) -> bool {
-    matches!((owner, target), (Some(anchor), Some(member)) if anchor == member)
+/// 顯示文字必須空、合併歸屬必須相同（一般格只進一般格，錨點只進自己的
+/// 覆蓋格）。一般 run 的空作用中格阻擋；錨點進自己的覆蓋格不擋——整個區域
+/// 是一個繪製單位，提示不能把錨點文字提前裁在區域內。
+fn can_borrow(slot: &Slot, owner: Option<usize>) -> bool {
+    if !slot.text.is_empty() || slot.region != owner {
+        return false;
+    }
+    !slot.active || owner.is_some()
+}
+
+/// 本列的離屏掃描右下界（不含；ADR-0060 §7）：使用範圍、游標與選取的最大
+/// 右緣，夾到 [`MAX_COLS`]。
+///
+/// `used_right` 是 [`RowDisplay::new`] 每幀推導一次的使用範圍右緣（空表
+/// `None`）：沒有內容時只掃到視窗右緣，除非游標或選取在更右邊（空的作用中
+/// 格也阻擋溢出）。
+fn spill_scan_end(
+    used_right: Option<usize>,
+    end: usize,
+    row: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    selection: Option<(usize, usize, usize, usize)>,
+) -> usize {
+    let used = used_right.map_or(end, |right| (right + 1).max(end));
+    let cursor = if row == cursor_row { cursor_col + 1 } else { 0 };
+    let selected = match selection {
+        Some((top, _, bottom, right)) if row >= top && row <= bottom => right + 1,
+        _ => 0,
+    };
+    used.max(cursor).max(selected).min(MAX_COLS)
 }
 
 /// 離屏溢出前綴掃描的左下界（含）：`left` 左側仍可能需要檢視的最左欄。
@@ -475,6 +617,31 @@ mod tests {
     /// 每幀算一次的使用範圍左緣（空表 `None`）；測試以同一份事實餵 helper。
     fn used_left(ws: &Worksheet) -> Option<usize> {
         ws.used_range().map(|(_, left, _, _)| left)
+    }
+
+    /// 測試轉接：舊的 `(texts, widths, active, region, first_col)` 輸入等於
+    /// 「全部未設定（靠左）」；對齊與方向的案例另外用 [`place_runs`] 直接餵
+    /// [`Slot`]（ADR-0060 §7）。
+    fn spill_row_display(
+        texts: &[String],
+        widths: &[u16],
+        active: &[bool],
+        region: &[Option<usize>],
+        first_col: usize,
+    ) -> Vec<RowCell> {
+        let slots: Vec<Slot> = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| Slot {
+                text: text.clone(),
+                width: widths[index],
+                usable: widths[index] as usize,
+                active: active[index],
+                region: region[index],
+                align: None,
+            })
+            .collect();
+        place_runs(&slots, first_col)
     }
 
     /// 只取文字：文字斷言維持 `Vec<String>` 的形狀，來源欄另以欄位斷言

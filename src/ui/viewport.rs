@@ -13,8 +13,8 @@ use std::ops::Range;
 use ratatui::layout::Rect;
 
 use crate::editor::EditRow;
-use crate::model::{MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Worksheet};
-use crate::text::split_at_display_width;
+use crate::model::{Align, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Worksheet};
+use crate::text::{display_width, split_at_display_width};
 
 use super::{
     DIVIDER_W, GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices,
@@ -1183,12 +1183,37 @@ fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
         .sum()
 }
 
-/// 合併錨點文字依合併寬度折行（`W` 或格內硬換行；D4）。
+/// 對齊的起點位移（顯示欄；ADR-0060 §6）：`None`／`Left` 是 0，`Center` 是
+/// `(寬 − 用掉) / 2`（向下取整），`Right` 是 `寬 − 用掉`。文字比寬度寬時回
+/// 負值——那是溢出側的裁切，由呼叫端處理。差額的奇數那一欄放右邊。
+pub(super) fn align_offset(width: usize, used: usize, alignment: Option<Align>) -> isize {
+    match alignment {
+        Some(Align::Center) => (width as isize - used as isize) / 2,
+        Some(Align::Right) => width as isize - used as isize,
+        Some(Align::Left) | None => 0,
+    }
+}
+
+/// 一條已折行的行依對齊補左側空白（ADR-0060 §6）：空白只在切片前加在來源
+/// 上，不是整格補滿（補滿會讓溢出的 `is_empty()` 判定全部落空）。
+pub(super) fn align_line(line: &str, width: usize, alignment: Option<Align>) -> String {
+    let offset = align_offset(width, display_width(line), alignment).max(0) as usize;
+    if offset == 0 {
+        line.to_string()
+    } else {
+        format!("{}{line}", " ".repeat(offset))
+    }
+}
+
+/// 合併錨點文字依合併寬度折行，再依錨點的對齊排在區域寬內（`W` 或格內硬
+/// 換行；D4、ADR-0060 §6）。
 fn merge_wrapped_lines(sheet: &Worksheet, merge: &MergeRect) -> Vec<String> {
-    wrap_cell_text(
-        &cell_text(&sheet.get(merge.top, merge.left)),
-        merge_usable_width(sheet, merge),
-    )
+    let width = merge_usable_width(sheet, merge);
+    let anchor = sheet.get(merge.top, merge.left);
+    wrap_cell_text(&cell_text(&anchor), width)
+        .into_iter()
+        .map(|line| align_line(&line, width, anchor.style.alignment))
+        .collect()
 }
 
 /// 編輯欄的折行：緩衝當已確認內容（先切硬行、再依可用寬折行，ADR-0058 §5）。
@@ -1270,12 +1295,21 @@ fn wrapped_columns_in(
                 // 編輯欄以「緩衝當已確認內容」量測（ADR-0058 §5）：硬行先切、
                 // 再依欄寬折行，與同列其他欄同一條規則。
                 Some(edit) if edit.col == col => {
-                    wrap_cell_text(&edit.lines.join("\n"), sheet.col_width(col) as usize)
+                    let width = sheet.col_width(col) as usize;
+                    let alignment = sheet.get(row, col).style.alignment;
+                    wrap_cell_text(&edit.lines.join("\n"), width)
+                        .into_iter()
+                        .map(|line| align_line(&line, width, alignment))
+                        .collect()
                 }
-                _ => wrap_cell_text(
-                    &cell_text(&sheet.get(row, col)),
-                    sheet.col_width(col) as usize,
-                ),
+                _ => {
+                    let width = sheet.col_width(col) as usize;
+                    let cell = sheet.get(row, col);
+                    wrap_cell_text(&cell_text(&cell), width)
+                        .into_iter()
+                        .map(|line| align_line(&line, width, cell.style.alignment))
+                        .collect()
+                }
             })
             .collect();
     }
@@ -1285,12 +1319,21 @@ fn wrapped_columns_in(
         let Some(merge) = MergeRect::covering(&merges, row, col) else {
             per_col.push(match edit {
                 Some(edit) if edit.col == col => {
-                    wrap_cell_text(&edit.lines.join("\n"), sheet.col_width(col) as usize)
+                    let width = sheet.col_width(col) as usize;
+                    let alignment = sheet.get(row, col).style.alignment;
+                    wrap_cell_text(&edit.lines.join("\n"), width)
+                        .into_iter()
+                        .map(|line| align_line(&line, width, alignment))
+                        .collect()
                 }
-                _ => wrap_cell_text(
-                    &cell_text(&sheet.get(row, col)),
-                    sheet.col_width(col) as usize,
-                ),
+                _ => {
+                    let width = sheet.col_width(col) as usize;
+                    let cell = sheet.get(row, col);
+                    wrap_cell_text(&cell_text(&cell), width)
+                        .into_iter()
+                        .map(|line| align_line(&line, width, cell.style.alignment))
+                        .collect()
+                }
             });
             col += 1;
             continue;
