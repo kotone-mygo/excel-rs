@@ -25,6 +25,17 @@ fn divider_x(h: &Harness) -> u16 {
         .expect("the divider column must fit on screen")
 }
 
+/// 斷言某列的列號在它的第一條畫面列上；回傳該畫面列。
+fn assert_row_number_at_first_line(h: &Harness, label: &str) -> u16 {
+    let (_, y) = screen_cell(h, "A", label);
+    assert!(
+        grid_line(h, y).starts_with(&format!("│{label}")),
+        "row {label} must keep its number on the first display line:\n{}",
+        h.buffer_text()
+    );
+    y
+}
+
 /// 斷言分割線欄在 `first..=last` 這幾條畫面列上都在。
 fn assert_divider_down(h: &Harness, x: u16, first: u16, last: u16) {
     for y in first..=last {
@@ -598,45 +609,135 @@ fn overflow_stops_at_the_vertical_divider() {
     );
 }
 
+// ---- 凍結段高度預算（ADR-0046 修訂） ----
+
 #[test]
-fn wrapped_frozen_rows_are_capped_by_the_frozen_pane_height() {
-    // W 開、凍結 3 列：A2 需要三行，但第一列吃掉一行後只剩兩行給它，因此
-    // 畫兩行、尾端裁切；第三列（空）在預算用盡後被裁掉，凍結段實際只畫
-    // 兩列。分割線仍在凍結段之後，可捲動列不與凍結列重疊。
+fn wrapped_frozen_row_keeps_the_next_frozen_row_visible() {
+    // 回歸（ADR-0046 修訂）：B3 凍結、A1 約 40 字、W 開啟。A1 折成四條畫面
+    // 列，第 2 列的列號接在續行下面；舊算法把凍結段的顯示行預算當成凍結列
+    // 數（B3 → 2 行），A1 一折行就把兩行用光，第 2 列連列號一起被跳過。
     let mut h = Harness::new(80, 20);
-    put_text(&mut h, 1, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-    put_text(&mut h, 3, 0, "below");
-    h.place_cursor(3, 0);
+    put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd");
+    h.place_cursor(2, 1);
     type_cmd(&mut h, "freeze");
-    assert_eq!(h.state.frozen(), (3, 0));
+    assert_eq!(h.state.frozen(), (2, 1));
     h.press(KeyCode::Char('W'));
     h.render();
+
     let viewport = h.state.viewport();
-    assert_eq!(viewport.frozen_rows, 2, "tail frozen row is clipped");
+    assert_eq!(viewport.frozen_rows, 2, "both frozen rows are drawn");
     assert_eq!(
-        viewport.lines, 10,
-        "the scrollable pane keeps its ten lines"
+        viewport.lines, 8,
+        "the scrollable pane gives the wrapped row its four lines"
     );
     assert!(grid_line(&h, 2).starts_with("│1"), "first frozen row");
-    assert!(
-        grid_line(&h, 3).contains("0123456789AB"),
-        "wrapped first line"
-    );
-    assert!(
-        grid_line(&h, 4).contains("CDEFGHIJKLMN"),
-        "wrapped second line"
-    );
-    let divider = grid_line(&h, 5);
+    for (y, text) in [
+        (2, "0123456789AB"),
+        (3, "CDEFGHIJKLMN"),
+        (4, "OPQRSTUVWXYZ"),
+        (5, "abcd"),
+    ] {
+        assert!(
+            grid_line(&h, y).contains(text),
+            "A1 wrapped line at {y} must read {text}: {}",
+            h.buffer_text()
+        );
+    }
+
+    let second_row = assert_row_number_at_first_line(&h, "2");
+    let divider = grid_line(&h, second_row + 1);
     assert!(
         divider.contains('─'),
-        "divider follows the frozen rows: {divider}"
+        "divider follows the second frozen row: {divider}"
     );
-    let first_scroll = grid_line(&h, 6);
+    let first_scroll = grid_line(&h, second_row + 2);
     assert!(
-        first_scroll.starts_with("│4"),
-        "scroll pane starts at row 4: {first_scroll}"
+        first_scroll.starts_with("│3"),
+        "scroll pane starts at row 3: {first_scroll}"
     );
 }
+
+#[test]
+fn a_tall_stored_frozen_row_keeps_the_next_frozen_row_visible() {
+    // 列高來源不只 W：手動列高 3 的凍結列也把後續列往下推，不再以凍結列數
+    // （B3 → 2 行）封頂。
+    let mut h = Harness::new(80, 20);
+    h.press(KeyCode::Char('+'));
+    h.press(KeyCode::Char('+'));
+    assert_eq!(h.state.row_height(0), 3);
+    h.place_cursor(2, 1);
+    type_cmd(&mut h, "freeze");
+    h.render();
+
+    let viewport = h.state.viewport();
+    assert_eq!(viewport.frozen_rows, 2, "both frozen rows are drawn");
+    assert_eq!(viewport.lines, 9, "14 − (3 + 1) − 1");
+    assert_row_number_at_first_line(&h, "2");
+}
+
+#[test]
+fn a_hard_break_in_a_frozen_row_keeps_the_next_frozen_row_visible() {
+    // W 關但含格內換行：顯示列高同樣往下推，不佔用後續凍結列的額度。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "a\nb\nc\nd");
+    h.place_cursor(2, 1);
+    type_cmd(&mut h, "freeze");
+    h.render();
+
+    let viewport = h.state.viewport();
+    assert_eq!(viewport.frozen_rows, 2, "both frozen rows are drawn");
+    assert_eq!(viewport.lines, 8, "14 − (4 + 1) − 1");
+    assert_row_number_at_first_line(&h, "2");
+}
+
+#[test]
+fn editing_a_frozen_row_keeps_the_next_frozen_row_visible() {
+    // 編輯緩衝也是列高來源（ADR-0058 §5）：Insert 中把凍結列撐高時，後續
+    // 凍結列不能消失。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(2, 1);
+    type_cmd(&mut h, "freeze");
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "hello");
+    h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_str(&mut h, "world");
+    h.render();
+
+    let viewport = h.state.viewport();
+    assert_eq!(viewport.frozen_rows, 2, "both frozen rows are drawn");
+    assert_eq!(viewport.lines, 10, "14 − (2 + 1) − 1");
+    assert_row_number_at_first_line(&h, "2");
+}
+
+#[test]
+fn a_partially_clipped_frozen_row_keeps_its_number() {
+    // 終端小到放不下第二個凍結列：第一列只畫前三條續行，列號留在第一條；
+    // 第二列被裁到 0 行，整列（含列號）不出現。
+    let mut h = Harness::new(80, 11);
+    put_text(&mut h, 0, 0, &"x".repeat(150));
+    h.place_cursor(2, 1);
+    type_cmd(&mut h, "freeze");
+    h.press(KeyCode::Char('W'));
+    h.render();
+
+    let viewport = h.state.viewport();
+    assert_eq!(viewport.frozen_rows, 1, "the second frozen row is clipped");
+    assert_eq!(viewport.lines, 1, "the scrollable pane keeps one line");
+    let first_row = assert_row_number_at_first_line(&h, "1");
+    assert!(
+        grid_line(&h, first_row + 2).contains('x'),
+        "the partial row draws three display lines:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        !h.buffer_text().lines().any(|line| line.starts_with("│2")),
+        "a row clipped to zero lines leaves no ghost row number:\n{}",
+        h.buffer_text()
+    );
+}
+
+// ---- 游標、選取與滑鼠（續，#198） ----
 
 #[test]
 fn half_page_step_uses_the_scrollable_pane_height() {

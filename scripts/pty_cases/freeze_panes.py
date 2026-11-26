@@ -75,7 +75,8 @@ def _line_with(screen, text):
 def case(s, check):
     s.wait_ready()
     # Cursor to C4: three rows and two columns become frozen. The frozen pane
-    # therefore owns three display lines (row 1 is one line; row 2 may wrap).
+    # owns three rows, not three display lines: row 2's wrap adds display lines
+    # and pushes row 3 down instead of consuming its slot.
     s.keys("j", "j", "j", "l", "l")
     s.type(":freeze")
     s.keys("Enter")
@@ -164,8 +165,9 @@ def case(s, check):
     check("column C scrolled away", " C " not in header, screen)
     check("frozen cell A1 still reads HEADER", screen.cell("A", 1) == "HEADER", screen)
 
-    # W turns wrapping on: the frozen row 2 text gets the two lines left in the
-    # frozen pane (row 1 used one) and the divider remains directly below it.
+    # W turns wrapping on: the frozen row 2 text wraps into three display lines;
+    # row 3 and the divider follow instead of row 3 being clipped by a row-count
+    # budget (ADR-0046 修訂).
     s.type("W")
     screen = s.screen()
     index = _row_index(screen, 2)
@@ -184,7 +186,15 @@ def case(s, check):
     check("wrapped frozen row is present", index is not None, screen)
     check("wrapped frozen row keeps its first slice", "0123456789AB" in first, screen)
     check("wrapped frozen row draws the second slice", "CDEFGHIJKLMN" in second, screen)
-    check("divider follows the wrapped frozen rows", "─" in third, screen)
+    check("wrapped frozen row draws its third slice", "OPQRSTUVWXYZ" in third, screen)
+    row_three = _row_index(screen, 3)
+    check("the next frozen row stays visible", row_three is not None, screen)
+    divider_line = (
+        screen.lines[row_three + 1]
+        if row_three is not None and row_three + 1 < len(screen.lines)
+        else ""
+    )
+    check("divider follows the wrapped frozen rows", "─" in divider_line, screen)
     check(
         "the divider runs through the wrapped row's second line",
         len(second) > divider >= 0 and second[divider] == "│",

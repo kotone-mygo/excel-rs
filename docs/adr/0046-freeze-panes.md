@@ -111,7 +111,7 @@ calamine（`57011cf`）沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.
   分段溢位在 `src/ui/row.rs`，模型與提交接縫在 `src/model.rs`、`src/commit.rs`。
 - 行為清單見 #198 的 Testing Decisions 與 `.scratch/198-freeze/CHECKLIST.md`。
 - 2026-11-26：分割線續行修訂後，PTY case 為 30 checks、`src/tests/freeze.rs` 為
-  33 個測試（見「修訂（分割線續行）」）。
+  33 個測試；同日凍結段高度預算修訂後為 32 checks、40 個測試（見兩節修訂）。
 
 ## 修訂（分割線續行，2026-11-26）
 
@@ -124,3 +124,39 @@ calamine（`57011cf`）沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.
 - 非範圍：表頭列與水平分割線列高度為 1，維持單一字形；列號欄仍只畫第一條
   畫面列；水平分割線在欄距處的缺口維持現狀（`column_spacing` 的通用外觀，
   不是分割線的延伸）。
+
+## 修訂（凍結段高度預算，2026-11-26）
+
+狀態：2026-11-26 實作完成。沒有開 issue。
+
+- 回報：B3 凍結、A1 約 40 字、按 `W` 後第 2 列的列號消失；Excel 同樣操作
+  不會。視窗可見 44 列，換算凍結段上限 42 行；A1 的顯示列高只有 4–7 行，遠
+  低於上限，第 2 列沒有理由消失。
+- 診斷：`frozen_rows_budget`（現 `frozen_lines_budget`）把凍結段的顯示行預算
+  當成凍結列數（B3 → 2 行），`derive` 從第 1 列起扣；A1 只要折成 2 條續行就
+  吃光預算，第 2 列（含列號）整列被跳過。關 `W` 後列高回到 1，第 2 列才回來。
+- 這不是 §4 的「空間不足」：§4 只允許在終端太小、可捲動區要留 1 列時裁凍結
+  段尾端，不是內容一變高就裁。
+- 決定：
+  1. 凍結段依每列的**顯示列高**逐列累加；`W` 折行、`Ctrl-J` 格內換行、手動
+     列高、合併跨列與編輯緩衝共用同一條規則。
+  2. 凍結段上限＝可見行 − 水平分割線 1 行 − 可捲動區保留 1 行；只有累加超過
+     上限才從尾端裁切。
+  3. 尾端裁切可只畫最後一列的前幾條續行，列號留在第一條；被裁到 0 行的列整
+     列不出現，不留幽靈列號。
+  4. 凍結段變高時可捲動區相應變矮、分割線下移；`Viewport::lines` 仍是可捲動
+     區的行數，`Viewport::frozen_line_budget` 另存凍結段上限。`derive` 用它
+     逐列累加，`row_height` 也用它封頂；單列查詢不回推前序列已佔用的額度，
+     所以尾端被裁的列，狀態列的顯示值可能大於實際畫出的行數。
+  5. 非範圍：嚴格 Excel 的「可捲動區 0 行」模式、幽靈列號、可設定的預算。
+- 影響：舊案例 `wrapped_frozen_rows_are_capped_by_the_frozen_pane_height` 已改
+  寫成 `wrapped_frozen_row_keeps_the_next_frozen_row_visible`（B3、A1 40 字、
+  `W` → 第 2 列列號仍在）；手動列高、格內換行與編輯緩衝各有一個入口測試，
+  合併跨列另在 `ui/viewport.rs` 的 `a_merged_frozen_span_uses_the_full_frozen_budget`
+  覆蓋。真正的尾端裁切由小視窗案例 `freeze_clips_the_frozen_segment_before_the_scrollable_pane`、
+  `a_partially_clipped_frozen_row_keeps_its_number` 與 `ui/viewport.rs` 的 150 字
+  案例覆蓋。PTY case 的 `W` 段改檢查 row 2 的三條續行、row 3 與其後的分割線
+  （32 checks）。
+- 驗收（2026-11-26）：`cargo test freeze` 40、`cargo test viewport` 62；全套
+  1551 + 15；`./scripts/check.sh` 全綠；
+  `./scripts/pty_accept.py scripts/pty_cases/freeze_panes.py` 32 checks。

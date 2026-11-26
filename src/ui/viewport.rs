@@ -36,6 +36,10 @@ pub struct Viewport {
     pub cols: usize,
     /// 實際繪製的凍結列數（凍結設定經終端高度裁切後）。
     pub frozen_rows: usize,
+    /// 凍結段的顯示行上限（可見行扣掉分割線與可捲動區保留的一行；`0` 表
+    /// 不畫凍結段）。這是預算，不是實際佔用的行數；`frozen_rows > 0` 時必
+    /// 大於 0。
+    pub frozen_line_budget: usize,
     /// 實際繪製的凍結欄數（凍結設定經終端寬度裁切後）。
     pub frozen_cols: usize,
 }
@@ -49,6 +53,7 @@ impl Default for Viewport {
             lines: 20,
             cols: 8,
             frozen_rows: 0,
+            frozen_line_budget: 0,
             frozen_cols: 0,
         }
     }
@@ -59,7 +64,7 @@ impl Default for Viewport {
 pub enum RowHeight {
     /// W 關且無格內換行：存量列高。
     Stored(usize),
-    /// W 開或含格內換行：封頂於可見行數的顯示列高。
+    /// W 開或含格內換行：封頂於所屬區段可見行數的顯示列高。
     Display(usize),
 }
 
@@ -1038,21 +1043,16 @@ fn frozen_cols_budget(budget: u16, sheet: &Worksheet, configured: usize) -> (usi
     }
 }
 
-/// 凍結列／可捲動列的行預算：凍結段優先、可捲動區至少 1 列，空間不足時從
-/// 凍結段尾端裁切（#198）。
+/// 凍結段的顯示行上限：可見行扣掉水平分割線與可捲動區保留的一行。
 ///
-/// 回傳（凍結段的**顯示行**預算、可捲動區行預算）。凍結段的行預算等於凍結
-/// 列數：列高預設 1，W 換行或存量列高可以更高，超過的部分在 [`derive`] 依序
-/// 裁掉，可捲動區永遠留得到它的一行。水平分割線另佔一列；凍結段被裁到 0 時
-/// 不畫分割線，整個預算都給可捲動區。
-fn frozen_rows_budget(available: usize, configured: usize) -> (usize, usize) {
-    let available = available.max(1);
-    let configured = configured.min(MAX_ROWS - 1);
-    if configured == 0 || available < 3 {
-        return (0, available);
+/// 回傳 `None` 表示不畫凍結段：沒有凍結列，或終端小到連分割線加一列可捲動
+/// 區都放不下。凍結列數不參與上限；一列折成多條畫面列時，後續凍結列往下
+/// 推，只有整段真的超過上限才在 [`derive`] 從尾端裁切（ADR-0046 修訂）。
+fn frozen_lines_budget(available: usize, has_frozen_rows: bool) -> Option<usize> {
+    if !has_frozen_rows || available < 3 {
+        return None;
     }
-    let frozen = configured.min(available - 2);
-    (frozen, available - frozen - 1)
+    Some(available - 2)
 }
 
 /// 由游標欄反向長出視窗，回傳仍塞得下的最左原點（游標整欄可見）。
@@ -1399,7 +1399,7 @@ pub fn pane_columns(
 }
 
 /// 單列列高查詢：`Stored` 為 W 關且無格內換行的存量列高，`Display` 為 W 開
-/// 或含格內換行的顯示列高（封頂於可見行數）。
+/// 或含格內換行的顯示列高（封頂於所屬區段的可見行數）。
 ///
 /// 收已推導的 [`Viewport`]，可見欄／可見行預算由 [`clamped`] 統一夾取；呼叫
 /// 端不得自行準備 `left`／`cols`／`lines`。以[`MeasurementSession`] 量測，
@@ -1411,10 +1411,11 @@ pub fn row_height(
     wrap_enabled: bool,
     edit: Option<&EditRow>,
 ) -> RowHeight {
-    // 凍結列以凍結段的行預算封頂，與 [`derive`] 的凍結量測同一條規則。
+    // 凍結列以凍結段的顯示行上限封頂；這是上限，不是它在尾端被裁後實際
+    // 畫出的行數——單列查詢不回推前序列已佔用的額度。
     let viewport = if row < sheet.frozen().rows() && viewport.frozen_rows > 0 {
         Viewport {
-            lines: viewport.frozen_rows,
+            lines: viewport.frozen_line_budget,
             ..viewport
         }
     } else {
@@ -1490,7 +1491,7 @@ pub fn derive(
     let frozen_rows_total = sheet.frozen().rows().min(MAX_ROWS - 1);
     let frozen_cols_total = sheet.frozen().cols().min(MAX_COLS - 1);
     // 凍結優先、可捲動區至少 1 列／1 欄；空間不足時裁凍結段尾端（#198）。
-    let (frozen_rows, scroll_lines) = frozen_rows_budget(available, frozen_rows_total);
+    let frozen_cap = frozen_lines_budget(available, frozen_rows_total > 0);
     let budget = grid_width.saturating_sub(GRID_OVERHEAD_W);
     let (frozen_cols, scroll_budget) = frozen_cols_budget(budget, sheet, frozen_cols_total);
     // 原點是可捲動區原點：下界是凍結數（即使凍結段被裁到 0 也不回到 0，
@@ -1515,8 +1516,34 @@ pub fn derive(
         edit,
     });
     let prev_top = prev.top.min(MAX_ROWS - 1).max(frozen_rows_total);
-    // 每幀一份量測會話：列量測紀錄、編輯列覆蓋與可見欄分段都在這裡，高度感知
-    // 原點與切片共用同一份結果。
+    // 凍結段先量：每列用自己的顯示列高，依序吃掉凍結段上限；只有整段真的
+    // 放不下時才從尾端裁切，最後一列可以只畫前幾條續行（ADR-0046 修訂）。
+    let mut frozen = Vec::new();
+    if let Some(cap) = frozen_cap {
+        let frozen_session =
+            MeasurementSession::new(sheet, windows, cap, wrap_enabled, edit_override);
+        let mut remaining = cap;
+        for row in 0..frozen_rows_total {
+            if remaining == 0 {
+                break;
+            }
+            let layout = frozen_session.take_layout(row);
+            let height = layout.height.min(remaining);
+            remaining -= height;
+            frozen.push(RowLayout {
+                height,
+                wrapped: layout.wrapped,
+            });
+        }
+    }
+    // 可捲動區拿走凍結段與分割線之外的行；凍結列變高時它相應變矮。
+    let frozen_height: usize = frozen.iter().map(|row| row.height).sum();
+    let divider_lines = usize::from(!frozen.is_empty());
+    let scroll_lines = available
+        .saturating_sub(frozen_height)
+        .saturating_sub(divider_lines)
+        .max(1);
+    // 每幀一份可捲動段量測會話：高度感知原點與切片共用同一份結果。
     let scroll_session =
         MeasurementSession::new(sheet, windows, scroll_lines, wrap_enabled, edit_override);
     let top = if follow && cursor_row >= frozen_rows_total {
@@ -1531,26 +1558,6 @@ pub fn derive(
     let rows: Vec<RowLayout> = (top..end_row)
         .map(|row| scroll_session.take_layout(row))
         .collect();
-    // 凍結段依序吃自己的顯示行預算：列高（W 換行或存量列高）超過剩餘行數時
-    // 由尾端裁切，可捲動區的那一行不被凍結段吃掉（#198）。
-    let mut frozen = Vec::new();
-    if frozen_rows > 0 {
-        let frozen_session =
-            MeasurementSession::new(sheet, windows, frozen_rows, wrap_enabled, edit_override);
-        let mut remaining = frozen_rows;
-        for row in 0..frozen_rows {
-            if remaining == 0 {
-                break;
-            }
-            let layout = frozen_session.take_layout(row);
-            let height = layout.height.min(remaining);
-            remaining -= height;
-            frozen.push(RowLayout {
-                height,
-                wrapped: layout.wrapped,
-            });
-        }
-    }
     // `frozen_rows` 自此是實際畫得出的凍結列數（尾端可能被裁）。
     let frozen_rows = frozen.len();
     let viewport = Viewport {
@@ -1559,6 +1566,7 @@ pub fn derive(
         lines: scroll_lines,
         cols,
         frozen_rows,
+        frozen_line_budget: frozen_cap.unwrap_or(0),
         frozen_cols,
     };
     // ADR-0005／ADR-0011 的可見性不變式只在跟隨時成立：自由捲動（含水平）
@@ -1700,6 +1708,7 @@ mod tests {
             cols,
             lines,
             frozen_rows: 0,
+            frozen_line_budget: 0,
             frozen_cols: 0,
         }
     }
@@ -2127,8 +2136,9 @@ mod tests {
     }
 
     #[test]
-    fn row_height_of_a_frozen_row_uses_the_frozen_pane_cap() {
-        // 同一列在凍結段裡以凍結段高度封頂；可捲動段的查詢仍用行預算。
+    fn row_height_of_a_frozen_row_uses_the_frozen_segment_budget() {
+        // 凍結列不再以列數封頂：列數 2、顯示列高 3 的列照樣量到 3；
+        // 封頂的是凍結段自己的顯示行上限（`frozen_line_budget`）。
         use crate::model::Cell;
         let mut ws = Worksheet::new("S");
         for row in [0, 5] {
@@ -2142,17 +2152,27 @@ mod tests {
         ws.set_frozen(crate::model::FrozenPanes::new(2, 0)).unwrap();
         let frozen = Viewport {
             frozen_rows: 2,
+            frozen_line_budget: 12,
             ..vp(0, 8, 10)
         };
         assert_eq!(
             row_height(&ws, frozen, 0, true, None).height(),
-            2,
-            "frozen pane caps the wrapped height"
+            3,
+            "the frozen row keeps its natural display height"
         );
         assert_eq!(
             row_height(&ws, frozen, 5, true, None).height(),
             3,
             "scrollable rows keep the line budget"
+        );
+        let tight = Viewport {
+            frozen_line_budget: 2,
+            ..frozen
+        };
+        assert_eq!(
+            row_height(&ws, tight, 0, true, None).height(),
+            2,
+            "the frozen segment budget, not the row count, caps it"
         );
     }
 
@@ -2405,6 +2425,7 @@ mod tests {
                 lines: 1,
                 cols: 1,
                 frozen_rows: 0,
+                frozen_line_budget: 0,
                 frozen_cols: 0,
             },
             Viewport {
@@ -2413,6 +2434,7 @@ mod tests {
                 lines: 20,
                 cols: 8,
                 frozen_rows: 0,
+                frozen_line_budget: 0,
                 frozen_cols: 0,
             },
             Viewport {
@@ -2421,6 +2443,7 @@ mod tests {
                 lines: 20,
                 cols: 8,
                 frozen_rows: 0,
+                frozen_line_budget: 0,
                 frozen_cols: 0,
             },
             // 超界原點：自由捲動只夾回合法範圍。
@@ -2430,6 +2453,7 @@ mod tests {
                 lines: 20,
                 cols: 8,
                 frozen_rows: 0,
+                frozen_line_budget: 0,
                 frozen_cols: 0,
             },
         ];
@@ -2714,16 +2738,14 @@ mod tests {
 
     #[test]
     fn freeze_budget_clips_the_frozen_segment_before_the_scrollable_pane() {
-        // 可見行 1：凍結段裁到 0（沒有空間放分割線與一列可捲動區）。
-        assert_eq!(frozen_rows_budget(1, 3), (0, 1));
-        assert_eq!(frozen_rows_budget(2, 3), (0, 2));
-        assert_eq!(frozen_rows_budget(3, 3), (1, 1));
-        assert_eq!(frozen_rows_budget(14, 2), (2, 11));
-        assert_eq!(
-            frozen_rows_budget(14, 100),
-            (12, 1),
-            "scrollable pane keeps one row"
-        );
+        // 可見行 1／2：連分割線加一列可捲動區都放不下 → 不畫凍結段。
+        assert_eq!(frozen_lines_budget(1, true), None);
+        assert_eq!(frozen_lines_budget(2, true), None);
+        // 可見行 3：凍結段上限 1，分割線 1、可捲動區 1。
+        assert_eq!(frozen_lines_budget(3, true), Some(1));
+        // 凍結列數不是上限：可見 14 行一律留 12 行給凍結段。
+        assert_eq!(frozen_lines_budget(14, true), Some(12));
+        assert_eq!(frozen_lines_budget(14, false), None, "no frozen rows");
 
         // 欄：每個凍結欄 + 分割線 + 一欄可捲動的最小成本。
         let ws = Worksheet::new("S");
@@ -2743,6 +2765,42 @@ mod tests {
             frozen_cols_budget(one + full, &ws, 5),
             (2, col_draw_cost(MIN_COL_WIDTH)),
             "frozen columns fill but leave the scrollable pane one column"
+        );
+    }
+
+    #[test]
+    fn a_tall_frozen_row_uses_the_budget_before_the_tail_is_clipped() {
+        // 內容高到超過凍結段上限：最後一列只畫前幾條續行，後面的凍結列才
+        // 整列消失；可捲動區仍保留一行（ADR-0046 修訂）。
+        use crate::model::Cell;
+        let mut ws = Worksheet::new("S");
+        ws.set(0, 0, Cell::from_input(&"x".repeat(150))).unwrap();
+        ws.set_frozen(crate::model::FrozenPanes::new(2, 0)).unwrap();
+
+        let slice = derive(&ws, 2, 0, false, Viewport::default(), 80, 17, true, None);
+        let viewport = slice.viewport;
+        assert_eq!(viewport.frozen_line_budget, 12);
+        assert_eq!(viewport.frozen_rows, 1, "the second frozen row has no room");
+        assert_eq!(slice.frozen[0].height, 12, "the partial row fills the cap");
+        assert_eq!(viewport.lines, 1, "scrollable pane keeps one line");
+    }
+
+    #[test]
+    fn a_merged_frozen_span_uses_the_full_frozen_budget() {
+        // 合併跨列也是列高來源：A1:A2 錨點 48 字、W 開，區塊需要 4 行；
+        // 凍結段上限 12（不是列數 2）讓兩列各分 2 行。
+        let mut ws = merged_sheet(
+            &[MergeRect::new(0, 0, 1, 0)],
+            &[(0, 0, "0123456789ABCDEFGHIJ0123456789abcdefghijABCDEFGH")],
+        );
+        ws.set_frozen(crate::model::FrozenPanes::new(2, 0)).unwrap();
+
+        let slice = derive(&ws, 2, 0, false, Viewport::default(), 80, 17, true, None);
+        let heights: Vec<usize> = slice.frozen.iter().map(|row| row.height).collect();
+        assert_eq!(
+            heights,
+            [2, 2],
+            "four wrapped lines split over two frozen rows"
         );
     }
 
