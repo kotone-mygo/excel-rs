@@ -3,7 +3,7 @@
 //! 行為只從外面看：`:freeze` 之後捲動時凍結列／欄停在畫面上、分割線字形、
 //! 每表各自的檢視狀態、undo 與未存檔的邊界，以及合併的跨線拒絕。
 
-use crossterm::event::{KeyCode, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 
 use crate::test_support::*;
 use crate::ui::OverlayKind;
@@ -11,6 +11,30 @@ use crate::ui::OverlayKind;
 /// 畫面某個資料列的完整文字（不含列號 gutter 之後的裁切）。
 fn grid_line(h: &Harness, y: u16) -> String {
     screen_row(h, y)
+}
+
+/// 垂直分割線所在的畫面欄：表頭列第一個 `│` 是外框，第二個才是分割線。
+fn divider_x(h: &Harness) -> u16 {
+    let header = grid_line(h, 1);
+    let (offset, _) = header
+        .match_indices('│')
+        .nth(1)
+        .expect("the frozen header must carry the vertical divider");
+    // `match_indices` 給的是位元組位移；畫面欄要的是顯示寬。
+    u16::try_from(crate::text::display_width(&header[..offset]))
+        .expect("the divider column must fit on screen")
+}
+
+/// 斷言分割線欄在 `first..=last` 這幾條畫面列上都在。
+fn assert_divider_down(h: &Harness, x: u16, first: u16, last: u16) {
+    for y in first..=last {
+        assert_eq!(
+            symbol_at(h, x, y),
+            "│",
+            "the divider must run down display line {y}:\n{}",
+            h.buffer_text()
+        );
+    }
 }
 
 /// 在 A 欄鋪出可辨識的列標記，讓捲動後能看出畫面換了內容。
@@ -345,6 +369,76 @@ fn freeze_clips_the_frozen_segment_before_the_scrollable_pane() {
         !text.contains("r01"),
         "clipped frozen rows are not drawn:\n{text}"
     );
+}
+
+#[test]
+fn divider_runs_down_a_hard_newline_rows_continuation_line() {
+    // 使用者回報：凍結後在編輯窗格按 Ctrl-J，列長成兩條畫面列，第二條的
+    // 垂直分割線不見了。分割線欄是畫面家具：列有幾條畫面列，它就有幾個
+    // `│`（ADR-0046 §4 修訂）。
+    let mut h = Harness::new(80, 20);
+    h.place_cursor(1, 1);
+    type_cmd(&mut h, "freeze");
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "hello");
+    h.press_with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_str(&mut h, "world");
+    h.render();
+    let first = row_with(&h, "hello");
+    let second = row_with(&h, "world");
+    assert_eq!(
+        second,
+        first + 1,
+        "the hard newline takes the next display line"
+    );
+    // 續行必須留在同一列：列號 gutter 只在該列的第一條畫面列出現。若 Ctrl-J
+    // 退化成確認下移，「world」會是下一列（gutter 有數字）的第一行。
+    assert!(
+        grid_line(&h, first).starts_with("│2"),
+        "the first line is row 2:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        grid_line(&h, second).starts_with("│ "),
+        "the continuation line keeps a blank gutter:\n{}",
+        h.buffer_text()
+    );
+    assert!(
+        grid_line(&h, second + 1).starts_with("│3"),
+        "the next row starts after the continuation line:\n{}",
+        h.buffer_text()
+    );
+    assert_divider_down(&h, divider_x(&h), first, second);
+}
+
+#[test]
+fn divider_runs_down_a_wrapped_rows_continuation_lines() {
+    // 另一個列高來源是 W 折行（不靠編輯緩衝）：續行的分割線同樣不能斷。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 1, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    h.place_cursor(0, 1);
+    type_cmd(&mut h, "freeze");
+    h.press(KeyCode::Char('W'));
+    h.render();
+    let first = row_with(&h, "0123456789AB");
+    let last = row_with(&h, "OPQRSTUVWXYZ");
+    assert_eq!(last, first + 2, "the column width wraps into three lines");
+    assert_divider_down(&h, divider_x(&h), first, last);
+}
+
+#[test]
+fn divider_runs_through_the_frozen_segments_wrapped_lines() {
+    // 凍結段內被列高預算裁切的折行列也一樣：裁掉的是列，不是分割線。
+    let mut h = Harness::new(80, 20);
+    put_text(&mut h, 0, 0, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    h.place_cursor(2, 1);
+    type_cmd(&mut h, "freeze");
+    h.press(KeyCode::Char('W'));
+    h.render();
+    let first = row_with(&h, "0123456789AB");
+    let second = row_with(&h, "CDEFGHIJKLMN");
+    assert_eq!(second, first + 1, "the frozen row keeps two display lines");
+    assert_divider_down(&h, divider_x(&h), first, second);
 }
 
 // ---- 生命週期（#198） ----

@@ -236,6 +236,14 @@ pub(crate) fn screen_row(h: &Harness, y: u16) -> String {
     row_text(h.terminal.backend().buffer(), y)
 }
 
+/// 畫面首個含指定子串的列索引（找不到時 panic 並附整屏）。
+pub(crate) fn row_with(h: &Harness, needle: &str) -> u16 {
+    let buf = h.terminal.backend().buffer();
+    (0..buf.area.height)
+        .find(|&y| row_text(buf, y).contains(needle))
+        .unwrap_or_else(|| panic!("must show {needle}:\n{}", h.buffer_text()))
+}
+
 /// 全螢幕覆蓋右緣徽章欄的字元（#199：`V` 或空白；每列以右邊框收尾）。
 ///
 /// 只在說明欄被畫面寬度夾住、徽章貼齊右緣時有效；寬終端請改用

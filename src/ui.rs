@@ -96,6 +96,15 @@ fn cell_style(fill: Option<Fill>, font_colour: Option<FontColour>) -> Style {
     }
 }
 
+/// 垂直分割線格：該列的顯示列高有幾條畫面列就幾個 `│`（ADR-0046 §4 修訂）。
+///
+/// `Table` 的一格只把 `Text` 由上往下貼齊；單列的 `│` 在顯示列高 > 1 的續行
+/// 會留白，分割線因此斷掉。表頭列與水平分割線列高度都是 1，維持單一字形。
+fn divider_cell(display_height: usize) -> CellWidget<'static> {
+    let lines = vec![ratatui::text::Line::from(VERTICAL_DIVIDER); display_height];
+    CellWidget::from(ratatui::text::Text::from(lines))
+}
+
 /// 全螢幕覆蓋的種類：`ui` 按它選排版器，`overlay` 按它選規格。
 ///
 /// 定義在渲染層（下層）而非 `overlay` 模組，`overlay` 單向取用，
@@ -540,7 +549,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     let mut header = vec![CellWidget::from("")];
     for (index, c) in visible_cols.iter().copied().enumerate() {
         if has_col_divider && index == frozen_len {
-            header.push(CellWidget::from(VERTICAL_DIVIDER));
+            header.push(divider_cell(1));
         }
         header.push(CellWidget::from(col_name(c)));
     }
@@ -605,9 +614,10 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             .zip(visible_cols.iter().copied())
             .enumerate()
         {
-            // 凍結欄與可捲動欄之間是垂直分割線（`│`）。
+            // 凍結欄與可捲動欄之間是垂直分割線（`│`）：顯示列高 > 1 時續行
+            // 也要有線（單列 Cell 只有第一條畫面列有字形，ADR-0046 §4 修訂）。
             if index == frozen_len && has_col_divider {
-                cells.push(CellWidget::from(VERTICAL_DIVIDER));
+                cells.push(divider_cell(h));
             }
             let region = MergeRect::covering(&row_merges, r, c);
             // #200／#201：填色與字色是畫面底層；合併區域整區用錨點的樣式

@@ -10,14 +10,6 @@ use crate::test_support::*;
 
 // ---- 編輯窗格（ADR-0058）：外蓋、只蓋碰到的欄、折行、游標落點。 ----
 
-/// 畫面首個含指定子串的列索引（找不到時 panic 並附整屏）。
-fn row_with(h: &Harness, needle: &str) -> u16 {
-    let buf = h.terminal.backend().buffer();
-    (0..buf.area.height)
-        .find(|&y| row_text(buf, y).contains(needle))
-        .unwrap_or_else(|| panic!("must show {needle}:\n{}", h.buffer_text()))
-}
-
 #[test]
 fn edit_pane_covers_the_right_neighbour_that_the_text_reaches() {
     // 右鄰有內容：編輯中的文字蓋過去（值暫時看不到），確認後才回到阻擋規則。

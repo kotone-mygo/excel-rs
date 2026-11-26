@@ -53,6 +53,25 @@ def _row_index(screen, number):
     return None
 
 
+def _divider_index(screen):
+    """Character index of the vertical freeze divider (the header's second `│`).
+
+    The header carries ASCII column names and box glyphs only, so its character
+    index is also the display column.
+    """
+    header = screen.lines[1] if len(screen.lines) > 1 else ""
+    border = header.find("│")
+    return header.find("│", border + 1) if border >= 0 else -1
+
+
+def _line_with(screen, text):
+    """Physical line index of the first line containing `text`, or None."""
+    for index, line in enumerate(screen.lines):
+        if text in line:
+            return index
+    return None
+
+
 def case(s, check):
     s.wait_ready()
     # Cursor to C4: three rows and two columns become frozen. The frozen pane
@@ -91,6 +110,42 @@ def case(s, check):
         screen,
     )
 
+    # 續行的分割線（ADR-0046 §4 修訂）：Ctrl-J 硬換行把游標列（C4，可捲動
+    # 段）撐成兩條畫面列，第二條仍要有垂直分割線。
+    s.keys("i")
+    s.type("hello")
+    s.keys("C-j")
+    s.type("world")
+    screen = s.screen()
+    divider = _divider_index(screen)
+    first = _line_with(screen, "hello")
+    first_line = screen.lines[first] if first is not None else ""
+    second_line = (
+        screen.lines[first + 1]
+        if first is not None and first + 1 < len(screen.lines)
+        else ""
+    )
+    third_line = (
+        screen.lines[first + 2]
+        if first is not None and first + 2 < len(screen.lines)
+        else ""
+    )
+    # 續行留在同一列：列號 gutter 只在該列的第一條畫面列出現。若 Ctrl-J
+    # 退化成確認下移，「world」會是 row 5（gutter 有數字）的第一行。
+    check(
+        "hard newline stays in row 4",
+        first_line.startswith("│4")
+        and second_line.startswith("│ ")
+        and third_line.startswith("│5"),
+        screen,
+    )
+    check(
+        "the divider runs down the continuation line",
+        len(second_line) > divider >= 0 and second_line[divider] == "│",
+        screen,
+    )
+    s.keys("Escape")
+
     # Keyboard scrolling: Ctrl-D moves the cursor and follows down. Frozen rows
     # 1-2 must stay, and the first scrollable rows must leave the screen.
     s.keys("C-d", "C-d", "C-d")
@@ -114,14 +169,27 @@ def case(s, check):
     s.type("W")
     screen = s.screen()
     index = _row_index(screen, 2)
+    first = screen.lines[index] if index is not None else ""
+    second = (
+        screen.lines[index + 1]
+        if index is not None and index + 1 < len(screen.lines)
+        else ""
+    )
+    third = (
+        screen.lines[index + 2]
+        if index is not None and index + 2 < len(screen.lines)
+        else ""
+    )
+    divider = _divider_index(screen)
     check("wrapped frozen row is present", index is not None, screen)
-    if index is not None:
-        first = screen.lines[index]
-        second = screen.lines[index + 1] if index + 1 < len(screen.lines) else ""
-        third = screen.lines[index + 2] if index + 2 < len(screen.lines) else ""
-        check("wrapped frozen row keeps its first slice", "0123456789AB" in first, screen)
-        check("wrapped frozen row draws the second slice", "CDEFGHIJKLMN" in second, screen)
-        check("divider follows the wrapped frozen rows", "─" in third, screen)
+    check("wrapped frozen row keeps its first slice", "0123456789AB" in first, screen)
+    check("wrapped frozen row draws the second slice", "CDEFGHIJKLMN" in second, screen)
+    check("divider follows the wrapped frozen rows", "─" in third, screen)
+    check(
+        "the divider runs through the wrapped row's second line",
+        len(second) > divider >= 0 and second[divider] == "│",
+        screen,
+    )
 
     # `:freeze off` restores the plain view.
     s.type(":freeze off")
