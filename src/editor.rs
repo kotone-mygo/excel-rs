@@ -10,6 +10,8 @@
 
 use std::ops::Range;
 
+use crate::model::Align;
+use crate::text::{align_offset, display_width};
 use crate::vim::InsertAction;
 
 /// 錨定內容相對可編輯區的位置（編輯器自己的方向型別，不依賴 `app`）。
@@ -94,6 +96,41 @@ pub struct EditRow {
     pub col: usize,
     /// 完整硬行（含尾端空行）。
     pub lines: Vec<String>,
+}
+
+/// 編輯窗格的排版參數（ADR-0060 §10）：窗格寬、這一格的水平對齊，以及
+/// 「借不到右鄰欄位時行內保留一欄給游標」。
+///
+/// 對齊只影響窗格行的排版與文字游標的螢幕位置，不影響緩衝、折行語意或提交
+/// 結果；`None`（未設定）與 [`Align::Left`] 的窗格行為與舊版相同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneLayout {
+    /// 窗格寬（顯示欄）。
+    pub width: usize,
+    /// 這一格的水平對齊；`None` 是未設定（靠左）。
+    pub align: Option<Align>,
+    /// 右側沒有同一段的可見欄可借時，對齊的行保留一欄給游標。
+    pub reserve: bool,
+}
+
+impl PaneLayout {
+    /// 未設定對齊、也不保留游標欄的窗格（舊行為；測試與 `None` 的格共用）。
+    pub fn plain(width: usize) -> Self {
+        Self {
+            width,
+            align: None,
+            reserve: false,
+        }
+    }
+
+    /// 折行與對齊用的實際寬：保留游標欄時少一欄（只有對齊格需要）。
+    fn room(&self) -> usize {
+        if self.reserve && self.align.is_some() {
+            self.width.saturating_sub(1).max(1)
+        } else {
+            self.width.max(1)
+        }
+    }
 }
 
 /// 編輯窗格（ADR-0058）：可見窗格行與文字游標，渲染層只讀這份中性資料。
@@ -233,23 +270,26 @@ impl Editor {
         }
     }
 
-    /// 編輯窗格（ADR-0058）：可見窗格行與文字游標。
+    /// 編輯窗格（ADR-0058、ADR-0060 §10）：可見窗格行與文字游標。
     ///
-    /// `width` 是窗格的顯示寬（欄位數）、`height` 是窗格高度（畫面列數）。
-    /// 緩衝先依格內換行切硬行、每條硬行再依窗格寬折行；行數超過高度時只留
-    /// 游標所在行可見的垂直窗（游標行跑出下緣時置底）。水平方向不捲動：折行
-    /// 取代了舊的格內水平捲動窗，`⏎` 佔位也隨之退場（下一行直接畫在下面）。
-    pub fn paint(&self, width: usize, height: usize) -> Pane {
-        let (rows, line, col) = pane_layout(&self.buffer, width, self.cursor);
+    /// `layout` 帶窗格寬、這一格的水平對齊與保留游標欄的旗標；`height` 是
+    /// 窗格高度（畫面列數）。緩衝先依格內換行切硬行、每條硬行再依窗格寬折行，
+    /// 每條行再依對齊補左側空白；行數超過高度時只留游標所在行可見的垂直窗
+    /// （游標行跑出下緣時置底）。水平方向不捲動：折行取代了舊的格內水平捲動
+    /// 窗，`⏎` 佔位也隨之退場（下一行直接畫在下面）。
+    pub fn paint(&self, layout: PaneLayout, height: usize) -> Pane {
+        let room = layout.room();
+        let (rows, line, col) =
+            pane_layout(&self.buffer, room, self.cursor, layout.align.is_some());
         let (vstart, vend) = vertical_window(rows.len(), line, height);
         Pane {
             lines: rows[vstart..vend]
                 .iter()
-                .map(|row| row.text.clone())
+                .map(|row| padded(&row.text, room, layout.align))
                 .collect(),
             cursor: Some(PaneCursor {
                 line: line - vstart,
-                col,
+                col: pane_pad(&rows[line], room, layout.align) + col,
             }),
         }
     }
@@ -273,27 +313,33 @@ impl Editor {
     /// 黏性目標欄是**窗格行內的顯示欄**：第一次垂直移動記下當下的顯示欄，
     /// 後續保留；目標行的文字較短時夾到行尾（寬字不切半），回到長行再復原。
     /// 走到緩衝的頭或尾就停在原地。
-    fn move_vertical(&mut self, dir: isize, pane_width: usize) {
-        let (rows, line, col) = pane_layout(&self.buffer, pane_width, self.cursor);
+    fn move_vertical(&mut self, dir: isize, layout: PaneLayout) {
+        let room = layout.room();
+        let (rows, line, col) =
+            pane_layout(&self.buffer, room, self.cursor, layout.align.is_some());
         let prefix: String = rows
             .get(line)
             .map_or_else(String::new, |row| row.text.chars().take(col).collect());
+        // 目標欄是**畫面欄**：含對齊空白（ADR-0058 §11、ADR-0060 §10）。
         let goal = self
             .goal_col
-            .unwrap_or_else(|| crate::text::display_width(&prefix));
+            .unwrap_or_else(|| pane_pad(&rows[line], room, layout.align) + display_width(&prefix));
         self.goal_col = Some(goal);
         let target = line as isize + dir;
         if target < 0 || target as usize >= rows.len() {
             return;
         }
-        self.cursor = char_at_pane_col(&self.buffer, &rows[target as usize], goal);
+        let row = &rows[target as usize];
+        let inner = goal.saturating_sub(pane_pad(row, room, layout.align));
+        self.cursor = char_at_pane_col(&self.buffer, row, inner);
     }
 
     /// Insert 鍵唯一入口：回傳已編輯／拒絕／確認（方向）／取消。
     ///
-    /// `pane_width` 是呼叫端算好的編輯窗格顯示寬（顯示欄數）：垂直移動以
-    /// 窗格行為單位，需要同一份折行寬度（ADR-0058 §11）。其餘動作不看它。
-    pub fn apply(&mut self, action: InsertAction, pane_width: usize) -> ApplyOutcome {
+    /// `layout` 是呼叫端算好的窗格排版（寬、對齊、保留游標欄）：垂直移動以
+    /// 窗格行為單位，需要同一份折行寬度與同一份對齊空白（ADR-0058 §11、
+    /// ADR-0060 §10）。其餘動作不看它。
+    pub fn apply(&mut self, action: InsertAction, layout: PaneLayout) -> ApplyOutcome {
         match action {
             InsertAction::Type(ch) => match self.insert(ch) {
                 Ok(()) => ApplyOutcome::Edited,
@@ -317,7 +363,7 @@ impl Editor {
                 } else {
                     1
                 };
-                self.move_vertical(dir, pane_width);
+                self.move_vertical(dir, layout);
                 self.clamp_cursor();
                 ApplyOutcome::Edited
             }
@@ -486,17 +532,41 @@ fn line_end(chars: &[char], cursor: usize) -> usize {
         .map_or(chars.len(), |i| start + i)
 }
 
+/// 一條窗格行的左側對齊空白（ADR-0060 §10）：空白是顯示事實，不進緩衝，
+/// 也不改提交結果。
+fn pane_pad(row: &PaneRow, room: usize, alignment: Option<Align>) -> usize {
+    align_offset(room, display_width(&row.text), alignment).max(0) as usize
+}
+
+/// 補好左側空白的窗格行。
+fn padded(text: &str, room: usize, alignment: Option<Align>) -> String {
+    let pad = align_offset(room, display_width(text), alignment).max(0) as usize;
+    if pad == 0 {
+        text.to_string()
+    } else {
+        format!("{}{text}", " ".repeat(pad))
+    }
+}
+
 /// 緩衝在窗格寬下的行，以及文字游標落在哪一行、該行第幾個字元（ADR-0058）。
 ///
 /// 游標在滿行的行尾時換到下一條畫面列的開頭（Excel 的行為）：反白格要有
 /// 位置，而滿行沒有多餘的格子。需要時補一條空行（文末剛好滿行）。
-fn pane_layout(buffer: &[char], width: usize, cursor: usize) -> (Vec<PaneRow>, usize, usize) {
+fn pane_layout(
+    buffer: &[char],
+    width: usize,
+    cursor: usize,
+    aligned: bool,
+) -> (Vec<PaneRow>, usize, usize) {
     let width = width.max(1);
     let mut rows = pane_rows(buffer, width);
     let (mut line, mut col) = caret_position(&rows, cursor.min(buffer.len()));
-    let at_full_end = rows.get(line).is_some_and(|row| {
-        col == row.text.chars().count() && crate::text::display_width(&row.text) >= width
-    });
+    // 對齊格的行尾游標留在本行：靠右的空行或短行，行尾就是它的位置
+    // （ADR-0060 §10）；未設定／靠左維持原本「滿行折下去」的行為。
+    let at_full_end = !aligned
+        && rows.get(line).is_some_and(|row| {
+            col == row.text.chars().count() && display_width(&row.text) >= width
+        });
     if at_full_end {
         line += 1;
         col = 0;
@@ -562,7 +632,7 @@ mod tests {
         assert_eq!(line_end(&buf, 12), 14);
         // 窗格行內的目標欄：CJK 以顯示寬計，寬字不切半、超過行寬夾到行尾。
         let cjk: Vec<char> = "中文字".chars().collect();
-        let (rows, _, _) = pane_layout(&cjk, 80, 1);
+        let (rows, _, _) = pane_layout(&cjk, 80, 1, false);
         assert_eq!(char_at_pane_col(&cjk, &rows[0], 2), 1);
         assert_eq!(char_at_pane_col(&cjk, &rows[0], 1), 0);
         assert_eq!(char_at_pane_col(&cjk, &rows[0], 9), 3);
@@ -585,16 +655,71 @@ mod tests {
         let mut at_head = Editor::begin("a\nbc", false);
         let at_tail = Editor::begin("a\nbc", true);
         assert_eq!(at_head.edit_row(2), at_tail.edit_row(2));
-        at_head.apply(InsertAction::MoveRight, PANE_W);
+        at_head.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         assert_eq!(at_head.edit_row(2), at_tail.edit_row(2));
     }
 
     // ---- 編輯窗格（ADR-0058）：折行、游標與垂直窗。 ----
 
     #[test]
+    fn vertical_move_keeps_the_screen_column_under_alignment() {
+        // ADR-0060 §10：黏性目標欄是畫面欄（含對齊空白），長短行之間不漂移。
+        let mut ed = Editor::begin("abcd\nab", true);
+        let layout = PaneLayout {
+            width: 10,
+            align: Some(Align::Right),
+            reserve: false,
+        };
+        // 游標在第二行「ab」的行尾：畫面 x = 8 + 2 = 10。
+        // 移到第一行「abcd」（位移 6）→ 行內第 4 欄＝行尾。
+        assert_eq!(ed.apply(InsertAction::MoveUp, layout), ApplyOutcome::Edited);
+        assert_eq!(
+            ed.cursor(),
+            4,
+            "the caret lands at the end of the longer line"
+        );
+    }
+
+    #[test]
+    fn pane_pads_lines_by_alignment_and_keeps_the_caret_on_the_text() {
+        // ADR-0060 §10：窗格行依對齊補左側空白；游標是畫面欄（含空白）。
+        let right = PaneLayout {
+            width: 12,
+            align: Some(Align::Right),
+            reserve: false,
+        };
+        let pane = Editor::begin("abc", true).paint(right, 1);
+        assert_eq!(pane.lines, vec!["         abc".to_string()]);
+        assert_eq!(
+            pane.cursor,
+            Some(PaneCursor { line: 0, col: 12 }),
+            "the caret sits at the cell's right edge"
+        );
+
+        let centred = PaneLayout {
+            width: 12,
+            align: Some(Align::Center),
+            reserve: false,
+        };
+        let pane = Editor::begin("abc", true).paint(centred, 1);
+        assert_eq!(pane.lines, vec!["    abc".to_string()]);
+        assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 7 }));
+
+        // 借不到右鄰時保留一欄：窗格寬減一，游標留在格內（width − 1）。
+        let reserved = PaneLayout {
+            width: 12,
+            align: Some(Align::Right),
+            reserve: true,
+        };
+        let pane = Editor::begin("abc", true).paint(reserved, 1);
+        assert_eq!(pane.lines, vec!["        abc".to_string()]);
+        assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 11 }));
+    }
+
+    #[test]
     fn pane_wraps_hard_lines_at_the_pane_width() {
         // 10 字、寬 4：三條窗格行，游標在最後一條的第 2 個字元。
-        let pane = Editor::begin("abcdefghij", true).paint(4, 3);
+        let pane = Editor::begin("abcdefghij", true).paint(PaneLayout::plain(4), 3);
         assert_eq!(
             pane.lines,
             vec!["abcd".to_string(), "efgh".to_string(), "ij".to_string()]
@@ -602,7 +727,7 @@ mod tests {
         assert_eq!(pane.cursor, Some(PaneCursor { line: 2, col: 2 }));
 
         // 硬行是短行：`ab\ncdefgh` 的兩條硬行不會被接在一起。
-        let pane = Editor::begin("ab\ncdefgh", true).paint(4, 3);
+        let pane = Editor::begin("ab\ncdefgh", true).paint(PaneLayout::plain(4), 3);
         assert_eq!(
             pane.lines,
             vec!["ab".to_string(), "cdef".to_string(), "gh".to_string()]
@@ -612,48 +737,54 @@ mod tests {
         // CJK 不切半：寬 4 時「中文」剛好占滿，下一條從「字」起。
         let mut cjk = Editor::begin("中文字AB", false);
         assert_eq!(
-            cjk.paint(4, 3).lines,
+            cjk.paint(PaneLayout::plain(4), 3).lines,
             vec!["中文".to_string(), "字AB".to_string()]
         );
         for _ in 0..3 {
-            cjk.apply(InsertAction::MoveRight, PANE_W);
+            cjk.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
-        assert_eq!(cjk.paint(4, 3).cursor, Some(PaneCursor { line: 1, col: 1 }));
+        assert_eq!(
+            cjk.paint(PaneLayout::plain(4), 3).cursor,
+            Some(PaneCursor { line: 1, col: 1 })
+        );
     }
 
     #[test]
     fn pane_cursor_stays_inside_a_line_and_wraps_at_full_ends() {
         let mut mid = Editor::begin("abcdefgh", false);
         for _ in 0..2 {
-            mid.apply(InsertAction::MoveRight, PANE_W);
+            mid.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
-        assert_eq!(mid.paint(4, 2).cursor, Some(PaneCursor { line: 0, col: 2 }));
+        assert_eq!(
+            mid.paint(PaneLayout::plain(4), 2).cursor,
+            Some(PaneCursor { line: 0, col: 2 })
+        );
 
         // 滿行的行尾：反白格落到下一條畫面列的開頭。
         let mut edge = Editor::begin("abcdefgh", false);
         for _ in 0..4 {
-            edge.apply(InsertAction::MoveRight, PANE_W);
+            edge.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
-        let pane = edge.paint(4, 2);
+        let pane = edge.paint(PaneLayout::plain(4), 2);
         assert_eq!(pane.lines, vec!["abcd".to_string(), "efgh".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 1, col: 0 }));
 
         // 文末剛好滿行：補一條空行，反白格在那一行開頭。
-        let full = Editor::begin("abcd", true).paint(4, 2);
+        let full = Editor::begin("abcd", true).paint(PaneLayout::plain(4), 2);
         assert_eq!(full.lines, vec!["abcd".to_string(), String::new()]);
         assert_eq!(full.cursor, Some(PaneCursor { line: 1, col: 0 }));
 
         // 短的文末：留在同一行行尾。
-        let short = Editor::begin("ab", true).paint(4, 1);
+        let short = Editor::begin("ab", true).paint(PaneLayout::plain(4), 1);
         assert_eq!(short.lines, vec!["ab".to_string()]);
         assert_eq!(short.cursor, Some(PaneCursor { line: 0, col: 2 }));
 
         // 硬換行前剛好滿行：反白格落在下一條硬行的開頭。
         let mut brk = Editor::begin("abcd\nxy", false);
         for _ in 0..4 {
-            brk.apply(InsertAction::MoveRight, PANE_W);
+            brk.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
-        let pane = brk.paint(4, 2);
+        let pane = brk.paint(PaneLayout::plain(4), 2);
         assert_eq!(pane.lines, vec!["abcd".to_string(), "xy".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 1, col: 0 }));
     }
@@ -663,36 +794,36 @@ mod tests {
         // 5 條窗格行、高 2、游標在文末（第 5 條之後）→ 窗只留最後兩條。
         let mut editor = Editor::begin("abcdefghijklmnopqrst", false);
         for _ in 0..20 {
-            editor.apply(InsertAction::MoveRight, PANE_W);
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
-        let pane = editor.paint(4, 2);
+        let pane = editor.paint(PaneLayout::plain(4), 2);
         assert_eq!(pane.lines, vec!["qrst".to_string(), String::new()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 1, col: 0 }));
 
         // 游標回到中段：窗跟著回去，游標行仍可見。
         for _ in 0..8 {
-            editor.apply(InsertAction::MoveLeft, PANE_W);
+            editor.apply(InsertAction::MoveLeft, PaneLayout::plain(PANE_W));
         }
-        let pane = editor.paint(4, 2);
+        let pane = editor.paint(PaneLayout::plain(4), 2);
         assert_eq!(pane.lines, vec!["ijkl".to_string(), "mnop".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 1, col: 0 }));
     }
 
     #[test]
     fn pane_keeps_a_trailing_hard_break_reachable() {
-        let pane = Editor::begin("a\n", true).paint(10, 2);
+        let pane = Editor::begin("a\n", true).paint(PaneLayout::plain(10), 2);
         assert_eq!(pane.lines, vec!["a".to_string(), String::new()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 1, col: 0 }));
     }
 
     #[test]
     fn pane_degenerate_geometry_does_not_panic() {
-        let empty = Editor::begin("", false).paint(5, 1);
+        let empty = Editor::begin("", false).paint(PaneLayout::plain(5), 1);
         assert_eq!(empty.lines, vec![String::new()]);
         assert_eq!(empty.cursor, Some(PaneCursor { line: 0, col: 0 }));
 
         // 寬高 0 夾到 1：每條窗格行一個字，游標在可見窗內。
-        let zero = Editor::begin("abc", false).paint(0, 0);
+        let zero = Editor::begin("abc", false).paint(PaneLayout::plain(0), 0);
         assert_eq!(zero.lines, vec!["a".to_string()]);
         assert_eq!(zero.cursor, Some(PaneCursor { line: 0, col: 0 }));
     }
@@ -729,11 +860,11 @@ mod tests {
         // 格內換行原樣保留：游標停在 `\n` 上時前綴不含它，過了才含。
         let mut multiline = Editor::begin("a\nbc", false);
         assert_eq!(multiline.text_before_cursor(), "");
-        multiline.apply(InsertAction::MoveRight, PANE_W);
+        multiline.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         assert_eq!(multiline.text_before_cursor(), "a");
-        multiline.apply(InsertAction::MoveRight, PANE_W);
+        multiline.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         assert_eq!(multiline.text_before_cursor(), "a\n");
-        multiline.apply(InsertAction::End, PANE_W);
+        multiline.apply(InsertAction::End, PaneLayout::plain(PANE_W));
         assert_eq!(multiline.text_before_cursor(), "a\nbc");
     }
 
@@ -750,7 +881,7 @@ mod tests {
 
         // 打字與貼上共用同一 primitive：自文字游標處插入、推進游標。
         let mut editor = Editor::begin("Hi", false);
-        editor.apply(InsertAction::MoveRight, PANE_W);
+        editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         assert_eq!(editor.insert('X'), Ok(()));
         assert_eq!(editor.text(), "HXi");
         assert_eq!(editor.cursor(), 2);
@@ -767,63 +898,63 @@ mod tests {
         let mut editor = Editor::begin("ab\ncd", true);
         // 左移後退格刪字元。
         assert_eq!(
-            editor.apply(InsertAction::MoveLeft, PANE_W),
+            editor.apply(InsertAction::MoveLeft, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 4);
         assert_eq!(
-            editor.apply(InsertAction::Backspace, PANE_W),
+            editor.apply(InsertAction::Backspace, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.text(), "ab\nd");
         assert_eq!(editor.cursor(), 3);
         // 文末 Delete 為 no-op。
         assert_eq!(
-            editor.apply(InsertAction::MoveRight, PANE_W),
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 4);
         assert_eq!(
-            editor.apply(InsertAction::Delete, PANE_W),
+            editor.apply(InsertAction::Delete, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.text(), "ab\nd");
         assert_eq!(editor.cursor(), 4);
         // 游標移到硬換行上 Delete，兩行合併。
         assert_eq!(
-            editor.apply(InsertAction::Home, PANE_W),
+            editor.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 3);
         assert_eq!(
-            editor.apply(InsertAction::MoveLeft, PANE_W),
+            editor.apply(InsertAction::MoveLeft, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 2);
         assert_eq!(
-            editor.apply(InsertAction::Delete, PANE_W),
+            editor.apply(InsertAction::Delete, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.text(), "abd");
         assert_eq!(editor.cursor(), 2);
         // 右界夾取；左界 Backspace 為 no-op。
         assert_eq!(
-            editor.apply(InsertAction::End, PANE_W),
+            editor.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 3);
         assert_eq!(
-            editor.apply(InsertAction::MoveRight, PANE_W),
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 3);
         assert_eq!(
-            editor.apply(InsertAction::Home, PANE_W),
+            editor.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 0);
         assert_eq!(
-            editor.apply(InsertAction::Backspace, PANE_W),
+            editor.apply(InsertAction::Backspace, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.text(), "abd");
@@ -836,22 +967,22 @@ mod tests {
         // 下一次下移仍落在目標欄 5。
         let mut editor = Editor::begin("=12+34\nab\nabcdefgh", false);
         for _ in 0..5 {
-            editor.apply(InsertAction::MoveRight, PANE_W);
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
         assert_eq!(editor.cursor(), 5);
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, PANE_W),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 9, "the short line clamps the goal column");
         assert_eq!(
-            editor.apply(InsertAction::Newline, PANE_W),
+            editor.apply(InsertAction::Newline, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
         );
         assert_eq!(editor.text(), "=12+34\nab\nabcdefgh");
         assert_eq!(editor.cursor(), 9);
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, PANE_W),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(
@@ -862,7 +993,7 @@ mod tests {
         // 空白開頭的公式同樣依 trim 判定；Type 路徑也映射成 Rejected。
         let mut spaced = Editor::begin("  =1", true);
         assert_eq!(
-            spaced.apply(InsertAction::Type('\n'), PANE_W),
+            spaced.apply(InsertAction::Type('\n'), PaneLayout::plain(PANE_W)),
             ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
         );
         assert_eq!(spaced.text(), "  =1");
@@ -874,7 +1005,7 @@ mod tests {
         // 一般多行文字可插入換行。
         let mut plain = Editor::begin("a", true);
         assert_eq!(
-            plain.apply(InsertAction::Newline, PANE_W),
+            plain.apply(InsertAction::Newline, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(plain.text(), "a\n");
@@ -888,26 +1019,35 @@ mod tests {
         // 10 字、窗格寬 4：三條窗格行，上下各走一條。
         let mut editor = Editor::begin("abcdefghij", false);
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 4, "one pane line down lands on 'e'");
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 8);
         // 最後一條窗格行再往下就停在原地。
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 8);
-        assert_eq!(editor.apply(InsertAction::MoveUp, 4), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(4)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(editor.cursor(), 4);
-        assert_eq!(editor.apply(InsertAction::MoveUp, 4), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(4)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(editor.cursor(), 0);
-        assert_eq!(editor.apply(InsertAction::MoveUp, 4), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(4)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(editor.cursor(), 0);
     }
 
@@ -916,10 +1056,10 @@ mod tests {
         // 目標欄 3：第二條窗格行放得下，第三條（"ij"）夾到行尾，回到長行復原。
         let mut editor = Editor::begin("abcdefghij", false);
         for _ in 0..3 {
-            editor.apply(InsertAction::MoveRight, 4);
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(4));
         }
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(
@@ -928,11 +1068,14 @@ mod tests {
             "goal 3 fits inside the second pane line"
         );
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 10, "the short last line clamps to its end");
-        assert_eq!(editor.apply(InsertAction::MoveUp, 4), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(4)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(editor.cursor(), 7, "the goal column is restored");
     }
 
@@ -941,16 +1084,19 @@ mod tests {
         // 硬行是窗格行的邊界：下一條硬行的第一條窗格行就是「下一行」。
         let mut editor = Editor::begin("ab\ncdefgh", false);
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 3, "down enters the next hard line");
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, 4),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(4)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 7, "and its second pane line");
-        assert_eq!(editor.apply(InsertAction::MoveUp, 4), ApplyOutcome::Edited);
+        assert_eq!(
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(4)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(editor.cursor(), 3);
     }
 
@@ -958,28 +1104,28 @@ mod tests {
     fn goal_column_is_kept_across_vertical_moves_and_clamped_on_short_lines() {
         let mut editor = Editor::begin("abcdef\nxy\nabcd", false);
         for _ in 0..4 {
-            editor.apply(InsertAction::MoveRight, PANE_W);
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
         assert_eq!(editor.cursor(), 4);
         // 第一次垂直移動記下當前顯示欄 4，短行夾到行尾。
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, PANE_W),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 9, "short line clamps to its end");
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, PANE_W),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 14, "goal column 4 lands on abcd's end");
         // 連續上移保留目標欄：短行仍夾住，回到長行復原到欄 4。
         assert_eq!(
-            editor.apply(InsertAction::MoveUp, PANE_W),
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 9);
         assert_eq!(
-            editor.apply(InsertAction::MoveUp, PANE_W),
+            editor.apply(InsertAction::MoveUp, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(
@@ -994,10 +1140,10 @@ mod tests {
     fn editor_clamped_onto_a_short_line() -> Editor {
         let mut editor = Editor::begin("abcdef\nxy\nabcdef", false);
         for _ in 0..5 {
-            editor.apply(InsertAction::MoveRight, PANE_W);
+            editor.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
         assert_eq!(
-            editor.apply(InsertAction::MoveDown, PANE_W),
+            editor.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(editor.cursor(), 9, "goal column 5 clamps to the short line");
@@ -1018,9 +1164,12 @@ mod tests {
         ];
         for (action, want_up) in cases {
             let mut editor = editor_clamped_onto_a_short_line();
-            assert_eq!(editor.apply(action, PANE_W), ApplyOutcome::Edited);
             assert_eq!(
-                editor.apply(InsertAction::MoveUp, PANE_W),
+                editor.apply(action, PaneLayout::plain(PANE_W)),
+                ApplyOutcome::Edited
+            );
+            assert_eq!(
+                editor.apply(InsertAction::MoveUp, PaneLayout::plain(PANE_W)),
                 ApplyOutcome::Edited
             );
             assert_eq!(
@@ -1039,9 +1188,12 @@ mod tests {
         ];
         for (action, want_down) in down_cases {
             let mut editor = editor_clamped_onto_a_short_line();
-            assert_eq!(editor.apply(action, PANE_W), ApplyOutcome::Edited);
             assert_eq!(
-                editor.apply(InsertAction::MoveDown, PANE_W),
+                editor.apply(action, PaneLayout::plain(PANE_W)),
+                ApplyOutcome::Edited
+            );
+            assert_eq!(
+                editor.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
                 ApplyOutcome::Edited
             );
             assert_eq!(
@@ -1056,20 +1208,20 @@ mod tests {
     fn confirm_and_cancel_are_reported_without_ending_the_editor() {
         let mut editor = Editor::begin("=1", true);
         assert_eq!(
-            editor.apply(InsertAction::ConfirmStay, PANE_W),
+            editor.apply(InsertAction::ConfirmStay, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Confirm(ConfirmMove::Stay)
         );
         assert_eq!(
-            editor.apply(InsertAction::ConfirmDown, PANE_W),
+            editor.apply(InsertAction::ConfirmDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Confirm(ConfirmMove::Down)
         );
         assert_eq!(
-            editor.apply(InsertAction::ConfirmRight, PANE_W),
+            editor.apply(InsertAction::ConfirmRight, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Confirm(ConfirmMove::Right)
         );
         assert_eq!(editor.text(), "=1", "confirm must not mutate the buffer");
         assert_eq!(
-            editor.apply(InsertAction::Cancel, PANE_W),
+            editor.apply(InsertAction::Cancel, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Cancel
         );
         assert_eq!(editor.text(), "=1", "cancel must leave the drop to the app");
@@ -1079,18 +1231,21 @@ mod tests {
     fn empty_buffer_and_trailing_hard_line_cursor_placement() {
         let mut empty = Editor::begin("", false);
         assert_eq!(
-            empty.apply(InsertAction::Home, PANE_W),
+            empty.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(empty.cursor(), 0);
-        assert_eq!(empty.apply(InsertAction::End, PANE_W), ApplyOutcome::Edited);
+        assert_eq!(
+            empty.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(empty.cursor(), 0);
         assert_eq!(
-            empty.apply(InsertAction::Backspace, PANE_W),
+            empty.apply(InsertAction::Backspace, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(
-            empty.apply(InsertAction::Delete, PANE_W),
+            empty.apply(InsertAction::Delete, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(empty.text(), "");
@@ -1102,27 +1257,27 @@ mod tests {
         let mut trailing = Editor::begin("a\n", true);
         assert_eq!(trailing.cursor(), 2);
         assert_eq!(
-            trailing.apply(InsertAction::Home, PANE_W),
+            trailing.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(trailing.cursor(), 2);
         assert_eq!(
-            trailing.apply(InsertAction::End, PANE_W),
+            trailing.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(trailing.cursor(), 2);
         assert_eq!(
-            trailing.apply(InsertAction::MoveUp, PANE_W),
+            trailing.apply(InsertAction::MoveUp, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(trailing.cursor(), 0);
         assert_eq!(
-            trailing.apply(InsertAction::End, PANE_W),
+            trailing.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(trailing.cursor(), 1, "End stops on the hard break");
         assert_eq!(
-            trailing.apply(InsertAction::MoveDown, PANE_W),
+            trailing.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(trailing.cursor(), 2, "empty last hard line stays reachable");
@@ -1133,30 +1288,36 @@ mod tests {
         // Home/End 在硬換行分隔的行之間移動。
         let mut lines = Editor::begin("ab\ncde", false);
         for _ in 0..4 {
-            lines.apply(InsertAction::MoveRight, PANE_W);
+            lines.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W));
         }
         assert_eq!(lines.cursor(), 4);
         assert_eq!(
-            lines.apply(InsertAction::Home, PANE_W),
+            lines.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(lines.cursor(), 3);
-        assert_eq!(lines.apply(InsertAction::End, PANE_W), ApplyOutcome::Edited);
+        assert_eq!(
+            lines.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(lines.cursor(), 6);
         assert_eq!(
-            lines.apply(InsertAction::MoveUp, PANE_W),
+            lines.apply(InsertAction::MoveUp, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(lines.cursor(), 2, "target column clamps to the line end");
         assert_eq!(
-            lines.apply(InsertAction::Home, PANE_W),
+            lines.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(lines.cursor(), 0);
-        assert_eq!(lines.apply(InsertAction::End, PANE_W), ApplyOutcome::Edited);
+        assert_eq!(
+            lines.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(lines.cursor(), 2);
         assert_eq!(
-            lines.apply(InsertAction::MoveDown, PANE_W),
+            lines.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(lines.cursor(), 5);
@@ -1242,12 +1403,12 @@ mod tests {
         // `i`：游標不能往左跨進錨定內容，Backspace/Delete 也不吃它。
         let mut head = Editor::begin_anchored("abc", AnchorSide::After, 3);
         assert_eq!(
-            head.apply(InsertAction::MoveLeft, PANE_W),
+            head.apply(InsertAction::MoveLeft, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(head.cursor(), 0, "MoveLeft stops at the editable start");
         assert_eq!(
-            head.apply(InsertAction::Backspace, PANE_W),
+            head.apply(InsertAction::Backspace, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(
@@ -1256,24 +1417,30 @@ mod tests {
             "Backspace must not delete anchored text"
         );
         assert_eq!(
-            head.apply(InsertAction::Delete, PANE_W),
+            head.apply(InsertAction::Delete, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(head.text(), "abc", "Delete must not delete anchored text");
         head.insert('X').expect("plain char");
         head.insert('Y').expect("plain char");
         assert_eq!(head.text(), "XYabc");
-        assert_eq!(head.apply(InsertAction::End, PANE_W), ApplyOutcome::Edited);
+        assert_eq!(
+            head.apply(InsertAction::End, PaneLayout::plain(PANE_W)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(head.cursor(), 2, "End clamps to the editable end");
         assert_eq!(
-            head.apply(InsertAction::MoveRight, PANE_W),
+            head.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(head.cursor(), 2, "MoveRight stops at the editable end");
-        assert_eq!(head.apply(InsertAction::Home, PANE_W), ApplyOutcome::Edited);
+        assert_eq!(
+            head.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(head.cursor(), 0);
         assert_eq!(
-            head.apply(InsertAction::Delete, PANE_W),
+            head.apply(InsertAction::Delete, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(head.text(), "Yabc", "Delete removes only the editable span");
@@ -1281,12 +1448,12 @@ mod tests {
         // `a`：游標不能往右跨進錨定內容；Home/End 夾在可編輯區。
         let mut tail = Editor::begin_anchored("abc", AnchorSide::Before, 3);
         assert_eq!(
-            tail.apply(InsertAction::MoveRight, PANE_W),
+            tail.apply(InsertAction::MoveRight, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(tail.cursor(), 3, "MoveRight stops at the editable end");
         assert_eq!(
-            tail.apply(InsertAction::Backspace, PANE_W),
+            tail.apply(InsertAction::Backspace, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(
@@ -1297,15 +1464,18 @@ mod tests {
         tail.insert('X').expect("plain char");
         assert_eq!(tail.text(), "abcX");
         assert_eq!(
-            tail.apply(InsertAction::Backspace, PANE_W),
+            tail.apply(InsertAction::Backspace, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(tail.text(), "abc");
         assert_eq!(tail.cursor(), 3);
-        assert_eq!(tail.apply(InsertAction::Home, PANE_W), ApplyOutcome::Edited);
+        assert_eq!(
+            tail.apply(InsertAction::Home, PaneLayout::plain(PANE_W)),
+            ApplyOutcome::Edited
+        );
         assert_eq!(tail.cursor(), 3, "Home clamps to the editable start");
         assert_eq!(
-            tail.apply(InsertAction::MoveLeft, PANE_W),
+            tail.apply(InsertAction::MoveLeft, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(tail.cursor(), 3, "MoveLeft stops at the editable start");
@@ -1314,18 +1484,18 @@ mod tests {
         let mut multi = Editor::begin_anchored("ab\ncd", AnchorSide::Before, 5);
         assert_eq!(multi.cursor(), 5);
         assert_eq!(
-            multi.apply(InsertAction::MoveUp, PANE_W),
+            multi.apply(InsertAction::MoveUp, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(multi.cursor(), 5, "MoveUp must not enter anchored text");
         assert_eq!(
-            multi.apply(InsertAction::MoveDown, PANE_W),
+            multi.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(multi.cursor(), 5, "MoveDown must not enter anchored text");
         let mut head_multi = Editor::begin_anchored("ab\ncd", AnchorSide::After, 5);
         assert_eq!(
-            head_multi.apply(InsertAction::MoveDown, PANE_W),
+            head_multi.apply(InsertAction::MoveDown, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Edited
         );
         assert_eq!(
@@ -1340,7 +1510,7 @@ mod tests {
         // `i`：畫面是「插入段＋錨定內容」，窗格行與硬行都照合成的整串。
         let mut head = Editor::begin_anchored("abc", AnchorSide::After, 3);
         head.insert('X').expect("plain char");
-        let pane = head.paint(10, 1);
+        let pane = head.paint(PaneLayout::plain(10), 1);
         assert_eq!(pane.lines, vec!["Xabc".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 1 }));
         assert_eq!(head.edit_row(2).lines, vec!["Xabc".to_string()]);
@@ -1348,7 +1518,10 @@ mod tests {
         // `a`：錨定內容在前，插入段在後。
         let mut tail = Editor::begin_anchored("abc", AnchorSide::Before, 3);
         tail.insert('X').expect("plain char");
-        assert_eq!(tail.paint(10, 1).lines, vec!["abcX".to_string()]);
+        assert_eq!(
+            tail.paint(PaneLayout::plain(10), 1).lines,
+            vec!["abcX".to_string()]
+        );
         assert_eq!(tail.edit_row(0).lines, vec!["abcX".to_string()]);
 
         // 錨定內容含硬換行：硬行推導仍以整串為準。
@@ -1358,7 +1531,7 @@ mod tests {
             multiline.edit_row(0).lines,
             vec!["Xa".to_string(), "b".to_string()]
         );
-        let pane = multiline.paint(10, 2);
+        let pane = multiline.paint(PaneLayout::plain(10), 2);
         assert_eq!(pane.lines, vec!["Xa".to_string(), "b".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 1 }));
     }
@@ -1370,7 +1543,7 @@ mod tests {
         editor.insert('x').expect("plain char");
         assert_eq!(editor.text(), "=A1+1x");
         assert_eq!(
-            editor.apply(InsertAction::Newline, PANE_W),
+            editor.apply(InsertAction::Newline, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
         );
         assert_eq!(editor.text(), "=A1+1x");
@@ -1378,7 +1551,7 @@ mod tests {
         // `i` 也一樣：合成的整串以 `=` 起頭。
         let mut head = Editor::begin_anchored("=1", AnchorSide::After, 2);
         assert_eq!(
-            head.apply(InsertAction::Newline, PANE_W),
+            head.apply(InsertAction::Newline, PaneLayout::plain(PANE_W)),
             ApplyOutcome::Rejected(RejectReason::FormulaLineBreak)
         );
         assert_eq!(head.text(), "=1");

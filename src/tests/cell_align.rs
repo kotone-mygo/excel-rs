@@ -602,3 +602,70 @@ fn a_right_aligned_merged_anchor_stays_inside_its_region() {
         "the anchor's text ends at the region's right edge"
     );
 }
+
+#[test]
+fn edit_pane_aligns_the_buffer_and_puts_the_caret_at_the_cell_edge() {
+    // ADR-0060 §10：靠右的格在 Insert 時窗格縮到格寬、文字靠右；游標貼在
+    // 格的右緣那一欄時，窗格借右鄰一欄畫它。
+    use crate::test_support::screen_cell;
+    use ratatui::style::Color;
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "abc");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.press(KeyCode::Char('i'));
+    // `i` 從緩衝開頭起編：先跳到行尾，游標才會貼在格的右緣。
+    h.press(KeyCode::End);
+    h.render();
+    let (cx, y) = screen_cell(&h, "C", "1");
+    let (dx, _) = screen_cell(&h, "D", "1");
+    let buf = h.terminal.backend().buffer();
+    println!("ROW {:?}", crate::test_support::screen_row(&h, y));
+    for (label, x) in [("c+9", cx + 9), ("dx", dx)] {
+        println!(
+            "{label} x={x} sym={:?} bg={:?}",
+            buf[(x, y)].symbol(),
+            buf[(x, y)].bg
+        );
+    }
+    let caret: Vec<_> = (0..buf.area.width)
+        .filter(|&x| buf[(x, y)].bg == ratatui::style::Color::White)
+        .collect();
+    println!("white cells on row: {caret:?}");
+    assert_eq!(
+        buf[(cx + 9, y)].symbol(),
+        "a",
+        "the buffer text is flush right in C:\n{}",
+        h.buffer_text()
+    );
+    assert_eq!(
+        buf[(dx, y)].bg,
+        Color::White,
+        "the caret borrows the neighbour column at the cell's right edge:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+}
+
+#[test]
+fn edit_pane_reserves_a_column_when_no_neighbour_is_available() {
+    // 段尾借不到右鄰時，靠右的行保留一欄：游標仍在格內（ADR-0060 §10）。
+    use crate::test_support::screen_cell;
+    use ratatui::style::Color;
+    let mut h = Harness::new(40, 20);
+    put_text(&mut h, 0, 2, "abc");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::End);
+    h.render();
+    let (cx, y) = screen_cell(&h, "C", "1");
+    let buf = h.terminal.backend().buffer();
+    assert_eq!(
+        buf[(cx + 11, y)].bg,
+        Color::White,
+        "the caret stays inside the cell when no column can be borrowed:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+}

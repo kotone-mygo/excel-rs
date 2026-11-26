@@ -3801,7 +3801,7 @@ impl AppState {
     ///
     /// `ui` 排版用同一個 [`crate::ui::viewport::pane_columns`]；垂直移動與畫面
     /// 因此不會各用一套寬度（ADR-0058 §11）。
-    fn editor_pane_width(&self) -> usize {
+    fn editor_pane_layout(&self) -> crate::editor::PaneLayout {
         let sheet = &self.workbook().sheets[self.sheet()];
         crate::ui::viewport::pane_columns(
             sheet,
@@ -3810,7 +3810,13 @@ impl AppState {
             self.wrap_enabled,
             self.range_edit.is_some(),
         )
-        .map_or(1, |pane| pane.width)
+        .map_or(crate::editor::PaneLayout::plain(1), |pane| {
+            crate::editor::PaneLayout {
+                width: pane.width,
+                align: pane.align,
+                reserve: pane.reserve,
+            }
+        })
     }
 
     /// 進入 Insert 的共同收尾：設模式（目標欄由編輯器建立時清除；前綴由輸入接縫清），
@@ -4129,13 +4135,13 @@ impl AppState {
         };
         // 垂直移動以編輯窗格的行為單位（ADR-0058 §11）：寬度與繪製共用同一份
         // 推導（`viewport::pane_columns`），欄位寬、凍結與換行設定都在裡面。
-        let pane_width = self.editor_pane_width();
+        let pane_layout = self.editor_pane_layout();
         // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
         debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        match editor.apply(action, pane_width) {
+        match editor.apply(action, pane_layout) {
             ApplyOutcome::Edited => {}
             ApplyOutcome::Rejected(reason) => self.set_status(reason.message().to_string()),
             ApplyOutcome::Confirm(mv) => {

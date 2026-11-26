@@ -22,8 +22,10 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{Editor, compose};
-use crate::model::{Cell as ModelCell, CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name};
+use crate::editor::{Editor, PaneLayout, compose};
+use crate::model::{
+    Align, Cell as ModelCell, CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name,
+};
 use crate::selection::SelectionFootprint;
 use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -427,6 +429,9 @@ struct PaneGeometry {
     height: usize,
     /// 窗格寬（顯示欄數）。
     width: usize,
+    /// 編輯格的水平對齊與保留游標欄（ADR-0060 §10）。
+    align: Option<Align>,
+    reserve: bool,
 }
 
 /// 由當幀切片、游標與換行設定推導編輯窗格幾何（ADR-0058 §2、§6）。
@@ -480,13 +485,23 @@ fn pane_geometry(
     // 欄範圍與寬度由 `viewport::pane_columns` 推導：`app` 做垂直移動時要用同
     // 一份寬度，兩邊不能各算一次。
     let pane = viewport::pane_columns(sheet, slice.viewport, cursor, wrap, range_edit)?;
+    // 游標貼在格的右緣時多收右鄰一欄（ADR-0060 §10）：那一欄只畫游標，
+    // 不屬於對齊框，也不進 `width`（折行寬）。
+    let mut cols = pane.cols.clone();
+    let mut widths = pane.widths.clone();
+    if let Some(gutter) = pane.gutter {
+        widths.push(gutter);
+        cols.end += 1;
+    }
     Some(PaneGeometry {
-        cols: pane.cols,
-        widths: pane.widths,
+        cols,
+        widths,
         row_start,
         row_end,
         height,
         width: pane.width,
+        align: pane.align,
+        reserve: pane.reserve,
     })
 }
 
@@ -551,7 +566,14 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     });
     let pane_slices = match (&pane_geom, state.editor) {
         (Some(geom), Some(editor)) => Some(PaneSlices::new(
-            &editor.paint(geom.width, geom.height),
+            &editor.paint(
+                PaneLayout {
+                    width: geom.width,
+                    align: geom.align,
+                    reserve: geom.reserve,
+                },
+                geom.height,
+            ),
             &geom.widths,
         )),
         _ => None,

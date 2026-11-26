@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 
 use crate::editor::EditRow;
 use crate::model::{Align, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Worksheet};
-use crate::text::{display_width, split_at_display_width};
+use crate::text::{align_offset, display_width, split_at_display_width};
 
 use super::{
     DIVIDER_W, GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices,
@@ -1183,17 +1183,6 @@ fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
         .sum()
 }
 
-/// 對齊的起點位移（顯示欄；ADR-0060 §6）：`None`／`Left` 是 0，`Center` 是
-/// `(寬 − 用掉) / 2`（向下取整），`Right` 是 `寬 − 用掉`。文字比寬度寬時回
-/// 負值——那是溢出側的裁切，由呼叫端處理。差額的奇數那一欄放右邊。
-pub(super) fn align_offset(width: usize, used: usize, alignment: Option<Align>) -> isize {
-    match alignment {
-        Some(Align::Center) => (width as isize - used as isize) / 2,
-        Some(Align::Right) => width as isize - used as isize,
-        Some(Align::Left) | None => 0,
-    }
-}
-
 /// 一條已折行的行依對齊補左側空白（ADR-0060 §6）：空白只在切片前加在來源
 /// 上，不是整格補滿（補滿會讓溢出的 `is_empty()` 判定全部落空）。
 pub(super) fn align_line(line: &str, width: usize, alignment: Option<Align>) -> String {
@@ -1395,6 +1384,12 @@ pub struct PaneColumns {
     pub widths: Vec<u16>,
     /// 窗格寬（顯示欄數，至少 1）。
     pub width: usize,
+    /// 這一格的水平對齊（ADR-0060 §10）。
+    pub align: Option<Align>,
+    /// 右側那一欄的寬（游標貼在格的右緣時借它畫游標；ADR-0060 §10）。
+    pub gutter: Option<u16>,
+    /// 右側沒有同一段的可見欄可以借：對齊的行要保留一欄給游標。
+    pub reserve: bool,
 }
 
 /// 由視窗、游標與換行設定推導編輯窗格的欄範圍（ADR-0058 §2）。
@@ -1420,7 +1415,8 @@ pub fn pane_columns(
     } else {
         visible.len()
     };
-    let end = if wrap || range_edit {
+    let aligned = sheet.get(row, col).style.alignment.is_some();
+    let end = if wrap || range_edit || aligned {
         let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
         visible[first..segment_end]
             .iter()
@@ -1434,10 +1430,21 @@ pub fn pane_columns(
         .map(|&c| sheet.col_width(c))
         .collect();
     let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
+    let alignment = sheet.get(row, col).style.alignment;
+    // 游標貼在格的右緣（靠右的短行、空緩衝、置中滿行）時借右鄰一欄畫它；
+    // 借不到（窗格已到段尾）就由編輯器在行內保留一欄（ADR-0060 §10）。
+    let gutter = if alignment.is_some() && end < segment_end {
+        visible.get(end).map(|&next| sheet.col_width(next))
+    } else {
+        None
+    };
     Some(PaneColumns {
         cols: first..end,
         widths,
         width,
+        align: alignment,
+        reserve: alignment.is_some() && gutter.is_none(),
+        gutter,
     })
 }
 

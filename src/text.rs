@@ -7,6 +7,8 @@
 //! 實作刻意沿用渲染框架的寬度（`ratatui::text::Span::raw(..).width()`），
 //! 不引入 `unicode-width`：量測與畫面同源，且不新增依賴。
 
+use crate::model::Align;
+
 /// 將 CRLF 與孤立 CR 正規化為 LF；保留其他字元。
 pub fn normalize_line_endings(s: &str) -> String {
     if !s.contains('\r') {
@@ -73,6 +75,17 @@ pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
         }
     }
     lines
+}
+
+/// 對齊的起點位移（顯示欄；ADR-0060 §6）：未設定／靠左是 0，置中是
+/// `(寬 − 用掉) / 2`（向下取整），靠右是 `寬 − 用掉`。文字比寬度寬時回負值
+/// ——那是溢出側的裁切，由呼叫端處理。差額的奇數那一欄放右邊。
+pub fn align_offset(width: usize, used: usize, alignment: Option<Align>) -> isize {
+    match alignment {
+        Some(Align::Center) => (width as isize - used as isize) / 2,
+        Some(Align::Right) => width as isize - used as isize,
+        Some(Align::Left) | None => 0,
+    }
 }
 
 #[cfg(test)]
