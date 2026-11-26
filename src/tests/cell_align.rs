@@ -669,3 +669,40 @@ fn edit_pane_reserves_a_column_when_no_neighbour_is_available() {
     );
     h.press(KeyCode::Esc);
 }
+
+#[test]
+fn fill_series_inherit_the_seed_alignment() {
+    // ADR-0060 §11：`:fill` 產生的格繼承種子的整組樣式。
+    let mut h = Harness::new(80, 20);
+    h.state.stage_cell(0, 0, Cell::from_input("1"));
+    h.state.place_cursor(0, 0);
+    type_cmd(&mut h, "align center");
+    select_rect(&mut h, 0, 0, 3, 0);
+
+    type_cmd(&mut h, "fill");
+
+    for row in 1..=3 {
+        assert_eq!(
+            h.state.cell_alignment(row, 0),
+            Some(Align::Center),
+            "row {row} inherits the seed's alignment"
+        );
+    }
+}
+
+#[test]
+fn clipboard_copies_the_alignment() {
+    // ADR-0060 §11：剪貼簿存整個 Cell，貼上帶走對齊。
+    let mut h = Harness::new(80, 20);
+    h.state.stage_cell(0, 0, Cell::from_input("x"));
+    h.state.place_cursor(0, 0);
+    type_cmd(&mut h, "align right");
+
+    h.press(KeyCode::Char('y'));
+    h.press(KeyCode::Char('y'));
+    h.state.place_cursor(2, 1);
+    h.press(KeyCode::Char('p'));
+
+    assert_eq!(h.state.cell_alignment(2, 1), Some(Align::Right));
+    assert_eq!(h.state.value(2, 1), crate::model::Value::Text("x".into()));
+}

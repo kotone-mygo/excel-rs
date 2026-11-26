@@ -620,6 +620,84 @@ mod tests {
         ws.used_range().map(|(_, left, _, _)| left)
     }
 
+    /// 規劃器的合成輸入：`(文字, 對齊)` 的等寬欄，不含合併與作用中。
+    fn run_slots(specs: &[(&str, Option<Align>)]) -> Vec<Slot> {
+        specs
+            .iter()
+            .map(|(text, align)| Slot {
+                text: text.to_string(),
+                width: 4,
+                usable: 4,
+                active: false,
+                region: None,
+                align: *align,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_right_aligned_run_extends_left_and_stays_flush_right() {
+        let slots = run_slots(&[("", None), ("", None), ("abcdefgh", Some(Align::Right))]);
+        let out = place_runs(&slots, 0);
+        assert_eq!(text_only(out.clone()), vec!["", "abcd", "efgh"]);
+        assert_eq!(
+            out[1].borrowed_from,
+            Some(2),
+            "the borrowed cell names the source column"
+        );
+    }
+
+    #[test]
+    fn a_center_aligned_run_extends_both_ways() {
+        let slots = run_slots(&[
+            ("", None),
+            ("", None),
+            ("abcdefgh", Some(Align::Center)),
+            ("", None),
+        ]);
+        assert_eq!(
+            text_only(place_runs(&slots, 0)),
+            vec!["", "  ab", "cdef", "gh"]
+        );
+    }
+
+    #[test]
+    fn a_blocked_side_clips_the_head_and_keeps_the_tail() {
+        let slots = run_slots(&[("X", None), ("Y", None), ("abcdefgh", Some(Align::Right))]);
+        assert_eq!(
+            text_only(place_runs(&slots, 0)),
+            vec!["X", "Y", "efgh"],
+            "the head is clipped, not shifted"
+        );
+    }
+
+    #[test]
+    fn the_leftmost_source_wins_a_contested_empty_column() {
+        let slots = run_slots(&[
+            ("abcdefgh", None),
+            ("", None),
+            ("hgfedcba", Some(Align::Right)),
+        ]);
+        assert_eq!(
+            text_only(place_runs(&slots, 0)),
+            vec!["abcd", "efgh", "dcba"],
+            "the left source takes the middle column; the right run clips"
+        );
+    }
+
+    #[test]
+    fn an_anchor_stays_inside_its_region() {
+        // 兩欄寬的合併區域：錨點在欄 1、覆蓋格在欄 2；文字比區域寬時從區域
+        // 左緣裁掉，不借區域外的欄（ADR-0038 §6、ADR-0060 §7）。
+        let mut slots = run_slots(&[("", None), ("abcdefghijkl", Some(Align::Right)), ("", None)]);
+        slots[1].usable = 8;
+        slots[1].region = Some(1);
+        slots[2].region = Some(1);
+        let out = place_runs(&slots, 0);
+        assert_eq!(text_only(out.clone()), vec!["", "efgh", "ijkl"]);
+        assert_eq!(out[2].borrowed_from, Some(1));
+    }
+
     /// 測試轉接：舊的 `(texts, widths, active, region, first_col)` 輸入等於
     /// 「全部未設定（靠左）」；對齊與方向的案例另外用 [`place_runs`] 直接餵
     /// [`Slot`]（ADR-0060 §7）。

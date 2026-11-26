@@ -8,7 +8,7 @@
 //! `fill_has_no_forbidden_sibling_dependency` 釘住。
 
 use crate::formula;
-use crate::model::{Cell, CellStyle, MergeRect, Value, Worksheet, date_add_days, date_diff_days};
+use crate::model::{Cell, MergeRect, Value, Worksheet, date_add_days, date_diff_days};
 
 /// 填滿的軸向：由選取形狀決定（單欄向下、單列向右）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,9 +95,9 @@ pub(crate) fn plan(
         return Err(FillRefusal::NoTarget);
     }
     let seeds: Vec<Cell> = (0..seed_count).map(cell_at).collect();
-    // #200／#201：延伸出來的格繼承種子的填色與字色，整條連續帶樣式。
-    let seed_fill = seeds[0].style.fill;
-    let seed_font_colour = seeds[0].style.font_colour;
+    // #200／#201／ADR-0060 §11：延伸出來的格繼承種子的整組樣式（填色、字色與
+    // 對齊），整條連續帶樣式。
+    let seed_style = seeds[0].style;
     let series = match kind {
         SeedKind::Number => {
             let first = number_of(&seeds[0]).ok_or(FillRefusal::UnsupportedSeed)?;
@@ -142,11 +142,7 @@ pub(crate) fn plan(
                 Cell {
                     formula: None,
                     value: Value::Number(value),
-                    style: CellStyle {
-                        fill: seed_fill,
-                        font_colour: seed_font_colour,
-                        alignment: None,
-                    },
+                    style: seed_style,
                 }
             }
             Series::Date { first, step } => {
@@ -157,11 +153,7 @@ pub(crate) fn plan(
                 Cell {
                     formula: None,
                     value: Value::Date(date),
-                    style: CellStyle {
-                        fill: seed_fill,
-                        font_colour: seed_font_colour,
-                        alignment: None,
-                    },
+                    style: seed_style,
                 }
             }
             Series::Formula { seeds } => {
@@ -176,22 +168,14 @@ pub(crate) fn plan(
                 let (drow, dcol) = axis.delta(shift);
                 match formula::shift_refs(text, drow, dcol) {
                     Some(shifted) => Cell {
-                        style: CellStyle {
-                            fill: seed_fill,
-                            font_colour: seed_font_colour,
-                            alignment: None,
-                        },
+                        style: seed_style,
                         ..Cell::from_input(&shifted)
                     },
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
                     None => {
                         skipped += 1;
                         Cell {
-                            style: CellStyle {
-                                fill: seed_fill,
-                                font_colour: seed_font_colour,
-                                alignment: None,
-                            },
+                            style: seed_style,
                             ..Cell::from_input(text)
                         }
                     }

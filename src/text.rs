@@ -93,6 +93,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn align_offset_puts_the_odd_column_on_the_right() {
+        // ADR-0060 §6：差額的奇數那一欄放右邊；文字比寬度寬時回負值（換成
+        // 左側溢出的位移）。位移以顯示欄計，與字串內容無關。
+        assert_eq!(align_offset(10, 3, None), 0);
+        assert_eq!(align_offset(10, 3, Some(Align::Left)), 0);
+        assert_eq!(align_offset(10, 3, Some(Align::Center)), 3);
+        assert_eq!(align_offset(10, 3, Some(Align::Right)), 7);
+        assert_eq!(align_offset(4, 8, Some(Align::Center)), -2);
+        assert_eq!(align_offset(4, 8, Some(Align::Right)), -4);
+    }
+
+    #[test]
     fn normalizes_crlf_and_cr_to_lf() {
         assert_eq!(normalize_line_endings("a\r\nb\rc\n"), "a\nb\nc\n");
         assert_eq!(normalize_line_endings("plain"), "plain");

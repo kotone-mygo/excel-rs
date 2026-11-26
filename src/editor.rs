@@ -714,6 +714,16 @@ mod tests {
         let pane = Editor::begin("abc", true).paint(reserved, 1);
         assert_eq!(pane.lines, vec!["        abc".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 11 }));
+
+        // 靠右的空緩衝：整行空白，游標在格的右緣（由借欄或保留欄接住）。
+        let pane = Editor::begin("", true).paint(right, 1);
+        assert_eq!(pane.lines, vec![" ".repeat(12)]);
+        assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 12 }));
+
+        // 置中剛好滿行：位移 0，游標也在格的右緣。
+        let pane = Editor::begin("abcdefghijkl", true).paint(centred, 1);
+        assert_eq!(pane.lines, vec!["abcdefghijkl".to_string()]);
+        assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 12 }));
     }
 
     #[test]
