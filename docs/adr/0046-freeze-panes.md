@@ -110,3 +110,17 @@ calamine（`57011cf`）沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.
 - 行為測試 `src/tests/freeze.rs`（30）；幾何分段與命中在 `src/ui/viewport.rs`，
   分段溢位在 `src/ui/row.rs`，模型與提交接縫在 `src/model.rs`、`src/commit.rs`。
 - 行為清單見 #198 的 Testing Decisions 與 `.scratch/198-freeze/CHECKLIST.md`。
+- 2026-11-26：分割線續行修訂後，PTY case 為 30 checks、`src/tests/freeze.rs` 為
+  33 個測試（見「修訂（分割線續行）」）。
+
+## 修訂（分割線續行，2026-11-26）
+
+- §4 的「各占一列／一欄」是預算，不是一個字形：`Table` 的一格只把 `Text` 由上
+  往下貼齊，單列的 `│` 在 `W` 折行、格內硬換行或編輯緩衝撐高的列（顯示列高
+  > 1）上只填第一條畫面列，續行留白——凍結後在 Insert 按 `Ctrl-J` 就看得見。
+- 垂直分割線欄的 `Cell` 內容因此要與該列的顯示列高同長，建在 `ui::draw` 組
+  `Row` 的同一處；仍是一張 `Table`。
+- 不採 `Table` 之後的覆蓋繪製：那要多一份欄 x／列 y 幾何。
+- 非範圍：表頭列與水平分割線列高度為 1，維持單一字形；列號欄仍只畫第一條
+  畫面列；水平分割線在欄距處的缺口維持現狀（`column_spacing` 的通用外觀，
+  不是分割線的延伸）。
