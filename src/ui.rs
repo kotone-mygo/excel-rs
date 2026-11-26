@@ -421,13 +421,9 @@ fn pane_geometry(
     cursor: (usize, usize),
     wrap: bool,
     range_edit: bool,
-    visible_cols: &[usize],
 ) -> Option<PaneGeometry> {
-    use std::ops::Range;
-
-    let (row, col) = cursor;
+    let (row, _) = cursor;
     let frozen_rows = slice.frozen.len();
-    let frozen_cols = slice.viewport.frozen_cols;
     let mut row_start = None;
     for offset in 0..slice.data_row_count() {
         let drawn = slice.data_row(offset)?;
@@ -461,33 +457,16 @@ fn pane_geometry(
             .sum();
         sum_from_start.min(slice.viewport.lines.saturating_sub(above).max(1))
     };
-    let first = visible_cols.iter().position(|&c| c == col)?;
-    let segment_end = if col < frozen_cols {
-        frozen_cols.min(visible_cols.len())
-    } else {
-        visible_cols.len()
-    };
-    let end = if wrap || range_edit {
-        let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
-        visible_cols[first..segment_end]
-            .iter()
-            .position(|&c| c > right)
-            .map_or(segment_end, |index| first + index)
-    } else {
-        segment_end
-    };
-    let widths: Vec<u16> = visible_cols[first..end]
-        .iter()
-        .map(|&c| sheet.col_width(c))
-        .collect();
-    let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
+    // 欄範圍與寬度由 `viewport::pane_columns` 推導：`app` 做垂直移動時要用同
+    // 一份寬度，兩邊不能各算一次。
+    let pane = viewport::pane_columns(sheet, slice.viewport, cursor, wrap, range_edit)?;
     Some(PaneGeometry {
-        cols: Range { start: first, end },
-        widths,
+        cols: pane.cols,
+        widths: pane.widths,
         row_start,
         row_end,
         height,
-        width,
+        width: pane.width,
     })
 }
 
@@ -548,7 +527,6 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             (state.cursor_row, state.cursor_col),
             state.wrap,
             state.range_edit.is_some(),
-            &visible_cols,
         )
     });
     let pane_slices = match (&pane_geom, state.editor) {

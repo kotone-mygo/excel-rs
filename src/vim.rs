@@ -236,9 +236,9 @@ pub enum InsertAction {
     MoveLeft,
     /// 文字游標右移。
     MoveRight,
-    /// 文字游標上移一硬行（#49）。
+    /// 文字游標上移一畫面行（#49；ADR-0058 §11 起以窗格行為單位）。
     MoveUp,
-    /// 文字游標下移一硬行（#49）。
+    /// 文字游標下移一畫面行（#49；ADR-0058 §11 起以窗格行為單位）。
     MoveDown,
     /// 文字游標到硬行行首（#49）。
     Home,
@@ -1064,14 +1064,14 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             group: "Insert",
             key: "↑",
             action: "游標上移",
-            desc: "上一硬行，保留目標欄",
+            desc: "上一畫面行，保留目標欄",
             needs_vim: false,
         },
         KeybindingEntry {
             group: "Insert",
             key: "↓",
             action: "游標下移",
-            desc: "下一硬行，保留目標欄",
+            desc: "下一畫面行，保留目標欄",
             needs_vim: false,
         },
         KeybindingEntry {

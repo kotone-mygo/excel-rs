@@ -225,6 +225,51 @@ fn edit_pane_scrolls_without_moving_the_grid() {
     );
 }
 
+/// 畫面裡反白游標塊的列（找不到時 panic 並附整屏）。
+fn caret_row(h: &Harness) -> u16 {
+    let buf = h.terminal.backend().buffer();
+    (0..buf.area.height)
+        .find(|&y| (0..buf.area.width).any(|x| buf[(x, y)].bg == Color::White))
+        .unwrap_or_else(|| panic!("the caret block must render:\n{}", h.buffer_text()))
+}
+
+#[test]
+fn edit_pane_up_down_walks_screen_lines() {
+    // 上下鍵以窗格行為單位（ADR-0058 §11）：大量折行文字時游標一次走一條畫面行，
+    // 不再只能在單一硬行裡左右移動。
+    let mut h = Harness::new(40, 12);
+    put_text(&mut h, 0, 0, &"x".repeat(120));
+    h.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.render();
+    let start = caret_row(&h);
+    h.press(KeyCode::Down);
+    h.render();
+    let down = caret_row(&h);
+    assert_eq!(
+        down,
+        start + 1,
+        "Down must move one pane line:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Down);
+    h.render();
+    assert_eq!(
+        caret_row(&h),
+        start + 2,
+        "a second Down moves another:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Up);
+    h.render();
+    assert_eq!(
+        caret_row(&h),
+        down,
+        "Up walks back a pane line:\n{}",
+        h.buffer_text()
+    );
+}
+
 #[test]
 fn edit_pane_puts_the_caret_in_the_neighbour_cell() {
     // 文字游標跟著文字走：第一欄塞滿後，反白塊落在第二欄的文字之後。

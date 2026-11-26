@@ -1343,6 +1343,61 @@ fn clamped(viewport: Viewport) -> (usize, usize, usize) {
     )
 }
 
+/// 編輯窗格在可見欄上的範圍與寬度（ADR-0058 §2）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneColumns {
+    /// 窗格覆蓋的可見欄槽位（0 起，對齊「凍結欄 + 可捲動欄」的串接）。
+    pub cols: Range<usize>,
+    /// 窗格各欄的顯示寬，左到右。
+    pub widths: Vec<u16>,
+    /// 窗格寬（顯示欄數，至少 1）。
+    pub width: usize,
+}
+
+/// 由視窗、游標與換行設定推導編輯窗格的欄範圍（ADR-0058 §2）。
+///
+/// `ui::draw` 用它排版，`app` 用它把窗格寬度交給編輯器做垂直移動：兩邊共用
+/// 同一份「窗格有多寬」的定義。游標欄不在可見範圍時回 `None`（防禦：`app`
+/// 保證跟隨）。可見欄串接與 [`painted_end`] 的語意相同。
+pub fn pane_columns(
+    sheet: &Worksheet,
+    viewport: Viewport,
+    cursor: (usize, usize),
+    wrap: bool,
+    range_edit: bool,
+) -> Option<PaneColumns> {
+    let frozen_cols = viewport.frozen_cols.min(MAX_COLS);
+    let visible: Vec<usize> = (0..frozen_cols)
+        .chain(viewport.left..painted_end(viewport.left, viewport.cols))
+        .collect();
+    let (row, col) = cursor;
+    let first = visible.iter().position(|&c| c == col)?;
+    let segment_end = if col < frozen_cols {
+        frozen_cols.min(visible.len())
+    } else {
+        visible.len()
+    };
+    let end = if wrap || range_edit {
+        let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
+        visible[first..segment_end]
+            .iter()
+            .position(|&c| c > right)
+            .map_or(segment_end, |index| first + index)
+    } else {
+        segment_end
+    };
+    let widths: Vec<u16> = visible[first..end]
+        .iter()
+        .map(|&c| sheet.col_width(c))
+        .collect();
+    let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
+    Some(PaneColumns {
+        cols: first..end,
+        widths,
+        width,
+    })
+}
+
 /// 單列列高查詢：`Stored` 為 W 關且無格內換行的存量列高，`Display` 為 W 開
 /// 或含格內換行的顯示列高（封頂於可見行數）。
 ///
