@@ -104,22 +104,14 @@ impl Source for XlsxSource {
                             format!("={formula}")
                         })),
                         value,
-                        style: CellStyle {
-                            fill: None,
-                            font_colour: None,
-                            alignment: None,
-                        },
+                        style: CellStyle::default(),
                     },
                     // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
                     _ if value == Value::Empty => continue,
                     _ => Cell {
                         formula: None,
                         value,
-                        style: CellStyle {
-                            fill: None,
-                            font_colour: None,
-                            alignment: None,
-                        },
+                        style: CellStyle::default(),
                     },
                 };
                 let _ = ws.set(row, col, cell);

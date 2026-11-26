@@ -33,7 +33,7 @@ use crate::save::{Loss, SaveRefusal};
 /// 合併與樣式，重建保留它們；第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開，
 /// 第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_KEEP_MERGES_AND_STYLES: &str =
-    "存檔保留值、公式、合併、填色、字色與對齊；其他樣式不保留。再 :w 確認";
+    "存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認";
 
 /// 來源的存檔揭露（重建版）的第二句（#190、#201）：reader 讀得到合併與樣式，
 /// 但這次有表合併讀取失敗；部分來源合併不保留，其餘損失照列。張數留在開檔
@@ -44,12 +44,12 @@ pub(crate) const SAVE_PARTIAL_MERGES: &str =
 /// 來源的存檔揭露（重建版）的第三句（#200、#201）：xls 讀得到合併但沒有樣式
 /// API；來源填色與字色不保留，其餘重建損失照列。
 pub(crate) const SAVE_KEEP_MERGES_NO_STYLES: &str =
-    "存檔保留值、公式與合併；不保留填色、字色、對齊與其他樣式。再 :w 確認";
+    "存檔保留值、公式與合併；不保留填色、字色、對齊等樣式。再 :w 確認";
 
 /// 來源的存檔揭露（重建版）的第四句（#169、#200、#201）：來源（xlsb／ods）
 /// 的合併與樣式都不會被保留，其餘重建損失照列。
 pub(crate) const SAVE_DROP_MERGES_AND_STYLES: &str =
-    "存檔不保留來源的合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
+    "存檔不保留合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
 
 /// 來源存檔揭露的句子（#169、#174、#190、#200、#201）：事實留在
 /// [`SourceDisclosure`]，句子住在這裡。
@@ -142,26 +142,26 @@ pub(crate) fn csv_loss(loss: Loss) -> Option<String> {
     } else {
         // 兩個以上：最擠的三個形狀壓縮（D／G／H，ADR-0049 §7）；三個維度都在
         // 時把「作用中工作表」換成「本表」，壓回 70 欄（ADR-0060 §9）。
-        let sheet = if style_words.len() > 2 {
+        let sheet_word = if style_words.len() > 2 {
             "本表"
         } else {
             "作用中工作表"
         };
         match (has_formulas, merged) {
             (false, false) => format!(
-                "CSV 只寫{sheet}，其餘 {} 張不存；不保留{style}。再 :w 確認",
+                "CSV 只寫{sheet_word}，其餘 {} 張不存；不保留{style}。再 :w 確認",
                 other_sheets
             ),
             (true, false) => format!(
-                "CSV 只寫{sheet}；其餘 {} 張、公式、{style}不存。再 :w 確認",
+                "CSV 只寫{sheet_word}；其餘 {} 張、公式、{style}不存。再 :w 確認",
                 other_sheets
             ),
             (false, true) => format!(
-                "CSV 只寫{sheet}；其餘 {} 張、合併、{style}不存。再 :w 確認",
+                "CSV 只寫{sheet_word}；其餘 {} 張、合併、{style}不存。再 :w 確認",
                 other_sheets
             ),
             (true, true) => format!(
-                "CSV 只寫{sheet}的值；其餘 {} 張、合併、{style}不存。再 :w 確認",
+                "CSV 只寫{sheet_word}的值；其餘 {} 張、合併、{style}不存。再 :w 確認",
                 other_sheets
             ),
         }
@@ -853,7 +853,7 @@ mod tests {
         let mut cases: Vec<(String, String, usize)> = Vec::new();
 
         for (name, disclosure, limit) in [
-            ("source keep", SourceDisclosure::KeepMergesAndStyles, 68),
+            ("source keep", SourceDisclosure::KeepMergesAndStyles, 66),
             (
                 "source partial merges",
                 SourceDisclosure::PartialSourceMerges,
@@ -862,12 +862,12 @@ mod tests {
             (
                 "source drop styles",
                 SourceDisclosure::KeepMergesDropStyles,
-                68,
+                64,
             ),
             (
                 "source drop both",
                 SourceDisclosure::DropSourceMergesAndStyles,
-                68,
+                62,
             ),
         ] {
             cases.push((
@@ -1102,7 +1102,7 @@ mod tests {
             35,
             "every fixed sentence shape is in the table"
         );
-        assert_eq!(widest, 68, "the widest fixed sentence stays at 68 columns");
+        assert_eq!(widest, 66, "the widest fixed sentence stays at 66 columns");
     }
 
     #[test]

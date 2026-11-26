@@ -92,11 +92,7 @@ impl Source for XlsSource {
                 None => Cell {
                     formula: None,
                     value,
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             };
             let _ = ws.set(row as usize, col as usize, cell);
@@ -256,11 +252,7 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("=A1*2")),
                 value: Value::Number(20.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             }
         );
         assert_eq!(
@@ -428,11 +420,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(20.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             },
             "the unparseable formula's cell must keep only its cached value"
         );

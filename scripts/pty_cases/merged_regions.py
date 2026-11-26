@@ -26,7 +26,7 @@ import autosave_support as support
 
 BOOK = ""
 SECOND_BOOK = ""
-WARNING = "存檔保留值、公式、合併、填色與字色；其他樣式不保留。再 :w 確認"
+WARNING = "存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認"
 COLUMN_MERGE = '<mergeCell ref="A1:C1"/>'
 ROW_MERGE = '<mergeCell ref="A3:A6"/>'
 WRAPPED_MERGE = '<mergeCell ref="A1:B3"/>'

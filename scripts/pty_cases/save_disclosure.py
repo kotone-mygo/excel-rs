@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autosave_support as support
 
 BOOK = ""
-DISCLOSURE = "存檔保留值、公式、合併、填色與字色；其他樣式不保留。再 :w 確認"
+DISCLOSURE = "存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認"
 MERGE = '<mergeCell ref="A1:D1"/>'
 
 _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

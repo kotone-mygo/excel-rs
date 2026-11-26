@@ -72,11 +72,7 @@ impl Source for OdsSource {
                 Cell {
                     formula: None,
                     value: data_to_value(data),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             );
         }

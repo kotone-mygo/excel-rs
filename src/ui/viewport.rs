@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 
 use crate::editor::EditRow;
 use crate::model::{Align, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Worksheet};
-use crate::text::{align_offset, display_width, split_at_display_width};
+use crate::text::{align_line, split_at_display_width};
 
 use super::{
     DIVIDER_W, GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices,
@@ -1177,21 +1177,10 @@ fn content_merges(sheet: &Worksheet, row: usize, blocks: &[Block]) -> Vec<MergeR
 ///
 /// `COLUMN_SPACING` 是表格欄與欄之間的間隔，不承載字形，因此不計入可用
 /// 寬度；區域右緣的裁切仍由逐欄切片保證（ADR-0038 §6）。
-fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
+pub(super) fn merge_usable_width(sheet: &Worksheet, merge: &MergeRect) -> usize {
     (merge.left..=merge.right)
         .map(|col| sheet.col_width(col) as usize)
         .sum()
-}
-
-/// 一條已折行的行依對齊補左側空白（ADR-0060 §6）：空白只在切片前加在來源
-/// 上，不是整格補滿（補滿會讓溢出的 `is_empty()` 判定全部落空）。
-pub(super) fn align_line(line: &str, width: usize, alignment: Option<Align>) -> String {
-    let offset = align_offset(width, display_width(line), alignment).max(0) as usize;
-    if offset == 0 {
-        line.to_string()
-    } else {
-        format!("{}{line}", " ".repeat(offset))
-    }
 }
 
 /// 合併錨點文字依合併寬度折行，再依錨點的對齊排在區域寬內（`W` 或格內硬
@@ -1268,6 +1257,28 @@ fn wrapped_columns(
     per_col
 }
 
+/// 一個可見欄的折行文字（ADR-0058 §5、ADR-0060 §6）。
+///
+/// 編輯欄以「緩衝當已確認內容」量測（先切硬行、再依欄寬折行），其餘用模型的
+/// 顯示文字；折完的每條行再依這一格的對齊補左側空白。
+fn wrapped_column(
+    sheet: &Worksheet,
+    row: usize,
+    col: usize,
+    edit: Option<&EditRow>,
+) -> Vec<String> {
+    let width = sheet.col_width(col) as usize;
+    let cell = sheet.get(row, col);
+    let lines = match edit {
+        Some(edit) if edit.col == col => wrap_cell_text(&edit.lines.join("\n"), width),
+        _ => wrap_cell_text(&cell_text(&cell), width),
+    };
+    lines
+        .into_iter()
+        .map(|line| align_line(&line, width, cell.style.alignment))
+        .collect()
+}
+
 /// 單一段的逐欄折行文字（[`wrapped_columns`] 的兩段共用本體）。
 fn wrapped_columns_in(
     sheet: &Worksheet,
@@ -1280,50 +1291,14 @@ fn wrapped_columns_in(
     let merges = content_merges(sheet, row, blocks);
     if merges.is_empty() {
         return (left..end)
-            .map(|col| match edit {
-                // 編輯欄以「緩衝當已確認內容」量測（ADR-0058 §5）：硬行先切、
-                // 再依欄寬折行，與同列其他欄同一條規則。
-                Some(edit) if edit.col == col => {
-                    let width = sheet.col_width(col) as usize;
-                    let alignment = sheet.get(row, col).style.alignment;
-                    wrap_cell_text(&edit.lines.join("\n"), width)
-                        .into_iter()
-                        .map(|line| align_line(&line, width, alignment))
-                        .collect()
-                }
-                _ => {
-                    let width = sheet.col_width(col) as usize;
-                    let cell = sheet.get(row, col);
-                    wrap_cell_text(&cell_text(&cell), width)
-                        .into_iter()
-                        .map(|line| align_line(&line, width, cell.style.alignment))
-                        .collect()
-                }
-            })
+            .map(|col| wrapped_column(sheet, row, col, edit))
             .collect();
     }
     let mut per_col = Vec::with_capacity(end.saturating_sub(left));
     let mut col = left;
     while col < end {
         let Some(merge) = MergeRect::covering(&merges, row, col) else {
-            per_col.push(match edit {
-                Some(edit) if edit.col == col => {
-                    let width = sheet.col_width(col) as usize;
-                    let alignment = sheet.get(row, col).style.alignment;
-                    wrap_cell_text(&edit.lines.join("\n"), width)
-                        .into_iter()
-                        .map(|line| align_line(&line, width, alignment))
-                        .collect()
-                }
-                _ => {
-                    let width = sheet.col_width(col) as usize;
-                    let cell = sheet.get(row, col);
-                    wrap_cell_text(&cell_text(&cell), width)
-                        .into_iter()
-                        .map(|line| align_line(&line, width, cell.style.alignment))
-                        .collect()
-                }
-            });
+            per_col.push(wrapped_column(sheet, row, col, edit));
             col += 1;
             continue;
         };
@@ -1392,6 +1367,18 @@ pub struct PaneColumns {
     pub reserve: bool,
 }
 
+impl PaneColumns {
+    /// 交給編輯器的排版參數：`ui` 與 `app` 都走這一個轉換，不各自重包一次
+    /// （ADR-0058 §11 的「只有一份定義」）。
+    pub fn layout(&self) -> crate::editor::PaneLayout {
+        crate::editor::PaneLayout {
+            width: self.width,
+            align: self.align,
+            reserve: self.reserve,
+        }
+    }
+}
+
 /// 由視窗、游標與換行設定推導編輯窗格的欄範圍（ADR-0058 §2）。
 ///
 /// `ui::draw` 用它排版，`app` 用它把窗格寬度交給編輯器做垂直移動：兩邊共用
@@ -1415,8 +1402,11 @@ pub fn pane_columns(
     } else {
         visible.len()
     };
-    let aligned = sheet.get(row, col).style.alignment.is_some();
-    let end = if wrap || range_edit || aligned {
+    // 只有置中／靠右會改變排版；未設定與明設靠左維持 ADR-0058 §2 的窗格
+    // （ADR-0060 §10）。
+    let alignment = sheet.get(row, col).style.alignment;
+    let narrowed = matches!(alignment, Some(Align::Center | Align::Right));
+    let end = if wrap || range_edit || narrowed {
         let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
         visible[first..segment_end]
             .iter()
@@ -1430,10 +1420,9 @@ pub fn pane_columns(
         .map(|&c| sheet.col_width(c))
         .collect();
     let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
-    let alignment = sheet.get(row, col).style.alignment;
     // 游標貼在格的右緣（靠右的短行、空緩衝、置中滿行）時借右鄰一欄畫它；
     // 借不到（窗格已到段尾）就由編輯器在行內保留一欄（ADR-0060 §10）。
-    let gutter = if alignment.is_some() && end < segment_end {
+    let gutter = if narrowed && end < segment_end {
         visible.get(end).map(|&next| sheet.col_width(next))
     } else {
         None
@@ -1443,7 +1432,7 @@ pub fn pane_columns(
         widths,
         width,
         align: alignment,
-        reserve: alignment.is_some() && gutter.is_none(),
+        reserve: narrowed && gutter.is_none(),
         gutter,
     })
 }

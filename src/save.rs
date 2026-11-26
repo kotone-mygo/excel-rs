@@ -93,6 +93,19 @@ pub(crate) struct Loss {
     pub(crate) alignments: usize,
 }
 
+/// 作用中工作表裡符合條件的樣式格數（含沒有值的格）；沒有工作表回 0。
+fn count_styled(
+    sheet: Option<&crate::model::Worksheet>,
+    keep: impl Fn(crate::model::CellStyle) -> bool,
+) -> usize {
+    sheet.map_or(0, |sheet| {
+        sheet
+            .iter_cells()
+            .filter(|(_, cell)| keep(cell.style))
+            .count()
+    })
+}
+
 impl Loss {
     /// 從活頁簿與作用中工作表索引算出這次 CSV 寫出會丟掉什麼。
     pub(crate) fn of(workbook: &Workbook, active_sheet: usize) -> Self {
@@ -105,24 +118,9 @@ impl Loss {
         });
         let other_sheets = workbook.sheets.len().saturating_sub(1);
         let merged = sheet.is_some_and(|sheet| !sheet.merges().is_empty());
-        let fills = sheet.map_or(0, |sheet| {
-            sheet
-                .iter_cells()
-                .filter(|(_, cell)| cell.style.fill.is_some())
-                .count()
-        });
-        let font_colours = sheet.map_or(0, |sheet| {
-            sheet
-                .iter_cells()
-                .filter(|(_, cell)| cell.style.font_colour.is_some())
-                .count()
-        });
-        let alignments = sheet.map_or(0, |sheet| {
-            sheet
-                .iter_cells()
-                .filter(|(_, cell)| cell.style.alignment.is_some())
-                .count()
-        });
+        let fills = count_styled(sheet, |style| style.fill.is_some());
+        let font_colours = count_styled(sheet, |style| style.font_colour.is_some());
+        let alignments = count_styled(sheet, |style| style.alignment.is_some());
         Self {
             formulas,
             other_sheets,
@@ -394,11 +392,7 @@ mod tests {
                     Cell {
                         formula: Some(Formula::new(text)),
                         value: Value::Number(2.0),
-                        style: CellStyle {
-                            fill: None,
-                            font_colour: None,
-                            alignment: None,
-                        },
+                        style: CellStyle::default(),
                     },
                 )
                 .expect("in-bounds formula cell");
@@ -723,11 +717,7 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=9+9")),
                     value: Value::Number(18.0),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .expect("in-bounds cell on the second sheet");

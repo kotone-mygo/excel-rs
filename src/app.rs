@@ -2381,24 +2381,22 @@ impl AppState {
             self.report_cursor_style::<D>();
             return;
         }
-        if let Some(committed) = self.exec_dimension::<D>(Some(rest), bounds) {
+        if let Some(committed) = self.exec_dimension::<D>(rest, bounds) {
             self.record(Some(D::repeat(rest)), committed);
         }
     }
 
     /// 樣式命令的套用路徑：解析、求目標與提交（#200、#201、ADR-0060）。
     ///
-    /// 回傳這次提交；`None` 表示命令沒有嘗試變更（裸命令只報告、解析失敗或
-    /// 目標全為覆蓋格），入口因此不記錄重播（ADR-0056）。
+    /// 回傳這次提交；`None` 表示命令沒有嘗試變更（解析失敗或目標全為覆蓋
+    /// 格），入口因此不記錄重播（ADR-0056）。裸命令由
+    /// [`AppState::run_style_command`] 在呼叫前分派給
+    /// [`AppState::report_cursor_style`]。
     fn exec_dimension<D: StyleDimension>(
         &mut self,
-        spec: Option<&str>,
+        spec: &str,
         bounds: Option<MergeRect>,
     ) -> Option<Commit> {
-        let Some(spec) = spec else {
-            self.report_cursor_style::<D>();
-            return None;
-        };
         let value = match D::parse(spec) {
             Ok(value) => value,
             Err(message) => {
@@ -3442,13 +3440,13 @@ impl AppState {
             }
             Repeat::Edit(edit) => self.repeat_edit(&edit),
             Repeat::FillColour { spec } => {
-                self.exec_dimension::<FillDim>(Some(&spec), None);
+                self.exec_dimension::<FillDim>(&spec, None);
             }
             Repeat::FontColour { spec } => {
-                self.exec_dimension::<FontDim>(Some(&spec), None);
+                self.exec_dimension::<FontDim>(&spec, None);
             }
             Repeat::Align { spec } => {
-                self.exec_dimension::<AlignDim>(Some(&spec), None);
+                self.exec_dimension::<AlignDim>(&spec, None);
             }
             Repeat::RangeEdit {
                 rows,
@@ -3810,13 +3808,7 @@ impl AppState {
             self.wrap_enabled,
             self.range_edit.is_some(),
         )
-        .map_or(crate::editor::PaneLayout::plain(1), |pane| {
-            crate::editor::PaneLayout {
-                width: pane.width,
-                align: pane.align,
-                reserve: pane.reserve,
-            }
-        })
+        .map_or(crate::editor::PaneLayout::plain(1), |pane| pane.layout())
     }
 
     /// 進入 Insert 的共同收尾：設模式（目標欄由編輯器建立時清除；前綴由輸入接縫清），

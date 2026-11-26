@@ -299,11 +299,7 @@ fn number_overflow_refuses_the_whole_fill() {
         Cell {
             formula: None,
             value: Value::Number(f64::INFINITY),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     select_rect(&mut h, 0, 0, 2, 0);

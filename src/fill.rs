@@ -327,11 +327,7 @@ mod tests {
                     Cell {
                         formula: None,
                         value: Value::Number(1.0),
-                        style: CellStyle {
-                            fill: None,
-                            font_colour: None,
-                            alignment: None,
-                        },
+                        style: CellStyle::default(),
                     },
                 ));
             }
@@ -416,11 +412,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Error(CellError::Div0),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .unwrap();
@@ -490,11 +482,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(0.30000000000000004),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             }
         );
     }
@@ -509,11 +497,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(f64::INFINITY),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .unwrap();
@@ -530,11 +514,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(-f64::MAX),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .unwrap();
@@ -545,11 +525,7 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(f64::MAX),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .unwrap();

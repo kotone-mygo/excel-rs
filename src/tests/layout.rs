@@ -811,11 +811,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
         Cell {
             formula: Some("=1".into()),
             value: Value::Number(123456.0),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     put_cell(&mut h, 0, 1, "2024-01-02");
@@ -827,11 +823,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
         Cell {
             formula: None,
             value: Value::Error(CellError::Div0),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
 
@@ -1297,11 +1289,7 @@ fn colon_g_equals_matches_per_column_autofit() {
             Cell {
                 formula: Some("=1".into()),
                 value: Value::Number(123456.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         );
         put_text(h, 10, 2, "abcdef");
@@ -1410,11 +1398,7 @@ fn colon_g_equals_measures_formula_results_newlines_and_cjk() {
         Cell {
             formula: Some("=1".into()),
             value: Value::Number(123456.0),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     put_text(&mut h, 0, 1, "abc\ndefgh");

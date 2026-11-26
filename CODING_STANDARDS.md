@@ -19,9 +19,10 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   command reports.
 - A failing command must leave the workbook unchanged.
 - File content is sheet names, sheet order, every cell's formula text, value,
-  fill colour and font colour, and the merged-region list. Column width, row
-  height, wrap, viewport and named marks are view state and never reach the
-  file (ADR-0013, ADR-0038, ADR-0044, ADR-0048, ADR-0049).
+  style (fill colour, font colour, horizontal alignment) and the merged-region
+  list. Column width, row height, wrap, viewport and named marks are view state
+  and never reach the file (ADR-0013, ADR-0038, ADR-0044, ADR-0048, ADR-0049,
+  ADR-0060).
 
 ## Numeric prefix (`src/prefix.rs`)
 
@@ -360,8 +361,8 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   (`已撤回`, `已複製 N 格`, `自動暫存失敗：<原因>`, the `:q` refusals). The
   save/save-as ack is not one: it carries `save::Saved`'s clear-failure fact and
   the note is shared by both call sites, so it lives in `status`
-  (`saved`, `saved_as`). `StyleKind`'s copy
-  methods stay too: `noun` also feeds commit labels, so moving them would make
+  (`saved`, `saved_as`). `StyleDimension`'s copy
+  methods stay too: `NOUN` also feeds commit labels, so moving them would make
   history depend on the copy module.
 - Width is a test-time budget, not runtime truncation. `status.rs::tests` holds
   the `(sentence, sample input, limit)` table for fixed-text shapes; a limit is
@@ -369,7 +370,11 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   queries, function names, list lengths) is not in the table, and numbers are
   substituted at the model bounds (`MAX_ROWS`／`MAX_COLS`) as the worst case.
   CSV-loss sentences are capped at 70 columns (ADR-0049 §7) and source
-  disclosures at 66 (the 34-column prefix plus the sentence fits 100).
+  disclosures at 66 (the 34-column prefix plus the sentence fits 100, and
+  nothing else — the `[+]` unsaved marker rides after it). A new file-content
+  dimension may re-cut a fixed sentence's wording, but it must stay under the
+  cap: ADR-0060 §9 kept the four source sentences at 62–66 by merging two
+  clauses and dropping "來源", and the recorded width is the new measured one.
 - Put the sentence test next to the sentence, not in `src/tests/`: the
   behaviour tests already pin every message through the status line, so the
   module test pins only the shape and the budget.

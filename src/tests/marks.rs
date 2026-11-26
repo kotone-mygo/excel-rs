@@ -975,11 +975,7 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
         ModelCell {
             formula: Some(crate::model::Formula::new("=1+1")),
             value: crate::model::Value::Empty,
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     h.stage_cell(
@@ -988,11 +984,7 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
         ModelCell {
             formula: None,
             value: crate::model::Value::Error(CellError::Div0),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     for (letter, row) in [

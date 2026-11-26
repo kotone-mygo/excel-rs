@@ -9,6 +9,22 @@
 
 use crate::model::Align;
 
+/// 對齊的左側空白（顯示欄）：負位移（文字比可用寬還寬）夾到 0——那是
+/// 溢出側的裁切（ADR-0060 §6）。
+pub fn align_pad(width: usize, used: usize, alignment: Option<Align>) -> usize {
+    align_offset(width, used, alignment).max(0) as usize
+}
+
+/// 一條已折行的行依對齊補左側空白；空白是顯示事實，不進緩衝、不進檔案。
+pub fn align_line(line: &str, width: usize, alignment: Option<Align>) -> String {
+    let pad = align_pad(width, display_width(line), alignment);
+    if pad == 0 {
+        line.to_string()
+    } else {
+        format!("{}{line}", " ".repeat(pad))
+    }
+}
+
 /// 將 CRLF 與孤立 CR 正規化為 LF；保留其他字元。
 pub fn normalize_line_endings(s: &str) -> String {
     if !s.contains('\r') {

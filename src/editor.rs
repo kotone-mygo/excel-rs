@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use crate::model::Align;
-use crate::text::{align_offset, display_width};
+use crate::text::{align_line, align_pad, display_width};
 use crate::vim::InsertAction;
 
 /// 錨定內容相對可編輯區的位置（編輯器自己的方向型別，不依賴 `app`）。
@@ -123,9 +123,15 @@ impl PaneLayout {
         }
     }
 
-    /// 折行與對齊用的實際寬：保留游標欄時少一欄（只有對齊格需要）。
+    /// 只有置中／靠右把窗格縮到格寬；未設定與明設靠左維持舊版（ADR-0060
+    /// §10，靠左的偏移是 0，窗格也不必縮）。
+    fn narrowed(&self) -> bool {
+        matches!(self.align, Some(Align::Center | Align::Right))
+    }
+
+    /// 折行與對齊用的實際寬：保留游標欄時少一欄（只有縮到格寬的格需要）。
     fn room(&self) -> usize {
-        if self.reserve && self.align.is_some() {
+        if self.reserve && self.narrowed() {
             self.width.saturating_sub(1).max(1)
         } else {
             self.width.max(1)
@@ -279,17 +285,16 @@ impl Editor {
     /// 窗，`⏎` 佔位也隨之退場（下一行直接畫在下面）。
     pub fn paint(&self, layout: PaneLayout, height: usize) -> Pane {
         let room = layout.room();
-        let (rows, line, col) =
-            pane_layout(&self.buffer, room, self.cursor, layout.align.is_some());
+        let (rows, line, col) = pane_layout(&self.buffer, room, self.cursor, layout.narrowed());
         let (vstart, vend) = vertical_window(rows.len(), line, height);
         Pane {
             lines: rows[vstart..vend]
                 .iter()
-                .map(|row| padded(&row.text, room, layout.align))
+                .map(|row| align_line(&row.text, room, layout.align))
                 .collect(),
             cursor: Some(PaneCursor {
                 line: line - vstart,
-                col: pane_pad(&rows[line], room, layout.align) + col,
+                col: align_pad(room, display_width(&rows[line].text), layout.align) + col,
             }),
         }
     }
@@ -315,22 +320,21 @@ impl Editor {
     /// 走到緩衝的頭或尾就停在原地。
     fn move_vertical(&mut self, dir: isize, layout: PaneLayout) {
         let room = layout.room();
-        let (rows, line, col) =
-            pane_layout(&self.buffer, room, self.cursor, layout.align.is_some());
+        let (rows, line, col) = pane_layout(&self.buffer, room, self.cursor, layout.narrowed());
         let prefix: String = rows
             .get(line)
             .map_or_else(String::new, |row| row.text.chars().take(col).collect());
         // 目標欄是**畫面欄**：含對齊空白（ADR-0058 §11、ADR-0060 §10）。
-        let goal = self
-            .goal_col
-            .unwrap_or_else(|| pane_pad(&rows[line], room, layout.align) + display_width(&prefix));
+        let goal = self.goal_col.unwrap_or_else(|| {
+            align_pad(room, display_width(&rows[line].text), layout.align) + display_width(&prefix)
+        });
         self.goal_col = Some(goal);
         let target = line as isize + dir;
         if target < 0 || target as usize >= rows.len() {
             return;
         }
         let row = &rows[target as usize];
-        let inner = goal.saturating_sub(pane_pad(row, room, layout.align));
+        let inner = goal.saturating_sub(align_pad(room, display_width(&row.text), layout.align));
         self.cursor = char_at_pane_col(&self.buffer, row, inner);
     }
 
@@ -530,22 +534,6 @@ fn line_end(chars: &[char], cursor: usize) -> usize {
         .iter()
         .position(|&ch| ch == '\n')
         .map_or(chars.len(), |i| start + i)
-}
-
-/// 一條窗格行的左側對齊空白（ADR-0060 §10）：空白是顯示事實，不進緩衝，
-/// 也不改提交結果。
-fn pane_pad(row: &PaneRow, room: usize, alignment: Option<Align>) -> usize {
-    align_offset(room, display_width(&row.text), alignment).max(0) as usize
-}
-
-/// 補好左側空白的窗格行。
-fn padded(text: &str, room: usize, alignment: Option<Align>) -> String {
-    let pad = align_offset(room, display_width(text), alignment).max(0) as usize;
-    if pad == 0 {
-        text.to_string()
-    } else {
-        format!("{}{text}", " ".repeat(pad))
-    }
 }
 
 /// 緩衝在窗格寬下的行，以及文字游標落在哪一行、該行第幾個字元（ADR-0058）。

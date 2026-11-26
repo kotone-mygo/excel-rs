@@ -98,7 +98,8 @@ Status: accepted（2026-11-26 定案，同日實作完成；由 `/grill-with-doc
 是錯誤「對齊目標都是合併覆蓋格」，與 `:bg`／`:fg` 同構。清除走稀疏格（只掃真的
 有對齊值的格），成本與有對齊的格數成正比。
 
-裸 `:align` 只報告游標格（合併時報錨點）：`Sheet1!B2：置中`／`Sheet1!B2：未設定`。
+裸 `:align` 只報告游標格（合併時報錨點）：`B2：置中`／`B2：未設定`——與 `:bg`／
+`:fg` 同一個 `Address::to_a1` 形狀，不帶工作表前綴。
 設定成功：「已置中 B2」「已靠右 B2」「已靠左 B2」（範圍用 `A1:C2`）；清除成功：
 「已清除對齊 B2」；未知值：「未知對齊：<spec>」。狀態訊息一次一則，取捨仍由
 提交接縫決定（ADR-0054）。
@@ -214,8 +215,21 @@ CSV 揭露的組合式句子（`status::csv_loss`，`src/status.rs:75`）多一�
 沿用既有的子句組合器與 ≤70 欄的寬度測試。
 
 三句來源揭露（`src/status.rs:35-51`）今天逐字寫「填色與字色」，要改成也列對齊
-（`填色、字色與對齊` 等），同樣守 70 欄預算；`source_disclosure_for`
-（`src/app.rs:61`）的判定不變，`StyleSupport` 不新增變體。
+（`填色、字色與對齊` 等），同樣守 66 欄預算（見下）；`source_disclosure_for`
+（`src/app.rs:61`）的判定不變，`StyleSupport` 不新增變體。實作的逐字結果（四句
+都在 70 欄內；兩句為此把兩個「不保留」子句併成一個、一句拿掉「來源」）：
+
+- `存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認`（66）
+- `存檔保留值、填色、字色與對齊，部分合併與其他樣式不保留。再 :w 確認`（66）
+- `存檔保留值、公式與合併；不保留填色、字色、對齊等樣式。再 :w 確認`（64）
+- `存檔不保留合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認`（62）
+
+來源揭露的既有上限是 66 欄（34 欄前綴＋句子剛好放進 100 欄，`[+]` 未存檔指示
+接在後面），不能跟著放寬到 70；兩句為此把兩個「不保留」子句併成一個，兩句
+拿掉「來源」。
+
+CSV 揭露在三個維度都有時，多表那四句把「作用中工作表」換成「本表」——多出來的
+`、字色與對齊` 六欄會把最擠的形狀推過 70 欄；單一與兩個維度的句子逐字不變。
 
 只有對齊的格不產生幽靈逗號：CSV 的列與欄範圍仍由 `has_formula_or_value`
 （`src/model.rs:258`）決定，與填色、字色相同。
@@ -355,12 +369,14 @@ Excel general 的「數字靠右」預設；水平縮排、文字旋轉、縮小
 - `GLOSSARY.md` 已加〈水平對齊〉與〈溢出側〉，並更新〈檔案內容〉〈使用範圍〉
   〈儲存格〉〈存檔揭露〉〈溢出顯示〉〈阻擋格〉〈借欄續格〉〈自動換行〉〈編輯窗格〉。
 - 實作驗收（2026-11-26）：`./scripts/check.sh` 全綠（`cargo fmt --check`、clippy
-  `-D warnings`、1,597 個測試、`scripts/*_test.py`）；`CellStyle` 純重構、對齊的
-  模型與指令、方向性溢出、對齊的編輯窗格分四個 commit 落地。
-- 行為測試新檔 `src/tests/cell_align.rs`（26 條：指令、檔案內容、渲染與四向溢
+  `-D warnings`、1,608 個測試、`scripts/*_test.py`）；`CellStyle` 純重構、對齊的
+  模型與指令、方向性溢出、對齊的編輯窗格分四個 commit 落地，兩軸 review 的修正
+  另成一個 commit。
+- 行為測試新檔 `src/tests/cell_align.rs`（32 條：指令、檔案內容、渲染與四向溢
   出、存讀往返、CSV 揭露、編輯窗格），另有 `src/editor.rs` 的窗格對齊與目標欄
-  單元測試、`src/ui/row.rs` 的規劃器轉接器、`src/xlsx.rs`／`src/io.rs`／
-  `src/status.rs` 的抽取器、Format 快取與揭露寬度測試。
+  單元測試、`src/ui/row.rs` 的規劃器（含方向、裁切、仲裁、合併邊界）單元測試、
+  `src/xlsx.rs`／`src/io.rs`／`src/status.rs` 的抽取器、Format 快取與揭露寬度
+  測試。
 - PTY rendered-screen case `scripts/pty_cases/cell_align.py`（16 項）：
   `./scripts/pty_accept.py scripts/pty_cases/cell_align.py` 通過。
 - `README.md` §已知限制、`docs/agents/module-map.md`（含 `text` → `model` 的新

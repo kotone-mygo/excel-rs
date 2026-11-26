@@ -37,11 +37,7 @@ fn write_cached_formula(name: &str, formula: &str, cached: Value) -> PathBuf {
             ModelCell {
                 formula: Some(Formula::new(formula)),
                 value: cached,
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         )
         .expect("B1 is in bounds");
@@ -134,11 +130,7 @@ fn the_tickets_literal_formula_flips_when_its_source_changes() {
             ModelCell {
                 formula: Some(Formula::new("=TEXTJOIN(A1,B1)")),
                 value: Value::Number(12.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         )
         .expect("C1 is in bounds");
@@ -182,11 +174,7 @@ fn whole_workbook_recalc_lists_deduped_names_up_to_three_in_one_message() {
                 formula: Some(Formula::new(formula)),
                 // 快取值非 `#NAME?`：重算才發生「由非 `#NAME?` 變成 `#NAME?`」。
                 value: Value::Number(1.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         );
     }
@@ -238,11 +226,7 @@ fn name_errors_from_passthrough_and_literal_are_not_reported_as_unsupported() {
         ModelCell {
             formula: None,
             value: Value::Error(CellError::Name),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     for (col, formula) in [(1, "=A1"), (2, "=#NAME?")] {
@@ -253,11 +237,7 @@ fn name_errors_from_passthrough_and_literal_are_not_reported_as_unsupported() {
                 formula: Some(Formula::new(formula)),
                 // 快取值非 `#NAME?`：整簿重算會把它們變成 `#NAME?`。
                 value: Value::Number(1.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         );
     }
@@ -321,11 +301,7 @@ fn a_range_edit_keeps_the_dependent_disclosure_in_the_status_line() {
         ModelCell {
             formula: Some(Formula::new("=TEXTJOIN(A1,A2)")),
             value: Value::Number(12.0),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
 
@@ -362,11 +338,7 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
         ModelCell {
             formula: Some(Formula::new("=TEXTJOIN(1,2)")),
             value: Value::Number(5.0),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
     h.stage_cell(
@@ -375,11 +347,7 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
         ModelCell {
             formula: None,
             value: Value::Error(CellError::Name),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
 

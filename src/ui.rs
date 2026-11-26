@@ -682,7 +682,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             let mut style = cell_style(CellStyle {
                 fill: base_style.fill,
                 font_colour: font,
-                alignment: None,
+                alignment: base_style.alignment,
             });
             // #200／#201：提示不得抹掉填色或字色；有樣式（填色或字色）的格
             // 改用屬性提示，前景仍是格自己的字色／自動前景。沒有樣式的格維持

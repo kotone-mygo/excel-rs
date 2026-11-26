@@ -351,11 +351,7 @@ pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
         Cell {
             formula: None,
             value: Value::Text(s.to_string()),
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         },
     );
 }

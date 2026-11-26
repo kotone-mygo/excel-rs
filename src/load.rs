@@ -305,11 +305,7 @@ pub(crate) fn load_formula_cell(
         return Cell {
             formula: None,
             value,
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         };
     };
     let normalized = match normalize {
@@ -321,11 +317,7 @@ pub(crate) fn load_formula_cell(
         return Cell {
             formula: None,
             value,
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         };
     };
     let formula = if text.starts_with('=') {
@@ -337,22 +329,14 @@ pub(crate) fn load_formula_cell(
         Cell {
             formula: Some(Formula::new(formula)),
             value,
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         }
     } else {
         summary.dropped_formulas += 1;
         Cell {
             formula: None,
             value,
-            style: CellStyle {
-                fill: None,
-                font_colour: None,
-                alignment: None,
-            },
+            style: CellStyle::default(),
         }
     }
 }
@@ -1017,11 +1001,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(3.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             }
         );
         let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
@@ -1051,11 +1031,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Text("cached".to_string()),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             },
             "an unparseable formula falls back to the cached value"
         );

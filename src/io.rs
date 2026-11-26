@@ -1234,11 +1234,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Text("line\nbreak".to_string()),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         )
         .unwrap();
@@ -1251,11 +1247,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Error(CellError::Div0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         )
         .unwrap();
@@ -1265,11 +1257,7 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("=1+7")),
                 value: Value::Number(8.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         )
         .unwrap();
@@ -2029,11 +2017,7 @@ mod tests {
                     Cell {
                         formula: None,
                         value: Value::Text((*text).to_string()),
-                        style: CellStyle {
-                            fill: None,
-                            font_colour: None,
-                            alignment: None,
-                        },
+                        style: CellStyle::default(),
                     },
                 )
                 .expect("in bounds");
@@ -2198,11 +2182,7 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(7.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             },
             "empty formula text must fall back to the cached value"
         );
@@ -2211,11 +2191,7 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("=A1+1")),
                 value: Value::Empty,
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None
-                },
+                style: CellStyle::default(),
             },
             "a formula-only cell must keep the formula and an empty value"
         );
@@ -2527,20 +2503,12 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("=42+0.5")),
                 value: Value::Number(42.5),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
             Cell {
                 formula: None,
                 value: Value::Error(CellError::Div0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         ];
         for (row, cell) in cells.into_iter().enumerate() {

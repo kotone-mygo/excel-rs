@@ -290,7 +290,7 @@ fn first_colon_w_warns_and_second_w_writes_after_file_open() {
     assert!(!type_cmd(&mut h, "w"));
     assert_eq!(
         h.state.status(),
-        Some("存檔保留值、公式、合併、填色、字色與對齊；其他樣式不保留。再 :w 確認")
+        Some("存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認")
     );
     assert_eq!(
         std::fs::read(&path).expect("reread fixture"),
@@ -479,9 +479,9 @@ fn source_disclosure_wording_follows_the_source_capability() {
     // #169、#174、#200：來源存檔揭露（重建版）依來源能力分版，不依存檔
     // 目標。xlsx 家族讀得到合併與填色；xls 讀得到合併但沒有填色 API；
     // xlsb／ods 兩者都讀不到。
-    const KEEP: &str = "存檔保留值、公式、合併、填色、字色與對齊；其他樣式不保留。再 :w 確認";
-    const XLS: &str = "存檔保留值、公式與合併；不保留填色、字色、對齊與其他樣式。再 :w 確認";
-    const DROP: &str = "存檔不保留來源的合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
+    const KEEP: &str = "存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認";
+    const XLS: &str = "存檔保留值、公式與合併；不保留填色、字色、對齊等樣式。再 :w 確認";
+    const DROP: &str = "存檔不保留合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
     let dir = TempDir::new("rebuild-wording");
     let cases: [(&str, std::path::PathBuf, &str); 4] = [
         ("xlsx", write_merged_xlsx(&dir, "merged.xlsx"), KEEP),
@@ -562,7 +562,7 @@ fn save_as_keeps_the_source_capability_disclosure_variant() {
     // #169、#174：版本在載入時定案；`:w <新路徑>` 不重新從目標推導。xlsb
     // 來源先存 CSV（無損、不消耗來源存檔揭露）再存 `.xlsx`，仍是「來源合併不
     // 保留」版——xls 在 #174 之後已是保留版，不再適用這個案例。
-    const DROP: &str = "存檔不保留來源的合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
+    const DROP: &str = "存檔不保留合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
     let dir = TempDir::new("rebuild-source-variant");
     let source = committed_fixture("xlsb/sparse.xlsb");
     let mut h = Harness::new(240, 20);
@@ -1502,7 +1502,7 @@ fn colon_w_csv_warns_about_merges_only_on_the_active_sheet() {
 fn xlsx_and_csv_disclosures_do_not_display_or_consume_each_other() {
     // #169 / US52：CSV 目標不顯示也不消耗 xlsx 來源存檔揭露；xlsx 目標不顯示
     // 也不消耗 CSV 的「再 :w 確認」。
-    const KEEP: &str = "存檔保留值、公式、合併、填色、字色與對齊；其他樣式不保留。再 :w 確認";
+    const KEEP: &str = "存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認";
     const CSV_ALL: &str = "CSV 只寫作用中工作表的值；其餘 1 張、公式與合併不存。再 :w 確認";
     let dir = TempDir::new("warning-non-interference");
     let source = write_csv_disclosure_fixture(&dir, "all.xlsx", &[(true, true), (false, false)]);
@@ -1597,11 +1597,7 @@ fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
             Cell {
                 formula: Some(Formula::new("=1+1")),
                 value: Value::Number(2.0),
-                style: CellStyle {
-                    fill: None,
-                    font_colour: None,
-                    alignment: None,
-                },
+                style: CellStyle::default(),
             },
         )
         .unwrap();

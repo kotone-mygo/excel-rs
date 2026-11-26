@@ -620,18 +620,6 @@ fn edit_pane_aligns_the_buffer_and_puts_the_caret_at_the_cell_edge() {
     let (cx, y) = screen_cell(&h, "C", "1");
     let (dx, _) = screen_cell(&h, "D", "1");
     let buf = h.terminal.backend().buffer();
-    println!("ROW {:?}", crate::test_support::screen_row(&h, y));
-    for (label, x) in [("c+9", cx + 9), ("dx", dx)] {
-        println!(
-            "{label} x={x} sym={:?} bg={:?}",
-            buf[(x, y)].symbol(),
-            buf[(x, y)].bg
-        );
-    }
-    let caret: Vec<_> = (0..buf.area.width)
-        .filter(|&x| buf[(x, y)].bg == ratatui::style::Color::White)
-        .collect();
-    println!("white cells on row: {caret:?}");
     assert_eq!(
         buf[(cx + 9, y)].symbol(),
         "a",
@@ -705,4 +693,49 @@ fn clipboard_copies_the_alignment() {
 
     assert_eq!(h.state.cell_alignment(2, 1), Some(Align::Right));
     assert_eq!(h.state.value(2, 1), crate::model::Value::Text("x".into()));
+}
+
+#[test]
+fn a_fitting_aligned_text_does_not_borrow_a_neighbour() {
+    // 文字比格窄時位移是欄內空白：B 仍空著，字留在 C 內（ADR-0060 §7）。
+    use crate::test_support::{screen_cell, screen_row, text_x};
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "abc");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.state.place_cursor(5, 0);
+    h.render();
+    let (bx, y) = screen_cell(&h, "B", "1");
+    let (cx, _) = screen_cell(&h, "C", "1");
+    let row = screen_row(&h, y);
+    let b_slice: String = row.chars().skip(bx as usize).take(12).collect();
+    assert_eq!(b_slice.trim(), "", "B must stay empty:\n{row}");
+    assert_eq!(
+        text_x(&h, y, "abc"),
+        Some(cx + 9),
+        "the text stays flush right inside C:\n{row}"
+    );
+}
+
+#[test]
+fn edit_pane_keeps_the_wide_layout_for_an_explicit_left() {
+    // ADR-0060 §10：明設靠左與未設定共用舊版窗格（不縮到格寬），長文字在
+    // 編輯中往右鋪到可見右緣。
+    use crate::test_support::screen_cell;
+    let mut h = Harness::new(120, 20);
+    put_text(&mut h, 0, 2, "abcdefghijklmnopqrst");
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align left");
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::End);
+    h.render();
+    let (dx, y) = screen_cell(&h, "D", "1");
+    let buf = h.terminal.backend().buffer();
+    assert_eq!(
+        buf[(dx, y)].symbol(),
+        "m",
+        "the wide pane reaches D, not a cell-width wrap:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
 }

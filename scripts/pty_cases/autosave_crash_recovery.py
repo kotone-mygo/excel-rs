@@ -102,7 +102,7 @@ def case(s, check):
     screen = s.screen()
     check(
         "the first :w after recovery warns about the rebuild",
-        "存檔保留值、公式、合併、填色與字色" in screen.status(),
+        "存檔保留值、公式、合併、填色、字色與對齊" in screen.status(),
         screen,
     )
     check("the warning keeps the autosave", os.path.exists(autosave), screen)

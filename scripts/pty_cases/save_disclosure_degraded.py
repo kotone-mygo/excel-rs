@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autosave_support as support
 
 BOOK = ""
-DISCLOSURE = "存檔保留值、填色與字色，部分合併不保留；其他樣式不保留。再 :w 確認"
+DISCLOSURE = "存檔保留值、填色、字色與對齊，部分合併與其他樣式不保留。再 :w 確認"
 READ_FAILURE = "合併讀取失敗 1 張表"
 
 # 尾端 `</mergeCells>` 缺漏：cells 先串流完成，合併整表讀取失敗但值仍在

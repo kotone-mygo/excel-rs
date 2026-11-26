@@ -226,11 +226,7 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .expect("in-bounds");
@@ -306,11 +302,7 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
-                    style: CellStyle {
-                        fill: None,
-                        font_colour: None,
-                        alignment: None,
-                    },
+                    style: CellStyle::default(),
                 },
             )
             .expect("in-bounds");
