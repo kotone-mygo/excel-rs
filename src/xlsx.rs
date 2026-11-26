@@ -25,7 +25,7 @@ use crate::load::{
     LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport, data_ref_to_value,
     dimensions_to_merges, open_reader,
 };
-use crate::model::{Cell, Fill, FontColour, Formula, MergeRect, Value, Worksheet};
+use crate::model::{Cell, CellStyle, Fill, FontColour, Formula, MergeRect, Value, Worksheet};
 
 /// 每張表掃描「空白但有樣式」的 bbox 格數上限（#200、#201、ADR-0048 §4）。
 ///
@@ -100,16 +100,20 @@ impl Source for XlsxSource {
                             format!("={formula}")
                         })),
                         value,
-                        fill: None,
-                        font_colour: None,
+                        style: CellStyle {
+                            fill: None,
+                            font_colour: None,
+                        },
                     },
                     // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
                     _ if value == Value::Empty => continue,
                     _ => Cell {
                         formula: None,
                         value,
-                        fill: None,
-                        font_colour: None,
+                        style: CellStyle {
+                            fill: None,
+                            font_colour: None,
+                        },
                     },
                 };
                 let _ = ws.set(row, col, cell);
@@ -181,8 +185,8 @@ fn apply_styles(
             continue;
         }
         let mut cell = worksheet.get(row, col);
-        cell.fill = fill;
-        cell.font_colour = font_colour;
+        cell.style.fill = fill;
+        cell.style.font_colour = font_colour;
         let _ = worksheet.set(row, col, cell);
     }
 
@@ -205,8 +209,7 @@ fn apply_styles(
             row,
             col,
             Cell {
-                fill,
-                font_colour,
+                style: CellStyle { fill, font_colour },
                 ..Cell::default()
             },
         );
@@ -330,12 +333,12 @@ mod tests {
 
         let sheet = &loaded.workbook.sheets[0];
         assert_eq!(
-            sheet.get(0, 0).fill,
+            sheet.get(0, 0).style.fill,
             Some(Fill::from_rgb(0xFFC7CE)),
             "a solid value cell is read"
         );
         assert_eq!(
-            sheet.get(0, 1).fill,
+            sheet.get(0, 1).style.fill,
             Some(Fill::from_rgb(0xC6EFCE)),
             "a blank filled cell is read"
         );
@@ -345,13 +348,13 @@ mod tests {
             "the blank filled cell keeps no value"
         );
         assert_eq!(
-            sheet.get(0, 2).fill,
+            sheet.get(0, 2).style.fill,
             None,
             "pattern fills are not approximated"
         );
-        assert_eq!(sheet.get(0, 3).fill, None, "gray125 is not a fill");
+        assert_eq!(sheet.get(0, 3).style.fill, None, "gray125 is not a fill");
         assert_eq!(
-            sheet.get(0, 4).fill,
+            sheet.get(0, 4).style.fill,
             Some(Fill::from_rgb(0x4F81BD)),
             "theme colour 4 (accent1) resolves to the default palette RGB"
         );
@@ -384,7 +387,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
-            loaded.workbook.sheets[0].get(0, 0).fill,
+            loaded.workbook.sheets[0].get(0, 0).style.fill,
             Some(Fill::from_rgb(0xBDD7EE)),
             "fills seen before the cap are applied"
         );
@@ -420,7 +423,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
-            loaded.workbook.sheets[0].get(0, 0).font_colour,
+            loaded.workbook.sheets[0].get(0, 0).style.font_colour,
             Some(FontColour::from_rgb(0xC00000)),
             "colours seen before the cap are applied"
         );
@@ -596,23 +599,23 @@ mod tests {
 
         let sheet = &loaded.workbook.sheets[0];
         assert_eq!(
-            sheet.get(0, 0).font_colour,
+            sheet.get(0, 0).style.font_colour,
             Some(FontColour::from_rgb(0xC00000)),
             "an explicit RGB font colour is read"
         );
         assert_eq!(
-            sheet.get(0, 1).font_colour,
+            sheet.get(0, 1).style.font_colour,
             Some(FontColour::from_rgb(0x4F81BD)),
             "theme colour 4 (accent1) resolves to the default palette RGB"
         );
         assert_eq!(
-            sheet.get(0, 2).font_colour,
+            sheet.get(0, 2).style.font_colour,
             Some(FontColour::from_rgb(0x548235)),
             "a blank cell with a font colour is read"
         );
         assert_eq!(sheet.get(0, 2).value, Value::Empty);
         assert_eq!(
-            sheet.get(1, 0).font_colour,
+            sheet.get(1, 0).style.font_colour,
             None,
             "a cell with no style gets no explicit font colour"
         );
@@ -650,7 +653,7 @@ mod tests {
         let loaded = assemble(&mut source).expect("assemble");
         let _ = std::fs::remove_file(&path);
         assert_eq!(
-            loaded.workbook.sheets[0].get(0, 0).font_colour,
+            loaded.workbook.sheets[0].get(0, 0).style.font_colour,
             Some(FontColour::from_rgb(0xFF0000)),
             "indexed colour 2 resolves to the palette red"
         );

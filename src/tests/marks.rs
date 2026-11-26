@@ -6,7 +6,7 @@
 use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 use ratatui::style::Color;
 
-use crate::model::{Cell as ModelCell, CellError};
+use crate::model::{Cell as ModelCell, CellError, CellStyle};
 use crate::prefix::PendingKey;
 use crate::test_support::*;
 use crate::ui::OverlayKind;
@@ -975,8 +975,10 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
         ModelCell {
             formula: Some(crate::model::Formula::new("=1+1")),
             value: crate::model::Value::Empty,
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
     h.stage_cell(
@@ -985,8 +987,10 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
         ModelCell {
             formula: None,
             value: crate::model::Value::Error(CellError::Div0),
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
     for (letter, row) in [

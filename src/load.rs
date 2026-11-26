@@ -13,8 +13,8 @@ use thiserror::Error;
 
 use crate::encoding::{EncodingOutcome, WriteConvention};
 use crate::model::{
-    Cell, CellError, Formula, MAX_MERGED_AREA, MAX_SHEETS, MergeApplyCounts, MergeRect, Value,
-    Workbook, Worksheet,
+    Cell, CellError, CellStyle, Formula, MAX_MERGED_AREA, MAX_SHEETS, MergeApplyCounts, MergeRect,
+    Value, Workbook, Worksheet,
 };
 
 /// 讀取領域錯誤（#91、#124–#128）。
@@ -305,8 +305,10 @@ pub(crate) fn load_formula_cell(
         return Cell {
             formula: None,
             value,
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         };
     };
     let normalized = match normalize {
@@ -318,8 +320,10 @@ pub(crate) fn load_formula_cell(
         return Cell {
             formula: None,
             value,
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         };
     };
     let formula = if text.starts_with('=') {
@@ -331,16 +335,20 @@ pub(crate) fn load_formula_cell(
         Cell {
             formula: Some(Formula::new(formula)),
             value,
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         }
     } else {
         summary.dropped_formulas += 1;
         Cell {
             formula: None,
             value,
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         }
     }
 }
@@ -1005,8 +1013,10 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(3.0),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None
+                },
             }
         );
         let empty_raw = load_formula_cell(Value::Number(3.0), Some(""), None, &mut summary);
@@ -1036,8 +1046,10 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Text("cached".to_string()),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None
+                },
             },
             "an unparseable formula falls back to the cached value"
         );

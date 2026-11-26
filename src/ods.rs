@@ -23,7 +23,7 @@ use crate::load::{
     LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport, data_to_value,
     load_formula_cell, open_reader,
 };
-use crate::model::{Cell, Worksheet};
+use crate::model::{Cell, CellStyle, Worksheet};
 
 /// `.ods` 的來源：已開啟、整本解析完的 ODS reader。
 pub(crate) struct OdsSource {
@@ -72,8 +72,10 @@ impl Source for OdsSource {
                 Cell {
                     formula: None,
                     value: data_to_value(data),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             );
         }

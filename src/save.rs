@@ -105,13 +105,13 @@ impl Loss {
         let fills = sheet.map_or(0, |sheet| {
             sheet
                 .iter_cells()
-                .filter(|(_, cell)| cell.fill.is_some())
+                .filter(|(_, cell)| cell.style.fill.is_some())
                 .count()
         });
         let font_colours = sheet.map_or(0, |sheet| {
             sheet
                 .iter_cells()
-                .filter(|(_, cell)| cell.font_colour.is_some())
+                .filter(|(_, cell)| cell.style.font_colour.is_some())
                 .count()
         });
         Self {
@@ -366,7 +366,7 @@ mod tests {
     use crate::commit;
     use crate::document::Install;
     use crate::encoding::{LineEnding, WriteConvention};
-    use crate::model::{Cell, Formula, MergeRect, Value};
+    use crate::model::{Cell, CellStyle, Formula, MergeRect, Value};
     use crate::test_support::TempDir;
 
     /// 有公式（2）＋合併（A1:C1）＋第二張表的活頁簿：CSV 的三類損失都有。
@@ -383,8 +383,10 @@ mod tests {
                     Cell {
                         formula: Some(Formula::new(text)),
                         value: Value::Number(2.0),
-                        fill: None,
-                        font_colour: None,
+                        style: CellStyle {
+                            fill: None,
+                            font_colour: None,
+                        },
                     },
                 )
                 .expect("in-bounds formula cell");
@@ -708,8 +710,10 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=9+9")),
                     value: Value::Number(18.0),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .expect("in-bounds cell on the second sheet");
@@ -754,7 +758,10 @@ mod tests {
 
         // 只有填色也是損失（#200）。
         let tinted = Cell {
-            fill: Some(crate::model::Fill::from_rgb(0xFFEB9C)),
+            style: CellStyle {
+                font_colour: None,
+                fill: Some(crate::model::Fill::from_rgb(0xFFEB9C)),
+            },
             ..Cell::default()
         };
         plain.sheets[0].set(5, 5, tinted).expect("in-bounds");
@@ -769,7 +776,10 @@ mod tests {
             .set(0, 0, Cell::from_input("plain"))
             .expect("in-bounds cell");
         let tinted = Cell {
-            fill: Some(crate::model::Fill::from_rgb(0xC6EFCE)),
+            style: CellStyle {
+                font_colour: None,
+                fill: Some(crate::model::Fill::from_rgb(0xC6EFCE)),
+            },
             ..Cell::default()
         };
         workbook.sheets[0]
@@ -796,7 +806,10 @@ mod tests {
             .set(0, 0, Cell::from_input("plain"))
             .expect("in-bounds cell");
         let coloured = Cell {
-            font_colour: Some(crate::model::FontColour::from_rgb(0xC00000)),
+            style: CellStyle {
+                fill: None,
+                font_colour: Some(crate::model::FontColour::from_rgb(0xC00000)),
+            },
             ..Cell::default()
         };
         workbook.sheets[0]

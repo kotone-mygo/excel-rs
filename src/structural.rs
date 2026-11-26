@@ -489,7 +489,7 @@ fn push_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cell, CellError, Value};
+    use crate::model::{Cell, CellError, CellStyle, Value};
 
     fn change(sheet: usize, axis: Axis, at: usize, kind: StructuralKind) -> StructuralChange {
         StructuralChange {
@@ -1037,8 +1037,10 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=A2+1")),
                     value: Value::Number(999.0),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .expect("in-bounds");

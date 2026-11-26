@@ -26,7 +26,7 @@ use crate::load::{
     LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport, data_to_value,
     dimensions_to_merges, load_formula_cell, open_reader,
 };
-use crate::model::{Cell, Value, Worksheet};
+use crate::model::{Cell, CellStyle, Value, Worksheet};
 
 /// `.xls`／`.xlt`／`.xla` 的來源：已開啟、整本解析完的 BIFF reader。
 pub(crate) struct XlsSource {
@@ -92,8 +92,10 @@ impl Source for XlsSource {
                 None => Cell {
                     formula: None,
                     value,
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             };
             let _ = ws.set(row as usize, col as usize, cell);
@@ -126,7 +128,7 @@ mod tests {
     use super::*;
     use crate::io::{load_workbook, load_workbook_with_summary};
     use crate::load::Loaded;
-    use crate::model::{CellError, Formula, MergeRect, Value, Workbook};
+    use crate::model::{CellError, CellStyle, Formula, MergeRect, Value, Workbook};
     use crate::test_support::{
         assert_formula_references, committed_fixture, corrupt_xls_formula_fixture, tmp_path,
     };
@@ -253,8 +255,10 @@ mod tests {
             Cell {
                 formula: Some(Formula::new("=A1*2")),
                 value: Value::Number(20.0),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None
+                },
             }
         );
         assert_eq!(
@@ -422,8 +426,10 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(20.0),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None
+                },
             },
             "the unparseable formula's cell must keep only its cached value"
         );

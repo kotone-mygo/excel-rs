@@ -103,11 +103,11 @@ impl StaleDiff {
     }
 }
 
-/// 兩份活頁簿的樣式（填色與字色）是否不同（#200、#201）。
+/// 兩份活頁簿的樣式（填色、字色與水平對齊）是否不同（#200、#201、ADR-0060）。
 ///
-/// 填色與字色是檔案內容（ADR-0048、ADR-0049）卻不在 [`stale_diff`] 裡：只改
-/// 樣式不會讓任何格陳舊，所以提交接縫的空差分分支另外問這一個問題，決定是否
-/// 換內容世代。只比格位置聯集上的 `fill` 與 `font_colour`，不做第二次整本投影。
+/// 樣式是檔案內容（ADR-0048、ADR-0049、ADR-0060）卻不在 [`stale_diff`] 裡：只改
+/// 樣式不會讓任何格陳舊，所以提交接縫的空差分分支另外問這一個問題，決定是否換
+/// 內容世代。只比格位置聯集上的 [`crate::model::CellStyle`]，不做第二次整本投影。
 pub fn styles_changed(before: &Workbook, after: &Workbook) -> bool {
     before.sheets.len() != after.sheets.len()
         || before
@@ -115,11 +115,9 @@ pub fn styles_changed(before: &Workbook, after: &Workbook) -> bool {
             .iter()
             .zip(&after.sheets)
             .any(|(before, after)| {
-                cell_positions(before, after).into_iter().any(|(row, col)| {
-                    let before = before.get(row, col);
-                    let after = after.get(row, col);
-                    before.fill != after.fill || before.font_colour != after.font_colour
-                })
+                cell_positions(before, after)
+                    .into_iter()
+                    .any(|(row, col)| before.get(row, col).style != after.get(row, col).style)
             })
 }
 
@@ -186,7 +184,7 @@ fn cell_positions(before: &Worksheet, after: &Worksheet) -> Vec<(usize, usize)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Formula, MergeRect, Value};
+    use crate::model::{CellStyle, Formula, MergeRect, Value};
 
     #[test]
     fn file_content_ignores_view_state() {
@@ -228,8 +226,10 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .expect("in-bounds");
@@ -305,8 +305,10 @@ mod tests {
                 Cell {
                     formula: Some(Formula::new("=1+1")),
                     value: Value::Number(2.0),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .expect("in-bounds");
@@ -467,7 +469,7 @@ mod tests {
         let tint = crate::model::Fill::from_rgb(0xFFEB9C);
         let mut colored = before.clone();
         let mut cell = colored.sheets[0].get(0, 0);
-        cell.fill = Some(tint);
+        cell.style.fill = Some(tint);
         colored.sheets[0].set(0, 0, cell).expect("in-bounds");
         assert!(styles_changed(&before, &colored), "新增填色必須看見");
         assert!(styles_changed(&colored, &before), "移除填色必須看見");
@@ -481,8 +483,10 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Empty,
-                    fill: Some(tint),
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: Some(tint),
+                        font_colour: None,
+                    },
                 },
             )
             .expect("in-bounds");
@@ -495,7 +499,7 @@ mod tests {
         let red = crate::model::FontColour::from_rgb(0xC00000);
         let mut fonted = before.clone();
         let mut cell = fonted.sheets[0].get(0, 0);
-        cell.font_colour = Some(red);
+        cell.style.font_colour = Some(red);
         fonted.sheets[0].set(0, 0, cell).expect("in-bounds");
         assert!(styles_changed(&before, &fonted), "新增字色必須看見");
         assert!(styles_changed(&fonted, &before), "移除字色必須看見");
@@ -507,8 +511,10 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Empty,
-                    fill: None,
-                    font_colour: Some(red),
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: Some(red),
+                    },
                 },
             )
             .expect("in-bounds");

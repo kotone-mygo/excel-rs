@@ -1585,7 +1585,7 @@ fn a_refused_target_consumes_neither_disclosure() {
 fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
     // #166 驗收（Seam 1）：xlsx（2 表＋公式）`:w out.csv` 第一次只揭露、
     // 不寫檔；第二次寫作用中工作表的值，輸出只有一表、無公式。
-    use crate::model::{Cell, Formula, Value, Workbook};
+    use crate::model::{Cell, CellStyle, Formula, Value, Workbook};
     let dir = TempDir::new("csv-from-xlsx");
     let source = dir.join("book.xlsx");
     let mut wb = Workbook::new();
@@ -1597,8 +1597,10 @@ fn colon_w_csv_from_a_two_sheet_xlsx_writes_only_the_active_sheet_values() {
             Cell {
                 formula: Some(Formula::new("=1+1")),
                 value: Value::Number(2.0),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None,
+                },
             },
         )
         .unwrap();

@@ -802,7 +802,7 @@ fn autofit_normal_g_equals_fits_cursor_column_and_reports_width() {
 
 #[test]
 fn autofit_measures_formula_results_and_value_display_strings() {
-    use crate::model::{Cell, CellError, Value};
+    use crate::model::{Cell, CellError, CellStyle, Value};
 
     let mut h = Harness::new(100, 20);
     h.stage_cell(
@@ -811,8 +811,10 @@ fn autofit_measures_formula_results_and_value_display_strings() {
         Cell {
             formula: Some("=1".into()),
             value: Value::Number(123456.0),
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
     put_cell(&mut h, 0, 1, "2024-01-02");
@@ -824,8 +826,10 @@ fn autofit_measures_formula_results_and_value_display_strings() {
         Cell {
             formula: None,
             value: Value::Error(CellError::Div0),
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
 
@@ -1284,15 +1288,17 @@ fn colon_g_equals_fits_used_range_and_merges_one_undo() {
 fn colon_g_equals_matches_per_column_autofit() {
     // #163：整表結果必須與逐欄按鍵 `g=` 相同（含公式、CJK 與格內換行）。
     fn stage(h: &mut Harness) {
-        use crate::model::{Cell, Value};
+        use crate::model::{Cell, CellStyle, Value};
         h.stage_cell(
             0,
             1,
             Cell {
                 formula: Some("=1".into()),
                 value: Value::Number(123456.0),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None,
+                },
             },
         );
         put_text(h, 10, 2, "abcdef");
@@ -1392,7 +1398,7 @@ fn colon_g_equals_empty_and_already_fitted_ranges_report_unchanged() {
 #[test]
 fn colon_g_equals_measures_formula_results_newlines_and_cjk() {
     // #163 量測與按鍵 `g=` 共用 `ui::cell_text`／`ui::autofit_width`。
-    use crate::model::{Cell, Value};
+    use crate::model::{Cell, CellStyle, Value};
 
     let mut h = Harness::new(100, 20);
     h.stage_cell(
@@ -1401,8 +1407,10 @@ fn colon_g_equals_measures_formula_results_newlines_and_cjk() {
         Cell {
             formula: Some("=1".into()),
             value: Value::Number(123456.0),
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
     put_text(&mut h, 0, 1, "abc\ndefgh");

@@ -23,7 +23,7 @@ use ratatui::{
 };
 
 use crate::editor::{Editor, compose};
-use crate::model::{Cell as ModelCell, Fill, FontColour, MergeRect, Workbook, Worksheet, col_name};
+use crate::model::{Cell as ModelCell, CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name};
 use crate::selection::SelectionFootprint;
 use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -82,34 +82,29 @@ fn rgb_color(rgb: u32) -> Color {
 /// 儲存格的底層樣式（#200、#201）：填色是 `bg`，字色是 `fg`。
 ///
 /// 明設字色蓋過自動前景；沒有字色但有填色時用自動前景；兩者都沒有就留終端
-/// 預設（不渲染活頁簿的預設字色，ADR-0049 §4）。
-fn cell_style(fill: Option<Fill>, font_colour: Option<FontColour>) -> Style {
-    let mut style = Style::default();
-    if let Some(fill) = fill {
-        style = style.bg(rgb_color(fill.rgb()));
+/// 預設（不渲染活頁簿的預設字色，ADR-0049 §4）。水平對齊不影響顏色
+/// （ADR-0060 §8），由 `ui::row` 在排版層處理。
+fn cell_style(style: CellStyle) -> Style {
+    let mut out = Style::default();
+    if let Some(fill) = style.fill {
+        out = out.bg(rgb_color(fill.rgb()));
     }
-    match font_colour {
-        Some(colour) => style.fg(rgb_color(colour.rgb())),
-        None => match fill {
-            Some(fill) => style.fg(auto_foreground(fill)),
-            None => style,
+    match style.font_colour {
+        Some(colour) => out.fg(rgb_color(colour.rgb())),
+        None => match style.fill {
+            Some(fill) => out.fg(auto_foreground(fill)),
+            None => out,
         },
     }
 }
 
-/// 一格（或它所屬合併區域的錨點）的填色與字色（ADR-0038 §6、ADR-0059）。
+/// 一格（或它所屬合併區域的錨點）的樣式（ADR-0038 §6、ADR-0059）。
 ///
 /// 合併區域整區用錨點的樣式：覆蓋格沒有自己的格，而多列合併的錨點可能不在
 /// 本列。`region` 是 `MergeRect::covering` 或 `Worksheet::merge_at` 的回傳值。
-fn region_style(
-    sheet: &Worksheet,
-    region: Option<MergeRect>,
-    row: usize,
-    col: usize,
-) -> (Option<Fill>, Option<FontColour>) {
+fn region_style(sheet: &Worksheet, region: Option<MergeRect>, row: usize, col: usize) -> CellStyle {
     let (row, col) = region.map_or((row, col), |merge| (merge.top, merge.left));
-    let cell = sheet.get(row, col);
-    (cell.fill, cell.font_colour)
+    sheet.get(row, col).style
 }
 
 /// 垂直分割線格：該列的顯示列高有幾條畫面列就幾個 `│`（ADR-0046 §4 修訂）。
@@ -563,9 +558,9 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     };
     // 編輯格的明設字色（ADR-0059 §6）：窗格文字（含被覆蓋的欄）跟它走，
     // 被覆蓋的格仍保留自己的填色。
-    let editing_font = state
-        .editor
-        .and_then(|_| region_style(sheet, cursor_merge, state.cursor_row, state.cursor_col).1);
+    let editing_font = state.editor.and_then(|_| {
+        region_style(sheet, cursor_merge, state.cursor_row, state.cursor_col).font_colour
+    });
 
     let mut header = vec![CellWidget::from("")];
     for (index, c) in visible_cols.iter().copied().enumerate() {
@@ -647,22 +642,25 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             let region = MergeRect::covering(&row_merges, r, c);
             // #200／#201：填色與字色是畫面底層；合併區域整區用錨點的樣式
             // （覆蓋格沒有自己的格）。
-            let (fill, font_colour) = region_style(sheet, region, r, c);
+            let base_style = region_style(sheet, region, r, c);
             // ADR-0059：借欄續格的字色跟來源文字走，續格自己的字色不參與。
             // 合併覆蓋格不查 `borrowed_from`（錨點可能不在本列），它的樣式
             // 已由上面的 `region` 分支給。
             let font = match borrowed_from {
-                Some(col) if region.is_none() => sheet.get(r, col).font_colour,
-                _ => font_colour,
+                Some(col) if region.is_none() => sheet.get(r, col).style.font_colour,
+                _ => base_style.font_colour,
             };
-            let styled = fill.is_some() || font.is_some();
+            let styled = base_style.fill.is_some() || font.is_some();
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
             // 游標塗滿整個合併矩形（ADR-0038 §6）；選取色由足跡決定（#187）。
             let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));
             let selected = state.footprint.contains(r, c);
             let hit = state.is_hit(r, c)
                 || region.is_some_and(|merge| state.is_hit(merge.top, merge.left));
-            let mut style = cell_style(fill, font);
+            let mut style = cell_style(CellStyle {
+                fill: base_style.fill,
+                font_colour: font,
+            });
             // #200／#201：提示不得抹掉填色或字色；有樣式（填色或字色）的格
             // 改用屬性提示，前景仍是格自己的字色／自動前景。沒有樣式的格維持
             // 既有樣式（游標藍底、選取黃底、命中綠底）。

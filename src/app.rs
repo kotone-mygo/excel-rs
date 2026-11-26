@@ -543,16 +543,16 @@ impl StyleKind {
     /// 這個格有沒有這個維度的明設值。
     fn has(self, cell: &ModelCell) -> bool {
         match self {
-            Self::Fill => cell.fill.is_some(),
-            Self::Font => cell.font_colour.is_some(),
+            Self::Fill => cell.style.fill.is_some(),
+            Self::Font => cell.style.font_colour.is_some(),
         }
     }
 
     /// 把解析後的值寫進格；`None` 清除這個維度。
     fn apply(self, cell: &mut ModelCell, rgb: Option<u32>) {
         match self {
-            Self::Fill => cell.fill = rgb.map(Fill::from_rgb),
-            Self::Font => cell.font_colour = rgb.map(FontColour::from_rgb),
+            Self::Fill => cell.style.fill = rgb.map(Fill::from_rgb),
+            Self::Font => cell.style.font_colour = rgb.map(FontColour::from_rgb),
         }
     }
 
@@ -572,11 +572,11 @@ impl StyleKind {
     /// 裸命令的報告：明設值（`#RRGGBB`）或未設定時的說法。
     fn describe(self, cell: &ModelCell) -> String {
         match self {
-            Self::Fill => match cell.fill {
+            Self::Fill => match cell.style.fill {
                 Some(fill) => fill.to_string(),
                 None => "無填色".to_string(),
             },
-            Self::Font => match cell.font_colour {
+            Self::Font => match cell.style.font_colour {
                 Some(colour) => colour.to_string(),
                 None => "自動".to_string(),
             },
@@ -1325,13 +1325,13 @@ impl AppState {
     /// 作用中工作表格的填色（測試查詢；沒有填色回 `None`）。
     #[cfg(test)]
     pub fn cell_fill(&self, row: usize, col: usize) -> Option<crate::model::Fill> {
-        self.cell(row, col).fill
+        self.cell(row, col).style.fill
     }
 
     /// 作用中工作表格的字色（測試查詢；未設定回 `None`）。
     #[cfg(test)]
     pub fn cell_font_colour(&self, row: usize, col: usize) -> Option<crate::model::FontColour> {
-        self.cell(row, col).font_colour
+        self.cell(row, col).style.font_colour
     }
 
     /// 作用中工作表欄寬（測試查詢）。
@@ -3840,8 +3840,8 @@ impl AppState {
         let old = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
         // #200／#201：填色與字色不是編輯器的輸入；重建既有格時帶上原樣式，
         // `s` 清空內容或輸入新值都不會把樣式洗掉。
-        cell.fill = old.fill;
-        cell.font_colour = old.font_colour;
+        cell.style.fill = old.style.fill;
+        cell.style.font_colour = old.style.font_colour;
         let changed = old != cell;
         // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
         // 內容，因此不重算、不入棧、不標未存檔（ADR-0013）。
@@ -3902,8 +3902,8 @@ impl AppState {
                 let composed = compose(&base, inserted, insert_before);
                 let mut cell = ModelCell::from_input(&composed);
                 // #200／#201：範圍編輯只重建內容，填色與字色跟著目標格留下。
-                cell.fill = old.fill;
-                cell.font_colour = old.font_colour;
+                cell.style.fill = old.style.fill;
+                cell.style.font_colour = old.style.font_colour;
                 let same_formula = old.formula.is_some() && old.formula == cell.formula;
                 if old == cell || same_formula {
                     continue;

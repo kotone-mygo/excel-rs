@@ -8,7 +8,7 @@
 //! `fill_has_no_forbidden_sibling_dependency` 釘住。
 
 use crate::formula;
-use crate::model::{Cell, MergeRect, Value, Worksheet, date_add_days, date_diff_days};
+use crate::model::{Cell, CellStyle, MergeRect, Value, Worksheet, date_add_days, date_diff_days};
 
 /// 填滿的軸向：由選取形狀決定（單欄向下、單列向右）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +96,8 @@ pub(crate) fn plan(
     }
     let seeds: Vec<Cell> = (0..seed_count).map(cell_at).collect();
     // #200／#201：延伸出來的格繼承種子的填色與字色，整條連續帶樣式。
-    let seed_fill = seeds[0].fill;
-    let seed_font_colour = seeds[0].font_colour;
+    let seed_fill = seeds[0].style.fill;
+    let seed_font_colour = seeds[0].style.font_colour;
     let series = match kind {
         SeedKind::Number => {
             let first = number_of(&seeds[0]).ok_or(FillRefusal::UnsupportedSeed)?;
@@ -142,8 +142,10 @@ pub(crate) fn plan(
                 Cell {
                     formula: None,
                     value: Value::Number(value),
-                    fill: seed_fill,
-                    font_colour: seed_font_colour,
+                    style: CellStyle {
+                        fill: seed_fill,
+                        font_colour: seed_font_colour,
+                    },
                 }
             }
             Series::Date { first, step } => {
@@ -154,8 +156,10 @@ pub(crate) fn plan(
                 Cell {
                     formula: None,
                     value: Value::Date(date),
-                    fill: seed_fill,
-                    font_colour: seed_font_colour,
+                    style: CellStyle {
+                        fill: seed_fill,
+                        font_colour: seed_font_colour,
+                    },
                 }
             }
             Series::Formula { seeds } => {
@@ -170,16 +174,20 @@ pub(crate) fn plan(
                 let (drow, dcol) = axis.delta(shift);
                 match formula::shift_refs(text, drow, dcol) {
                     Some(shifted) => Cell {
-                        fill: seed_fill,
-                        font_colour: seed_font_colour,
+                        style: CellStyle {
+                            fill: seed_fill,
+                            font_colour: seed_font_colour,
+                        },
                         ..Cell::from_input(&shifted)
                     },
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
                     None => {
                         skipped += 1;
                         Cell {
-                            fill: seed_fill,
-                            font_colour: seed_font_colour,
+                            style: CellStyle {
+                                fill: seed_fill,
+                                font_colour: seed_font_colour,
+                            },
                             ..Cell::from_input(text)
                         }
                     }
@@ -285,7 +293,7 @@ fn date_of(cell: &Cell) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CellError, MergeRect, Worksheet};
+    use crate::model::{CellError, CellStyle, MergeRect, Worksheet};
 
     fn sheet_with(cells: &[(usize, usize, &str)]) -> Worksheet {
         let mut sheet = Worksheet::new("Sheet1");
@@ -331,8 +339,10 @@ mod tests {
                     Cell {
                         formula: None,
                         value: Value::Number(1.0),
-                        fill: None,
-                        font_colour: None,
+                        style: CellStyle {
+                            fill: None,
+                            font_colour: None,
+                        },
                     },
                 ));
             }
@@ -417,8 +427,10 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Error(CellError::Div0),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .unwrap();
@@ -488,8 +500,10 @@ mod tests {
             Cell {
                 formula: None,
                 value: Value::Number(0.30000000000000004),
-                fill: None,
-                font_colour: None,
+                style: CellStyle {
+                    fill: None,
+                    font_colour: None
+                },
             }
         );
     }
@@ -504,8 +518,10 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(f64::INFINITY),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .unwrap();
@@ -522,8 +538,10 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(-f64::MAX),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .unwrap();
@@ -534,8 +552,10 @@ mod tests {
                 Cell {
                     formula: None,
                     value: Value::Number(f64::MAX),
-                    fill: None,
-                    font_colour: None,
+                    style: CellStyle {
+                        fill: None,
+                        font_colour: None,
+                    },
                 },
             )
             .unwrap();

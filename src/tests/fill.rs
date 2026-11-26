@@ -6,7 +6,7 @@
 
 use crossterm::event::KeyCode;
 
-use crate::model::{Cell, Value};
+use crate::model::{Cell, CellStyle, Value};
 use crate::test_support::{
     Harness, compact, left_click, left_drag, left_up, put_cell, screen_cell, select_rect, type_cmd,
 };
@@ -299,8 +299,10 @@ fn number_overflow_refuses_the_whole_fill() {
         Cell {
             formula: None,
             value: Value::Number(f64::INFINITY),
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
     select_rect(&mut h, 0, 0, 2, 0);

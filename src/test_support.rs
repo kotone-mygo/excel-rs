@@ -344,15 +344,17 @@ pub(crate) fn cell_modifier(h: &Harness, column: u16, row: u16) -> ratatui::styl
 // ---- 輸入與鋪排輔助 ----
 
 pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
-    use crate::model::{Cell, Value};
+    use crate::model::{Cell, CellStyle, Value};
     h.stage_cell(
         row,
         col,
         Cell {
             formula: None,
             value: Value::Text(s.to_string()),
-            fill: None,
-            font_colour: None,
+            style: CellStyle {
+                fill: None,
+                font_colour: None,
+            },
         },
     );
 }
@@ -365,7 +367,7 @@ pub(crate) fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
 /// 情境鋪排：文字＋填色＋字色的格；空字串是空值（ADR-0059 的溢出測試用，
 /// 其餘鋪排需要單獨的樣式時也沿用它）。
 pub(crate) fn styled_cell(text: &str, fill: Option<u32>, font_colour: Option<u32>) -> ModelCell {
-    use crate::model::{Cell, Fill, FontColour, Value};
+    use crate::model::{Cell, CellStyle, Fill, FontColour, Value};
     Cell {
         formula: None,
         value: if text.is_empty() {
@@ -373,8 +375,10 @@ pub(crate) fn styled_cell(text: &str, fill: Option<u32>, font_colour: Option<u32
         } else {
             Value::Text(text.to_string())
         },
-        fill: fill.map(Fill::from_rgb),
-        font_colour: font_colour.map(FontColour::from_rgb),
+        style: CellStyle {
+            fill: fill.map(Fill::from_rgb),
+            font_colour: font_colour.map(FontColour::from_rgb),
+        },
     }
 }
 
