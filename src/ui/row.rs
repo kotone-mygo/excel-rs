@@ -18,6 +18,28 @@ use crate::text::{display_width, split_at_display_width};
 use super::cell_text;
 use super::viewport::{Slice, painted_end};
 
+/// 一欄最終要顯示的內容（ADR-0059）。
+///
+/// `borrowed_from` 是借來的文字所屬來源欄的**絕對欄號**；本格自己的文字是
+/// `None`。折行與範圍編輯覆蓋不借欄，因此一律 `None`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowCell {
+    /// 這一欄要畫的文字。
+    pub text: String,
+    /// 借欄續格的來源欄（絕對欄號）；本格自己的文字為 `None`。
+    pub borrowed_from: Option<usize>,
+}
+
+impl RowCell {
+    /// 本格自己的文字（不是借來的）。
+    fn own(text: String) -> RowCell {
+        RowCell {
+            text,
+            borrowed_from: None,
+        }
+    }
+}
+
 /// 當幀的列顯示推導器：每幀建一次，逐列取文字。
 ///
 /// 每幀只推導一次的輸入都在 [`RowDisplay::new`] 結算：可見欄範圍
@@ -91,25 +113,26 @@ impl<'a> RowDisplay<'a> {
         self.cols.clone()
     }
 
-    /// 切片中第 `offset` 個可捲動列（自 `viewport.top` 起算）要顯示的文字。
+    /// 切片中第 `offset` 個可捲動列（自 `viewport.top` 起算）要顯示的內容。
     ///
     /// 長度與順序對齊「凍結欄 + 可捲動欄」的串接；呼叫端在兩段之間插入分割
     /// 線格。折行列取前 `height` 行、以 `\n` 串接；非折行列走離屏前綴＋溢出
     /// 顯示。編輯中的窗格覆蓋由呼叫端逐列處理（ADR-0058），本模組照常組字。
-    pub fn row(&self, offset: usize) -> Vec<String> {
+    /// 借欄續格帶來源欄（ADR-0059），呼叫端據此取字色。
+    pub fn row(&self, offset: usize) -> Vec<RowCell> {
         let layout = &self.slice.rows[offset];
         let row = self.slice.viewport.top + offset;
         self.texts(row, layout)
     }
 
-    /// 凍結列（列 `offset`，自列 0 起）要顯示的文字，格式同 [`Self::row`]。
-    pub fn frozen_row(&self, offset: usize) -> Vec<String> {
+    /// 凍結列（列 `offset`，自列 0 起）要顯示的內容，格式同 [`Self::row`]。
+    pub fn frozen_row(&self, offset: usize) -> Vec<RowCell> {
         let layout = &self.slice.frozen[offset];
         self.texts(offset, layout)
     }
 
-    /// 一列的最終文字（凍結欄在前、可捲動欄在後；不含分割線格）。
-    fn texts(&self, row: usize, layout: &crate::ui::viewport::RowLayout) -> Vec<String> {
+    /// 一列的最終內容（凍結欄在前、可捲動欄在後；不含分割線格）。
+    fn texts(&self, row: usize, layout: &crate::ui::viewport::RowLayout) -> Vec<RowCell> {
         if let Some(per_col) = &layout.wrapped {
             debug_assert_eq!(
                 per_col.len(),
@@ -122,10 +145,10 @@ impl<'a> RowDisplay<'a> {
                 .map(|lines| {
                     let take = height.min(lines.len());
                     if take == 0 {
-                        String::new()
+                        RowCell::own(String::new())
                     } else {
                         // 超長硬截斷無省略號：只取前 height 行。
-                        lines[..take].join("\n")
+                        RowCell::own(lines[..take].join("\n"))
                     }
                 })
                 .collect();
@@ -139,17 +162,18 @@ impl<'a> RowDisplay<'a> {
         texts
     }
 
-    /// 一段可見欄的溢出文字：離屏前綴 + 該段可見欄，逐段各自計算、互不借用。
+    /// 一段可見欄的溢出內容：離屏前綴 + 該段可見欄，逐段各自計算、互不借用。
     ///
     /// `prefix` 是該段左側的離屏來源（左到右）；凍結段沒有前綴，其右緣因此
-    /// 自然截斷。一般格與合併區域的溢出阻擋規則沿用 [`spill_row_display`]。
+    /// 自然截斷。一般格與合併區域的溢出阻擋規則沿用 [`spill_row_display`]；
+    /// 借欄續格的來源欄一併帶回（ADR-0059）。
     fn spill_texts(
         &self,
         row: usize,
         merges: &[MergeRect],
         prefix: Vec<(String, u16, bool)>,
         cols: Range<usize>,
-    ) -> Vec<String> {
+    ) -> Vec<RowCell> {
         if cols.is_empty() {
             return Vec::new();
         }
@@ -182,7 +206,7 @@ impl<'a> RowDisplay<'a> {
         debug_assert_eq!(texts.len(), actives.len(), "text/active arrays must align");
         debug_assert_eq!(texts.len(), members.len(), "text/region arrays must align");
         // 前綴只是溢出的前置段，不屬於可見欄輸出。
-        spill_row_display(&texts, &widths, &actives, &members).split_off(prefix_len)
+        spill_row_display(&texts, &widths, &actives, &members, first_col).split_off(prefix_len)
     }
 
     /// 本列某格的顯示來源：模型的顯示文字。
@@ -286,58 +310,58 @@ impl<'a> RowDisplay<'a> {
     }
 }
 
-/// 溢出顯示列計算（ADR-0003、ADR-0038 §6）。
+/// 溢出顯示列計算（ADR-0003、ADR-0038 §6、ADR-0059）。
 ///
 /// - `texts` 為本列可視欄的顯示文字，`widths` 為對應欄寬，
 ///   `active` 為該格是否覆蓋溢出（游標／選取／編輯中），`region` 為該欄
-///   所屬合併區域的錨點欄（一般格為 `None`）；四者等長。
+///   所屬合併區域的錨點欄（一般格為 `None`）；四者等長。`first_col` 是
+///   第一個 slot 的絕對欄號，借欄續格的 `borrowed_from` 由它換算。
 /// - 右空（顯示空且非 `active`）則借欄延續，遇阻擋格或視窗右緣硬截斷；CJK
 ///   不切半。合併錨點的溢出目標若在同一區域，`active` 不阻擋：整個區域是
 ///   一個繪製單位（`ui::draw` 的整區著色），選取／游標樣式不能把錨點文字
 ///   提前裁在區域左欄。
 /// - 合併區域是結構邊界：一般格的溢出一律不得進入（左緣阻擋），錨點自己的
 ///   文字只能流進同一區域的覆蓋格，並在區域右緣裁剪（D3）。
+/// - 承接格帶回來源欄（`RowCell::borrowed_from`），供 `ui::draw` 取來源字色；
+///   錨點流進自己覆蓋格時來源欄是錨點欄。
 fn spill_row_display(
     texts: &[String],
     widths: &[u16],
     active: &[bool],
     region: &[Option<usize>],
-) -> Vec<String> {
+    first_col: usize,
+) -> Vec<RowCell> {
     let n = texts.len();
-    let mut out = vec![String::new(); n];
-    let mut spill: String = String::new();
-    let mut spilling = false;
-    // 目前溢出內容的來源：一般格 `None`，合併錨點 `Some(錨點欄)`。
-    let mut owner: Option<usize> = None;
+    let mut out = vec![RowCell::own(String::new()); n];
+    let mut spill: Option<Spill> = None;
     for (i, slot) in out.iter_mut().enumerate() {
         let w = widths.get(i).copied().unwrap_or(DEFAULT_COL_WIDTH) as usize;
         let is_active = active.get(i).copied().unwrap_or(false);
         let own_empty = texts.get(i).map(|s| s.is_empty()).unwrap_or(true);
-        if spilling {
+        if let Some(mut current) = spill.take() {
             // 承接上游溢出：空，而且目標與來源同屬一個合併歸屬（一般格只能
             // 進一般格，錨點只能進自己的覆蓋格）。一般格維持 active 阻擋；
-            // 錨點自己的覆蓋格不因 active 阻擋（見函式文件）。
+            // 錨點自己的覆蓋格不因 active 阻擋（見函式文件）。被阻擋時這
+            // 一段溢出到此結束，落到下面的自有文字處理。
             let target_region = region.get(i).copied().flatten();
-            let same_region = owner == target_region;
-            let region_owns_target = same_merged_region(owner, target_region);
-            if !own_empty || !same_region || (is_active && !region_owns_target) {
-                spilling = false;
-                spill.clear();
-                owner = None;
-            } else {
-                let (head, tail) = split_at_display_width(&spill, w);
-                *slot = head;
-                spill = tail;
-                if spill.is_empty() {
-                    spilling = false;
-                    owner = None;
+            let same_region = current.owner == target_region;
+            let region_owns_target = same_merged_region(current.owner, target_region);
+            if own_empty && same_region && (!is_active || region_owns_target) {
+                let (head, tail) = split_at_display_width(&current.text, w);
+                *slot = RowCell {
+                    text: head,
+                    borrowed_from: Some(current.source),
+                };
+                current.text = tail;
+                if !current.text.is_empty() {
+                    spill = Some(current);
                 }
                 continue;
             }
         }
         let own = texts.get(i).cloned().unwrap_or_default();
         if display_width(&own) <= w {
-            *slot = own;
+            *slot = RowCell::own(own);
             continue;
         }
         // 超寬：下一欄可承接才溢出，否則硬截斷。錨點自己的覆蓋格即使
@@ -351,14 +375,26 @@ fn spill_row_display(
             && same_region
             && (region_owns_next || !active.get(i + 1).copied().unwrap_or(false));
         let (head, tail) = split_at_display_width(&own, w);
-        *slot = head;
+        *slot = RowCell::own(head);
         if next_spillable && !tail.is_empty() {
-            spill = tail;
-            spilling = true;
-            owner = own_region;
+            spill = Some(Spill {
+                text: tail,
+                owner: own_region,
+                source: first_col + i,
+            });
         }
     }
     out
+}
+
+/// 正在進行的一段溢出（ADR-0003、ADR-0059）：剩下的文字與它的來源。
+struct Spill {
+    /// 還沒畫出去的文字。
+    text: String,
+    /// 來源的合併歸屬：一般格 `None`，合併錨點 `Some(錨點欄)`。
+    owner: Option<usize>,
+    /// 來源欄（絕對欄號）：承接格用它找字色。
+    source: usize,
 }
 
 /// 目標欄是否屬來源的同一合併區域（兩者都是 `Some` 且錨點欄相同）。
@@ -440,6 +476,12 @@ mod tests {
         ws.used_range().map(|(_, left, _, _)| left)
     }
 
+    /// 只取文字：文字斷言維持 `Vec<String>` 的形狀，來源欄另以欄位斷言
+    /// （ADR-0059）。
+    fn text_only(cells: Vec<RowCell>) -> Vec<String> {
+        cells.into_iter().map(|cell| cell.text).collect()
+    }
+
     #[test]
     fn prefix_middle_slice_uses_absolute_positions() {
         let mut ws = Worksheet::new("S");
@@ -451,7 +493,7 @@ mod tests {
         .unwrap();
         // 來源 A 欄在左緣外、B 欄空；可見從 C 起，C 應是絕對位置的中間切片。
         let slice = flat(0, 2, 4, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0));
         assert_eq!(
             out,
             vec![
@@ -460,6 +502,88 @@ mod tests {
                 String::new(),
                 String::new()
             ]
+        );
+    }
+
+    #[test]
+    fn spill_borrowed_cells_name_their_source_column() {
+        // A1 超寬 36 字母、欄寬 12：B、C 都承接 A1，來源欄都是絕對的 0
+        // （ADR-0059）；A 自己的 slice 不是借來的。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 0, 3, 1);
+        let cells = RowDisplay::new(&ws, &slice, (2, 0), false, None).row(0);
+        assert_eq!(
+            text_only(cells.clone()),
+            vec!["0123456789AB", "CDEFGHIJKLMN", "OPQRSTUVWXYZ"]
+        );
+        assert_eq!(cells[0].borrowed_from, None, "the head is A's own text");
+        assert_eq!(cells[1].borrowed_from, Some(0), "B continues A");
+        assert_eq!(cells[2].borrowed_from, Some(0), "C continues A too");
+    }
+
+    #[test]
+    fn a_middle_column_is_reported_as_its_own_source() {
+        // B1 超寬、A1 空白：C 承接 B 的續段，來源欄是 1（不是第一欄）。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            1,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 0, 3, 1);
+        let cells = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        assert_eq!(cells[1].borrowed_from, None, "B is the source");
+        assert_eq!(cells[2].borrowed_from, Some(1), "C continues B");
+    }
+
+    #[test]
+    fn off_screen_prefix_names_the_absolute_source_column() {
+        // A 捲出左緣（原點 C）：C 的續段仍是 A 的，來源欄是絕對的 0，不是
+        // 可見段的第一個 slot。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 2, 3, 1);
+        let cells = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        assert_eq!(cells[0].text, "OPQRSTUVWXYZ");
+        assert_eq!(
+            cells[0].borrowed_from,
+            Some(0),
+            "the off-screen source is column A"
+        );
+    }
+
+    #[test]
+    fn merged_anchor_spill_names_the_anchor_column() {
+        // A1:B1 合併：錨點 A 的文字流進覆蓋格 B，來源欄是錨點欄 0；區域
+        // 右緣之後的 C 不承接（ADR-0038 §6）。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            0,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        ws.apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
+        let slice = flat(0, 0, 3, 1);
+        let cells = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        assert_eq!(cells[1].text, "CDEFGHIJKLMN");
+        assert_eq!(cells[1].borrowed_from, Some(0), "the anchor is the source");
+        assert_eq!(
+            cells[2],
+            RowCell::own(String::new()),
+            "nothing spills past the region"
         );
     }
 
@@ -477,7 +601,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 2, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0));
         assert_eq!(out, vec![String::new(), String::new(), String::new()]);
     }
 
@@ -492,7 +616,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 2, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (0, 0), false, None).row(0));
         assert_eq!(
             out,
             vec!["OPQRSTUVWXYZ".to_string(), String::new(), String::new()]
@@ -511,12 +635,12 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 0, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), true, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (0, 0), true, None).row(0));
         assert_eq!(out, vec![String::new(); 3]);
 
         // 右鄰自己的內容照常顯示（窗格沒碰到它）。
         ws.set(0, 1, Cell::from_input("keep")).unwrap();
-        let out = RowDisplay::new(&ws, &slice, (0, 0), true, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (0, 0), true, None).row(0));
         assert_eq!(out[1], "keep");
     }
 
@@ -531,7 +655,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 0, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (0, 0), false, None).row(0));
         assert_eq!(
             out,
             vec![
@@ -553,7 +677,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 2, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (0, 1), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (0, 1), false, None).row(0));
         assert_eq!(out, vec![String::new(), String::new(), String::new()]);
     }
 
@@ -563,7 +687,7 @@ mod tests {
         let mut ws = Worksheet::new("S");
         ws.set(0, 0, Cell::from_input("123456789012")).unwrap();
         let slice = flat(0, 0, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (2, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (2, 0), false, None).row(0));
         assert_eq!(
             out,
             vec!["123456789012".to_string(), String::new(), String::new()]
@@ -583,7 +707,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 2, 2, 2, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0));
         assert_eq!(
             out,
             vec![
@@ -595,7 +719,7 @@ mod tests {
         );
         // 對照：同樣四欄但不凍結時，A 會一路溢出到 C、D。
         let plain = flat(0, 0, 4, 1);
-        let spilled = RowDisplay::new(&ws, &plain, (9, 0), false, None).row(0);
+        let spilled = text_only(RowDisplay::new(&ws, &plain, (9, 0), false, None).row(0));
         assert_eq!(
             spilled[2], "OPQRSTUVWXYZ",
             "without a divider the spill goes on"
@@ -615,7 +739,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 3, 2, 2, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0));
         assert_eq!(
             out,
             vec![
@@ -639,7 +763,7 @@ mod tests {
                 Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
             )
             .unwrap();
-        let out = RowDisplay::new(&frozen_source, &slice, (9, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&frozen_source, &slice, (9, 0), false, None).row(0));
         assert_eq!(
             out,
             vec![
@@ -664,7 +788,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 2, 2, 1, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0));
         assert_eq!(
             out,
             vec![String::new(), String::new(), String::new()],
@@ -679,7 +803,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat_frozen(0, 3, 2, 0, 1);
-        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0));
         assert_eq!(out[0], "CDEFGHIJKLMN", "hidden scrollable C still feeds D");
     }
 
@@ -712,11 +836,33 @@ mod tests {
                 ]),
             }],
         };
-        let out = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        let cells = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        assert!(
+            cells.iter().all(|cell| cell.borrowed_from.is_none()),
+            "wrapped rows never borrow, so they have no source column"
+        );
         assert_eq!(
-            out,
+            text_only(cells),
             vec!["a\nb".to_string(), "d".to_string(), String::new()]
         );
+    }
+
+    #[test]
+    fn prefix_source_column_is_absolute_not_a_slot_index() {
+        // 原點 F（left=5）、使用範圍從 D 起（A–C 空）：前綴是 D、E，來源欄
+        // 是絕對的 3（D），不是 slot 0。`source = first_col + i` 若退化成
+        // `source = i`，這裡會拿到 0。
+        let mut ws = Worksheet::new("S");
+        ws.set(
+            0,
+            3,
+            Cell::from_input("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        )
+        .unwrap();
+        let slice = flat(0, 5, 3, 1);
+        let cells = RowDisplay::new(&ws, &slice, (9, 0), false, None).row(0);
+        assert_eq!(cells[0].text, "OPQRSTUVWXYZ");
+        assert_eq!(cells[0].borrowed_from, Some(3));
     }
 
     #[test]
@@ -729,7 +875,7 @@ mod tests {
         )
         .unwrap();
         let slice = flat(0, 0, 2, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0));
         assert_eq!(
             out,
             vec!["0123456789AB".to_string(), "CDEFGHIJKLMN".to_string()]
@@ -745,7 +891,7 @@ mod tests {
             ws.set_col_width(col, 5).unwrap();
         }
         let slice = flat(0, 1, 3, 1);
-        let out = RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0);
+        let out = text_only(RowDisplay::new(&ws, &slice, (5, 0), false, None).row(0));
         assert_eq!(
             out,
             vec!["測試".to_string(), "長文".to_string(), "本內".to_string()]
@@ -777,7 +923,7 @@ mod tests {
         let widths = vec![12u16; 4];
         let active = vec![false; 4];
         let region = vec![Some(0), Some(0), Some(0), None];
-        let out = spill_row_display(&texts, &widths, &active, &region);
+        let out = text_only(spill_row_display(&texts, &widths, &active, &region, 0));
         assert_eq!(out[0], "0123456789AB", "the anchor keeps its own slice");
         // 其餘文字已無（剛好 12 格），B/C 空白且不外溢。
         assert_eq!(out[1], "");
@@ -791,7 +937,7 @@ mod tests {
             String::new(),
             String::new(),
         ];
-        let out = spill_row_display(&texts, &widths, &active, &region);
+        let out = text_only(spill_row_display(&texts, &widths, &active, &region, 0));
         assert_eq!(out[0], "0123456789AB");
         assert_eq!(
             out[1], "CDEFGHIJKLMN",
@@ -808,7 +954,7 @@ mod tests {
             String::new(),
         ];
         let region = vec![None, Some(1), Some(1), None];
-        let out = spill_row_display(&texts, &widths, &active, &region);
+        let out = text_only(spill_row_display(&texts, &widths, &active, &region, 0));
         assert_eq!(out[0], "0123456789AB");
         assert_eq!(out[1], "", "the region's left edge blocks foreign spill");
         assert_eq!(out[2], "");
@@ -827,7 +973,7 @@ mod tests {
         let widths = vec![12u16; 4];
         let active = vec![false, true, true, true];
         let region = vec![Some(0), Some(0), Some(0), None];
-        let out = spill_row_display(&texts, &widths, &active, &region);
+        let out = text_only(spill_row_display(&texts, &widths, &active, &region, 0));
         assert_eq!(out[0], "0123456789AB");
         assert_eq!(
             out[1], "CDEFGHIJKLMN",
@@ -848,7 +994,13 @@ mod tests {
         ];
         let widths = vec![12u16, 12, 12, 12];
         let active = vec![false; 4];
-        let out = spill_row_display(&texts, &widths, &active, &no_regions(4));
+        let out = text_only(spill_row_display(
+            &texts,
+            &widths,
+            &active,
+            &no_regions(4),
+            0,
+        ));
         assert_eq!(out.len(), 4);
         // A 取前 12 格。
         assert_eq!(out[0], "hello world ");
@@ -863,17 +1015,35 @@ mod tests {
     fn spill_blocked_by_value_and_active_and_cjk_no_split() {
         // 右有值則硬截斷。
         let texts = vec!["abcdefghijklmno".to_string(), "X".to_string()];
-        let out = spill_row_display(&texts, &[12, 12], &[false, false], &no_regions(2));
+        let out = text_only(spill_row_display(
+            &texts,
+            &[12, 12],
+            &[false, false],
+            &no_regions(2),
+            0,
+        ));
         assert_eq!(out[0], "abcdefghijkl");
         assert_eq!(out[1], "X");
         // active 空格亦阻擋（Q10）。
         let texts2 = vec!["abcdefghijklmno".to_string(), "".to_string()];
-        let out2 = spill_row_display(&texts2, &[12, 12], &[false, true], &no_regions(2));
+        let out2 = text_only(spill_row_display(
+            &texts2,
+            &[12, 12],
+            &[false, true],
+            &no_regions(2),
+            0,
+        ));
         assert_eq!(out2[0], "abcdefghijkl");
         assert_eq!(out2[1], "");
         // CJK 不切半：欄寬 5，"中文AB" 佔 2+2+1=5 剛好，下一字不擠入。
         let texts3 = vec!["中文ABC".to_string(), "X".to_string()];
-        let out3 = spill_row_display(&texts3, &[5, 12], &[false, false], &no_regions(2));
+        let out3 = text_only(spill_row_display(
+            &texts3,
+            &[5, 12],
+            &[false, false],
+            &no_regions(2),
+            0,
+        ));
         assert_eq!(out3[0], "中文A");
     }
 

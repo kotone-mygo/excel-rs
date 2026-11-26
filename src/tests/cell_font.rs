@@ -8,7 +8,8 @@ use crossterm::event::KeyCode;
 
 use crate::model::{Cell, FontColour, Value};
 use crate::test_support::{
-    Harness, cell_bg, cell_fg, cell_modifier, compact, screen_cell, select_rect, tmp_path, type_cmd,
+    Harness, cell_bg, cell_fg, cell_modifier, compact, put_text, screen_cell, select_rect,
+    styled_cell, tmp_path, type_cmd,
 };
 use crate::vim::Mode;
 
@@ -16,6 +17,30 @@ use crate::vim::Mode;
 const RED: u32 = 0xC00000;
 /// `:fg` 的預設綠色（#548235）。
 const GREEN: u32 = 0x548235;
+/// `:fg` 的預設藍色（#0070C0）：續格自己的字色，用來證明它不參與。
+const BLUE: u32 = 0x0070C0;
+/// 深藍填色（自動前景會選白）。
+const DARK_BLUE: u32 = 0x1F3864;
+/// 淺黃填色（自動前景會選黑）。
+const LIGHT_YELLOW: u32 = 0xFFEB9C;
+
+/// 溢出測試用的長字串：預設欄寬 12，A 欄放前 12 字、B 欄接後 12 字。
+const LONG: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// 只有字色的文字格（ADR-0059 的溢出鋪排；不經 `:fg` 指令）。
+fn font_text(text: &str, rgb: u32) -> Cell {
+    styled_cell(text, None, Some(rgb))
+}
+
+/// 空白但只有字色的格（ADR-0049 §4：格式先行的空格）。
+fn font_only(rgb: u32) -> Cell {
+    styled_cell("", None, Some(rgb))
+}
+
+/// 空白但只有填色的格：續格的底色，不是文字。
+fn fill_only(rgb: u32) -> Cell {
+    styled_cell("", Some(rgb), None)
+}
 
 // ---- `:fg` 指令（#201） ----
 
@@ -725,6 +750,252 @@ fn status_line_reports_font_command_through_the_screen() {
     type_cmd(&mut h, "fg red");
     h.render();
     assert!(compact(&h.buffer_text()).contains(&compact("已設字色 A1:C2")));
+}
+
+// ---- 溢出續格的字色（ADR-0059） ----
+
+#[test]
+fn spill_continuation_takes_the_source_font_colour() {
+    // 實驗 1：A1 明設紅字，續段是 A1 的文字，所以 B1 也是紅字。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.state.place_cursor(5, 5);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Rgb(192, 0, 0),
+        "the continuation carries the source's font colour"
+    );
+    let head = screen_cell(&h, "A", "1");
+    assert_eq!(
+        cell_fg(&h, head.0, head.1),
+        ratatui::style::Color::Rgb(192, 0, 0),
+        "the head keeps the same colour"
+    );
+}
+
+#[test]
+fn spill_continuation_prefers_the_source_over_the_borrowed_cells_colour() {
+    // 實驗 1：來源與續格都有明設字色時，來源贏。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.state.stage_cell(0, 1, font_only(BLUE));
+    h.state.place_cursor(5, 5);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Rgb(192, 0, 0),
+        "the source's explicit colour beats the borrowed cell's explicit colour"
+    );
+}
+
+#[test]
+fn spill_continuation_ignores_the_borrowed_cells_own_font_colour() {
+    // 實驗 2：來源沒有明設字色，續格自己的藍字不會出現。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, LONG);
+    h.state.stage_cell(0, 1, font_only(BLUE));
+    h.state.place_cursor(5, 5);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Reset,
+        "the borrowed cell's own font colour never colours someone else's text"
+    );
+}
+
+#[test]
+fn spill_continuation_keeps_the_borrowed_cells_fill() {
+    // 實驗 1、3：填色不外溢；續段是來源字色，壓在續格自己的底色上。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.state.stage_cell(0, 1, fill_only(LIGHT_YELLOW));
+    h.state.place_cursor(5, 5);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Rgb(192, 0, 0),
+        "the source's font colour wins over the borrowed cell's fill"
+    );
+    assert_eq!(
+        cell_bg(&h, x, y),
+        ratatui::style::Color::Rgb(255, 235, 156),
+        "the borrowed cell keeps its own fill"
+    );
+}
+
+#[test]
+fn spill_continuation_without_an_explicit_colour_uses_the_borrowed_fill() {
+    // ADR-0059 §2、§3：來源沒有明設字色時，自動前景依「字形壓著的底色」算。
+    // 續格填深藍 → 白字（Excel 會沿用來源的預設黑；這是唯一的刻意分歧）。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, LONG);
+    h.state.stage_cell(0, 1, fill_only(DARK_BLUE));
+    h.state.place_cursor(5, 5);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::White,
+        "auto foreground follows the background the glyphs sit on"
+    );
+    assert_eq!(
+        cell_bg(&h, x, y),
+        ratatui::style::Color::Rgb(31, 56, 100),
+        "the borrowed cell keeps its own fill"
+    );
+}
+
+#[test]
+fn auto_foreground_boundary_stays_between_a_filled_source_and_its_continuation() {
+    // 實驗 5 的 excel-rs 版本：來源填深藍、沒有明設字色 → 前段自動白；續段
+    // 沒有填色可依，回到終端預設（ADR-0059 的已知邊界）。
+    let mut h = Harness::new(100, 20);
+    h.state
+        .stage_cell(0, 0, styled_cell(LONG, Some(DARK_BLUE), None));
+    h.state.place_cursor(5, 5);
+    h.render();
+    let head = screen_cell(&h, "A", "1");
+    assert_eq!(
+        cell_fg(&h, head.0, head.1),
+        ratatui::style::Color::White,
+        "the head uses the auto foreground of its own fill"
+    );
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Reset,
+        "the continuation falls back to the terminal default"
+    );
+}
+
+#[test]
+fn cursor_source_spills_only_its_font_colour() {
+    // 來源是游標：續格拿字色，不拿藍底與粗體（ADR-0003、ADR-0059 §4）。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.state.place_cursor(0, 0);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(cell_fg(&h, x, y), ratatui::style::Color::Rgb(192, 0, 0));
+    assert_eq!(
+        cell_bg(&h, x, y),
+        ratatui::style::Color::Reset,
+        "the cursor's blue background never spills"
+    );
+    assert_eq!(
+        cell_modifier(&h, x, y),
+        ratatui::style::Modifier::empty(),
+        "the cursor's bold never spills"
+    );
+}
+
+#[test]
+fn selection_source_spills_only_its_font_colour() {
+    // 來源是選取格：續格拿字色，不拿選取底色與屬性提示。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    select_rect(&mut h, 0, 0, 1, 0);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(cell_fg(&h, x, y), ratatui::style::Color::Rgb(192, 0, 0));
+    assert_eq!(
+        cell_bg(&h, x, y),
+        ratatui::style::Color::Reset,
+        "the selection background never spills"
+    );
+    assert_eq!(cell_modifier(&h, x, y), ratatui::style::Modifier::empty());
+}
+
+#[test]
+fn search_hit_source_spills_only_its_font_colour() {
+    // 來源是搜尋命中：續格拿字色，不拿命中底色與底線。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.press(KeyCode::Char('/'));
+    for ch in "0123".chars() {
+        h.press(KeyCode::Char(ch));
+    }
+    h.press(KeyCode::Enter);
+    h.state.place_cursor(5, 5);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(cell_fg(&h, x, y), ratatui::style::Color::Rgb(192, 0, 0));
+    assert_eq!(
+        cell_bg(&h, x, y),
+        ratatui::style::Color::Reset,
+        "the hit background never spills"
+    );
+    assert_eq!(cell_modifier(&h, x, y), ratatui::style::Modifier::empty());
+}
+
+#[test]
+fn edit_pane_carries_the_editing_cells_font_colour() {
+    // ADR-0059 §6：Insert 編輯格明設紅字 → 窗格畫到被覆蓋的 B1 時仍是紅字，
+    // 被覆蓋的格保留自己的填色。
+    let mut h = Harness::new(100, 20);
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.state.stage_cell(0, 1, fill_only(LIGHT_YELLOW));
+    h.state.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Rgb(192, 0, 0),
+        "the pane's continuation keeps the editing cell's font colour"
+    );
+    assert_eq!(
+        cell_bg(&h, x, y),
+        ratatui::style::Color::Rgb(255, 235, 156),
+        "the covered cell keeps its own fill"
+    );
+}
+
+#[test]
+fn edit_pane_without_an_explicit_colour_keeps_the_covered_cells_style() {
+    // ADR-0058 §7 的分工：編輯格沒有明設字色時，窗格沿用被覆蓋格自己的
+    // 樣式（ADR-0059 §6 只收窄「有明設字色」的情形）。
+    let mut h = Harness::new(100, 20);
+    put_text(&mut h, 0, 0, LONG);
+    h.state.stage_cell(0, 1, font_only(BLUE));
+    h.state.place_cursor(0, 0);
+    h.press(KeyCode::Char('i'));
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Rgb(0, 112, 192),
+        "without an explicit editing colour the covered cell keeps its own"
+    );
+}
+
+#[test]
+fn frozen_segment_spill_takes_the_source_font_colour() {
+    // 凍結段內的溢出不跨分割線：A1 的續段落在凍結的 B1，字色跟著來源；
+    // 可捲動段不承接凍結格的文字。
+    let mut h = Harness::new(100, 20);
+    h.place_cursor(0, 2);
+    type_cmd(&mut h, "freeze");
+    h.state.stage_cell(0, 0, font_text(LONG, RED));
+    h.state.place_cursor(3, 3);
+    h.render();
+    let (x, y) = screen_cell(&h, "B", "1");
+    assert_eq!(
+        cell_fg(&h, x, y),
+        ratatui::style::Color::Rgb(192, 0, 0),
+        "the frozen segment's continuation carries the source colour"
+    );
+    let (cx, cy) = screen_cell(&h, "C", "1");
+    assert_eq!(
+        cell_fg(&h, cx, cy),
+        ratatui::style::Color::Reset,
+        "the scrollable segment never borrows a frozen cell"
+    );
 }
 
 // ---- 存讀往返：xlsx 寫出與讀入（#201） ----

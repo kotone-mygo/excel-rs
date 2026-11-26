@@ -33,7 +33,8 @@ fn screen_text_position(h: &Harness, needle: &str) -> (u16, u16) {
     panic!("{needle:?} must be on screen:\n{}", h.buffer_text());
 }
 
-/// 借欄續格不得繼承來源的作用中樣式（ADR-0003／ADR-0030）。
+/// 借欄續格不得繼承來源的**作用中**樣式（ADR-0003／ADR-0059）；來源沒有
+/// 明設字色時，字色也維持預設。
 fn assert_borrowed_cell_keeps_default_style(h: &Harness, needle: &str) {
     use ratatui::style::Color;
     let (x, y) = screen_text_position(h, needle);
@@ -42,7 +43,7 @@ fn assert_borrowed_cell_keeps_default_style(h: &Harness, needle: &str) {
     assert_eq!(cell.bg, Color::Reset, "borrowed cell bg must stay default");
     assert!(
         cell.modifier.is_empty(),
-        "borrowed cell must not inherit the source style"
+        "borrowed cell must not inherit the source's active style"
     );
 }
 
@@ -711,6 +712,31 @@ mod spill_left_tests {
         stage_viewport_left(&mut h, 1);
         h.render();
         assert_borrowed_cell_keeps_default_style(&h, "CDEFGHIJKLMN");
+    }
+
+    #[test]
+    fn spill_off_left_continuation_takes_the_source_font_colour() {
+        // ADR-0059：來源捲出左緣，可見欄的續段仍是來源文字，字色跟著走。
+        let mut h = Harness::new(100, 20);
+        h.state.stage_cell(
+            0,
+            0,
+            styled_cell("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", None, Some(0xC00000)),
+        );
+        h.place_cursor(2, 2);
+        stage_viewport_left(&mut h, 2);
+        h.render();
+        assert_eq!(
+            h.state.viewport().left,
+            2,
+            "test must scroll the source off"
+        );
+        let (x, y) = screen_cell(&h, "C", "1");
+        assert_eq!(
+            cell_fg(&h, x, y),
+            ratatui::style::Color::Rgb(192, 0, 0),
+            "the off-screen source's font colour reaches the visible slice"
+        );
     }
 
     #[test]

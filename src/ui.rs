@@ -29,6 +29,7 @@ use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
 
 use self::pane::PaneSlices;
+use self::row::RowCell;
 use self::viewport::{COLUMN_SPACING, Slice};
 
 /// 行首欄寬（列號欄，`Table` 第一欄 `Length(5)`）。
@@ -94,6 +95,21 @@ fn cell_style(fill: Option<Fill>, font_colour: Option<FontColour>) -> Style {
             None => style,
         },
     }
+}
+
+/// 一格（或它所屬合併區域的錨點）的填色與字色（ADR-0038 §6、ADR-0059）。
+///
+/// 合併區域整區用錨點的樣式：覆蓋格沒有自己的格，而多列合併的錨點可能不在
+/// 本列。`region` 是 `MergeRect::covering` 或 `Worksheet::merge_at` 的回傳值。
+fn region_style(
+    sheet: &Worksheet,
+    region: Option<MergeRect>,
+    row: usize,
+    col: usize,
+) -> (Option<Fill>, Option<FontColour>) {
+    let (row, col) = region.map_or((row, col), |merge| (merge.top, merge.left));
+    let cell = sheet.get(row, col);
+    (cell.fill, cell.font_colour)
 }
 
 /// 垂直分割線格：該列的顯示列高有幾條畫面列就幾個 `│`（ADR-0046 §4 修訂）。
@@ -545,6 +561,11 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         )),
         _ => None,
     };
+    // 編輯格的明設字色（ADR-0059 §6）：窗格文字（含被覆蓋的欄）跟它走，
+    // 被覆蓋的格仍保留自己的填色。
+    let editing_font = state
+        .editor
+        .and_then(|_| region_style(sheet, cursor_merge, state.cursor_row, state.cursor_col).1);
 
     let mut header = vec![CellWidget::from("")];
     for (index, c) in visible_cols.iter().copied().enumerate() {
@@ -609,11 +630,15 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
         let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
-        for (index, (text, c)) in texts
+        for (index, (cell, c)) in texts
             .into_iter()
             .zip(visible_cols.iter().copied())
             .enumerate()
         {
+            let RowCell {
+                text,
+                borrowed_from,
+            } = cell;
             // 凍結欄與可捲動欄之間是垂直分割線（`│`）：顯示列高 > 1 時續行
             // 也要有線（單列 Cell 只有第一條畫面列有字形，ADR-0046 §4 修訂）。
             if index == frozen_len && has_col_divider {
@@ -622,24 +647,22 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             let region = MergeRect::covering(&row_merges, r, c);
             // #200／#201：填色與字色是畫面底層；合併區域整區用錨點的樣式
             // （覆蓋格沒有自己的格）。
-            let (fill, font_colour) = region.map_or_else(
-                || {
-                    let cell = sheet.get(r, c);
-                    (cell.fill, cell.font_colour)
-                },
-                |merge| {
-                    let anchor = sheet.get(merge.top, merge.left);
-                    (anchor.fill, anchor.font_colour)
-                },
-            );
-            let styled = fill.is_some() || font_colour.is_some();
+            let (fill, font_colour) = region_style(sheet, region, r, c);
+            // ADR-0059：借欄續格的字色跟來源文字走，續格自己的字色不參與。
+            // 合併覆蓋格不查 `borrowed_from`（錨點可能不在本列），它的樣式
+            // 已由上面的 `region` 分支給。
+            let font = match borrowed_from {
+                Some(col) if region.is_none() => sheet.get(r, col).font_colour,
+                _ => font_colour,
+            };
+            let styled = fill.is_some() || font.is_some();
             let at_cursor = r == state.cursor_row && c == state.cursor_col;
             // 游標塗滿整個合併矩形（ADR-0038 §6）；選取色由足跡決定（#187）。
             let is_cursor = at_cursor || cursor_merge.is_some_and(|merge| merge.contains(r, c));
             let selected = state.footprint.contains(r, c);
             let hit = state.is_hit(r, c)
                 || region.is_some_and(|merge| state.is_hit(merge.top, merge.left));
-            let mut style = cell_style(fill, font_colour);
+            let mut style = cell_style(fill, font);
             // #200／#201：提示不得抹掉填色或字色；有樣式（填色或字色）的格
             // 改用屬性提示，前景仍是格自己的字色／自動前景。沒有樣式的格維持
             // 既有樣式（游標藍底、選取黃底、命中綠底）。
@@ -687,6 +710,13 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 let widget = match caret {
                     Some((line, col)) => CellWidget::from(pane_caret_text(&lines, line, col)),
                     None => CellWidget::from(lines.join("\n")),
+                };
+                // ADR-0059 §6：編輯格有明設字色時，窗格文字（含被覆蓋的欄）
+                // 用該字色；被覆蓋的格仍保留自己的填色。沒有明設字色時維持
+                // 各格自己的樣式（ADR-0058 §7）。
+                let style = match editing_font {
+                    Some(font) => style.fg(rgb_color(font.rgb())),
+                    None => style,
                 };
                 cells.push(widget.style(style));
                 continue;

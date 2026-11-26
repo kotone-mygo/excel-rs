@@ -4,8 +4,10 @@ The behaviour tests pin the semantics in a `TestBackend`; this drives the real
 TUI and checks what a terminal actually paints: the font colour reaches the
 cell as an SGR foreground, the cursor hint keeps the colour instead of
 replacing it (reverse is added on top of the same foreground), the selection
-underlines the text without dropping the colour, and the Insert text cursor
-stays a white block while the editing cell keeps its font colour.
+underlines the text without dropping the colour, the Insert text cursor
+stays a white block while the editing cell keeps its font colour, and the
+overflow continuation paints the source's colour in the borrowed cell
+(ADR-0059).
 
     ./scripts/cargo.sh build
     ./scripts/pty_accept.py scripts/pty_cases/cell_font.py
@@ -132,6 +134,36 @@ def case(s, check):
     check("the selected cell keeps the blue font colour", BLUE_FG in run, s.screen())
     check("the selected cell is underlined", is_underlined(run), s.screen())
     check("the selected cell is not reversed", not is_reversed(run), s.screen())
+
+    # --- 溢出的續格沿用來源字色（ADR-0059） --------------------------------
+    # A5 放 36 個字母（欄寬 12）：B5 是續格，畫的是 A5 的文字，前景跟著 A5。
+    s.keys("Escape")
+    s.keys("g", "g")
+    s.keys("j", "j", "j", "j")
+    s.keys("i")
+    s.type("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    s.keys("Escape")
+    s.keys(":")
+    s.type("fg red")
+    s.keys("Enter")
+    s.keys("j")
+    time.sleep(0.3)
+    screen = s.screen()
+    check(
+        "the spilling source keeps its head",
+        screen.cell("A", 5).startswith("0123456789AB"),
+        screen,
+    )
+    check("the continuation reaches B5", screen.cell("B", 5) == "CDEFGHIJKLMN", screen)
+    run = sgr_run_before(s.screen_ansi(), "CDEFGHIJKLMN")
+    check("the continuation paints the source font colour", RED_FG in run, screen)
+    check("the continuation is not reversed", not is_reversed(run), screen)
+
+    # 回到清除段期待的狀態：Visual A1:A2。
+    s.keys("g", "g")
+    s.keys("v")
+    s.keys("j")
+    time.sleep(0.3)
 
     # --- 清除與乾淨離開 ------------------------------------------------------
     s.keys(":")

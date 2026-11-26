@@ -362,6 +362,22 @@ pub(crate) fn put_cell(h: &mut Harness, row: usize, col: usize, s: &str) {
     h.stage_cell(row, col, Cell::from_input(s));
 }
 
+/// 情境鋪排：文字＋填色＋字色的格；空字串是空值（ADR-0059 的溢出測試用，
+/// 其餘鋪排需要單獨的樣式時也沿用它）。
+pub(crate) fn styled_cell(text: &str, fill: Option<u32>, font_colour: Option<u32>) -> ModelCell {
+    use crate::model::{Cell, Fill, FontColour, Value};
+    Cell {
+        formula: None,
+        value: if text.is_empty() {
+            Value::Empty
+        } else {
+            Value::Text(text.to_string())
+        },
+        fill: fill.map(Fill::from_rgb),
+        font_colour: font_colour.map(FontColour::from_rgb),
+    }
+}
+
 pub(crate) fn type_str(h: &mut Harness, s: &str) {
     for ch in s.chars() {
         h.press(KeyCode::Char(ch));

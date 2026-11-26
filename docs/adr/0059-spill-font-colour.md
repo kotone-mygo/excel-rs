@@ -1,7 +1,7 @@
 # 溢出續格的文字樣式跟隨文字
 
 Status: accepted（2026-11-26 定案；由 `/grill-with-docs` 的三輪問答與五組 Excel
-對照實驗收斂。只有決策：未實作、未開票。改寫 ADR-0003 最後一條「借欄續格一律
+對照實驗收斂。同日實作完成（未開票）。改寫 ADR-0003 最後一條「借欄續格一律
 用自身未作用樣式」、ADR-0030 的「輸出契約」與「不傳 provenance」的選項，以及
 ADR-0058 §7 的「被覆蓋的格保留自己的字色」。）
 
@@ -111,15 +111,16 @@ ADR-0058 §7 的現狀（被覆蓋的格用自己的字色／自動前景）。�
 格；顯示的是來源格的文字，明設的〈字色〉因此是來源格的，〈填色〉與底色仍是
 自己的。程式與文件用「借欄續格」講機制、「續格」當短名。
 
-### 8. 測試與驗收（實作時）
+### 8. 測試與驗收
 
 - `ui::row` 單元測試：右側溢出、離屏前綴、合併錨點、折行（無來源）的
   `borrowed_from`；`first_col` 換算；CJK 切片。既有 `RowDisplay` 單元測試改
   比對文字。
-- screen 測試（`src/tests/cell_font.rs`）：來源明設字色溢出到右欄／來源捲出
-  左緣／凍結段內；續格有填色時字色仍是來源、底色是自己的；續格有明設字色而
-  來源沒有（實驗 2 的規則）；來源有填色、沒有字色時的欄界換色（實驗 5 的
-  excel-rs 版本）；來源是游標／選取／命中時只有字色外溢；編輯窗格。
+- screen 測試（`src/tests/cell_font.rs`；左側溢出在 `src/tests/spill.rs`）：
+  來源明設字色溢出到右欄／來源捲出左緣／凍結段內；續格有填色時字色仍是
+  來源、底色是自己的；續格有明設字色而來源沒有（實驗 2 的規則）；來源有
+  填色、沒有字色時的欄界換色（實驗 5 的 excel-rs 版本）；來源是游標／
+  選取／命中時只有字色外溢；編輯窗格。
 - `src/tests/spill.rs`、`src/tests/search.rs` 既有的「續格預設樣式」測試保留
   （那些來源沒有字色），只把訊息改成「不得繼承來源的**作用中**樣式」。
 - 真實終端：`scripts/pty_cases/cell_font.py` 加一條「溢出續欄的 SGR 前景是
@@ -164,7 +165,9 @@ ADR-0058 §7 的現狀（被覆蓋的格用自己的字色／自動前景）。�
 - `CODING_STANDARDS.md` § Row display、`docs/agents/module-map.md` 的
   `ui/row.rs` 列（`RowCell`、`borrowed_from`）與 `GLOSSARY.md` 同步；ADR-0003、
   ADR-0030、ADR-0058 §7 加指向。
-- 後續：程式、測試與 PTY case 尚未實作（本 ADR 只落地決策與文件）。
+- 實作（2026-11-26）：`src/ui/row.rs`、`src/ui.rs`、`src/tests/cell_font.rs`／
+  `spill.rs`、`scripts/pty_cases/cell_font.py` 已落地；`./scripts/check.sh` 與
+  該 PTY case 通過。
 
 ## 非範圍
 
@@ -176,5 +179,7 @@ ADR-0058 §7 的現狀（被覆蓋的格用自己的字色／自動前景）。�
 ## 驗收（設計 session，2026-11-26）
 
 - 三輪 `/grill-with-docs` 問答收斂；五組 Excel 對照實驗（上表）。
-- 本次只落地：本 ADR、ADR-0003／0030／0058 的指向、`CODING_STANDARDS.md`、
-  `GLOSSARY.md`、`docs/agents/module-map.md`。實作與開票另案。
+- 決策文件（同日）：本 ADR、ADR-0003／0030／0058 的指向、`CODING_STANDARDS.md`、
+  `GLOSSARY.md`、`docs/agents/module-map.md`。未開票。
+- 實作（同日）：`./scripts/check.sh` 全綠、`./scripts/pty_accept.py
+  scripts/pty_cases/cell_font.py` 通過。

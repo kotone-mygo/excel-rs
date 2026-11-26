@@ -218,16 +218,15 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `Editor`.
 - A borrowed continuation cell keeps its own (inactive) background and
   highlight: the source's cursor/selection/hit style never bleeds into it; do
-  not reintroduce a style backtrace over the spill source. ADR-0059 (accepted,
-  not yet implemented) adds one exception: the source's font colour belongs to
-  the text and travels with it, so a borrowed cell's `fg` comes from the source
-  column (`RowCell::borrowed_from`), never from the receiving cell's own font
-  colour. Merged regions are the separate case: `draw` paints the whole region
-  (cursor/hit) because the cells are one structural unit, and active covered
-  cells must still accept the anchor's own spill (#167 review). The region
-  style comes from membership, not from the spill source, so the anchor's text
-  style still never bleeds through. The selection style is not a second
-  exception: it is the selection footprint
+  not reintroduce a style backtrace over the spill source. ADR-0059 adds one
+  exception: the source's font colour belongs to the text and travels with it,
+  so the borrowed cell's `fg` comes from the source column
+  (`RowCell::borrowed_from`), never from its own font colour. Merged regions are
+  the separate case: `draw` paints the whole region (cursor/hit) because the
+  cells are one structural unit, and active covered cells must still accept the
+  anchor's own spill (#167 review). The region style comes from membership, not
+  from the spill source, so the anchor's text style still never bleeds through.
+  The selection style is not a second exception: it is the selection footprint
   (`SelectionFootprint::contains`, #187), which already covers every merged
   region the selection touches.
 - Row text is display text, not value text: keep `super::cell_text` as the one

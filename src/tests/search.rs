@@ -548,7 +548,7 @@ fn search_highlight_keeps_cjk_and_spill_geometry_intact() {
     assert_eq!(
         hit_bg(&h, "B", "2"),
         ratatui::style::Color::Reset,
-        "a borrowed continuation keeps its own inactive style"
+        "a borrowed continuation never inherits the source's active style"
     );
     assert_eq!(
         wide_tail_bg(&h, "A", "2"),
