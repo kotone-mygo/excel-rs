@@ -978,6 +978,7 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -990,6 +991,7 @@ fn marks_preview_shows_each_cell_kind_as_display_text() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );

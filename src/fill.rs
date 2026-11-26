@@ -145,6 +145,7 @@ pub(crate) fn plan(
                     style: CellStyle {
                         fill: seed_fill,
                         font_colour: seed_font_colour,
+                        alignment: None,
                     },
                 }
             }
@@ -159,6 +160,7 @@ pub(crate) fn plan(
                     style: CellStyle {
                         fill: seed_fill,
                         font_colour: seed_font_colour,
+                        alignment: None,
                     },
                 }
             }
@@ -177,6 +179,7 @@ pub(crate) fn plan(
                         style: CellStyle {
                             fill: seed_fill,
                             font_colour: seed_font_colour,
+                            alignment: None,
                         },
                         ..Cell::from_input(&shifted)
                     },
@@ -187,6 +190,7 @@ pub(crate) fn plan(
                             style: CellStyle {
                                 fill: seed_fill,
                                 font_colour: seed_font_colour,
+                                alignment: None,
                             },
                             ..Cell::from_input(text)
                         }
@@ -342,6 +346,7 @@ mod tests {
                         style: CellStyle {
                             fill: None,
                             font_colour: None,
+                            alignment: None,
                         },
                     },
                 ));
@@ -430,6 +435,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -502,7 +508,8 @@ mod tests {
                 value: Value::Number(0.30000000000000004),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             }
         );
@@ -521,6 +528,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -541,6 +549,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -555,6 +564,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )

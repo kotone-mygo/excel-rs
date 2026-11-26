@@ -229,6 +229,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -308,6 +309,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -486,6 +488,7 @@ mod tests {
                     style: CellStyle {
                         fill: Some(tint),
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -514,6 +517,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: Some(red),
+                        alignment: None,
                     },
                 },
             )

@@ -814,6 +814,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -829,6 +830,7 @@ fn autofit_measures_formula_results_and_value_display_strings() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -1298,6 +1300,7 @@ fn colon_g_equals_matches_per_column_autofit() {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         );
@@ -1410,6 +1413,7 @@ fn colon_g_equals_measures_formula_results_newlines_and_cjk() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );

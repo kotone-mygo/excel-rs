@@ -617,6 +617,8 @@ pub(crate) enum ColonCommand {
     Background,
     /// `:fg <色名|#RRGGBB|none>`
     Foreground,
+    /// `:align <left|center|right|none>`
+    Align,
     /// `:freeze [off]`
     Freeze,
     /// `:merge`
@@ -672,6 +674,7 @@ impl ColonCommand {
         Self::Freeze,
         Self::Background,
         Self::Foreground,
+        Self::Align,
         Self::Set,
         Self::Help,
         Self::Merge,
@@ -693,6 +696,7 @@ impl ColonCommand {
             "q!" => Self::QuitForce,
             "bg" => Self::Background,
             "fg" => Self::Foreground,
+            "align" => Self::Align,
             "freeze" => Self::Freeze,
             "merge" => Self::Merge,
             "unmerge" => Self::Unmerge,
@@ -730,6 +734,7 @@ impl ColonCommand {
             Self::QuitForce => ":q!",
             Self::Background => ":bg",
             Self::Foreground => ":fg",
+            Self::Align => ":align",
             Self::Freeze => ":freeze",
             Self::Merge => ":merge",
             Self::Unmerge => ":unmerge",
@@ -1408,6 +1413,13 @@ pub fn help_entries() -> &'static [KeybindingEntry] {
             key: ":fg",
             action: "字色",
             desc: "色名／#RRGGBB／none；裸 :fg 查游標格",
+            needs_vim: false,
+        },
+        KeybindingEntry {
+            group: "命令區",
+            key: ":align",
+            action: "水平對齊",
+            desc: "left／center／right／none；裸 :align 查游標格",
             needs_vim: false,
         },
         KeybindingEntry {
@@ -2472,15 +2484,15 @@ mod tests {
         }
         assert_eq!(
             entries.len(),
-            101,
+            102,
             "#199 目錄共 97 條，#200 加 :bg、#201 加 :fg、#202 加清除命中高亮、\
-             #206 加 :sheets"
+             #206 加 :sheets、ADR-0060 加 :align"
         );
         let counts: Vec<usize> = HELP_GROUPS
             .iter()
             .map(|g| entries.iter().filter(|e| e.group == *g).count())
             .collect();
-        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 27, 3]);
+        assert_eq!(counts, vec![14, 19, 17, 7, 10, 4, 28, 3]);
         // 「一覽內」與「當機還原（提示時）」的新條目（#199）。
         for k in ["j／k", "h／l", "Ctrl-D／U", "gg／G"] {
             assert!(has(k), "help directory must contain overlay key {k}");

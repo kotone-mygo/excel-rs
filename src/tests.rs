@@ -18,6 +18,7 @@
 //! - `recovery` — crash-recovery check, modal and recover (#154).
 //! - `cell_fill` — cell fill: `:bg`, content preservation, rendering, xlsx (#200).
 //! - `cell_font` — cell font colour: `:fg`, content preservation, rendering, xlsx (#201).
+//! - `cell_align` — horizontal alignment: `:align`, directional spill, edit pane (ADR-0060).
 //! - `cmdline` — save boundary, `:help`, command line, error reporting.
 //! - `fill` — fill series from the selection's leading cells (#194).
 //! - `freeze` — frozen panes: per-sheet view state and 2×2 rows/columns (#198).
@@ -35,6 +36,7 @@
 //! - `unsupported` — unsupported-function recalc disclosure (#157).
 
 mod autosave;
+mod cell_align;
 mod cell_fill;
 mod cell_font;
 mod cmdline;

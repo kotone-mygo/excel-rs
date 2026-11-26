@@ -354,6 +354,7 @@ pub(crate) fn put_text(h: &mut Harness, row: usize, col: usize, s: &str) {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -378,6 +379,7 @@ pub(crate) fn styled_cell(text: &str, fill: Option<u32>, font_colour: Option<u32
         style: CellStyle {
             fill: fill.map(Fill::from_rgb),
             font_colour: font_colour.map(FontColour::from_rgb),
+            alignment: None,
         },
     }
 }

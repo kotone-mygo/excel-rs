@@ -1040,6 +1040,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )

@@ -33,23 +33,23 @@ use crate::save::{Loss, SaveRefusal};
 /// 合併與樣式，重建保留它們；第一次 `:w`／`:wq` 只顯示這句，不寫檔、不離開，
 /// 第二次才執行。文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_KEEP_MERGES_AND_STYLES: &str =
-    "存檔保留值、公式、合併、填色與字色；其他樣式不保留。再 :w 確認";
+    "存檔保留值、公式、合併、填色、字色與對齊；其他樣式不保留。再 :w 確認";
 
 /// 來源的存檔揭露（重建版）的第二句（#190、#201）：reader 讀得到合併與樣式，
 /// 但這次有表合併讀取失敗；部分來源合併不保留，其餘損失照列。張數留在開檔
 /// 狀態列，文案要放進 100 欄狀態列（ADR-0036）。
 pub(crate) const SAVE_PARTIAL_MERGES: &str =
-    "存檔保留值、填色與字色，部分合併不保留；其他樣式不保留。再 :w 確認";
+    "存檔保留值、填色、字色與對齊，部分合併與其他樣式不保留。再 :w 確認";
 
 /// 來源的存檔揭露（重建版）的第三句（#200、#201）：xls 讀得到合併但沒有樣式
 /// API；來源填色與字色不保留，其餘重建損失照列。
 pub(crate) const SAVE_KEEP_MERGES_NO_STYLES: &str =
-    "存檔保留值、公式與合併；不保留來源填色、字色與其他樣式。再 :w 確認";
+    "存檔保留值、公式與合併；不保留填色、字色、對齊與其他樣式。再 :w 確認";
 
 /// 來源的存檔揭露（重建版）的第四句（#169、#200、#201）：來源（xlsb／ods）
 /// 的合併與樣式都不會被保留，其餘重建損失照列。
 pub(crate) const SAVE_DROP_MERGES_AND_STYLES: &str =
-    "存檔不保留來源的合併、填色與字色；其他樣式也不保留。再 :w 確認";
+    "存檔不保留來源的合併、填色、字色與對齊；其他樣式也不保留。再 :w 確認";
 
 /// 來源存檔揭露的句子（#169、#174、#190、#200、#201）：事實留在
 /// [`SourceDisclosure`]，句子住在這裡。
@@ -65,13 +65,18 @@ pub(crate) fn source_disclosure(disclosure: SourceDisclosure) -> &'static str {
 /// CSV 的內容存檔揭露文案（#166、#192、#200、#201）：事實由 [`Loss`] 帶進
 /// 來，句子在這裡。
 ///
-/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併、填色與字色
-/// 不承載。以組合式產生：先選開頭（公式／多表有無），再把失去的項目依序組成
-/// 清單（其餘 N 張、公式、合併、填色、字色），套上「。再 :w 確認」。
+/// 只有作用中工作表會寫出；公式會變成值，其他工作表不會存，合併、填色、字色
+/// 與水平對齊不承載。以組合式產生：先選開頭（公式／多表有無），再把失去的項
+/// 目依序組成清單（其餘 N 張、公式、合併、填色、字色、對齊），套上
+/// 「。再 :w 確認」。
 ///
-/// 樣式子句是 `填色與字色`（兩者都有）／`填色`／`字色`；只有單一維度時既有
-/// 16 句的形狀不變。兩者都有時，三個最擠的形狀要壓（D 拿掉「的值」、G 改成
-/// 同一個清單、H 拿掉「公式」），全部句子 ≤70 欄（ADR-0049 §7）。
+/// 樣式子句是 `填色`／`字色`／`對齊` 的組合（`join_items` 接成
+/// `填色與字色`、`填色、字色與對齊`）；只有單一維度時既有 16 句的形狀不變。
+/// 兩個以上維度時，三個最擠的形狀要壓（D 拿掉「的值」、G 改成同一個清單、
+/// H 拿掉「公式」），全部句子 ≤70 欄（ADR-0049 §7、ADR-0060 §9）。
+///
+/// 三個維度都在時再加一條：多表那四句的「作用中工作表」換成「本表」——多出來
+/// 的「、字色與對齊」六欄會把最擠的形狀推過 70 欄（ADR-0060 §9）。
 pub(crate) fn csv_loss(loss: Loss) -> Option<String> {
     let Loss {
         formulas,
@@ -79,21 +84,29 @@ pub(crate) fn csv_loss(loss: Loss) -> Option<String> {
         merged,
         fills,
         font_colours,
+        alignments,
     } = loss;
-    let style_words: &[&str] = match (fills > 0, font_colours > 0) {
-        (false, false) => return csv_loss_without_styles(formulas, other_sheets, merged),
-        (true, false) => &["填色"],
-        (false, true) => &["字色"],
-        (true, true) => &["填色", "字色"],
-    };
-    let style = join_items(style_words);
+    let mut style_words: Vec<&str> = Vec::new();
+    if fills > 0 {
+        style_words.push("填色");
+    }
+    if font_colours > 0 {
+        style_words.push("字色");
+    }
+    if alignments > 0 {
+        style_words.push("對齊");
+    }
+    if style_words.is_empty() {
+        return csv_loss_without_styles(formulas, other_sheets, merged);
+    }
+    let style = join_items(&style_words);
     let has_formulas = formulas > 0;
     let has_other_sheets = other_sheets > 0;
-    let both = fills > 0 && font_colours > 0;
+    let multi = style_words.len() > 1;
     let sentence = if !has_other_sheets {
         // 沒有多表：開頭只分「有公式」與否；失去的項目是合併（可選）＋樣式。
         let items = if merged {
-            with_merge_of(style_words)
+            with_merge_of(&style_words)
         } else {
             style_words.to_vec()
         };
@@ -105,7 +118,7 @@ pub(crate) fn csv_loss(loss: Loss) -> Option<String> {
         } else {
             format!("CSV 不保留{}。再 :w 確認", join_items(&items))
         }
-    } else if !both {
+    } else if !multi {
         // 單一維度：既有 16 句的形狀不變（公式在「其餘 N 張」後面用「與」）。
         match (has_formulas, merged) {
             (false, false) => format!(
@@ -118,31 +131,37 @@ pub(crate) fn csv_loss(loss: Loss) -> Option<String> {
             (false, true) => format!(
                 "CSV 只寫作用中工作表，其餘 {} 張不存；不保留{}。再 :w 確認",
                 other_sheets,
-                join_items(&with_merge_of(style_words))
+                join_items(&with_merge_of(&style_words))
             ),
             (true, true) => format!(
                 "CSV 只寫作用中工作表的值；其餘 {} 張、公式、{}不存。再 :w 確認",
                 other_sheets,
-                join_items(&with_merge_of(style_words))
+                join_items(&with_merge_of(&style_words))
             ),
         }
     } else {
-        // 兩者都有：最擠的三個形狀壓縮（D／G／H，ADR-0049 §7）。
+        // 兩個以上：最擠的三個形狀壓縮（D／G／H，ADR-0049 §7）；三個維度都在
+        // 時把「作用中工作表」換成「本表」，壓回 70 欄（ADR-0060 §9）。
+        let sheet = if style_words.len() > 2 {
+            "本表"
+        } else {
+            "作用中工作表"
+        };
         match (has_formulas, merged) {
             (false, false) => format!(
-                "CSV 只寫作用中工作表，其餘 {} 張不存；不保留{style}。再 :w 確認",
+                "CSV 只寫{sheet}，其餘 {} 張不存；不保留{style}。再 :w 確認",
                 other_sheets
             ),
             (true, false) => format!(
-                "CSV 只寫作用中工作表；其餘 {} 張、公式、{style}不存。再 :w 確認",
+                "CSV 只寫{sheet}；其餘 {} 張、公式、{style}不存。再 :w 確認",
                 other_sheets
             ),
             (false, true) => format!(
-                "CSV 只寫作用中工作表；其餘 {} 張、合併、{style}不存。再 :w 確認",
+                "CSV 只寫{sheet}；其餘 {} 張、合併、{style}不存。再 :w 確認",
                 other_sheets
             ),
             (true, true) => format!(
-                "CSV 只寫作用中工作表的值；其餘 {} 張、合併、{style}不存。再 :w 確認",
+                "CSV 只寫{sheet}的值；其餘 {} 張、合併、{style}不存。再 :w 確認",
                 other_sheets
             ),
         }
@@ -482,6 +501,7 @@ mod tests {
             merged,
             fills,
             font_colours: 0,
+            alignments: 0,
         }
     }
 
@@ -492,6 +512,7 @@ mod tests {
             merged,
             fills: 0,
             font_colours,
+            alignments: 0,
         }
     }
 
@@ -502,6 +523,18 @@ mod tests {
             merged,
             fills: 1,
             font_colours: 1,
+            alignments: 0,
+        }
+    }
+
+    fn all_style_loss(formulas: usize, other_sheets: usize, merged: bool) -> Loss {
+        Loss {
+            formulas,
+            other_sheets,
+            merged,
+            fills: 1,
+            font_colours: 1,
+            alignments: 1,
         }
     }
 
@@ -700,6 +733,59 @@ mod tests {
     }
 
     #[test]
+    fn all_three_styles_use_the_compact_multi_sheet_sentences() {
+        // ADR-0060 §9：三個維度都在時，多表那四句用「本表」壓回 70 欄；沒有
+        // 多表時句子不受影響。
+        let cases = [
+            (0, 0, false, "CSV 不保留填色、字色與對齊。再 :w 確認"),
+            (
+                1,
+                0,
+                false,
+                "CSV 只寫值，公式會變成值；不保留填色、字色與對齊。再 :w 確認",
+            ),
+            (
+                0,
+                1,
+                false,
+                "CSV 只寫本表，其餘 1 張不存；不保留填色、字色與對齊。再 :w 確認",
+            ),
+            (
+                1,
+                1,
+                false,
+                "CSV 只寫本表；其餘 1 張、公式、填色、字色與對齊不存。再 :w 確認",
+            ),
+            (0, 0, true, "CSV 不保留合併、填色、字色與對齊。再 :w 確認"),
+            (
+                1,
+                0,
+                true,
+                "CSV 只寫值，公式會變成值；不保留合併、填色、字色與對齊。再 :w 確認",
+            ),
+            (
+                0,
+                1,
+                true,
+                "CSV 只寫本表；其餘 1 張、合併、填色、字色與對齊不存。再 :w 確認",
+            ),
+            (
+                1,
+                1,
+                true,
+                "CSV 只寫本表的值；其餘 1 張、合併、填色、字色與對齊不存。再 :w 確認",
+            ),
+        ];
+        for (formulas, sheets, merged, want) in cases {
+            assert_eq!(
+                csv_loss(all_style_loss(formulas, sheets, merged)).as_deref(),
+                Some(want),
+                "{formulas}/{sheets}/{merged}"
+            );
+        }
+    }
+
+    #[test]
     fn every_csv_loss_sentence_fits_70_columns() {
         // #201／ADR-0049 §7：32 句在 N=99 的最壞情況都不超過 70 欄，且最寬
         // 正好是 70（不製造新的最壞情況）。
@@ -714,6 +800,7 @@ mod tests {
                         loss(formulas, sheets, merged, 1),
                         font_loss(formulas, sheets, merged, 1),
                         both_loss(formulas, sheets, merged),
+                        all_style_loss(formulas, sheets, merged),
                     ];
                     for state in states {
                         shapes += 1;
@@ -727,9 +814,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(shapes, 32, "4 style states x 8 content shapes");
+        assert_eq!(shapes, 40, "5 style states x 8 content shapes");
         assert_eq!(
-            sentences, 31,
+            sentences, 39,
             "the lossless no-style shape is the one shape without a sentence"
         );
         assert_eq!(widest, 70, "the widest sentence stays at 70 columns");
@@ -766,7 +853,7 @@ mod tests {
         let mut cases: Vec<(String, String, usize)> = Vec::new();
 
         for (name, disclosure, limit) in [
-            ("source keep", SourceDisclosure::KeepMergesAndStyles, 62),
+            ("source keep", SourceDisclosure::KeepMergesAndStyles, 68),
             (
                 "source partial merges",
                 SourceDisclosure::PartialSourceMerges,
@@ -775,12 +862,12 @@ mod tests {
             (
                 "source drop styles",
                 SourceDisclosure::KeepMergesDropStyles,
-                66,
+                68,
             ),
             (
                 "source drop both",
                 SourceDisclosure::DropSourceMergesAndStyles,
-                62,
+                68,
             ),
         ] {
             cases.push((
@@ -1015,7 +1102,7 @@ mod tests {
             35,
             "every fixed sentence shape is in the table"
         );
-        assert_eq!(widest, 66, "the widest fixed sentence stays at 66 columns");
+        assert_eq!(widest, 68, "the widest fixed sentence stays at 68 columns");
     }
 
     #[test]

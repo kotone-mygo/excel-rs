@@ -19,13 +19,17 @@
 use std::io::BufReader;
 use std::path::Path;
 
-use calamine::{Dimensions, FillPattern, Reader, Style, StyleRange, Xlsx, XlsxError};
+use calamine::{
+    Dimensions, FillPattern, HorizontalAlignment, Reader, Style, StyleRange, Xlsx, XlsxError,
+};
 
 use crate::load::{
     LoadError, LoadSummary, MergeSupport, SheetLoad, Source, StyleSupport, data_ref_to_value,
     dimensions_to_merges, open_reader,
 };
-use crate::model::{Cell, CellStyle, Fill, FontColour, Formula, MergeRect, Value, Worksheet};
+use crate::model::{
+    Align, Cell, CellStyle, Fill, FontColour, Formula, MergeRect, Value, Worksheet,
+};
 
 /// 每張表掃描「空白但有樣式」的 bbox 格數上限（#200、#201、ADR-0048 §4）。
 ///
@@ -103,6 +107,7 @@ impl Source for XlsxSource {
                         style: CellStyle {
                             fill: None,
                             font_colour: None,
+                            alignment: None,
                         },
                     },
                     // 無公式（含空公式字串）且無值：空白 `<c>`，不進模型。
@@ -113,6 +118,7 @@ impl Source for XlsxSource {
                         style: CellStyle {
                             fill: None,
                             font_colour: None,
+                            alignment: None,
                         },
                     },
                 };
@@ -156,7 +162,7 @@ fn collect_styles(read: impl FnOnce() -> Result<StyleRange, XlsxError>) -> Resul
     }
 }
 
-/// 把樣式範圍裡的純色填滿與字色套到已載入的格（#200、#201）。
+/// 把樣式範圍裡的純色填滿、字色與水平對齊套到已載入的格（#200、#201、ADR-0060）。
 ///
 /// - 值格：逐格用 [`StyleRange::get`]（O(log runs)），不展開 bbox。
 /// - 空白格：只有這裡走 [`StyleRange::cells`] 的 bbox 掃描，達
@@ -181,12 +187,14 @@ fn apply_styles(
         let style = range.get((row as u32, col as u32));
         let fill = fill_at(style);
         let font_colour = font_colour_at(style, default_font);
-        if fill.is_none() && font_colour.is_none() {
+        let alignment = align_at(style);
+        if fill.is_none() && font_colour.is_none() && alignment.is_none() {
             continue;
         }
         let mut cell = worksheet.get(row, col);
         cell.style.fill = fill;
         cell.style.font_colour = font_colour;
+        cell.style.alignment = alignment;
         let _ = worksheet.set(row, col, cell);
     }
 
@@ -197,7 +205,8 @@ fn apply_styles(
         }
         let fill = fill_at(Some(style));
         let font_colour = font_colour_at(Some(style), default_font);
-        if fill.is_none() && font_colour.is_none() {
+        let alignment = align_at(Some(style));
+        if fill.is_none() && font_colour.is_none() && alignment.is_none() {
             continue;
         }
         let (row, col) = (row as usize, col as usize);
@@ -209,7 +218,11 @@ fn apply_styles(
             row,
             col,
             Cell {
-                style: CellStyle { fill, font_colour },
+                style: CellStyle {
+                    fill,
+                    font_colour,
+                    alignment,
+                },
                 ..Cell::default()
             },
         );
@@ -226,6 +239,21 @@ fn fill_at(style: Option<&Style>) -> Option<Fill> {
     Some(Fill::from_rgb(
         (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue),
     ))
+}
+
+/// calamine 的水平對齊 → 模型 [`Align`]（ADR-0060 §2、§4）。
+///
+/// 只收三個明確值；`General` 一律是未設定，`justify`／`distributed`／`fill`／
+/// `centerContinuous` 也不收（存回會失去，由來源揭露的「其他樣式不保留」
+/// 涵蓋）。垂直對齊與 `wrap_text` 不讀：後者是本專案的檢視狀態，不是檔案
+/// 內容。
+fn align_at(style: Option<&Style>) -> Option<Align> {
+    match style?.alignment.as_ref()?.horizontal {
+        HorizontalAlignment::Left => Some(Align::Left),
+        HorizontalAlignment::Center => Some(Align::Center),
+        HorizontalAlignment::Right => Some(Align::Right),
+        _ => None,
+    }
 }
 
 /// calamine 的字型顏色 → 模型 [`FontColour`]：theme／indexed／tint 已由

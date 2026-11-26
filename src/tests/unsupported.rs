@@ -40,6 +40,7 @@ fn write_cached_formula(name: &str, formula: &str, cached: Value) -> PathBuf {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         )
@@ -136,6 +137,7 @@ fn the_tickets_literal_formula_flips_when_its_source_changes() {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         )
@@ -183,6 +185,7 @@ fn whole_workbook_recalc_lists_deduped_names_up_to_three_in_one_message() {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         );
@@ -238,6 +241,7 @@ fn name_errors_from_passthrough_and_literal_are_not_reported_as_unsupported() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -252,6 +256,7 @@ fn name_errors_from_passthrough_and_literal_are_not_reported_as_unsupported() {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         );
@@ -319,6 +324,7 @@ fn a_range_edit_keeps_the_dependent_disclosure_in_the_status_line() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -359,6 +365,7 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );
@@ -371,6 +378,7 @@ fn a_row_insert_discloses_a_formula_shifted_onto_an_error_cell() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );

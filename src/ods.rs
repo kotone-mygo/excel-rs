@@ -75,6 +75,7 @@ impl Source for OdsSource {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             );

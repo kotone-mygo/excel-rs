@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use rust_xlsxwriter::{
-    Color, ExcelDateTime, Format, Formula as XlsxFormula, Workbook as XlsxWorkbook,
+    Color, ExcelDateTime, Format, FormatAlign, Formula as XlsxFormula, Workbook as XlsxWorkbook,
 };
 
 use crate::csv::CsvLimits;
@@ -544,7 +544,8 @@ fn save_xlsx(workbook: &Workbook, path: &Path) -> Result<(), IoError> {
     Ok(())
 }
 
-/// 一個 xlsx style 的快取鍵：填色、字色、日期格式與自動換行（#200、#201）。
+/// 一個 xlsx style 的快取鍵：填色、字色、水平對齊、日期格式與自動換行
+/// （#200、#201、ADR-0060）。
 ///
 /// `fill`／`font_colour` 用 `Option<u32>` 是為了區分「沒有顏色」與黑色
 /// `#000000`。
@@ -554,19 +555,21 @@ struct FormatKey {
     fill: Option<u32>,
     /// `0xRRGGBB`；`None` 表示沒有明設字色。
     font_colour: Option<u32>,
+    /// 水平對齊；`None` 表示未設定（不寫 `horizontal`）。
+    align: Option<crate::model::Align>,
     /// 需要 `yyyy-mm-dd` 的數字格式。
     date: bool,
     /// 需要自動換行。
     wrap: bool,
 }
 
-/// 取（或建立）一個 xlsx `Format`：填色、字色、日期格式與自動換行。
+/// 取（或建立）一個 xlsx `Format`：填色、字色、水平對齊、日期格式與自動換行。
 ///
 /// 同組合的格共用同一個 style。填色只寫 background，讓 `rust_xlsxwriter`
 /// 正規化 成 solid + fgColor（Excel 的 solid 反轉，不可同時設 foreground 與
-/// background；ADR-0048 §5）；字色是 `set_font_color`，兩者互不衝突。日期與
-/// 換行必須在同一個 `Format` 上，因為新的 `Format::new()` 會丟掉 numFmt
-/// （ADR-0049 §5）。
+/// background；ADR-0048 §5）；字色是 `set_font_color`；對齊是 `set_align`
+/// （ADR-0060 §5）。日期與換行必須在同一個 `Format` 上，因為新的
+/// `Format::new()` 會丟掉 numFmt（ADR-0049 §5）。
 fn xlsx_format(
     formats: &mut HashMap<FormatKey, Format>,
     style: crate::model::CellStyle,
@@ -576,6 +579,7 @@ fn xlsx_format(
     let key = FormatKey {
         fill: style.fill.map(crate::model::Fill::rgb),
         font_colour: style.font_colour.map(crate::model::FontColour::rgb),
+        align: style.alignment,
         date,
         wrap,
     };
@@ -587,6 +591,13 @@ fn xlsx_format(
         if let Some(font_colour) = style.font_colour {
             format = format.set_font_color(Color::RGB(font_colour.rgb()));
         }
+        if let Some(align) = style.alignment {
+            format = format.set_align(match align {
+                crate::model::Align::Left => FormatAlign::Left,
+                crate::model::Align::Center => FormatAlign::Center,
+                crate::model::Align::Right => FormatAlign::Right,
+            });
+        }
         if date {
             format = format.set_num_format("yyyy-mm-dd");
         }
@@ -597,7 +608,7 @@ fn xlsx_format(
     })
 }
 
-/// 這格需要 Format 嗎（填色或字色）？沒有樣式的格走無格式的寫法。
+/// 這格需要 Format 嗎（填色、字色或對齊）？沒有樣式的格走無格式的寫法。
 fn has_style(cell: &crate::model::Cell) -> bool {
     !cell.style.is_default()
 }
@@ -788,7 +799,7 @@ mod tests {
     use crate::encoding::{FileEncoding, LineEnding};
     use crate::load::{LoadSummary, Loaded};
     use crate::model::{
-        Cell, CellError, CellStyle, Fill, FontColour, MAX_MERGED_AREA, MergeRect, Value,
+        Align, Cell, CellError, CellStyle, Fill, FontColour, MAX_MERGED_AREA, MergeRect, Value,
     };
     use crate::test_support::{
         TempDir, cell_xml, cleanup_csv_fixture, committed_fixture, instant, set_mtime, sheet_xml,
@@ -1226,6 +1237,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         )
@@ -1242,6 +1254,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         )
@@ -1255,6 +1268,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         )
@@ -1505,6 +1519,7 @@ mod tests {
             style: CellStyle {
                 font_colour: None,
                 fill: Some(Fill::from_rgb(0xFFEB9C)),
+                alignment: None,
             },
             ..Cell::default()
         };
@@ -1541,6 +1556,7 @@ mod tests {
             style: CellStyle {
                 font_colour: None,
                 fill: Some(Fill::from_rgb(0xFFC7CE)),
+                alignment: None,
             },
             ..Cell::from_input("2024-02-29")
         };
@@ -1549,6 +1565,7 @@ mod tests {
             style: CellStyle {
                 font_colour: None,
                 fill: Some(Fill::from_rgb(0xBDD7EE)),
+                alignment: None,
             },
             ..Cell::from_input("a\nb")
         };
@@ -1557,6 +1574,7 @@ mod tests {
             style: CellStyle {
                 font_colour: None,
                 fill: Some(Fill::from_rgb(0xC6EFCE)),
+                alignment: None,
             },
             ..Cell::default()
         };
@@ -1617,9 +1635,9 @@ mod tests {
     }
 
     #[test]
-    fn xlsx_format_cache_distinguishes_fill_font_date_and_wrap() {
-        // #201：填色、字色、日期與換行是四個獨立維度；同組合共用一個 Format，
-        // 不同組合不得共用（`Format::new()` 會丟掉 numFmt）。
+    fn xlsx_format_cache_distinguishes_fill_font_align_date_and_wrap() {
+        // #201／ADR-0060 §5：填色、字色、對齊、日期與換行是五個獨立維度；同組合
+        // 共用一個 Format，不同組合不得共用（`Format::new()` 會丟掉 numFmt）。
         let mut formats = HashMap::new();
         let red = FontColour::from_rgb(0xC00000);
         let blue = FontColour::from_rgb(0x0070C0);
@@ -1630,31 +1648,36 @@ mod tests {
             std::ptr::eq(plain, plain_again),
             "the same key reuses a Format"
         );
-        for (fill, font, date, wrap) in [
-            (None, Some(red), false, false),
-            (None, Some(blue), false, false),
-            (Some(Fill::from_rgb(0xFFC7CE)), None, false, false),
-            (None, None, true, false),
-            (None, None, false, true),
+        for (fill, font, align, date, wrap) in [
+            (None, Some(red), None, false, false),
+            (None, Some(blue), None, false, false),
+            (Some(Fill::from_rgb(0xFFC7CE)), None, None, false, false),
+            (None, None, None, true, false),
+            (None, None, None, false, true),
+            (None, None, Some(Align::Center), false, false),
+            (None, None, Some(Align::Right), false, false),
+            (None, None, Some(Align::Left), false, false),
         ] {
             let style = CellStyle {
                 fill,
                 font_colour: font,
+                alignment: align,
             };
             let other = xlsx_format(&mut formats, style, date, wrap) as *const Format;
             assert!(
                 !std::ptr::eq(plain, other),
-                "a different fill/font/date/wrap key gets a different Format"
+                "a different fill/font/align/date/wrap key gets a different Format"
             );
         }
         let red_style = CellStyle {
             fill: None,
             font_colour: Some(red),
+            alignment: None,
         };
         let red_date = xlsx_format(&mut formats, red_style, true, false) as *const Format;
         let red_date_again = xlsx_format(&mut formats, red_style, true, false) as *const Format;
         assert!(std::ptr::eq(red_date, red_date_again));
-        assert_eq!(formats.len(), 7);
+        assert_eq!(formats.len(), 10);
     }
 
     #[test]
@@ -1670,6 +1693,7 @@ mod tests {
                     style: CellStyle {
                         font_colour: None,
                         fill: Some(Fill::from_rgb(0xFFC7CE)),
+                        alignment: None,
                     },
                     ..Cell::from_input("x")
                 },
@@ -1683,6 +1707,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: Some(FontColour::from_rgb(0xC00000)),
+                        alignment: None,
                     },
                     ..Cell::from_input("y")
                 },
@@ -2007,6 +2032,7 @@ mod tests {
                         style: CellStyle {
                             fill: None,
                             font_colour: None,
+                            alignment: None,
                         },
                     },
                 )
@@ -2174,7 +2200,8 @@ mod tests {
                 value: Value::Number(7.0),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             },
             "empty formula text must fall back to the cached value"
@@ -2186,7 +2213,8 @@ mod tests {
                 value: Value::Empty,
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             },
             "a formula-only cell must keep the formula and an empty value"
@@ -2502,6 +2530,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
             Cell {
@@ -2510,6 +2539,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         ];

@@ -95,6 +95,7 @@ impl Source for XlsSource {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             };
@@ -257,7 +258,8 @@ mod tests {
                 value: Value::Number(20.0),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             }
         );
@@ -428,7 +430,8 @@ mod tests {
                 value: Value::Number(20.0),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             },
             "the unparseable formula's cell must keep only its cached value"

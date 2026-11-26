@@ -308,6 +308,7 @@ pub(crate) fn load_formula_cell(
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
     };
@@ -323,6 +324,7 @@ pub(crate) fn load_formula_cell(
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
     };
@@ -338,6 +340,7 @@ pub(crate) fn load_formula_cell(
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         }
     } else {
@@ -348,6 +351,7 @@ pub(crate) fn load_formula_cell(
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         }
     }
@@ -1015,7 +1019,8 @@ mod tests {
                 value: Value::Number(3.0),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             }
         );
@@ -1048,7 +1053,8 @@ mod tests {
                 value: Value::Text("cached".to_string()),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
+                    font_colour: None,
+                    alignment: None
                 },
             },
             "an unparseable formula falls back to the cached value"

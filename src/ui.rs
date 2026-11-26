@@ -660,6 +660,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             let mut style = cell_style(CellStyle {
                 fill: base_style.fill,
                 font_colour: font,
+                alignment: None,
             });
             // #200／#201：提示不得抹掉填色或字色；有樣式（填色或字色）的格
             // 改用屬性提示，前景仍是格自己的字色／自動前景。沒有樣式的格維持
@@ -1574,8 +1575,9 @@ mod tests {
 
     #[test]
     fn help_total_lines_counts_groups_entries_and_blank_separators() {
-        // 8 群 + 101 條 + 7 個群間空行；圖例與 footer 不計（#199、#200、#202、#206）。
-        assert_eq!(help_total_lines(), 116);
+        // 8 群 + 102 條 + 7 個群間空行；圖例與 footer 不計
+        // （#199、#200、#202、#206、ADR-0060）。
+        assert_eq!(help_total_lines(), 117);
     }
 
     #[test]

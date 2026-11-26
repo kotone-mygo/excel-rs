@@ -302,6 +302,7 @@ fn number_overflow_refuses_the_whole_fill() {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         },
     );

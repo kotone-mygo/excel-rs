@@ -232,7 +232,34 @@ impl fmt::Display for FontColour {
     }
 }
 
-/// 儲存格的樣式：填色與字色，兩者都是檔案內容（ADR-0048、ADR-0049）。
+/// 水平對齊：一格文字在該格（合併時整個區域）寬度內的左右位置（ADR-0060）。
+///
+/// `CellStyle::alignment` 的 `None` 表示未設定：畫面靠左，但在檔案裡與明設
+/// [`Align::Left`] 不同——Excel 的預設是 general（文字靠左、數字靠右），明設
+/// `left` 會讓數字也靠左（ADR-0060 §2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Align {
+    /// 靠左：`horizontal="left"`。
+    Left,
+    /// 置中：`horizontal="center"`。
+    Center,
+    /// 靠右：`horizontal="right"`。
+    Right,
+}
+
+impl Align {
+    /// 狀態訊息與測試用的說法。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "靠左",
+            Self::Center => "置中",
+            Self::Right => "靠右",
+        }
+    }
+}
+
+/// 儲存格的樣式：填色、字色與水平對齊，三者都是檔案內容
+/// （ADR-0048、ADR-0049、ADR-0060）。
 ///
 /// 樣式維度收在同一個型別裡，`Cell` 只有一欄（ADR-0060 §1）；`is_default` 是
 /// 「這一格沒有樣式」的唯一判定，`Worksheet::set` 據此刪鍵、
@@ -243,12 +270,14 @@ pub struct CellStyle {
     pub fill: Option<Fill>,
     /// 字色；`None` 表示自動前景。
     pub font_colour: Option<FontColour>,
+    /// 水平對齊；`None` 表示未設定（畫面靠左，檔案不寫 `horizontal`）。
+    pub alignment: Option<Align>,
 }
 
 impl CellStyle {
-    /// 每個樣式維度都是預設值（沒有填色、沒有字色）。
+    /// 每個樣式維度都是預設值（沒有填色、沒有字色、沒有對齊）。
     pub fn is_default(&self) -> bool {
-        self.fill.is_none() && self.font_colour.is_none()
+        self.fill.is_none() && self.font_colour.is_none() && self.alignment.is_none()
     }
 }
 
@@ -296,6 +325,7 @@ impl Cell {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         }
     }
@@ -329,6 +359,7 @@ impl Cell {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
         }
@@ -342,6 +373,7 @@ impl Cell {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
         }
@@ -352,6 +384,7 @@ impl Cell {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
         }
@@ -368,6 +401,7 @@ impl Cell {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
         }
@@ -378,6 +412,7 @@ impl Cell {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
         }
@@ -2116,6 +2151,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
         // 0-based 第 1,048,576 列／第 16,384 欄起拒絕。
@@ -2218,6 +2254,7 @@ mod tests {
             style: CellStyle {
                 fill: Some(fill),
                 font_colour: None,
+                alignment: None,
             },
         };
         assert!(!tinted.is_default(), "空值有填色不是預設格");
@@ -2259,6 +2296,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: Some(colour),
+                alignment: None,
             },
         };
         assert!(!coloured.is_default(), "空值有字色不是預設格");
@@ -2292,6 +2330,7 @@ mod tests {
             style: CellStyle {
                 fill: Some(Fill::from_rgb(0x00FF00)),
                 font_colour: None,
+                alignment: None,
             },
         };
         assert_eq!(cell.editable_text(), "'42");
@@ -2329,8 +2368,9 @@ mod tests {
                 value: Value::Text("hello".to_string()),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
-                },
+                    font_colour: None,
+                    alignment: None
+                }
             }
         );
         assert_eq!(
@@ -2340,8 +2380,9 @@ mod tests {
                 value: Value::Number(42.0),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
-                },
+                    font_colour: None,
+                    alignment: None
+                }
             }
         );
         assert_eq!(
@@ -2351,8 +2392,9 @@ mod tests {
                 value: Value::Number(3.14),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
-                },
+                    font_colour: None,
+                    alignment: None
+                }
             }
         );
         assert_eq!(
@@ -2362,8 +2404,9 @@ mod tests {
                 value: Value::Bool(true),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
-                },
+                    font_colour: None,
+                    alignment: None
+                }
             }
         );
         assert_eq!(
@@ -2373,8 +2416,9 @@ mod tests {
                 value: Value::Bool(false),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
-                },
+                    font_colour: None,
+                    alignment: None
+                }
             }
         );
         assert_eq!(
@@ -2384,8 +2428,9 @@ mod tests {
                 value: Value::Date("2024-01-02".to_string()),
                 style: CellStyle {
                     fill: None,
-                    font_colour: None
-                },
+                    font_colour: None,
+                    alignment: None
+                }
             }
         );
         assert_eq!(Cell::from_input(""), Cell::default());
@@ -2428,8 +2473,9 @@ mod tests {
                     value: Value::Text(s.to_string()),
                     style: CellStyle {
                         fill: None,
-                        font_colour: None
-                    },
+                        font_colour: None,
+                        alignment: None
+                    }
                 },
                 "{s:?} must stay Text with LF"
             );
@@ -2462,8 +2508,9 @@ mod tests {
                     value: Value::Text(want.to_string()),
                     style: CellStyle {
                         fill: None,
-                        font_colour: None
-                    },
+                        font_colour: None,
+                        alignment: None
+                    }
                 },
                 "{input:?} must keep the post-quote content as verbatim text"
             );
@@ -2514,8 +2561,9 @@ mod tests {
                     value: Value::Text(field.to_string()),
                     style: CellStyle {
                         fill: None,
-                        font_colour: None
-                    },
+                        font_colour: None,
+                        alignment: None
+                    }
                 },
                 "field {field:?} must stay verbatim text"
             );
@@ -2547,8 +2595,9 @@ mod tests {
                     value: Value::Text(field.to_string()),
                     style: CellStyle {
                         fill: None,
-                        font_colour: None
-                    },
+                        font_colour: None,
+                        alignment: None
+                    }
                 },
                 "field {field:?} must stay verbatim text"
             );
@@ -2576,8 +2625,9 @@ mod tests {
                     value: Value::Text(field.to_string()),
                     style: CellStyle {
                         fill: None,
-                        font_colour: None
-                    },
+                        font_colour: None,
+                        alignment: None
+                    }
                 },
                 "field {field:?} must keep its quote"
             );
@@ -2599,6 +2649,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
         assert_eq!(c.editable_text(), "=1+1");
@@ -2608,6 +2659,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
         assert_eq!(c.editable_text(), "42");
@@ -2617,6 +2669,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
         assert_eq!(c.editable_text(), "TRUE");
@@ -2626,6 +2679,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: None,
+                alignment: None,
             },
         };
         assert_eq!(c.editable_text(), "a\nb");
@@ -2650,6 +2704,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
             assert_eq!(cell.editable_text(), want, "{text:?}");
@@ -2661,6 +2716,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             };
             assert_eq!(cell.editable_text(), text, "{text:?} must not quote");
@@ -2906,6 +2962,7 @@ mod tests {
                 style: CellStyle {
                     fill: None,
                     font_colour: None,
+                    alignment: None,
                 },
             },
         )
@@ -3197,6 +3254,7 @@ mod tests {
                 style: CellStyle {
                     font_colour: None,
                     fill: Some(Fill::from_rgb(0xFFEB9C)),
+                    alignment: None,
                 },
                 ..Cell::default()
             },

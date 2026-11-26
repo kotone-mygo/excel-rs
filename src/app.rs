@@ -26,8 +26,8 @@ use crate::marks::{MarkTarget, Marks};
 #[cfg(test)]
 use crate::model::Selection;
 use crate::model::{
-    Address, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Fill, FontColour, Formula,
-    FrozenPanes, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Value, Workbook, Worksheet,
+    Address, Align, Cell as ModelCell, CellError, Clipboard, DEFAULT_COL_WIDTH, Fill, FontColour,
+    Formula, FrozenPanes, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Value, Workbook, Worksheet,
     col_name,
 };
 use crate::overlay::{Before, Outcome, Overlay};
@@ -380,6 +380,9 @@ enum Repeat {
     FillColour { spec: String },
     /// 字色：記原始色彩規格，重播時重新解析並套到目前的選取（#201）。
     FontColour { spec: String },
+    /// 水平對齊：記原始規格（`left`／`center`／`right`／`none`），重播時重新
+    /// 解析並套到目前的選取（ADR-0060）。
+    Align { spec: String },
     /// 範圍編輯：矩形尺寸、插入段與插入側（`Before`＝`i`、`After`＝`a`）。
     ///
     /// 重播以當前格為左上、尺寸夾到表內，並以同一條逐格規則重新求值
@@ -404,7 +407,7 @@ impl Repeat {
     /// 規格，而不是更早的另一個命令。
     fn records_when_noop(&self) -> bool {
         match self {
-            Self::FillColour { .. } | Self::FontColour { .. } => true,
+            Self::FillColour { .. } | Self::FontColour { .. } | Self::Align { .. } => true,
             Self::Cut { .. }
             | Self::Paste { .. }
             | Self::Merge { .. }
@@ -514,84 +517,147 @@ impl SecondKeyAction {
     }
 }
 
-/// `:bg`／`:fg` 共用的樣式維度（#200、#201）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StyleKind {
-    /// 填色（背景）。
-    Fill,
-    /// 字色（文字本身）。
-    Font,
-}
+/// 一個樣式維度要回答的事（ADR-0060 §3）：怎麼解析規格、怎麼寫進格、怎麼查
+/// 有沒有值、怎麼描述、怎麼記重播。命令骨架（足跡、目標展開、全覆蓋格錯誤、
+/// 空目標 no-op、提交）只寫一次，三個維度只給這幾個答案。
+trait StyleDimension: Sized {
+    /// 解析後的樣式值（顏色是 `0xRRGGBB`，對齊是 [`Align`]）。
+    type Value: Copy;
 
-impl StyleKind {
     /// 狀態列與 commit 標籤用的名詞。
-    fn noun(self) -> &'static str {
-        match self {
-            Self::Fill => "填色",
-            Self::Font => "字色",
-        }
-    }
+    const NOUN: &'static str;
 
-    /// 解析這個維度的顏色規格；`None` 代表清除。
-    fn parse(self, spec: &str) -> Result<Option<u32>, String> {
-        match self {
-            Self::Fill => AppState::parse_fill_spec(spec).map(|fill| fill.map(Fill::rgb)),
-            Self::Font => AppState::parse_font_spec(spec).map(|colour| colour.map(FontColour::rgb)),
-        }
-    }
+    /// 解析這個維度的規格；`Ok(None)` 代表清除。
+    fn parse(spec: &str) -> Result<Option<Self::Value>, String>;
 
     /// 這個格有沒有這個維度的明設值。
-    fn has(self, cell: &ModelCell) -> bool {
-        match self {
-            Self::Fill => cell.style.fill.is_some(),
-            Self::Font => cell.style.font_colour.is_some(),
-        }
-    }
+    fn has(cell: &ModelCell) -> bool;
 
     /// 把解析後的值寫進格；`None` 清除這個維度。
-    fn apply(self, cell: &mut ModelCell, rgb: Option<u32>) {
-        match self {
-            Self::Fill => cell.style.fill = rgb.map(Fill::from_rgb),
-            Self::Font => cell.style.font_colour = rgb.map(FontColour::from_rgb),
-        }
-    }
+    fn apply(cell: &mut ModelCell, value: Option<Self::Value>);
 
     /// 設定成功的狀態列文字。
-    fn set_status(self, a1: &str) -> String {
-        match self {
-            Self::Fill => format!("已填色 {a1}"),
-            Self::Font => format!("已設字色 {a1}"),
-        }
-    }
+    fn set_status(a1: &str, value: Self::Value) -> String;
 
     /// 清除成功的狀態列文字。
-    fn cleared_status(self, a1: &str) -> String {
-        format!("已清除{} {a1}", self.noun())
+    fn cleared_status(a1: &str) -> String {
+        format!("已清除{} {a1}", Self::NOUN)
     }
 
-    /// 裸命令的報告：明設值（`#RRGGBB`）或未設定時的說法。
-    fn describe(self, cell: &ModelCell) -> String {
-        match self {
-            Self::Fill => match cell.style.fill {
-                Some(fill) => fill.to_string(),
-                None => "無填色".to_string(),
-            },
-            Self::Font => match cell.style.font_colour {
-                Some(colour) => colour.to_string(),
-                None => "自動".to_string(),
-            },
+    /// 裸命令的報告：明設值或未設定時的說法。
+    fn describe(cell: &ModelCell) -> String;
+
+    /// 這個樣式命令的重複形式；no-op 是否也記由 `records_when_noop` 決定。
+    fn repeat(spec: &str) -> Repeat;
+}
+
+/// 填色維度（#200、ADR-0048）。
+struct FillDim;
+
+impl StyleDimension for FillDim {
+    type Value = u32;
+    const NOUN: &'static str = "填色";
+
+    fn parse(spec: &str) -> Result<Option<u32>, String> {
+        AppState::parse_fill_spec(spec).map(|fill| fill.map(Fill::rgb))
+    }
+
+    fn has(cell: &ModelCell) -> bool {
+        cell.style.fill.is_some()
+    }
+
+    fn apply(cell: &mut ModelCell, value: Option<u32>) {
+        cell.style.fill = value.map(Fill::from_rgb);
+    }
+
+    fn set_status(a1: &str, _value: u32) -> String {
+        format!("已填色 {a1}")
+    }
+
+    fn describe(cell: &ModelCell) -> String {
+        match cell.style.fill {
+            Some(fill) => fill.to_string(),
+            None => "無填色".to_string(),
         }
     }
 
-    /// 這個樣式命令的重複形式；no-op 是否也記由 `records_when_noop` 決定。
-    fn repeat(self, spec: &str) -> Repeat {
-        match self {
-            Self::Fill => Repeat::FillColour {
-                spec: spec.to_string(),
-            },
-            Self::Font => Repeat::FontColour {
-                spec: spec.to_string(),
-            },
+    fn repeat(spec: &str) -> Repeat {
+        Repeat::FillColour {
+            spec: spec.to_string(),
+        }
+    }
+}
+
+/// 字色維度（#201、ADR-0049）。
+struct FontDim;
+
+impl StyleDimension for FontDim {
+    type Value = u32;
+    const NOUN: &'static str = "字色";
+
+    fn parse(spec: &str) -> Result<Option<u32>, String> {
+        AppState::parse_font_spec(spec).map(|colour| colour.map(FontColour::rgb))
+    }
+
+    fn has(cell: &ModelCell) -> bool {
+        cell.style.font_colour.is_some()
+    }
+
+    fn apply(cell: &mut ModelCell, value: Option<u32>) {
+        cell.style.font_colour = value.map(FontColour::from_rgb);
+    }
+
+    fn set_status(a1: &str, _value: u32) -> String {
+        format!("已設字色 {a1}")
+    }
+
+    fn describe(cell: &ModelCell) -> String {
+        match cell.style.font_colour {
+            Some(colour) => colour.to_string(),
+            None => "自動".to_string(),
+        }
+    }
+
+    fn repeat(spec: &str) -> Repeat {
+        Repeat::FontColour {
+            spec: spec.to_string(),
+        }
+    }
+}
+
+/// 水平對齊維度（ADR-0060）。
+struct AlignDim;
+
+impl StyleDimension for AlignDim {
+    type Value = Align;
+    const NOUN: &'static str = "對齊";
+
+    fn parse(spec: &str) -> Result<Option<Align>, String> {
+        AppState::parse_align_spec(spec)
+    }
+
+    fn has(cell: &ModelCell) -> bool {
+        cell.style.alignment.is_some()
+    }
+
+    fn apply(cell: &mut ModelCell, value: Option<Align>) {
+        cell.style.alignment = value;
+    }
+
+    fn set_status(a1: &str, value: Align) -> String {
+        format!("已{} {a1}", value.label())
+    }
+
+    fn describe(cell: &ModelCell) -> String {
+        match cell.style.alignment {
+            Some(align) => align.label().to_string(),
+            None => "未設定".to_string(),
+        }
+    }
+
+    fn repeat(spec: &str) -> Repeat {
+        Repeat::Align {
+            spec: spec.to_string(),
         }
     }
 }
@@ -1326,6 +1392,12 @@ impl AppState {
     #[cfg(test)]
     pub fn cell_fill(&self, row: usize, col: usize) -> Option<crate::model::Fill> {
         self.cell(row, col).style.fill
+    }
+
+    /// 作用中工作表格的水平對齊（測試查詢；未設定回 `None`）。
+    #[cfg(test)]
+    pub fn cell_alignment(&self, row: usize, col: usize) -> Option<crate::model::Align> {
+        self.cell(row, col).style.alignment
     }
 
     /// 作用中工作表格的字色（測試查詢；未設定回 `None`）。
@@ -2282,43 +2354,53 @@ impl AppState {
         Self::parse_colour_spec(spec, &Self::FONT_COLORS).map(|rgb| rgb.map(FontColour::from_rgb))
     }
 
-    /// 命令列 `:bg <spec>`：把選取足跡塗上填色，`none` 清除（#200、ADR-0048）。
-    ///
-    /// 目標是 `bounds`（`:bg`／`:fg` 從 Visual 進入時的命令列快照），沒有快照
-    /// 時用 [`AppState::selection_footprint`]：視覺選取或游標格，兩者都已併入
-    /// 相交的合併區域。合併的覆蓋格略過，因此合併區域只由錨點上色。`spec`
-    /// 為 `None` 時只報告游標格目前的樣式，不改動。回傳這次提交；重播的
-    /// 記錄由入口決定（ADR-0056）。
-    ///
-    /// 失敗（未知顏色、格式錯、目標全為覆蓋格）在提交接縫之前返回：不動
-    /// 任何格、不入歷史、不動選取。
-    fn exec_bg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>) -> Option<Commit> {
-        self.exec_style(StyleKind::Fill, spec, bounds)
+    /// 解析 `:align` 的規格（ADR-0060）：`left`／`center`／`right`／`none`。
+    fn parse_align_spec(spec: &str) -> Result<Option<Align>, String> {
+        if spec.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        let align = if spec.eq_ignore_ascii_case("left") {
+            Align::Left
+        } else if spec.eq_ignore_ascii_case("center") {
+            Align::Center
+        } else if spec.eq_ignore_ascii_case("right") {
+            Align::Right
+        } else {
+            return Err(format!("未知對齊：{spec}"));
+        };
+        Ok(Some(align))
     }
 
-    /// 命令列 `:fg <spec>`：把選取足跡設上字色，`none` 回自動前景（#201）。
+    /// 一個樣式命令的入口（`:bg`／`:fg`／`:align`）：裸命令只報告游標格，
+    /// 帶規格才提交並記重播（ADR-0060 §3）。
     ///
-    /// 目標、覆蓋格與失敗規則與 `:bg` 相同；字色規格另有九色色名表。
-    fn exec_fg(&mut self, spec: Option<&str>, bounds: Option<MergeRect>) -> Option<Commit> {
-        self.exec_style(StyleKind::Font, spec, bounds)
+    /// `bounds` 是 `:` 從 Visual 進入時的命令列快照；`None` 時用
+    /// [`AppState::selection_footprint`]。
+    fn run_style_command<D: StyleDimension>(&mut self, rest: &str, bounds: Option<MergeRect>) {
+        if rest.is_empty() {
+            self.report_cursor_style::<D>();
+            return;
+        }
+        if let Some(committed) = self.exec_dimension::<D>(Some(rest), bounds) {
+            self.record(Some(D::repeat(rest)), committed);
+        }
     }
 
-    /// `:bg`／`:fg` 共用的套用路徑：解析、求目標與提交（#200、#201）。
+    /// 樣式命令的套用路徑：解析、求目標與提交（#200、#201、ADR-0060）。
     ///
-    /// 回傳這次提交；`None` 表示命令沒有嘗試變更（裸命令只報告、解析失敗
-    /// 或目標全為覆蓋格），入口因此不記錄重播（ADR-0056）。
-    fn exec_style(
+    /// 回傳這次提交；`None` 表示命令沒有嘗試變更（裸命令只報告、解析失敗或
+    /// 目標全為覆蓋格），入口因此不記錄重播（ADR-0056）。
+    fn exec_dimension<D: StyleDimension>(
         &mut self,
-        kind: StyleKind,
         spec: Option<&str>,
         bounds: Option<MergeRect>,
     ) -> Option<Commit> {
         let Some(spec) = spec else {
-            self.report_cursor_style(kind);
+            self.report_cursor_style::<D>();
             return None;
         };
-        let colour = match kind.parse(spec) {
-            Ok(colour) => colour,
+        let value = match D::parse(spec) {
+            Ok(value) => value,
             Err(message) => {
                 self.report_error(message);
                 return None;
@@ -2335,17 +2417,18 @@ impl AppState {
         };
         let targets: Vec<(usize, usize)> = {
             let sheet = &self.workbook().sheets[self.sheet()];
-            match colour {
+            match value {
                 // 設定要逐格寫入整個矩形；覆蓋格沒有自己的內容，合併區域由
-                // 錨點上色。
+                // 錨點設定。
                 Some(_) => (top..=bottom)
                     .flat_map(|row| (left..=right).map(move |col| (row, col)))
                     .filter(|&(row, col)| !sheet.is_covered(row, col))
                     .collect(),
-                // 清除只走稀疏格：成本與有樣式的格數成正比，不隨選取面積展開。
+                // 清除只走稀疏格：成本與有這個樣式的格數成正比，不隨選取面積
+                // 展開。
                 None => sheet
                     .cells_in(top, left, bottom, right)
-                    .filter(|((row, col), cell)| kind.has(cell) && !sheet.is_covered(*row, *col))
+                    .filter(|((row, col), cell)| D::has(cell) && !sheet.is_covered(*row, *col))
                     .map(|(position, _)| position)
                     .collect(),
             }
@@ -2353,28 +2436,28 @@ impl AppState {
         if targets.is_empty() {
             // 覆蓋格沒有自己的內容。正常路徑的足跡會把相交的合併區域整區併入
             // （含錨點），所以這裡只是防禦性判定：真的整塊都在覆蓋格裡時，
-            // 設定沒有目標可上色；清除則本來就是 no-op。ADR-0049 §2：只有
+            // 設定沒有目標可設；清除則本來就是 no-op。ADR-0049 §2：只有
             // 「設定」在目標全為覆蓋格時是錯誤，清除且沒有樣式可清是成功。
-            if colour.is_some() {
-                self.report_error(format!("{}目標都是合併覆蓋格", kind.noun()));
+            if value.is_some() {
+                self.report_error(format!("{}目標都是合併覆蓋格", D::NOUN));
                 return None;
             }
             // 沒有樣式可清：成功但不提交、不入歷史；`.` 仍可重播這個清除
             // 命令（交回空提交，入口依 `records_when_noop` 記錄；ADR-0056）。
             self.exit_visual();
             self.mode = Mode::Normal;
-            self.set_status(kind.cleared_status(&a1));
+            self.set_status(D::cleared_status(&a1));
             return Some(Commit::default());
         }
         let sheet = self.sheet();
-        let status = match colour {
-            Some(_) => kind.set_status(&a1),
-            None => kind.cleared_status(&a1),
+        let status = match value {
+            Some(value) => D::set_status(&a1, value),
+            None => D::cleared_status(&a1),
         };
-        let committed = self.commit(kind.noun(), Report::None, move |state| {
+        let committed = self.commit(D::NOUN, Report::None, move |state| {
             for (row, col) in targets {
                 let mut cell = state.workbook().sheets[sheet].get(row, col);
-                kind.apply(&mut cell, colour);
+                D::apply(&mut cell, value);
                 state.document.workbook_mut().sheets[sheet]
                     .set(row, col, cell)
                     .map_err(|error| error.to_string())?;
@@ -2384,17 +2467,17 @@ impl AppState {
             state.set_status(status);
             Ok(())
         });
-        // #200／#201：成功即記重播，no-op（目標已是同色）也算——否則 `.` 會
+        // #200／#201：成功即記重播，no-op（目標已是同值）也算——否則 `.` 會
         // 重播更早的另一個動作；記錄由入口依 `Repeat::records_when_noop` 決定
         // （ADR-0056）。ADR-0017 的「重播命令，不重播效果」不變。
         Some(committed)
     }
 
-    /// 裸 `:bg`／`:fg`：報告游標格目前的樣式（#200、#201）。
+    /// 裸樣式命令：報告游標格目前的樣式（#200、#201、ADR-0060）。
     ///
     /// 游標在有樣式的合併區域裡時報錨點的樣式，因為畫面整區顯示的就是錨點
     /// 的樣式。
-    fn report_cursor_style(&mut self, kind: StyleKind) {
+    fn report_cursor_style<D: StyleDimension>(&mut self) {
         let (row, col) = (self.cursor_row, self.cursor_col);
         let cell = {
             let sheet = &self.workbook().sheets[self.sheet()];
@@ -2404,7 +2487,7 @@ impl AppState {
             }
         };
         let addr = Address::new(self.sheet(), row, col).to_a1();
-        self.set_status(format!("{addr}：{}", kind.describe(&cell)));
+        self.set_status(format!("{addr}：{}", D::describe(&cell)));
     }
 
     /// 命令列 `:merge`：Visual（命令輸入前的選取）才合併；Normal 拒絕（#170）。
@@ -3359,10 +3442,13 @@ impl AppState {
             }
             Repeat::Edit(edit) => self.repeat_edit(&edit),
             Repeat::FillColour { spec } => {
-                self.exec_bg(Some(&spec), None);
+                self.exec_dimension::<FillDim>(Some(&spec), None);
             }
             Repeat::FontColour { spec } => {
-                self.exec_fg(Some(&spec), None);
+                self.exec_dimension::<FontDim>(Some(&spec), None);
+            }
+            Repeat::Align { spec } => {
+                self.exec_dimension::<AlignDim>(Some(&spec), None);
             }
             Repeat::RangeEdit {
                 rows,
@@ -3838,10 +3924,9 @@ impl AppState {
     /// 路徑本來就在 Normal，收尾為 no-op。失敗時活頁簿不變、編輯器保留。
     fn commit_cell(&mut self, mut cell: ModelCell, drow: isize, dcol: isize) -> Commit {
         let old = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
-        // #200／#201：填色與字色不是編輯器的輸入；重建既有格時帶上原樣式，
-        // `s` 清空內容或輸入新值都不會把樣式洗掉。
-        cell.style.fill = old.style.fill;
-        cell.style.font_colour = old.style.font_colour;
+        // #200／#201／ADR-0060：樣式不是編輯器的輸入；重建既有格時整組帶上
+        // 原樣式，`s` 清空內容或輸入新值都不會把填色、字色或對齊洗掉。
+        cell.style = old.style;
         let changed = old != cell;
         // 同公式原文＝no-op：接縫保證快取值已是最新，重輸同式不可能改變檔案
         // 內容，因此不重算、不入棧、不標未存檔（ADR-0013）。
@@ -3901,9 +3986,9 @@ impl AppState {
                 let base = old.editable_text();
                 let composed = compose(&base, inserted, insert_before);
                 let mut cell = ModelCell::from_input(&composed);
-                // #200／#201：範圍編輯只重建內容，填色與字色跟著目標格留下。
-                cell.style.fill = old.style.fill;
-                cell.style.font_colour = old.style.font_colour;
+                // #200／#201／ADR-0060：範圍編輯只重建內容，整組樣式跟著目標
+                // 格留下。
+                cell.style = old.style;
                 let same_formula = old.formula.is_some() && old.formula == cell.formula;
                 if old == cell || same_formula {
                     continue;
@@ -4832,19 +4917,20 @@ impl AppState {
                 });
                 command == ColonCommand::WriteQuit && edge == SaveEdge::Wrote
             }
-            ColonCommand::Background | ColonCommand::Foreground => {
-                // #200／#201：裸命令只報告游標格樣式；帶參數才提交。`:`
-                // 從 Visual 進入時選取已退、矩形記在 `cmdline_bounds`。
-                let kind = if command == ColonCommand::Background {
-                    StyleKind::Fill
-                } else {
-                    StyleKind::Font
-                };
-                if rest.is_empty() {
-                    self.exec_style(kind, None, cmdline_bounds);
-                } else if let Some(committed) = self.exec_style(kind, Some(&rest), cmdline_bounds) {
-                    self.record(Some(kind.repeat(&rest)), committed);
-                }
+            ColonCommand::Background => {
+                // #200：裸命令只報告游標格樣式；帶參數才提交。`:` 從 Visual
+                // 進入時選取已退、矩形記在 `cmdline_bounds`。
+                self.run_style_command::<FillDim>(&rest, cmdline_bounds);
+                false
+            }
+            ColonCommand::Foreground => {
+                // #201：同 `:bg`，字色規格另有九色色名表。
+                self.run_style_command::<FontDim>(&rest, cmdline_bounds);
+                false
+            }
+            ColonCommand::Align => {
+                // ADR-0060：`left`／`center`／`right`／`none`。
+                self.run_style_command::<AlignDim>(&rest, cmdline_bounds);
                 false
             }
             ColonCommand::Freeze => {

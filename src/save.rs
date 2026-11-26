@@ -73,9 +73,10 @@ pub(crate) enum SaveDisclosure {
     Content(Loss),
 }
 
-/// CSV 寫出會丟掉的事實（#192、#200、#201）：只有作用中工作表會寫出，公式
-/// 變成值，合併、填色與字色不承載。保留計數而不是句子——文案與 100 欄預算
-/// 留在 `app`（ADR-0042 §5、ADR-0037、ADR-0048、ADR-0049）。
+/// CSV 寫出會丟掉的事實（#192、#200、#201、ADR-0060）：只有作用中工作表會
+/// 寫出，公式變成值，合併、填色、字色與水平對齊不承載。保留計數而不是句
+/// 子——文案與 100 欄預算留在 `app`（ADR-0042 §5、ADR-0037、ADR-0048、
+/// ADR-0049）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Loss {
     /// 作用中工作表的公式格數。
@@ -88,6 +89,8 @@ pub(crate) struct Loss {
     pub(crate) fills: usize,
     /// 作用中工作表有明設字色的格數（含沒有值的格）。
     pub(crate) font_colours: usize,
+    /// 作用中工作表有明設對齊的格數（含沒有值的格）。
+    pub(crate) alignments: usize,
 }
 
 impl Loss {
@@ -114,12 +117,19 @@ impl Loss {
                 .filter(|(_, cell)| cell.style.font_colour.is_some())
                 .count()
         });
+        let alignments = sheet.map_or(0, |sheet| {
+            sheet
+                .iter_cells()
+                .filter(|(_, cell)| cell.style.alignment.is_some())
+                .count()
+        });
         Self {
             formulas,
             other_sheets,
             merged,
             fills,
             font_colours,
+            alignments,
         }
     }
 
@@ -130,6 +140,7 @@ impl Loss {
             && !self.merged
             && self.fills == 0
             && self.font_colours == 0
+            && self.alignments == 0
     }
 }
 
@@ -386,6 +397,7 @@ mod tests {
                         style: CellStyle {
                             fill: None,
                             font_colour: None,
+                            alignment: None,
                         },
                     },
                 )
@@ -506,6 +518,7 @@ mod tests {
                 merged: true,
                 fills: 0,
                 font_colours: 0,
+                alignments: 0,
             }
         );
         assert!(
@@ -713,6 +726,7 @@ mod tests {
                     style: CellStyle {
                         fill: None,
                         font_colour: None,
+                        alignment: None,
                     },
                 },
             )
@@ -732,6 +746,7 @@ mod tests {
                 merged: true,
                 fills: 0,
                 font_colours: 0,
+                alignments: 0,
             }
         );
 
@@ -746,6 +761,7 @@ mod tests {
                 merged: false,
                 fills: 0,
                 font_colours: 0,
+                alignments: 0,
             },
             "the second sheet's own facts are counted, the first sheet's are not"
         );
@@ -761,6 +777,7 @@ mod tests {
             style: CellStyle {
                 font_colour: None,
                 fill: Some(crate::model::Fill::from_rgb(0xFFEB9C)),
+                alignment: None,
             },
             ..Cell::default()
         };
@@ -779,6 +796,7 @@ mod tests {
             style: CellStyle {
                 font_colour: None,
                 fill: Some(crate::model::Fill::from_rgb(0xC6EFCE)),
+                alignment: None,
             },
             ..Cell::default()
         };
@@ -809,6 +827,7 @@ mod tests {
             style: CellStyle {
                 fill: None,
                 font_colour: Some(crate::model::FontColour::from_rgb(0xC00000)),
+                alignment: None,
             },
             ..Cell::default()
         };
