@@ -11,6 +11,9 @@ Using the default five canonical labels (`needs-triage`, `needs-info`, `ready-fo
 ### Domain docs
 
 Single-context layout (root `GLOSSARY.md` + `docs/adr/`). See `docs/agents/domain.md`.
+Excel is the user's to observe: `docs/agents/excel-observations.md` records what
+was actually observed, and a question about Excel's behaviour is a fact to ask
+for, never a decision to recommend.
 
 ### Numeric prefix
 
