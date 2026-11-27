@@ -26,10 +26,16 @@ keystroke/open/save/frame paths — before exploring `src/` by hand.
 
 ## Editing
 
-Single-site edits use `edit`. A multi-line or multi-site rewrite uses
-`./scripts/replace.py`: it asserts the old text is present (once by default,
-`--count N` / `--all` to widen), writes atomically, and exits non-zero when it
-is missing, so a mistyped anchor cannot pass as a no-op.
+`edit` for a single-site change, however many lines the anchor spans: it takes
+the literal text, so no shell quoting, and refuses a missing or ambiguous
+anchor. `./scripts/replace.py <path>… --old '…' --new '…'` when the same text
+changes at several sites (`--count N` / `--all`), for several anchors or files
+in one all-or-nothing write (repeat `--old/--new`, name several paths), for a
+line range (`--lines A:B`), or when the anchor should not be retyped
+(`--old-file`/`--new-file`, the way to pass multi-line CJK). It asserts every
+anchor before writing anything, and on a `.rs` inside the crate it refuses a
+result rustfmt cannot parse. An inline `python3` `str.replace` is the failure
+mode this replaced: it writes the file back unchanged and exits 0.
 
 ## Spec work and delegation
 
