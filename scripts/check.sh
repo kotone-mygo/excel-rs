@@ -29,6 +29,10 @@ for test in scripts/*_test.py; do
     [ -e "$test" ] || continue
     python3 "$test" >>"$log" 2>&1 || report "$test"
 done
+# A duplicated comment line is what a copy-paste rewrite leaves behind and no
+# other check can see; this lints the diff being committed (empty in CI).
+./scripts/diff_lint.py --staged >>"$log" 2>&1 || report "diff_lint.py (staged)"
+
 cargo_tests=$(awk '/^test result:/ { passed += $4 } END { print passed + 0 }' "$log")
 self_tests=$(awk '/^Ran [0-9]+ tests/ { total += $2 } END { print total + 0 }' "$log")
 printf 'check.sh: green — %s tests, %s script self-tests\n' "$cargo_tests" "$self_tests"
