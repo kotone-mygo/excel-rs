@@ -65,7 +65,13 @@ dies at the build lock. When `~/.cargo` is read-only, cargo falls back to the
 repo's `.cargo-home` (see `scripts/env.sh`).
 
 `./scripts/check_pty.sh` runs every rendered-screen case (tmux, ~6 min); CI
-runs it, the hook does not.
+runs it, the hook does not. A change that alters what the grid, status line or
+help draws needs one case before the commit —
+`./scripts/pty_accept.py scripts/pty_cases/<case>.py`, seconds — and the ADR's
+acceptance note names that path. The runner refuses a binary older than the
+newest `src/**/*.rs`, and a background suite run writes `target/check_pty.log`:
+watch it with `tail -3 target/check_pty.log`, never `| tail` (the pipe buffers,
+so a stuck run looks like a slow one).
 
 ## Release
 

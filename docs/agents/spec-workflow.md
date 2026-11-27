@@ -72,7 +72,15 @@ The rule is in `AGENTS.md` § Checks. If hooks are not active in a clone, run
 `scripts/pty_cases/` in tmux (about six minutes); CI runs it, the pre-commit
 hook does not. A single case is `./scripts/pty_accept.py <case>`; start one from
 `scripts/pty_cases/smoke.py`, and read the pane with its
-`cell`/`row`/`status`/`columns` helpers.
+`cell`/`row`/`status`/`columns` helpers, `click` for a pointer event, and
+`screen_ansi`/`raw_row` for what colour and weight a terminal actually paints.
+
+The runner drives `target/debug/excel-rs` and refuses a binary older than the
+newest `src/**/*.rs`, so a verdict always names a fresh binary; `check_pty.sh`
+builds first, and release verification passes `--bin` (which implies
+`--allow-stale`). The suite writes `target/check_pty.log`: read a background run
+with `tail -3 target/check_pty.log`, not `| tail` — a pipe buffers, so a stuck
+run and a slow one look alike.
 
 A case declares its own launch environment so a batch run needs nothing
 remembered: `startup_size()`/`startup_sizes()` for a terminal width whose
@@ -82,6 +90,9 @@ override them for one-off debugging.
 Run `./scripts/check_pty.sh` before closing a spec that changes what the
 terminal draws, and cite the case path from the ADR's acceptance note. A case
 that only holds at one width says so in `startup_sizes()`, not in ADR prose.
+A fixture that can make one row taller than one display line asserts frame
+structure — the frozen gutter's row numbers and every line of the divider
+column — not a fixed line index: see `freeze_panes.py`'s `_assert_frame`.
 
 ## Landing the spec
 

@@ -12,6 +12,7 @@ committed.
 """
 
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -72,6 +73,58 @@ def _line_with(screen, text):
     return None
 
 
+def _frozen_segment(screen):
+    """(first data line, the line closing the frozen rows) or None.
+
+    The title bar is line 0 and the column header line 1, so the frozen rows
+    start at 2 and end where the horizontal divider closes them.
+    """
+    for index in range(2, len(screen.lines)):
+        if "─" in screen.lines[index]:
+            return 2, index
+    return None
+
+
+def _assert_frame(screen, check):
+    """The two invariants a frozen layout keeps while rows grow or scroll.
+
+    ADR-0046 §4: a frozen row's extra display lines belong to that row, so the
+    gutter stays consecutive (the clipped tail may be absent, a middle gap may
+    not), and the vertical divider runs down every line of the frozen segment.
+    Both freeze bugs of 2026-11-26 were one of these missing, and this fixture
+    shows each: a wrapped row 2 and a hard newline in row 4.
+    """
+    divider = _divider_index(screen)
+    if divider < 0:
+        check("frame: the header draws the vertical divider", False, screen)
+        return
+    segment = _frozen_segment(screen)
+    if segment is None:
+        check("frame: the frozen rows are closed by the horizontal divider", False, screen)
+        return
+    first, closing = segment
+    expected = 1
+    gutter_ok = True
+    divider_ok = True
+    for index in range(first, closing):
+        line = screen.lines[index]
+        if line[divider : divider + 1] != "│":
+            divider_ok = False
+        match = re.match(r"│(\d+) ", line)
+        if match is None:
+            continue
+        number = int(match.group(1))
+        if number != expected:
+            gutter_ok = False
+        expected = number + 1
+    check("frame: the frozen gutter runs without a gap", gutter_ok, screen)
+    check(
+        "frame: the divider column is unbroken down to the crossing",
+        divider_ok and screen.lines[closing][divider : divider + 1] == "┼",
+        screen,
+    )
+
+
 def case(s, check):
     s.wait_ready()
     # Cursor to C4: three rows and two columns become frozen. The frozen pane
@@ -82,6 +135,7 @@ def case(s, check):
     s.keys("Enter")
     screen = s.screen()
     check("status reports both frozen axes", "凍結 3 列、2 欄" in screen.status(), screen)
+    _assert_frame(screen, check)
 
     text = str(screen)
     check("horizontal divider is drawn", "─" in text, screen)
@@ -145,6 +199,7 @@ def case(s, check):
         len(second_line) > divider >= 0 and second_line[divider] == "│",
         screen,
     )
+    _assert_frame(screen, check)
     s.keys("Escape")
 
     # Keyboard scrolling: Ctrl-D moves the cursor and follows down. Frozen rows
@@ -155,6 +210,7 @@ def case(s, check):
     check("row 1 keeps its frozen content", screen.cell("A", 1) == "HEADER", screen)
     check("scrolled-away rows leave the screen", _row_index(screen, 4) is None, screen)
     check("divider stays below the frozen rows", "─" in str(screen), screen)
+    _assert_frame(screen, check)
 
     # Horizontal scrolling via `$`: frozen A and B stay, C scrolls away.
     s.type("$")
@@ -164,6 +220,7 @@ def case(s, check):
     check("frozen header B stays after horizontal scroll", "B" in header, screen)
     check("column C scrolled away", " C " not in header, screen)
     check("frozen cell A1 still reads HEADER", screen.cell("A", 1) == "HEADER", screen)
+    _assert_frame(screen, check)
 
     # W turns wrapping on: the frozen row 2 text wraps into three display lines;
     # row 3 and the divider follow instead of row 3 being clipped by a row-count
@@ -200,6 +257,7 @@ def case(s, check):
         len(second) > divider >= 0 and second[divider] == "│",
         screen,
     )
+    _assert_frame(screen, check)
 
     # `:freeze off` restores the plain view.
     s.type(":freeze off")

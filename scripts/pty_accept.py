@@ -9,9 +9,17 @@ and the status line are checked against what a terminal actually shows.
     ./scripts/pty_accept.py scripts/pty_cases/smoke.py
     ./scripts/pty_accept.py --all scripts/pty_cases
 
+This script drives whatever binary is at `target/debug/excel-rs`; it does not
+build. A run refuses to start when that binary is older than the newest
+`src/**/*.rs` (the screen would not be the one you just wrote) or missing, so a
+rendered-screen verdict always names a fresh binary. `--allow-stale` lifts that
+for an unpacked release binary, whose file need not be newer than the checkout.
+
 A case is a module with `def case(session, check)`: `session` sends keys and
 captures the screen, `check(name, cond)` records a PASS/FAIL and dumps the
-screen on FAIL. Start a spec's own case from `scripts/pty_cases/smoke.py`.
+screen on FAIL. `session.click(column, row)` sends a real SGR left click at
+0-based screen coordinates, so hit-testing is checked against the terminal's own
+geometry. Start a spec's own case from `scripts/pty_cases/smoke.py`.
 A case may also declare its launch environment; `--size`/`--args` override:
 
 - `def startup_arguments() -> list[str]`: the binary's argv (so a case can
@@ -49,6 +57,32 @@ DEFAULT_SIZE = (100, 24)
 KEY_STEP = 0.18
 TYPE_STEP = 0.08
 COLUMN_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def binary_banner(path: str) -> str:
+    """The binary a verdict belongs to, so a stale run is visible in the log."""
+    if not os.path.isfile(path):
+        return f"binary: {os.path.abspath(path)} (missing)"
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
+    return f"binary: {os.path.abspath(path)} ({stamp})"
+
+
+def binary_problem(path: str) -> str | None:
+    """Why this binary does not match the tree, or None when it does."""
+    if not os.path.isfile(path):
+        return f"{os.path.abspath(path)} does not exist"
+    newest = None
+    for directory, _, names in os.walk(os.path.join(ROOT, "src")):
+        for name in names:
+            if name.endswith(".rs"):
+                mtime = os.path.getmtime(os.path.join(directory, name))
+                newest = mtime if newest is None else max(newest, mtime)
+    if newest is not None and newest > os.path.getmtime(path):
+        return (
+            f"{os.path.abspath(path)} is older than the newest src/**/*.rs; "
+            "the screen it draws is not this tree"
+        )
+    return None
 
 
 class Screen:
@@ -291,6 +325,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--bin", default=DEFAULT_BIN, help="binary to drive (default: target/debug/excel-rs)"
     )
     parser.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="run even when --bin is older than src/**/*.rs (an unpacked release binary)",
+    )
+    parser.add_argument(
         "--size",
         type=parse_size,
         default=None,
@@ -416,6 +455,13 @@ def main(argv: list[str] | None = None) -> int:
     # Keep batch output in order under a pipe (CI); stderr is unbuffered.
     sys.stdout.reconfigure(line_buffering=True)
     args = parse_args(argv)
+    problem = binary_problem(args.bin)
+    if problem is not None and not args.allow_stale:
+        raise SystemExit(
+            f"pty_accept: {problem}\n"
+            "run ./scripts/check_pty.sh (it builds first) or pass --allow-stale"
+        )
+    print(binary_banner(args.bin))
     runs: list[tuple[str, tuple[int, int], object]] = []
     for path in collect_cases(args):
         module = load_case(path)

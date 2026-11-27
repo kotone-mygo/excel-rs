@@ -8,8 +8,8 @@ use ratatui::style::{Color, Modifier};
 
 use crate::model::DEFAULT_COL_WIDTH;
 use crate::test_support::{
-    Harness, cell_bg, cell_fg, cell_modifier, column_x, divider_x, row_with, row_y, select_rect,
-    type_cmd,
+    Harness, cell_bg, cell_fg, cell_modifier, column_x, divider_x, row_with, row_y, screen_cell,
+    select_rect, type_cmd,
 };
 use crate::ui::ROW_HEADER_W;
 use crate::ui::viewport::COLUMN_SPACING;
@@ -50,6 +50,21 @@ fn a_single_cell_lights_its_column_and_row_headers() {
         cell_bg(&h, ROW_HEADER_W, ry),
         Color::DarkGray,
         "the row header covers its full width"
+    );
+
+    // 標頭條與它底下／旁邊的游標格不能同色：同色時兩者在實機上黏成一整塊，
+    // 2026-11-27 的回報就是這樣（ADR-0061 §2 修訂）。這裡比的是兩塊畫面的
+    // 關係，不是一個字面顏色，所以換色不會把測試弄成必然失敗。
+    let (cx, cy) = screen_cell(&h, "C", "3");
+    assert_ne!(
+        cell_bg(&h, column_x(&h, "C"), 1),
+        cell_bg(&h, cx, cy),
+        "the C header must not merge with the cursor cell under it"
+    );
+    assert_ne!(
+        cell_bg(&h, 1, ry),
+        cell_bg(&h, cx, cy),
+        "the row 3 header must not merge with the cursor cell beside it"
     );
 
     let (bx, by) = column_header(&h, "B");
