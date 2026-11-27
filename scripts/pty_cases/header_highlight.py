@@ -2,8 +2,8 @@
 
 The behaviour tests pin the painted header cells in a `TestBackend`; this drives
 the real TUI and checks what a terminal actually paints: the cursor's column
-header and row header carry the cursor's blue background, a Visual selection
-paints the covered headers yellow with the active end still blue, and the
+header and row header are a neutral gray with white text and bold, a Visual
+selection paints its covered headers the same gray without bold, and the
 headers outside the footprint stay plain. It runs at the default wide layout
 and at a narrow width, where moving to `G7` scrolls the viewport.
 
@@ -14,9 +14,10 @@ and at a narrow width, where moving to `G7` scrolls the viewport.
 import re
 import time
 
-# ratatui's named colours reach the terminal as 256-colour palette entries.
-BLUE_BG = "48;5;4"
-YELLOW_BG = "48;5;3"
+# ratatui's DarkGray header bar with White text (ADR-0061 §2 revision).
+HEADER_BG = "48;5;8"
+HEADER_FG = "38;5;15"
+BOLD = "\x1b[1m"
 
 SGR_TEXT = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -57,38 +58,38 @@ def case(s, check):
     screen = s.wait_ready()
     check("starts in Normal mode", "[N]" in screen.status(), screen)
 
-    # --- A1 -> C3: the cursor's column and row headers are blue --------------
+    # --- A1 -> C3: the cursor's column and row headers are gray and bold -----
     s.keys("l", "l", "j", "j")
     time.sleep(0.3)
     screen = s.screen()
     check("the cursor moved to C3", "Sheet1!C3" in screen.status(), screen)
 
     header = header_line(s)
-    check(
-        "the C header paints the cursor blue",
-        BLUE_BG in sgr_run_before(header, "C"),
-        screen,
-    )
+    c_run = sgr_run_before(header, "C")
+    check("the C header paints the gray header bar", HEADER_BG in c_run, screen)
+    check("the C header uses white text", HEADER_FG in c_run, screen)
+    check("the C header is bold", BOLD in c_run, screen)
     check("the B header is on screen", "B" in plain(header), screen)
+    b_run = sgr_run_before(header, "B")
     check(
         "the B header stays plain",
-        BLUE_BG not in sgr_run_before(header, "B")
-        and YELLOW_BG not in sgr_run_before(header, "B"),
-        screen,
-    )
-    check(
-        "the row 3 header paints the cursor blue",
-        BLUE_BG in row_header_run(s, 3),
-        screen,
-    )
-    check("the row 2 header is on screen", s.raw_row(2) != "", screen)
-    check(
-        "the row 2 header stays plain",
-        BLUE_BG not in row_header_run(s, 2) and YELLOW_BG not in row_header_run(s, 2),
+        HEADER_BG not in b_run and HEADER_FG not in b_run,
         screen,
     )
 
-    # --- A1 -> E5 -> Visual -> G7: selected headers yellow, active end blue --
+    row3_run = row_header_run(s, 3)
+    check("the row 3 header paints the gray header bar", HEADER_BG in row3_run, screen)
+    check("the row 3 header uses white text", HEADER_FG in row3_run, screen)
+    check("the row 3 header is bold", BOLD in row3_run, screen)
+    check("the row 2 header is on screen", s.raw_row(2) != "", screen)
+    row2_run = row_header_run(s, 2)
+    check(
+        "the row 2 header stays plain",
+        HEADER_BG not in row2_run and HEADER_FG not in row2_run,
+        screen,
+    )
+
+    # --- A1 -> E5 -> Visual -> G7: selected headers gray, cursor end bold ---
     s.keys("g", "g", "0")
     for _ in range(4):
         s.keys("l")
@@ -104,30 +105,25 @@ def case(s, check):
     check("Visual selects E5:G7", "Sheet1!E5:G7" in screen.status(), screen)
 
     header = header_line(s)
-    check(
-        "the E header paints the selection yellow",
-        YELLOW_BG in sgr_run_before(header, "E"),
-        screen,
-    )
-    check(
-        "the G header keeps the cursor blue",
-        BLUE_BG in sgr_run_before(header, "G"),
-        screen,
-    )
-    check(
-        "the row 5 header paints the selection yellow",
-        YELLOW_BG in row_header_run(s, 5),
-        screen,
-    )
-    check(
-        "the row 7 header keeps the cursor blue",
-        BLUE_BG in row_header_run(s, 7),
-        screen,
-    )
+    e_run = sgr_run_before(header, "E")
+    check("the E header paints the gray header bar", HEADER_BG in e_run, screen)
+    check("the E header uses white text", HEADER_FG in e_run, screen)
+    check("the E header is not bold", BOLD not in e_run, screen)
+    g_run = sgr_run_before(header, "G")
+    check("the G header paints the gray header bar", HEADER_BG in g_run, screen)
+    check("the G header is bold", BOLD in g_run, screen)
+
+    row5_run = row_header_run(s, 5)
+    check("the row 5 header paints the gray header bar", HEADER_BG in row5_run, screen)
+    check("the row 5 header is not bold", BOLD not in row5_run, screen)
+    row7_run = row_header_run(s, 7)
+    check("the row 7 header paints the gray header bar", HEADER_BG in row7_run, screen)
+    check("the row 7 header is bold", BOLD in row7_run, screen)
     check("the row 4 header is on screen", s.raw_row(4) != "", screen)
+    row4_run = row_header_run(s, 4)
     check(
         "the row 4 header stays plain",
-        BLUE_BG not in row_header_run(s, 4) and YELLOW_BG not in row_header_run(s, 4),
+        HEADER_BG not in row4_run and HEADER_FG not in row4_run,
         screen,
     )
 

@@ -24,6 +24,17 @@ fn row_header(h: &Harness, label: &str) -> (u16, u16) {
     (1, row_y(h, label))
 }
 
+/// 斷言標頭是中性灰底白字；`bold` 是游標那一欄／列（ADR-0061 §2 修訂）。
+fn assert_header(h: &Harness, (x, y): (u16, u16), bold: bool) {
+    assert_eq!(cell_bg(h, x, y), Color::DarkGray, "header bg at ({x}, {y})");
+    assert_eq!(cell_fg(h, x, y), Color::White, "header fg at ({x}, {y})");
+    assert_eq!(
+        cell_modifier(h, x, y).contains(Modifier::BOLD),
+        bold,
+        "header bold at ({x}, {y})"
+    );
+}
+
 // ---- 游標與選取的欄列標頭（ADR-0061） ----
 
 #[test]
@@ -32,28 +43,13 @@ fn a_single_cell_lights_its_column_and_row_headers() {
     h.place_cursor(2, 2);
     h.render();
 
-    let (cx, cy) = column_header(&h, "C");
-    assert_eq!(cell_bg(&h, cx, cy), Color::Blue, "the C header");
-    assert_eq!(
-        cell_fg(&h, cx, cy),
-        Color::Reset,
-        "the cursor header keeps the default fg"
-    );
-    assert!(
-        cell_modifier(&h, cx, cy).contains(Modifier::BOLD),
-        "the cursor header is bold"
-    );
-
+    assert_header(&h, column_header(&h, "C"), true);
     let (rx, ry) = row_header(&h, "3");
-    assert_eq!(cell_bg(&h, rx, ry), Color::Blue, "the row 3 header");
+    assert_header(&h, (rx, ry), true);
     assert_eq!(
         cell_bg(&h, ROW_HEADER_W, ry),
-        Color::Blue,
+        Color::DarkGray,
         "the row header covers its full width"
-    );
-    assert!(
-        cell_modifier(&h, rx, ry).contains(Modifier::BOLD),
-        "the cursor row header is bold"
     );
 
     let (bx, by) = column_header(&h, "B");
@@ -74,18 +70,12 @@ fn a_visual_selection_lights_every_covered_header() {
     h.render();
 
     for name in ["E", "F"] {
-        let (x, y) = column_header(&h, name);
-        assert_eq!(cell_bg(&h, x, y), Color::Yellow, "column {name}");
-        assert_eq!(cell_fg(&h, x, y), Color::Black, "column {name} fg");
-        assert!(
-            !cell_modifier(&h, x, y).contains(Modifier::BOLD),
-            "a selected header is not bold"
-        );
+        assert_header(&h, column_header(&h, name), false);
     }
     let (ex, ey) = column_header(&h, "E");
     assert_eq!(
         cell_bg(&h, ex + DEFAULT_COL_WIDTH - 1, ey),
-        Color::Yellow,
+        Color::DarkGray,
         "the E header covers its full column width"
     );
     for offset in 0..COLUMN_SPACING {
@@ -95,16 +85,12 @@ fn a_visual_selection_lights_every_covered_header() {
             "the column spacing after E stays plain ({offset})"
         );
     }
-    let (gx, gy) = column_header(&h, "G");
-    assert_eq!(cell_bg(&h, gx, gy), Color::Blue, "the cursor column G");
+    assert_header(&h, column_header(&h, "G"), true);
 
     for label in ["5", "6"] {
-        let (x, y) = row_header(&h, label);
-        assert_eq!(cell_bg(&h, x, y), Color::Yellow, "row {label}");
-        assert_eq!(cell_fg(&h, x, y), Color::Black, "row {label} fg");
+        assert_header(&h, row_header(&h, label), false);
     }
-    let (_, y7) = row_header(&h, "7");
-    assert_eq!(cell_bg(&h, 1, y7), Color::Blue, "the cursor row 7");
+    assert_header(&h, row_header(&h, "7"), true);
 
     for name in ["C", "D"] {
         let (x, y) = column_header(&h, name);
@@ -131,12 +117,10 @@ fn a_merged_region_lights_all_of_its_columns_and_rows() {
     h.render();
 
     for name in ["B", "C"] {
-        let (x, y) = column_header(&h, name);
-        assert_eq!(cell_bg(&h, x, y), Color::Blue, "merged column {name}");
+        assert_header(&h, column_header(&h, name), true);
     }
     for label in ["2", "3"] {
-        let (x, y) = row_header(&h, label);
-        assert_eq!(cell_bg(&h, x, y), Color::Blue, "merged row {label}");
+        assert_header(&h, row_header(&h, label), true);
     }
     let (ax, ay) = column_header(&h, "A");
     assert_eq!(cell_bg(&h, ax, ay), Color::Reset, "A is outside the merge");
@@ -159,18 +143,14 @@ fn frozen_headers_light_on_both_sides_and_dividers_stay_plain() {
     h.render();
 
     for name in ["A", "B", "C", "D"] {
-        let (x, y) = column_header(&h, name);
-        assert_eq!(cell_bg(&h, x, y), Color::Yellow, "column {name}");
+        assert_header(&h, column_header(&h, name), false);
     }
-    let (ex, ey) = column_header(&h, "E");
-    assert_eq!(cell_bg(&h, ex, ey), Color::Blue, "the cursor column E");
+    assert_header(&h, column_header(&h, "E"), true);
 
     for label in ["1", "2", "3", "4"] {
-        let (x, y) = row_header(&h, label);
-        assert_eq!(cell_bg(&h, x, y), Color::Yellow, "row {label}");
+        assert_header(&h, row_header(&h, label), false);
     }
-    let (_, y5) = row_header(&h, "5");
-    assert_eq!(cell_bg(&h, 1, y5), Color::Blue, "the cursor row 5");
+    assert_header(&h, row_header(&h, "5"), true);
 
     let divider = divider_x(&h);
     assert_eq!(
@@ -196,11 +176,7 @@ fn a_tall_rows_header_covers_every_display_line() {
 
     let (x, y) = row_header(&h, "3");
     for offset in 0..3 {
-        assert_eq!(
-            cell_bg(&h, x, y + offset),
-            Color::Blue,
-            "display line {offset} of row 3"
-        );
+        assert_header(&h, (x, y + offset), true);
     }
     let (_, y4) = row_header(&h, "4");
     assert_eq!(cell_bg(&h, 1, y4), Color::Reset, "row 4 is outside it");
@@ -218,15 +194,13 @@ fn a_scrolled_view_lights_only_the_visible_part_of_the_selection() {
     h.render();
 
     for name in ["C", "D"] {
-        let (x, y) = column_header(&h, name);
-        assert_eq!(cell_bg(&h, x, y), Color::Yellow, "visible column {name}");
+        assert_header(&h, column_header(&h, name), false);
     }
-    let (ex, ey) = column_header(&h, "E");
-    assert_eq!(cell_bg(&h, ex, ey), Color::Blue, "the cursor column E");
+    assert_header(&h, column_header(&h, "E"), true);
 }
 
 #[test]
-fn a_wider_selection_keeps_the_cursor_merge_blue_and_the_rest_yellow() {
+fn a_wider_selection_keeps_the_cursor_merge_bold_and_the_rest_plain() {
     let mut h = Harness::new(80, 20);
     select_rect(&mut h, 1, 1, 2, 2);
     type_cmd(&mut h, "merge");
@@ -236,29 +210,13 @@ fn a_wider_selection_keeps_the_cursor_merge_blue_and_the_rest_yellow() {
     h.render();
 
     for name in ["B", "C"] {
-        let (x, y) = column_header(&h, name);
-        assert_eq!(
-            cell_bg(&h, x, y),
-            Color::Blue,
-            "merged cursor column {name}"
-        );
+        assert_header(&h, column_header(&h, name), true);
     }
-    let (ax, ay) = column_header(&h, "A");
-    assert_eq!(
-        cell_bg(&h, ax, ay),
-        Color::Yellow,
-        "A belongs to the wider selection"
-    );
+    assert_header(&h, column_header(&h, "A"), false);
     for label in ["2", "3"] {
-        let (x, y) = row_header(&h, label);
-        assert_eq!(cell_bg(&h, x, y), Color::Blue, "merged cursor row {label}");
+        assert_header(&h, row_header(&h, label), true);
     }
-    let (_, y1) = row_header(&h, "1");
-    assert_eq!(
-        cell_bg(&h, 1, y1),
-        Color::Yellow,
-        "row 1 belongs to the wider selection"
-    );
+    assert_header(&h, row_header(&h, "1"), false);
 }
 
 #[test]
@@ -273,12 +231,7 @@ fn an_off_screen_cursor_column_keeps_the_visible_row_header() {
     assert_eq!(h.state.viewport().left, 3, "the wheel scrolls past C");
     h.render();
 
-    let (_, y1) = row_header(&h, "1");
-    assert_eq!(
-        cell_bg(&h, 1, y1),
-        Color::Blue,
-        "the cursor row is still on screen"
-    );
+    assert_header(&h, row_header(&h, "1"), true);
     let (dx, dy) = column_header(&h, "D");
     assert_eq!(
         cell_bg(&h, dx, dy),

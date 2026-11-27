@@ -121,15 +121,17 @@ fn selection_style() -> Style {
     Style::default().bg(Color::Yellow).fg(Color::Black)
 }
 
-/// 欄列標頭的高亮（ADR-0061）：游標區域藍底粗體，其餘足跡黃底黑字。
+/// 欄列標頭的高亮（ADR-0061 §2 修訂）：中性灰底白字，游標那一欄／列再加粗。
 ///
+/// 不沿用游標藍／選取黃：同色標頭會與格游標黏成一塊（2026-11-27 回報）。
 /// `cursor` 與 `footprint` 是同一軸上的 1 維範圍（欄或列），`index` 是該軸
 /// 的索引。
 fn header_style(index: usize, cursor: (usize, usize), footprint: (usize, usize)) -> Style {
+    let header = Style::default().bg(Color::DarkGray).fg(Color::White);
     if (cursor.0..=cursor.1).contains(&index) {
-        cursor_style()
+        header.add_modifier(Modifier::BOLD)
     } else if (footprint.0..=footprint.1).contains(&index) {
-        selection_style()
+        header
     } else {
         Style::default()
     }
