@@ -22,6 +22,7 @@
 //! - `cmdline` — save boundary, `:help`, command line, error reporting.
 //! - `fill` — fill series from the selection's leading cells (#194).
 //! - `freeze` — frozen panes: per-sheet view state and 2×2 rows/columns (#198).
+//! - `header` — column/row header highlight for the cursor and selection (ADR-0061).
 //! - `document` — one install seam and save disclosures (#184, #185).
 //! - `modes` — Visual/clipboard, paste fill, vim toggle, `:set`.
 //! - `structure` — worksheet lifecycle, row/column structure.
@@ -45,6 +46,7 @@ mod edit_pane;
 mod fill;
 mod formula_rows;
 mod freeze;
+mod header;
 mod history;
 mod input;
 mod layout;

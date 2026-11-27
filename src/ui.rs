@@ -109,6 +109,32 @@ fn region_style(sheet: &Worksheet, region: Option<MergeRect>, row: usize, col: u
     sheet.get(row, col).style
 }
 
+/// 游標格的提示樣式（ADR-0061）：藍底粗體；無填色／字色的格與欄列標頭共用。
+fn cursor_style() -> Style {
+    Style::default()
+        .bg(Color::Blue)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// 選取格的提示樣式（ADR-0061）：黃底黑字；無填色／字色的格與欄列標頭共用。
+fn selection_style() -> Style {
+    Style::default().bg(Color::Yellow).fg(Color::Black)
+}
+
+/// 欄列標頭的高亮（ADR-0061）：游標區域藍底粗體，其餘足跡黃底黑字。
+///
+/// `cursor` 與 `footprint` 是同一軸上的 1 維範圍（欄或列），`index` 是該軸
+/// 的索引。
+fn header_style(index: usize, cursor: (usize, usize), footprint: (usize, usize)) -> Style {
+    if (cursor.0..=cursor.1).contains(&index) {
+        cursor_style()
+    } else if (footprint.0..=footprint.1).contains(&index) {
+        selection_style()
+    } else {
+        Style::default()
+    }
+}
+
 /// 垂直分割線格：該列的顯示列高有幾條畫面列就幾個 `│`（ADR-0046 §4 修訂）。
 ///
 /// `Table` 的一格只把 `Text` 由上往下貼齊；單列的 `│` 在顯示列高 > 1 的續行
@@ -542,6 +568,33 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             insert_before,
         })
     });
+    // 欄列標頭高亮（ADR-0061）：游標區域藍、足跡其餘欄列黃；游標在合併
+    // 區域時整個區域都算游標（與格高亮一致）。
+    let footprint = state.footprint.bounds();
+    let (footprint_top, footprint_left, footprint_bottom, footprint_right) = footprint;
+    let (cursor_top, cursor_left, cursor_bottom, cursor_right) = cursor_merge.map_or(
+        (
+            state.cursor_row,
+            state.cursor_col,
+            state.cursor_row,
+            state.cursor_col,
+        ),
+        |merge| (merge.top, merge.left, merge.bottom, merge.right),
+    );
+    let column_header_style = |col: usize| {
+        header_style(
+            col,
+            (cursor_left, cursor_right),
+            (footprint_left, footprint_right),
+        )
+    };
+    let row_header_style = |row: usize| {
+        header_style(
+            row,
+            (cursor_top, cursor_bottom),
+            (footprint_top, footprint_bottom),
+        )
+    };
 
     // 每列顯示文字由 `ui::row` 每幀推導一次（ADR-0030）；本層只做樣式與模式覆蓋。
     let display = row::RowDisplay::new(
@@ -549,7 +602,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         state.slice,
         (state.cursor_row, state.cursor_col),
         state.editor.is_some(),
-        Some(state.footprint.bounds()),
+        Some(footprint),
     );
     let frozen_cols = display.frozen_cols();
     let cols = display.cols();
@@ -593,7 +646,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         if has_col_divider && index == frozen_len {
             header.push(divider_cell(1));
         }
-        header.push(CellWidget::from(col_name(c)));
+        header.push(CellWidget::from(col_name(c)).style(column_header_style(c)));
     }
     // 凍結列之後、可捲動列之前的一列：水平分割線（`─`；交角 `┼`）。
     let divider_row = || {
@@ -651,7 +704,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             _ => (false, 0, usize::MAX),
         };
         let cell_end = pane_geom.as_ref().map_or(0, |geom| geom.cell.end);
-        let mut cells = vec![CellWidget::from((r + 1).to_string())];
+        let mut cells = vec![CellWidget::from((r + 1).to_string()).style(row_header_style(r))];
         // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
         let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
         for (index, (cell, c)) in texts
@@ -706,13 +759,13 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 style = if styled {
                     style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
                 } else {
-                    style.bg(Color::Blue).add_modifier(Modifier::BOLD)
+                    cursor_style()
                 };
             } else if selected {
                 style = if styled {
                     style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else {
-                    style.bg(Color::Yellow).fg(Color::Black)
+                    selection_style()
                 };
             } else if hit {
                 // #162：深綠底＋白字，游標與選取仍優先。

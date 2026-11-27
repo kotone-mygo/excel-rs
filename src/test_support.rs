@@ -302,23 +302,46 @@ pub(crate) fn text_x(h: &Harness, y: u16, needle: &str) -> Option<u16> {
 
 // ---- 畫面查詢輔助 ----
 
-/// 由畫面推點擊點（#104：不重用命中公式）：欄名在表頭列 `y=1`，列號在
-/// 左側 `x=1..=5`；回傳兩者交叉的格內左上角座標。列號可取多位數（`14`）。
-pub(crate) fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
+/// 欄名標頭的畫面欄（`y=1`）；找不到時 panic 並附整屏。
+pub(crate) fn column_x(h: &Harness, column_name: &str) -> u16 {
     let buf = h.terminal.backend().buffer();
-    let area = buf.area;
-    // 固定 80×20：grid 佔上 17 列，表格欄名列是第一列內緣（y=1）。
-    let header_y = 1;
-    let col_x = (0..area.width)
-        .find(|&x| buf[(x, header_y)].symbol() == column_name)
-        .unwrap_or_else(|| panic!("column {column_name} must be on screen"));
-    let row_y = (2..area.height)
+    (0..buf.area.width)
+        .find(|&x| buf[(x, 1)].symbol() == column_name)
+        .unwrap_or_else(|| {
+            panic!(
+                "column {column_name} must be on screen:\n{}",
+                h.buffer_text()
+            )
+        })
+}
+
+/// 列號標頭的畫面列（`x=1..=5`；列號可取多位數，`14`）。
+pub(crate) fn row_y(h: &Harness, row_label: &str) -> u16 {
+    let buf = h.terminal.backend().buffer();
+    (2..buf.area.height)
         .find(|&y| {
             let label: String = (1..=5u16).map(|x| buf[(x, y)].symbol()).collect();
             label.trim() == row_label
         })
-        .unwrap_or_else(|| panic!("row {row_label} must be on screen"));
-    (col_x, row_y)
+        .unwrap_or_else(|| panic!("row {row_label} must be on screen:\n{}", h.buffer_text()))
+}
+
+/// 由畫面推點擊點（#104：不重用命中公式）：欄名在〈欄名標頭〉`y=1`，
+/// 列號在〈列號標頭〉`x=1..=5`；回傳兩者交叉的格內左上角座標。
+pub(crate) fn screen_cell(h: &Harness, column_name: &str, row_label: &str) -> (u16, u16) {
+    (column_x(h, column_name), row_y(h, row_label))
+}
+
+/// 凍結窗格的垂直分割線畫面欄：欄名標頭的第一個 `│` 是外框，第二個才是分割線。
+pub(crate) fn divider_x(h: &Harness) -> u16 {
+    let header = screen_row(h, 1);
+    let (offset, _) = header
+        .match_indices('│')
+        .nth(1)
+        .expect("the frozen header must carry the vertical divider");
+    // `match_indices` 給的是位元組位移；畫面欄要的是顯示寬。
+    u16::try_from(crate::text::display_width(&header[..offset]))
+        .expect("the divider column must fit on screen")
 }
 
 /// 狀態列文字（末 3 列；數字前綴待定顯示斷言用，沿 Harness 接縫）。

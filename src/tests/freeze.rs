@@ -13,18 +13,6 @@ fn grid_line(h: &Harness, y: u16) -> String {
     screen_row(h, y)
 }
 
-/// 垂直分割線所在的畫面欄：表頭列第一個 `│` 是外框，第二個才是分割線。
-fn divider_x(h: &Harness) -> u16 {
-    let header = grid_line(h, 1);
-    let (offset, _) = header
-        .match_indices('│')
-        .nth(1)
-        .expect("the frozen header must carry the vertical divider");
-    // `match_indices` 給的是位元組位移；畫面欄要的是顯示寬。
-    u16::try_from(crate::text::display_width(&header[..offset]))
-        .expect("the divider column must fit on screen")
-}
-
 /// 斷言某列的列號在它的第一條畫面列上；回傳該畫面列。
 fn assert_row_number_at_first_line(h: &Harness, label: &str) -> u16 {
     let (_, y) = screen_cell(h, "A", label);

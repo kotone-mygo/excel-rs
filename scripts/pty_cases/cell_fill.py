@@ -78,10 +78,7 @@ def case(s, check):
     time.sleep(0.3)
     screen = s.screen()
     check("Insert shows the typed text", screen.cell("A", 1).startswith("x"), screen)
-    row = next(
-        (line for line in s.screen_ansi().splitlines() if line.startswith("│1")),
-        "",
-    )
+    row = s.raw_row(1)
     check(
         "the text cursor is a white block on the filled cell",
         "48;5;15" in row,

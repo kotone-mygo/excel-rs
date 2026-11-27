@@ -235,6 +235,20 @@ class Session:
         """Raw pane capture including SGR escapes (colour acceptance)."""
         return self._tmux("capture-pane", "-p", "-e", "-t", self.name).stdout
 
+    def raw_row(self, number: int) -> str:
+        """The ANSI line for the data row carrying this 1-based row number.
+
+        The row-number cell is styled since ADR-0061, so the raw line no longer
+        starts with `│<number>`. Match on the plain text and take the raw line
+        at the same index.
+        """
+        plain = self.screen().lines
+        raw = self.screen_ansi().splitlines()
+        for index, line in enumerate(plain):
+            if line.startswith(f"│{number}"):
+                return raw[index] if index < len(raw) else ""
+        return ""
+
     def _tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["tmux", *args], check=False, capture_output=True, text=True

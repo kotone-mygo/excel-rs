@@ -110,10 +110,7 @@ def case(s, check):
     time.sleep(0.3)
     screen = s.screen()
     check("Insert still reports [I]", "[I]" in screen.status(), screen)
-    row = next(
-        (line for line in s.screen_ansi().splitlines() if line.startswith("│2")),
-        "",
-    )
+    row = s.raw_row(2)
     check("the editing line is still drawn", row != "", screen)
     check("the text cursor is a white block", "48;5;15" in row, screen)
     check(
