@@ -20,6 +20,9 @@ captures the screen, `check(name, cond)` records a PASS/FAIL and dumps the
 screen on FAIL. `session.click(column, row)` sends a real SGR left click at
 0-based screen coordinates, so hit-testing is checked against the terminal's own
 geometry. Start a spec's own case from `scripts/pty_cases/smoke.py`.
+`session.styled_screen()` returns the same capture with the escapes, so a case
+can assert what a terminal paints (`style_at(x, y)`, `cell_style("B", 5)`,
+`header_style("C")`) instead of parsing SGR by hand.
 A case may also declare its launch environment; `--size`/`--args` override:
 
 - `def startup_arguments() -> list[str]`: the binary's argv (so a case can
@@ -40,8 +43,10 @@ so a case never reads or writes the real config and log.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib.util
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -50,6 +55,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BIN = os.path.join(ROOT, "target", "debug", "excel-rs")
@@ -57,6 +63,100 @@ DEFAULT_SIZE = (100, 24)
 KEY_STEP = 0.18
 TYPE_STEP = 0.08
 COLUMN_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+@dataclasses.dataclass
+class Style:
+    """What a terminal paints in one cell: the SGR state, not the colour name."""
+
+    fg: str | None = None  # the escape's parameters, e.g. "38;5;15" or "38;2;192;0;0"
+    bg: str | None = None
+    bold: bool = False
+    reverse: bool = False
+    underline: bool = False
+
+
+def char_width(char: str) -> int:
+    """Display cells one character occupies (the rule `src/text.rs` uses)."""
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def strip_sgr(raw: str) -> str:
+    """The text a terminal paints, with every escape sequence removed."""
+    return ANSI_CSI.sub("", raw)
+
+
+def sgr_colour(values: list[str], index: int) -> tuple[str, int]:
+    """(the colour parameters, how many values after `index` they consume)."""
+    following = values[index + 1] if index + 1 < len(values) else ""
+    if following == "5" and index + 2 < len(values):
+        return ";".join(values[index : index + 3]), 2
+    if following == "2" and index + 4 < len(values):
+        return ";".join(values[index : index + 5]), 4
+    return values[index], 0
+
+
+def apply_sgr(style: Style, params: str) -> Style:
+    """The state after one `ESC [ params m`, applied to `style`."""
+    values = params.split(";") if params else ["0"]
+    state = dataclasses.replace(style)
+    index = 0
+    while index < len(values):
+        value = values[index] or "0"
+        if value == "0":
+            state = Style()
+        elif value == "1":
+            state.bold = True
+        elif value == "22":
+            state.bold = False
+        elif value == "4":
+            state.underline = True
+        elif value == "24":
+            state.underline = False
+        elif value == "7":
+            state.reverse = True
+        elif value == "27":
+            state.reverse = False
+        elif value == "39":
+            state.fg = None
+        elif value == "49":
+            state.bg = None
+        elif value in ("38", "48"):
+            colour, consumed = sgr_colour(values, index)
+            if value == "38":
+                state.fg = colour
+            else:
+                state.bg = colour
+            index += consumed
+        index += 1
+    return state
+
+
+def line_styles(raw: str) -> list[tuple[int, int, Style]]:
+    """(display column, width, Style) for every cell of one captured line."""
+    style = Style()
+    column = 0
+    found = []
+    index = 0
+    while index < len(raw):
+        match = ANSI_CSI.match(raw, index)
+        if match is not None:
+            sequence = match.group(0)
+            if sequence.endswith("m"):
+                style = apply_sgr(style, sequence[2:-1])
+            index = match.end()
+            continue
+        char = raw[index]
+        width = char_width(char)
+        if width > 0:
+            found.append((column, width, dataclasses.replace(style)))
+            column += width
+        index += 1
+    return found
 
 
 def binary_banner(path: str) -> str:
@@ -86,10 +186,17 @@ def binary_problem(path: str) -> str | None:
 
 
 class Screen:
-    """One `capture-pane` result, plus the parsing cases need."""
+    """One `capture-pane` result, plus the parsing cases need.
 
-    def __init__(self, lines: list[str]) -> None:
+    `lines` is what a terminal paints; `ansi` is the same capture with its SGR
+    sequences, when the caller asked for `Session.styled_screen()`. Style
+    lookups need the second, so they raise on a plain capture rather than
+    returning a default that would quietly pass.
+    """
+
+    def __init__(self, lines: list[str], ansi: list[str] | None = None) -> None:
         self.lines = lines
+        self.ansi = ansi
         self._columns: dict[str, int] | None = None
 
     def __str__(self) -> str:
@@ -104,23 +211,79 @@ class Screen:
                     for letter in COLUMN_LETTERS
                     if f" {letter} " in line
                 }
-                if "A" in found and len(found) > 1:
+                # Any two letters identify the header row; requiring "A" broke
+                # a scrolled view, where A is the first column to leave.
+                if len(found) > 1:
                     self._columns = found
                     break
         if self._columns is None:
             raise LookupError("grid column header row not found on screen")
         return self._columns
 
-    def row(self, number: int) -> str | None:
-        """Text of the data row carrying this 1-based row number, or None."""
+    def line_of(self, number: int) -> int | None:
+        """Physical line index of the data row carrying this 1-based number."""
         prefix = f"│{number}"
-        for line in self.lines:
+        for index, line in enumerate(self.lines):
             if not line.startswith(prefix):
                 continue
             rest = line[len(prefix) : len(prefix) + 1]
             if not rest.isdigit():
-                return line
+                return index
         return None
+
+    def row(self, number: int) -> str | None:
+        """Text of the data row carrying this 1-based row number, or None."""
+        index = self.line_of(number)
+        return self.lines[index] if index is not None else None
+
+    def styles(self, index: int) -> list[tuple[int, int, Style]]:
+        """(column, width, Style) for every cell of one screen line."""
+        if self.ansi is None:
+            raise LookupError(
+                "this capture has no escapes: use Session.styled_screen()"
+            )
+        return line_styles(self.ansi[index])
+
+    def style_at(self, x: int, y: int) -> Style:
+        """What the terminal paints at 0-based display cell `(x, y)`."""
+        cells = self.styles(y)
+        for column, width, style in cells:
+            if column <= x < column + width:
+                return style
+        return cells[-1][2] if cells else Style()
+
+    def header_style(self, column: str) -> Style:
+        """The style a column's header letter is painted with (the grid's row 1)."""
+        marker = f" {column} "
+        line = self.lines[1] if len(self.lines) > 1 else ""
+        if marker in line:
+            return self.style_at(line.index(marker) + 1, 1)
+        # A marker can disappear when the header wraps a letter, but `columns()`
+        # still knows where it is if the letter is on screen at all.
+        columns = self.columns()
+        if column in columns:
+            return self.style_at(columns[column] + 1, 1)
+        raise LookupError(f"column {column} is not on the header row")
+
+    def cell_style(self, column: str, number: int) -> Style:
+        """The style of a grid cell's first painted cell, e.g. `cell_style("B", 5)`."""
+        index = self.line_of(number)
+        if index is None:
+            raise LookupError(f"row {number} is not on screen")
+        columns = self.columns()
+        start = columns[column]
+        later = sorted(x for x in columns.values() if x > start)
+        end = later[0] if later else start + 12
+        plain = self.lines[index]
+        fallback = None
+        for x, _, style in self.styles(index):
+            if x < start or x >= end:
+                continue
+            if fallback is None:
+                fallback = style
+            if x < len(plain) and plain[x] != " ":
+                return style
+        return fallback if fallback is not None else Style()
 
     def cell(self, column: str, number: int) -> str:
         """Text drawn inside one data cell: from this column to the next."""
@@ -264,6 +427,11 @@ class Session:
 
     def screen(self) -> Screen:
         return Screen(self._tmux("capture-pane", "-p", "-t", self.name).stdout.splitlines())
+
+    def styled_screen(self) -> Screen:
+        """A capture that also carries the escapes, for `style_at`/`cell_style`."""
+        raw = self.screen_ansi().splitlines()
+        return Screen([strip_sgr(line) for line in raw], raw)
 
     def screen_ansi(self) -> str:
         """Raw pane capture including SGR escapes (colour acceptance)."""

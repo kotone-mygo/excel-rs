@@ -13,42 +13,14 @@ overflow continuation paints the source's colour in the borrowed cell
     ./scripts/pty_accept.py scripts/pty_cases/cell_font.py
 """
 
-import re
 import time
 
 # `:fg red` 的預設 RGB（#C00000），SGR 前景色的參數序列。
 RED_FG = "38;2;192;0;0"
 # `:fg blue` 的預設 RGB（#0070C0）。
 BLUE_FG = "38;2;0;112;192"
-
-
-SGR = re.compile(r"\x1b\[([0-9;]*)m")
-
-
-def sgr_run_before(raw: str, text: str) -> str:
-    """The contiguous run of SGR sequences immediately before `text`."""
-    for match in re.finditer(re.escape(text), raw):
-        run = re.search(r"((?:\x1b\[[0-9;]*m)+)$", raw[: match.start()])
-        if run is not None:
-            return run.group(1)
-    return ""
-
-
-def sgr_params(run: str) -> set[str]:
-    return {
-        param
-        for sequence in SGR.findall(run)
-        for param in sequence.split(";")
-        if param
-    }
-
-
-def is_reversed(run: str) -> bool:
-    return "7" in sgr_params(run)
-
-
-def is_underlined(run: str) -> bool:
-    return "4" in sgr_params(run)
+# Insert 的文字游標方塊：白底（`Color::White`）。
+WHITE_BLOCK = "48;5;15"
 
 
 def case(s, check):
@@ -71,19 +43,20 @@ def case(s, check):
     s.keys("j")
     s.keys("j")
     time.sleep(0.3)
-    run = sgr_run_before(s.screen_ansi(), "done")
-    check("the coloured cell paints a red foreground", RED_FG in run, s.screen())
-    check("a plain coloured cell is not reversed", not is_reversed(run), s.screen())
+    screen = s.styled_screen()
+    style = screen.cell_style("A", 1)
+    check("the coloured cell paints a red foreground", style.fg == RED_FG, screen)
+    check("a plain coloured cell is not reversed", not style.reverse, screen)
 
     # 游標移回：反白提示疊在同一個前景上，不是蓋掉它。
     s.keys("k")
     s.keys("k")
     time.sleep(0.3)
-    screen = s.screen()
+    screen = s.styled_screen()
     check("cursor reports A1", "Sheet1!A1" in screen.status(), screen)
-    run = sgr_run_before(s.screen_ansi(), "done")
-    check("the cursor keeps the font colour", RED_FG in run, screen)
-    check("the cursor adds reverse on top of the colour", is_reversed(run), screen)
+    style = screen.cell_style("A", 1)
+    check("the cursor keeps the font colour", style.fg == RED_FG, screen)
+    check("the cursor adds reverse on top of the colour", style.reverse, screen)
 
     # --- Insert 的文字游標仍看得見 ------------------------------------------
     # 字色格的游標提示是 REVERSED；編輯格只留字色，游標是白底方塊，方塊自
@@ -91,14 +64,22 @@ def case(s, check):
     s.keys("i")
     s.type("x")
     time.sleep(0.3)
-    screen = s.screen()
+    screen = s.styled_screen()
     check("Insert shows the typed text", screen.cell("A", 1).startswith("x"), screen)
-    row = s.raw_row(1)
-    check("the text cursor is a white block", "48;5;15" in row, screen)
-    check("the editing cell keeps the font colour", RED_FG in row, screen)
+    cells = screen.styles(screen.line_of(1))
+    check(
+        "the text cursor is a white block",
+        any(cell.bg == WHITE_BLOCK for _, _, cell in cells),
+        screen,
+    )
+    check(
+        "the editing cell keeps the font colour",
+        screen.cell_style("A", 1).fg == RED_FG,
+        screen,
+    )
     check(
         "the editing cell carries no reverse hint",
-        not any("7" in params.split(";") for params in SGR.findall(row)),
+        not any(cell.reverse for _, _, cell in cells),
         screen,
     )
     s.keys("Escape")
@@ -127,10 +108,11 @@ def case(s, check):
     s.keys("v")
     s.keys("j")
     time.sleep(0.3)
-    run = sgr_run_before(s.screen_ansi(), "xdone")
-    check("the selected cell keeps the blue font colour", BLUE_FG in run, s.screen())
-    check("the selected cell is underlined", is_underlined(run), s.screen())
-    check("the selected cell is not reversed", not is_reversed(run), s.screen())
+    screen = s.styled_screen()
+    style = screen.cell_style("A", 1)
+    check("the selected cell keeps the blue font colour", style.fg == BLUE_FG, screen)
+    check("the selected cell is underlined", style.underline, screen)
+    check("the selected cell is not reversed", not style.reverse, screen)
 
     # --- 溢出的續格沿用來源字色（ADR-0059） --------------------------------
     # A5 放 36 個字母（欄寬 12）：B5 是續格，畫的是 A5 的文字，前景跟著 A5。
@@ -145,16 +127,16 @@ def case(s, check):
     s.keys("Enter")
     s.keys("j")
     time.sleep(0.3)
-    screen = s.screen()
+    screen = s.styled_screen()
     check(
         "the spilling source keeps its head",
         screen.cell("A", 5).startswith("0123456789AB"),
         screen,
     )
     check("the continuation reaches B5", screen.cell("B", 5) == "CDEFGHIJKLMN", screen)
-    run = sgr_run_before(s.screen_ansi(), "CDEFGHIJKLMN")
-    check("the continuation paints the source font colour", RED_FG in run, screen)
-    check("the continuation is not reversed", not is_reversed(run), screen)
+    style = screen.cell_style("B", 5)
+    check("the continuation paints the source font colour", style.fg == RED_FG, screen)
+    check("the continuation is not reversed", not style.reverse, screen)
 
     # 回到清除段期待的狀態：Visual A1:A2。
     s.keys("g", "g")

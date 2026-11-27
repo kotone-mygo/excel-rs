@@ -11,42 +11,27 @@ and at a narrow width, where moving to `G7` scrolls the viewport.
     ./scripts/pty_accept.py scripts/pty_cases/header_highlight.py
 """
 
-import re
 import time
 
 # ratatui's DarkGray header bar with White text (ADR-0061 §2 revision).
 HEADER_BG = "48;5;8"
 HEADER_FG = "38;5;15"
-BOLD = "\x1b[1m"
-
-SGR_TEXT = re.compile(r"\x1b\[[0-9;]*m")
 
 
-def plain(raw: str) -> str:
-    """The text a terminal paints, with the SGR sequences stripped."""
-    return SGR_TEXT.sub("", raw)
+def column_header(screen, name):
+    """The style terminal paints on one column's header letter."""
+    return screen.header_style(name)
 
 
-def sgr_run_before(raw: str, text: str) -> str:
-    """The contiguous run of SGR sequences immediately before `text`."""
-    for match in re.finditer(re.escape(text), raw):
-        run = re.search(r"((?:\x1b\[[0-9;]*m)+)$", raw[: match.start()])
-        if run is not None:
-            return run.group(1)
-    return ""
+def row_header(screen, number):
+    """The style terminal paints on one row's number cell (one cell wide)."""
+    index = screen.line_of(number)
+    return screen.style_at(1, index) if index is not None else None
 
 
-def header_line(s) -> str:
-    """The raw header row: the line after the table's top border."""
-    return s.screen_ansi().splitlines()[1]
-
-
-def row_header_run(s, number: int) -> str:
-    """The SGR run between the left border and this row's number."""
-    match = re.search(
-        r"│((?:\x1b\[[0-9;]*m)*)" + re.escape(str(number)), s.raw_row(number)
-    )
-    return match.group(1) if match else ""
+def untouched(style):
+    """No bar and no text colour: the header cell was left alone."""
+    return style is not None and style.bg is None and style.fg is None
 
 
 def startup_sizes():
@@ -55,39 +40,28 @@ def startup_sizes():
 
 
 def case(s, check):
-    screen = s.wait_ready()
+    screen = s.styled_screen()
     check("starts in Normal mode", "[N]" in screen.status(), screen)
 
     # --- A1 -> C3: the cursor's column and row headers are gray and bold -----
     s.keys("l", "l", "j", "j")
     time.sleep(0.3)
-    screen = s.screen()
+    screen = s.styled_screen()
     check("the cursor moved to C3", "Sheet1!C3" in screen.status(), screen)
 
-    header = header_line(s)
-    c_run = sgr_run_before(header, "C")
-    check("the C header paints the gray header bar", HEADER_BG in c_run, screen)
-    check("the C header uses white text", HEADER_FG in c_run, screen)
-    check("the C header is bold", BOLD in c_run, screen)
-    check("the B header is on screen", "B" in plain(header), screen)
-    b_run = sgr_run_before(header, "B")
-    check(
-        "the B header stays plain",
-        HEADER_BG not in b_run and HEADER_FG not in b_run,
-        screen,
-    )
+    cursor_column = column_header(screen, "C")
+    check("the C header paints the gray header bar", cursor_column.bg == HEADER_BG, screen)
+    check("the C header uses white text", cursor_column.fg == HEADER_FG, screen)
+    check("the C header is bold", cursor_column.bold, screen)
+    check("the B header is on screen", "B" in screen.lines[1], screen)
+    check("the B header stays plain", untouched(column_header(screen, "B")), screen)
 
-    row3_run = row_header_run(s, 3)
-    check("the row 3 header paints the gray header bar", HEADER_BG in row3_run, screen)
-    check("the row 3 header uses white text", HEADER_FG in row3_run, screen)
-    check("the row 3 header is bold", BOLD in row3_run, screen)
-    check("the row 2 header is on screen", s.raw_row(2) != "", screen)
-    row2_run = row_header_run(s, 2)
-    check(
-        "the row 2 header stays plain",
-        HEADER_BG not in row2_run and HEADER_FG not in row2_run,
-        screen,
-    )
+    cursor_row = row_header(screen, 3)
+    check("the row 3 header paints the gray header bar", cursor_row.bg == HEADER_BG, screen)
+    check("the row 3 header uses white text", cursor_row.fg == HEADER_FG, screen)
+    check("the row 3 header is bold", cursor_row.bold, screen)
+    check("the row 2 header is on screen", screen.line_of(2) is not None, screen)
+    check("the row 2 header stays plain", untouched(row_header(screen, 2)), screen)
 
     # --- A1 -> E5 -> Visual -> G7: selected headers gray, cursor end bold ---
     s.keys("g", "g", "0")
@@ -101,32 +75,26 @@ def case(s, check):
     for _ in range(2):
         s.keys("j")
     time.sleep(0.3)
-    screen = s.screen()
+    screen = s.styled_screen()
     check("Visual selects E5:G7", "Sheet1!E5:G7" in screen.status(), screen)
 
-    header = header_line(s)
-    e_run = sgr_run_before(header, "E")
-    check("the E header paints the gray header bar", HEADER_BG in e_run, screen)
-    check("the E header uses white text", HEADER_FG in e_run, screen)
-    check("the E header is not bold", BOLD not in e_run, screen)
-    g_run = sgr_run_before(header, "G")
-    check("the G header paints the gray header bar", HEADER_BG in g_run, screen)
-    check("the G header is bold", BOLD in g_run, screen)
+    e_header = column_header(screen, "E")
+    check("the E header paints the gray header bar", e_header.bg == HEADER_BG, screen)
+    check("the E header uses white text", e_header.fg == HEADER_FG, screen)
+    check("the E header is not bold", not e_header.bold, screen)
+    g_header = column_header(screen, "G")
+    check("the G header paints the gray header bar", g_header.bg == HEADER_BG, screen)
+    check("the G header is bold", g_header.bold, screen)
 
-    row5_run = row_header_run(s, 5)
-    check("the row 5 header paints the gray header bar", HEADER_BG in row5_run, screen)
-    check("the row 5 header is not bold", BOLD not in row5_run, screen)
-    row7_run = row_header_run(s, 7)
-    check("the row 7 header paints the gray header bar", HEADER_BG in row7_run, screen)
-    check("the row 7 header is bold", BOLD in row7_run, screen)
-    check("the row 4 header is on screen", s.raw_row(4) != "", screen)
-    row4_run = row_header_run(s, 4)
-    check(
-        "the row 4 header stays plain",
-        HEADER_BG not in row4_run and HEADER_FG not in row4_run,
-        screen,
-    )
+    row_five = row_header(screen, 5)
+    check("the row 5 header paints the gray header bar", row_five.bg == HEADER_BG, screen)
+    check("the row 5 header is not bold", not row_five.bold, screen)
+    row_seven = row_header(screen, 7)
+    check("the row 7 header paints the gray header bar", row_seven.bg == HEADER_BG, screen)
+    check("the row 7 header is bold", row_seven.bold, screen)
+    check("the row 4 header is on screen", screen.line_of(4) is not None, screen)
+    check("the row 4 header stays plain", untouched(row_header(screen, 4)), screen)
 
     s.keys(":", "q", "!", "Enter")
     time.sleep(0.5)
-    check(":q! leaves the process", not s.running())
+    check(":q! leaves the process", not s.running(), screen)

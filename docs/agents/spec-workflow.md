@@ -73,7 +73,9 @@ The rule is in `AGENTS.md` § Checks. If hooks are not active in a clone, run
 hook does not. A single case is `./scripts/pty_accept.py <case>`; start one from
 `scripts/pty_cases/smoke.py`, and read the pane with its
 `cell`/`row`/`status`/`columns` helpers, `click` for a pointer event, and
-`screen_ansi`/`raw_row` for what colour and weight a terminal actually paints.
+`styled_screen()` with `style_at`/`cell_style`/`header_style` for the fg, bg,
+bold, reverse and underline a terminal actually paints (`screen_ansi`/`raw_row`
+when a case needs the raw escapes).
 
 The runner drives `target/debug/excel-rs` and refuses a binary older than the
 newest `src/**/*.rs`, so a verdict always names a fresh binary; `check_pty.sh`
