@@ -94,6 +94,10 @@ Format: `<type>[optional scope]: <description>`
 - One logical change per commit. Don't mix `feat` + unrelated `fix` or reformatting.
 - Merge commits keep git's default subject and are exempt from the format.
 - Never amend shared history; use a new commit or `revert: <original subject>`.
+- Unpushed commits are not shared history: fold a review fix into its commit
+  with `git commit --fixup=<sha>` + `GIT_SEQUENCE_EDITOR=true git rebase -i
+  --autosquash <base>`. Never `git reset --mixed` + `git checkout -- .` to
+  rebuild them — that discards every other dirty file.
 
 Examples:
 
