@@ -429,6 +429,9 @@ struct PaneGeometry {
     height: usize,
     /// 窗格寬（顯示欄數）。
     width: usize,
+    /// 編輯格（合併時整個區域）自己的 slot 範圍：窗格再寬也一定蓋掉它
+    /// （ADR-0058 §2）。
+    cell: std::ops::Range<usize>,
     /// 編輯格的水平對齊與保留游標欄（ADR-0060 §10）。
     align: Option<Align>,
     reserve: bool,
@@ -500,6 +503,7 @@ fn pane_geometry(
         row_end,
         height,
         width: pane.width,
+        cell: pane.cell.clone(),
         align: pane.align,
         reserve: pane.reserve,
     })
@@ -630,7 +634,9 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
         };
         // 窗格覆蓋本列嗎：列在窗格範圍內，而且還有窗格行可放（ADR-0058）。
         // `reach` 是這幾條畫面列蓋到的欄數：文字沒碰到的欄看得到自己的內容。
-        let (covered, reach) = match (&pane_slices, &pane_geom) {
+        // 編輯格自己的欄另有保證：靠右的窗格往左鋪時，空緩衝或短行只碰到
+        // 右緣，那幾欄仍要被窗格取代（ADR-0058 §2）。
+        let (covered, reach, cell_start) = match (&pane_slices, &pane_geom) {
             (Some(slices), Some(geom)) => {
                 let covered = offset >= geom.row_start
                     && offset < geom.row_end
@@ -640,10 +646,11 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 } else {
                     0
                 };
-                (covered, reach)
+                (covered, reach, geom.cell.start)
             }
-            _ => (false, 0),
+            _ => (false, 0, usize::MAX),
         };
+        let cell_end = pane_geom.as_ref().map_or(0, |geom| geom.cell.end);
         let mut cells = vec![CellWidget::from((r + 1).to_string())];
         // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
         let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
@@ -720,7 +727,7 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             if let (Some(slices), Some(geom)) = (&pane_slices, &pane_geom)
                 && covered
                 && index >= geom.cols.start
-                && index - geom.cols.start < reach
+                && (index - geom.cols.start < reach || index < cell_end && index >= cell_start)
             {
                 let slot = index - geom.cols.start;
                 let lines = slices.column_lines(pane_line, h, slot);

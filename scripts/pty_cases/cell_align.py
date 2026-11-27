@@ -129,3 +129,40 @@ def case(s, check):
         screen.cell("C", 2) == "89abcdefghij",
         screen,
     )
+
+
+    # --- 靠右的編輯狀態：往左鋪到段左緣、在那裡折行（2026-11-27 修訂） -------
+    # C4 的 60 個 f：編輯中兩條行、結束在同一個右緣；送出後是往左溢出的單行。
+    # `gg` 只把列移到第 1 列（欄不變），`0` 才是行首。
+    s.keys("g", "g")
+    s.keys("0")
+    s.keys("j", "j", "j")
+    s.keys("l", "l")
+    s.keys(":")
+    s.type("align right")
+    s.keys("Enter")
+    time.sleep(0.3)
+    s.keys("i")
+    s.type("f" * 60)
+    time.sleep(0.4)
+    screen = s.screen()
+    row4 = screen.row(4) or ""
+    row5 = screen.row(5) or ""
+    check(
+        "editing shows the whole buffer",
+        row4.count("f") + row5.count("f") == 60,
+        screen,
+    )
+    check(
+        "both wrapped lines end at the same right edge",
+        "f" in row4 and "f" in row5 and row4.rindex("f") == row5.rindex("f"),
+        screen,
+    )
+    s.keys("Escape")
+    time.sleep(0.4)
+    screen = s.screen()
+    check(
+        "confirming collapses to the committed leftward spill",
+        "f" not in (screen.row(5) or ""),
+        screen,
+    )

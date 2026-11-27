@@ -1359,6 +1359,9 @@ pub struct PaneColumns {
     pub widths: Vec<u16>,
     /// 窗格寬（顯示欄數，至少 1）。
     pub width: usize,
+    /// 編輯格（合併時整個區域）自己佔的 slot 範圍：窗格再寬，這幾欄也一定被
+    /// 蓋掉（ADR-0058 §2）。
+    pub cell: Range<usize>,
     /// 這一格的水平對齊（ADR-0060 §10）。
     pub align: Option<Align>,
     /// 右側那一欄的寬（游標貼在格的右緣時借它畫游標；ADR-0060 §10）。
@@ -1397,42 +1400,49 @@ pub fn pane_columns(
         .collect();
     let (row, col) = cursor;
     let first = visible.iter().position(|&c| c == col)?;
-    let segment_end = if col < frozen_cols {
-        frozen_cols.min(visible.len())
+    let (segment_first, segment_end) = if col < frozen_cols {
+        (0, frozen_cols.min(visible.len()))
     } else {
-        visible.len()
+        (frozen_cols.min(visible.len()), visible.len())
     };
-    // 只有置中／靠右會改變排版；未設定與明設靠左維持 ADR-0058 §2 的窗格
-    // （ADR-0060 §10）。
+    // 格（合併時整個區域）右緣之後的第一個 slot：W 開啟與靠右都從它往回算。
+    let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
+    let end = visible[first..segment_end]
+        .iter()
+        .position(|&c| c > right)
+        .map_or(segment_end, |index| first + index);
     let alignment = sheet.get(row, col).style.alignment;
-    let narrowed = matches!(alignment, Some(Align::Center | Align::Right));
-    let end = if wrap || range_edit || narrowed {
-        let right = sheet.merge_at(row, col).map_or(col, |merge| merge.right);
-        visible[first..segment_end]
-            .iter()
-            .position(|&c| c > right)
-            .map_or(segment_end, |index| first + index)
-    } else {
-        segment_end
+    let aligned = matches!(alignment, Some(Align::Center | Align::Right));
+    // 窗格範圍（ADR-0058 §2、ADR-0060 §10 修訂）：
+    // - W 開啟、範圍編輯與置中：只到格（區域）的右緣，寬 = 格寬；
+    // - 靠右：右緣錨在格的右緣，左緣是同一段的可見左緣——文字往左鋪、在
+    //   那裡折行（Excel 的編輯狀態，2026-11-27 對照截圖）；
+    // - 未設定／靠左：左緣是編輯欄、右緣是同一段的可見右緣。
+    let (pane_first, pane_end) = match alignment {
+        Some(Align::Right) if !wrap && !range_edit => (segment_first, end),
+        Some(Align::Center) if !wrap && !range_edit => (first, end),
+        _ if wrap || range_edit => (first, end),
+        _ => (first, segment_end),
     };
-    let widths: Vec<u16> = visible[first..end]
+    let widths: Vec<u16> = visible[pane_first..pane_end]
         .iter()
         .map(|&c| sheet.col_width(c))
         .collect();
     let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
     // 游標貼在格的右緣（靠右的短行、空緩衝、置中滿行）時借右鄰一欄畫它；
     // 借不到（窗格已到段尾）就由編輯器在行內保留一欄（ADR-0060 §10）。
-    let gutter = if narrowed && end < segment_end {
-        visible.get(end).map(|&next| sheet.col_width(next))
+    let gutter = if aligned && pane_end < segment_end {
+        visible.get(pane_end).map(|&next| sheet.col_width(next))
     } else {
         None
     };
     Some(PaneColumns {
-        cols: first..end,
+        cols: pane_first..pane_end,
         widths,
         width,
+        cell: first..end,
         align: alignment,
-        reserve: narrowed && gutter.is_none(),
+        reserve: aligned && gutter.is_none(),
         gutter,
     })
 }

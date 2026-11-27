@@ -739,3 +739,49 @@ fn edit_pane_keeps_the_wide_layout_for_an_explicit_left() {
     );
     h.press(KeyCode::Esc);
 }
+
+#[test]
+fn edit_pane_for_a_right_aligned_cell_extends_left_and_wraps() {
+    // 2026-11-27 修訂（Excel 對照）：靠右格的編輯窗格以格的右緣為錨、往左鋪到
+    // 同一段的可見左緣，文字依那段寬折行、每行靠右；編輯中看得到全部字。
+    use crate::test_support::{row_text, screen_cell};
+    let mut h = Harness::new(60, 20);
+    let long = "f".repeat(60);
+    put_text(&mut h, 0, 2, &long);
+    h.state.place_cursor(0, 2);
+    type_cmd(&mut h, "align right");
+    h.press(KeyCode::Char('i'));
+    h.press(KeyCode::End);
+    h.render();
+    let buf = h.terminal.backend().buffer();
+    let total: usize = (0..buf.area.height)
+        .map(|y| row_text(buf, y).matches('f').count())
+        .sum();
+    assert_eq!(
+        total,
+        60,
+        "every character is visible while editing:\n{}",
+        h.buffer_text()
+    );
+    let (cx, y1) = screen_cell(&h, "C", "1");
+    let row1 = row_text(buf, y1);
+    let leftmost = row1
+        .find('f')
+        .map(|byte| crate::text::display_width(&row1[..byte]) as u16);
+    assert!(
+        leftmost.is_some_and(|x| x < cx),
+        "the first wrapped line reaches left of the cell:\n{row1}"
+    );
+    let y2 = y1 + 1;
+    let last_f = (0..buf.area.width)
+        .rev()
+        .find(|&x| buf[(x, y2)].symbol() == "f")
+        .unwrap_or_else(|| panic!("the continuation must render:\n{}", h.buffer_text()));
+    assert_eq!(
+        last_f,
+        cx + 11,
+        "the continuation is flush with the cell's right edge:\n{}",
+        h.buffer_text()
+    );
+    h.press(KeyCode::Esc);
+}
