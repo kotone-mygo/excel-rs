@@ -6,6 +6,12 @@ numbers: searching `fn assemble` finds the seam again after a refactor, an
 offset does not. Rules about *how* to change a seam live in
 `CODING_STANDARDS.md`; this file only answers *where*.
 
+A count quoted in a review, an ADR or a commit body comes from
+`./scripts/survey.py lines|fns|fields|tests`, not from a hand count — the
+2026-11-23 review shipped six wrong ones. `./scripts/doc_refs.py` refuses a
+**new** `path:line` reference in these documents and `--list` shows the ones
+still standing; the paragraph above is why the ratchet exists.
+
 ## Orchestration and input
 
 | Module | Job | Reach for |
