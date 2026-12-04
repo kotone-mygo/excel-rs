@@ -209,3 +209,12 @@ Vim 的概念，Vim 關閉時模式照樣存在），但那是純位置移動，
   狀態」與 ADR-0040 的「`Document` 不擁有模式／游標／編輯器」仍然成立，不改。
 - 不在範圍：`Mode` 的位置（§6）、當機還原 modal（候選 5）、全域輸入優先序
   （`handle_key` 的 11 步鏈與 ADR-0050／0044 的 Esc、前綴排序不動）。
+
+## 後續（ADR-0066）
+
+2026-12-04：當機還原 modal 沒有收進 `input`，而是自己一個 `recovery` 模組
+（ADR-0066）。它的待決事實是准入與檔案事實（`Admitted`、`EncodingChoice`、
+`io::RecoveryInfo`、`Forced`），收進來會讓 `input` import `admission`／`io`，
+破 §7 的 `app → input → {editor, vim, model}`；`Input` 的八個欄位、四個
+variant、`apply_text_edit` 與所有轉移不變。上面的「延後（候選 5）……等 #5 自己
+的 ADR」由此結案，原決策保留為歷史記錄。
