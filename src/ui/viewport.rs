@@ -1350,43 +1350,40 @@ fn clamped(viewport: Viewport) -> (usize, usize, usize) {
     )
 }
 
-/// 編輯窗格在可見欄上的範圍與寬度（ADR-0058 §2）。
+/// 編輯窗格在可見欄上的事實（ADR-0058 §2、ADR-0062 §1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneColumns {
-    /// 窗格覆蓋的可見欄槽位（0 起，對齊「凍結欄 + 可捲動欄」的串接）。
-    pub cols: Range<usize>,
-    /// 窗格各欄的顯示寬，左到右。
+    /// 窗格覆蓋的第一個可見欄槽位，對齊「凍結欄 + 可捲動欄」的串接；借右鄰
+    /// 一欄畫游標時，那一欄也在 `widths` 裡。
+    pub first: usize,
+    /// 窗格各欄的顯示寬，左到右；最後一項可能是借來畫游標的鄰欄。
     pub widths: Vec<u16>,
-    /// 窗格寬（顯示欄數，至少 1）。
-    pub width: usize,
+    /// 文字折行用的窗格折行寬：覆蓋寬扣掉保留給游標的一欄（至少 1），不含
+    /// 借來的鄰欄（ADR-0062 §1）。
+    pub wrap_width: usize,
     /// 編輯格（合併時整個區域）自己佔的 slot 範圍：窗格再寬，這幾欄也一定被
     /// 蓋掉（ADR-0058 §2）。
     pub cell: Range<usize>,
     /// 這一格的水平對齊（ADR-0060 §10）。
     pub align: Option<Align>,
-    /// 右側那一欄的寬（游標貼在格的右緣時借它畫游標；ADR-0060 §10）。
-    pub gutter: Option<u16>,
-    /// 右側沒有同一段的可見欄可以借：對齊的行要保留一欄給游標。
-    pub reserve: bool,
 }
 
 impl PaneColumns {
     /// 交給編輯器的排版參數：`ui` 與 `app` 都走這一個轉換，不各自重包一次
-    /// （ADR-0058 §11 的「只有一份定義」）。
+    /// （ADR-0058 §11 的「只有一份定義」、ADR-0062 §2）。
     pub fn layout(&self) -> crate::editor::PaneLayout {
         crate::editor::PaneLayout {
-            width: self.width,
+            width: self.wrap_width,
             align: self.align,
-            reserve: self.reserve,
         }
     }
 }
 
-/// 由視窗、游標與換行設定推導編輯窗格的欄範圍（ADR-0058 §2）。
+/// 由視窗、游標與換行設定推導編輯窗格的欄軸事實（ADR-0058 §2、ADR-0062 §1）。
 ///
-/// `ui::draw` 用它排版，`app` 用它把窗格寬度交給編輯器做垂直移動：兩邊共用
-/// 同一份「窗格有多寬」的定義。游標欄不在可見範圍時回 `None`（防禦：`app`
-/// 保證跟隨）。可見欄串接與 [`painted_end`] 的語意相同。
+/// `ui::draw` 用它排版，`app` 用它把窗格折行寬交給編輯器做垂直移動：兩邊共用
+/// 同一份「文字在哪裡折行」的定義。游標欄不在可見範圍時回 `None`（防禦：
+/// `app` 保證跟隨）。可見欄串接與 [`painted_end`] 的語意相同。
 pub fn pane_columns(
     sheet: &Worksheet,
     viewport: Viewport,
@@ -1428,22 +1425,31 @@ pub fn pane_columns(
         .iter()
         .map(|&c| sheet.col_width(c))
         .collect();
-    let width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
+    let covered_width = widths.iter().map(|&w| w as usize).sum::<usize>().max(1);
     // 游標貼在格的右緣（靠右的短行、空緩衝、置中滿行）時借右鄰一欄畫它；
-    // 借不到（窗格已到段尾）就由編輯器在行內保留一欄（ADR-0060 §10）。
-    let gutter = if aligned && pane_end < segment_end {
+    // 借不到（窗格已到段尾）就由折行寬讓出一欄（ADR-0060 §10、ADR-0062 §1）。
+    let caret_width = if aligned && pane_end < segment_end {
         visible.get(pane_end).map(|&next| sheet.col_width(next))
     } else {
         None
     };
+    // 折行寬在產生它的地方扣完：編輯器只收最終寬（ADR-0062 §1、§2）。
+    let wrap_width = if aligned && caret_width.is_none() {
+        covered_width.saturating_sub(1).max(1)
+    } else {
+        covered_width
+    };
+    // 畫游標借來的那一欄只參與畫面覆蓋，不進折行寬。
+    let mut widths = widths;
+    if let Some(caret_width) = caret_width {
+        widths.push(caret_width);
+    }
     Some(PaneColumns {
-        cols: pane_first..pane_end,
+        first: pane_first,
         widths,
-        width,
+        wrap_width,
         cell: first..end,
         align: alignment,
-        reserve: aligned && gutter.is_none(),
-        gutter,
     })
 }
 
@@ -3432,5 +3438,134 @@ mod tests {
             Some((vp.top, MAX_COLS - 1)),
             "rightmost visible column must hit XFD"
         );
+    }
+
+    // ---- 編輯窗格欄軸（ADR-0062）：一份事實，折行寬在這裡扣完。 ----
+
+    use crate::model::{Cell as ModelCell, Workbook};
+
+    /// 測試輔助：依序設定各欄欄寬的表格。
+    fn ws_of_widths(widths: &[u16]) -> Worksheet {
+        let mut ws = Worksheet::new("S");
+        for (col, &width) in widths.iter().enumerate() {
+            ws.set_col_width(col, width).unwrap();
+        }
+        ws
+    }
+
+    /// 測試輔助：把一格的對齊寫進模型（`pane_columns` 讀 `CellStyle`）。
+    fn aligned_cell(ws: &mut Worksheet, row: usize, col: usize, align: Align) {
+        let mut cell = ModelCell::from_input("x");
+        cell.style.alignment = Some(align);
+        ws.set(row, col, cell).unwrap();
+    }
+
+    #[test]
+    fn a_pane_without_alignment_spans_to_the_segment_right_edge() {
+        let ws = ws_of_widths(&[10, 10, 10, 10, 10]);
+        // 可見欄 1、2、3：游標在 2，窗格鋪到同一段的可見右緣（3 之後）。
+        let pane = pane_columns(&ws, vp(1, 3, 10), (0, 2), false, false).unwrap();
+        assert_eq!(pane.first, 1);
+        assert_eq!(pane.widths, vec![10, 10]);
+        assert_eq!(
+            pane.wrap_width, 20,
+            "no borrowed column, no reservation: sum of widths"
+        );
+        assert_eq!(pane.cell, 1..2);
+        assert_eq!(pane.align, None);
+    }
+
+    #[test]
+    fn a_frozen_pane_stops_at_the_divider() {
+        let ws = ws_of_widths(&[10, 10, 10, 10, 10]);
+        let mut viewport = vp(2, 3, 10);
+        viewport.frozen_cols = 2;
+        // 凍結欄 0、1 後面接可捲動欄 2、3、4；游標在 0，窗格只到分割線。
+        let pane = pane_columns(&ws, viewport, (0, 0), false, false).unwrap();
+        assert_eq!(pane.first, 0);
+        assert_eq!(pane.widths, vec![10, 10], "frozen segment only");
+        assert_eq!(pane.wrap_width, 20);
+        assert_eq!(pane.cell, 0..1);
+    }
+
+    #[test]
+    fn wrapping_and_range_edit_narrow_to_the_cell() {
+        let ws = ws_of_widths(&[10, 10, 10, 10]);
+        // W 開：右緣是該格（欄 1）的右緣，不是段的可見右緣。
+        let wrapped = pane_columns(&ws, vp(0, 4, 10), (0, 1), true, false).unwrap();
+        assert_eq!(wrapped.first, 1);
+        assert_eq!(wrapped.widths, vec![10]);
+        assert_eq!(wrapped.wrap_width, 10);
+        assert_eq!(wrapped.cell, 1..2);
+        // 範圍編輯的作用格走同一條路。
+        let ranged = pane_columns(&ws, vp(0, 4, 10), (0, 1), false, true).unwrap();
+        assert_eq!(ranged.first, 1);
+        assert_eq!(ranged.widths, vec![10]);
+        assert_eq!(ranged.wrap_width, 10);
+        // 合併區域：右緣是整個區域的右緣（ADR-0038 §6）。
+        let mut wb = Workbook::new();
+        for col in 0..4 {
+            wb.sheets[0].set_col_width(col, 10).unwrap();
+        }
+        wb.merge_selection(0, MergeRect::new(0, 0, 0, 1)).unwrap();
+        let pane = pane_columns(&wb.sheets[0], vp(0, 4, 10), (0, 0), true, false).unwrap();
+        assert_eq!(pane.cell, 0..2, "the merge area is the cell");
+        assert_eq!(pane.first, 0);
+        assert_eq!(pane.widths, vec![10, 10]);
+        assert_eq!(pane.wrap_width, 20);
+    }
+
+    #[test]
+    fn a_right_aligned_pane_starts_at_the_segment_left_edge() {
+        // 凍結欄 0 之後是可捲動段 1、2、3：靠右的窗格從**這一段**的左緣起，
+        // 不跨進凍結欄（ADR-0058 §6、ADR-0060 §10）。
+        let mut ws = ws_of_widths(&[10, 10, 10, 10]);
+        aligned_cell(&mut ws, 0, 2, Align::Right);
+        let mut viewport = vp(1, 3, 10);
+        viewport.frozen_cols = 1;
+        let pane = pane_columns(&ws, viewport, (0, 2), false, false).unwrap();
+        // 可見欄 0（凍結）、1、2、3；段左緣是槽位 1，格在槽位 2。
+        assert_eq!(pane.first, 1);
+        assert_eq!(pane.cell, 2..3);
+        assert_eq!(pane.wrap_width, 20, "only the covered columns wrap");
+    }
+
+    #[test]
+    fn a_right_aligned_pane_borrows_the_next_column_width() {
+        let mut ws = ws_of_widths(&[10, 10, 10, 7]);
+        aligned_cell(&mut ws, 0, 2, Align::Right);
+        let pane = pane_columns(&ws, vp(1, 3, 10), (0, 2), false, false).unwrap();
+        // 文字只排到格右緣；右鄰那一欄只畫游標，不進折行寬。
+        assert_eq!(pane.widths, vec![10, 10, 7]);
+        assert_eq!(pane.wrap_width, 20);
+    }
+
+    #[test]
+    fn a_right_aligned_pane_without_a_neighbour_wraps_one_narrower() {
+        let mut ws = ws_of_widths(&[10, 10, 10]);
+        aligned_cell(&mut ws, 0, 2, Align::Right);
+        // 格已貼齊段的最右欄：借不到鄰欄，折行寬讓出一欄給游標。
+        let pane = pane_columns(&ws, vp(0, 3, 10), (0, 2), false, false).unwrap();
+        assert_eq!(pane.first, 0);
+        assert_eq!(pane.widths, vec![10, 10, 10], "no extra caret column");
+        assert_eq!(pane.wrap_width, 29, "one column reserved for the caret");
+    }
+
+    #[test]
+    fn a_centred_pane_narrows_to_the_cell() {
+        let mut ws = ws_of_widths(&[10, 10, 10, 10]);
+        aligned_cell(&mut ws, 0, 1, Align::Center);
+        let pane = pane_columns(&ws, vp(0, 4, 10), (0, 1), false, false).unwrap();
+        assert_eq!(pane.first, 1);
+        assert_eq!(pane.cell, 1..2);
+        assert_eq!(pane.widths, vec![10, 10], "the cell plus its caret column");
+        assert_eq!(pane.wrap_width, 10);
+    }
+
+    #[test]
+    fn a_cursor_outside_the_visible_columns_answers_none() {
+        let ws = ws_of_widths(&[10, 10, 10]);
+        // 可見欄 2、3；游標欄 0 不在其中（防禦：`app` 保證跟隨）。
+        assert!(pane_columns(&ws, vp(2, 2, 10), (0, 0), false, false).is_none());
     }
 }

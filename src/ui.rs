@@ -22,10 +22,8 @@ use ratatui::{
     widgets::{Block, Borders, Cell as CellWidget, Clear, Paragraph, Row, Table, TableState},
 };
 
-use crate::editor::{Editor, PaneLayout, compose};
-use crate::model::{
-    Align, Cell as ModelCell, CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name,
-};
+use crate::editor::{Editor, compose};
+use crate::model::{Cell as ModelCell, CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name};
 use crate::selection::SelectionFootprint;
 use crate::text::{char_display_width, display_width, split_at_display_width};
 use crate::vim::Mode;
@@ -443,26 +441,17 @@ pub fn draw(frame: &mut Frame, state: &RenderState) {
     }
 }
 
-/// 當幀編輯窗格的幾何：可見欄槽位範圍、各欄寬、繪製列範圍與高度（ADR-0058）。
+/// 當幀編輯窗格的幾何：欄軸事實由 [`viewport::pane_columns`] 擁有，這裡只再
+/// 加列向事實（ADR-0058 §2、§6；ADR-0062 §3）。
 struct PaneGeometry {
-    /// 窗格覆蓋的可見欄槽位範圍（對齊 `visible_cols` 的索引）。
-    cols: std::ops::Range<usize>,
-    /// 窗格各欄的顯示寬，左到右。
-    widths: Vec<u16>,
+    /// 欄軸事實：覆蓋欄位、各欄寬、折行寬、編輯格槽位與對齊。
+    columns: viewport::PaneColumns,
     /// 窗格第一條畫面列所在的繪製列 offset。
     row_start: usize,
     /// 窗格最後一列的下一列 offset（同一段）。
     row_end: usize,
     /// 窗格高度（還能畫幾條畫面列；見下方預算說明）。
     height: usize,
-    /// 窗格寬（顯示欄數）。
-    width: usize,
-    /// 編輯格（合併時整個區域）自己的 slot 範圍：窗格再寬也一定蓋掉它
-    /// （ADR-0058 §2）。
-    cell: std::ops::Range<usize>,
-    /// 編輯格的水平對齊與保留游標欄（ADR-0060 §10）。
-    align: Option<Align>,
-    reserve: bool,
 }
 
 /// 由當幀切片、游標與換行設定推導編輯窗格幾何（ADR-0058 §2、§6）。
@@ -513,27 +502,13 @@ fn pane_geometry(
             .sum();
         sum_from_start.min(slice.viewport.lines.saturating_sub(above).max(1))
     };
-    // 欄範圍與寬度由 `viewport::pane_columns` 推導：`app` 做垂直移動時要用同
-    // 一份寬度，兩邊不能各算一次。
-    let pane = viewport::pane_columns(sheet, slice.viewport, cursor, wrap, range_edit)?;
-    // 游標貼在格的右緣時多收右鄰一欄（ADR-0060 §10）：那一欄只畫游標，
-    // 不屬於對齊框，也不進 `width`（折行寬）。
-    let mut cols = pane.cols.clone();
-    let mut widths = pane.widths.clone();
-    if let Some(gutter) = pane.gutter {
-        widths.push(gutter);
-        cols.end += 1;
-    }
+    // 欄軸事實由 `viewport::pane_columns` 擁有：`app` 做垂直移動時要用同一份
+    // 折行寬，兩邊不能各算一次（ADR-0062 §1）。
     Some(PaneGeometry {
-        cols,
-        widths,
+        columns: viewport::pane_columns(sheet, slice.viewport, cursor, wrap, range_edit)?,
         row_start,
         row_end,
         height,
-        width: pane.width,
-        cell: pane.cell.clone(),
-        align: pane.align,
-        reserve: pane.reserve,
     })
 }
 
@@ -625,15 +600,8 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
     });
     let pane_slices = match (&pane_geom, state.editor) {
         (Some(geom), Some(editor)) => Some(PaneSlices::new(
-            &editor.paint(
-                PaneLayout {
-                    width: geom.width,
-                    align: geom.align,
-                    reserve: geom.reserve,
-                },
-                geom.height,
-            ),
-            &geom.widths,
+            &editor.paint(geom.columns.layout(), geom.height),
+            &geom.columns.widths,
         )),
         _ => None,
     };
@@ -701,11 +669,11 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
                 } else {
                     0
                 };
-                (covered, reach, geom.cell.start)
+                (covered, reach, geom.columns.cell.start)
             }
             _ => (false, 0, usize::MAX),
         };
-        let cell_end = pane_geom.as_ref().map_or(0, |geom| geom.cell.end);
+        let cell_end = pane_geom.as_ref().map_or(0, |geom| geom.columns.cell.end);
         let mut cells = vec![CellWidget::from((r + 1).to_string()).style(row_header_style(r))];
         // 本列的合併區域（含多列合併的覆蓋列）：用於整區著色。
         let row_merges: Vec<MergeRect> = sheet.merges_in_row(r).collect();
@@ -781,10 +749,10 @@ fn draw_main(frame: &mut Frame, state: &RenderState) {
             // 的格不得露出自己的內容；文字游標落在文字真正的螢幕位置。
             if let (Some(slices), Some(geom)) = (&pane_slices, &pane_geom)
                 && covered
-                && index >= geom.cols.start
-                && (index - geom.cols.start < reach || index < cell_end && index >= cell_start)
+                && index >= geom.columns.first
+                && (index - geom.columns.first < reach || index < cell_end && index >= cell_start)
             {
-                let slot = index - geom.cols.start;
+                let slot = index - geom.columns.first;
                 let lines = slices.column_lines(pane_line, h, slot);
                 let caret = slices.cursor().and_then(|(line, caret_slot, col)| {
                     (caret_slot == slot && (pane_line..pane_line + h).contains(&line))

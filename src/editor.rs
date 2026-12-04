@@ -98,44 +98,29 @@ pub struct EditRow {
     pub lines: Vec<String>,
 }
 
-/// 編輯窗格的排版參數（ADR-0060 §10）：窗格寬、這一格的水平對齊，以及
-/// 「借不到右鄰欄位時行內保留一欄給游標」。
+/// 編輯窗格的排版參數（ADR-0060 §10、ADR-0062 §2）：窗格折行寬與這一格的
+/// 水平對齊。
 ///
+/// 寬由 `viewport::pane_columns` 算好（保留給游標的那一欄已扣），編輯器不再自行縮減；
 /// 對齊只影響窗格行的排版與文字游標的螢幕位置，不影響緩衝、折行語意或提交
 /// 結果；`None`（未設定）與 [`Align::Left`] 的窗格行為與舊版相同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneLayout {
-    /// 窗格寬（顯示欄）。
+    /// 折行用的窗格折行寬（至少 1）。
     pub width: usize,
     /// 這一格的水平對齊；`None` 是未設定（靠左）。
     pub align: Option<Align>,
-    /// 右側沒有同一段的可見欄可借時，對齊的行保留一欄給游標。
-    pub reserve: bool,
 }
 
 impl PaneLayout {
-    /// 未設定對齊、也不保留游標欄的窗格（舊行為；測試與 `None` 的格共用）。
+    /// 未設定對齊的窗格（舊行為；測試與 `None` 的格共用）。
     pub fn plain(width: usize) -> Self {
-        Self {
-            width,
-            align: None,
-            reserve: false,
-        }
+        Self { width, align: None }
     }
 
-    /// 只有置中／靠右把窗格縮到格寬；未設定與明設靠左維持舊版（ADR-0060
-    /// §10，靠左的偏移是 0，窗格也不必縮）。
-    fn narrowed(&self) -> bool {
+    /// 置中／靠右的格：行依對齊補空白，滿行的游標留在本行（ADR-0060 §10）。
+    fn aligned(&self) -> bool {
         matches!(self.align, Some(Align::Center | Align::Right))
-    }
-
-    /// 折行與對齊用的實際寬：保留游標欄時少一欄（只有縮到格寬的格需要）。
-    fn room(&self) -> usize {
-        if self.reserve && self.narrowed() {
-            self.width.saturating_sub(1).max(1)
-        } else {
-            self.width.max(1)
-        }
     }
 }
 
@@ -278,23 +263,23 @@ impl Editor {
 
     /// 編輯窗格（ADR-0058、ADR-0060 §10）：可見窗格行與文字游標。
     ///
-    /// `layout` 帶窗格寬、這一格的水平對齊與保留游標欄的旗標；`height` 是
-    /// 窗格高度（畫面列數）。緩衝先依格內換行切硬行、每條硬行再依窗格寬折行，
+    /// `layout` 帶窗格折行寬與這一格的水平對齊；`height` 是窗格高度（畫面
+    /// 列數）。緩衝先依格內換行切硬行、每條硬行再依折行寬折行，
     /// 每條行再依對齊補左側空白；行數超過高度時只留游標所在行可見的垂直窗
     /// （游標行跑出下緣時置底）。水平方向不捲動：折行取代了舊的格內水平捲動
     /// 窗，`⏎` 佔位也隨之退場（下一行直接畫在下面）。
     pub fn paint(&self, layout: PaneLayout, height: usize) -> Pane {
-        let room = layout.room();
-        let (rows, line, col) = pane_layout(&self.buffer, room, self.cursor, layout.narrowed());
+        let width = layout.width.max(1);
+        let (rows, line, col) = pane_layout(&self.buffer, width, self.cursor, layout.aligned());
         let (vstart, vend) = vertical_window(rows.len(), line, height);
         Pane {
             lines: rows[vstart..vend]
                 .iter()
-                .map(|row| align_line(&row.text, room, layout.align))
+                .map(|row| align_line(&row.text, width, layout.align))
                 .collect(),
             cursor: Some(PaneCursor {
                 line: line - vstart,
-                col: align_pad(room, display_width(&rows[line].text), layout.align) + col,
+                col: align_pad(width, display_width(&rows[line].text), layout.align) + col,
             }),
         }
     }
@@ -319,14 +304,14 @@ impl Editor {
     /// 後續保留；目標行的文字較短時夾到行尾（寬字不切半），回到長行再復原。
     /// 走到緩衝的頭或尾就停在原地。
     fn move_vertical(&mut self, dir: isize, layout: PaneLayout) {
-        let room = layout.room();
-        let (rows, line, col) = pane_layout(&self.buffer, room, self.cursor, layout.narrowed());
+        let width = layout.width.max(1);
+        let (rows, line, col) = pane_layout(&self.buffer, width, self.cursor, layout.aligned());
         let prefix: String = rows
             .get(line)
             .map_or_else(String::new, |row| row.text.chars().take(col).collect());
         // 目標欄是**畫面欄**：含對齊空白（ADR-0058 §11、ADR-0060 §10）。
         let goal = self.goal_col.unwrap_or_else(|| {
-            align_pad(room, display_width(&rows[line].text), layout.align) + display_width(&prefix)
+            align_pad(width, display_width(&rows[line].text), layout.align) + display_width(&prefix)
         });
         self.goal_col = Some(goal);
         let target = line as isize + dir;
@@ -334,15 +319,15 @@ impl Editor {
             return;
         }
         let row = &rows[target as usize];
-        let inner = goal.saturating_sub(align_pad(room, display_width(&row.text), layout.align));
+        let inner = goal.saturating_sub(align_pad(width, display_width(&row.text), layout.align));
         self.cursor = char_at_pane_col(&self.buffer, row, inner);
     }
 
     /// Insert 鍵唯一入口：回傳已編輯／拒絕／確認（方向）／取消。
     ///
-    /// `layout` 是呼叫端算好的窗格排版（寬、對齊、保留游標欄）：垂直移動以
-    /// 窗格行為單位，需要同一份折行寬度與同一份對齊空白（ADR-0058 §11、
-    /// ADR-0060 §10）。其餘動作不看它。
+    /// `layout` 是呼叫端算好的窗格折行寬與對齊：垂直移動以窗格行為單位，需要
+    /// 同一份折行寬度與同一份對齊空白（ADR-0058 §11、ADR-0060 §10）。其餘動作
+    /// 不看它。
     pub fn apply(&mut self, action: InsertAction, layout: PaneLayout) -> ApplyOutcome {
         match action {
             InsertAction::Type(ch) => match self.insert(ch) {
@@ -656,7 +641,6 @@ mod tests {
         let layout = PaneLayout {
             width: 10,
             align: Some(Align::Right),
-            reserve: false,
         };
         // 游標在第二行「ab」的行尾：畫面 x = 8 + 2 = 10。
         // 移到第一行「abcd」（位移 6）→ 行內第 4 欄＝行尾。
@@ -674,7 +658,6 @@ mod tests {
         let right = PaneLayout {
             width: 12,
             align: Some(Align::Right),
-            reserve: false,
         };
         let pane = Editor::begin("abc", true).paint(right, 1);
         assert_eq!(pane.lines, vec!["         abc".to_string()]);
@@ -687,17 +670,15 @@ mod tests {
         let centred = PaneLayout {
             width: 12,
             align: Some(Align::Center),
-            reserve: false,
         };
         let pane = Editor::begin("abc", true).paint(centred, 1);
         assert_eq!(pane.lines, vec!["    abc".to_string()]);
         assert_eq!(pane.cursor, Some(PaneCursor { line: 0, col: 7 }));
 
-        // 借不到右鄰時保留一欄：窗格寬減一，游標留在格內（width − 1）。
+        // 借不到右鄰時保留一欄：呼叫端少給一欄（ADR-0062），游標留在格內。
         let reserved = PaneLayout {
-            width: 12,
+            width: 11,
             align: Some(Align::Right),
-            reserve: true,
         };
         let pane = Editor::begin("abc", true).paint(reserved, 1);
         assert_eq!(pane.lines, vec!["        abc".to_string()]);

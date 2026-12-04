@@ -3795,10 +3795,10 @@ impl AppState {
         )
     }
 
-    /// 當幀編輯窗格的顯示寬（顯示欄數；游標欄不在可見範圍時退 1）。
+    /// 當幀編輯窗格的折行寬與對齊（游標欄不在可見範圍時退 1）。
     ///
     /// `ui` 排版用同一個 [`crate::ui::viewport::pane_columns`]；垂直移動與畫面
-    /// 因此不會各用一套寬度（ADR-0058 §11）。
+    /// 因此不會各用一套寬度（ADR-0058 §11、ADR-0062 §2）。
     fn editor_pane_layout(&self) -> crate::editor::PaneLayout {
         let sheet = &self.workbook().sheets[self.sheet()];
         crate::ui::viewport::pane_columns(
