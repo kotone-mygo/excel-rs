@@ -12,6 +12,7 @@ mod encoding;
 mod fill;
 mod format;
 mod formula;
+mod input;
 mod io;
 mod load;
 mod marks;

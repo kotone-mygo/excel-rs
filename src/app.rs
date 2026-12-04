@@ -6,7 +6,8 @@
 //! 文件的識別且不做 I/O（`app → document`；不依賴 `load`／`io`／`ui`）；
 //! 識別只由 `Install`／`Document::install` 建立、由 `Document::record_write`
 //! 認領，沒有其他 setter；`editor` 位在 `ui` 之下（`app → ui → editor`），
-//! 不回頭依 `app`／`ui`。
+//! 不回頭依 `app`／`ui`；`input` 擁有模式與各模式攜帶的資料
+//! （`app → input → editor`／`vim`／`model`，ADR-0064）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -18,10 +19,11 @@ use crate::admission::{self, Admitted, Intent};
 use crate::commit::{self, Commit};
 use crate::config::Config;
 use crate::document::{Document, Install, SourceDisclosure};
-use crate::editor::{AnchorSide, ApplyOutcome, ConfirmMove, Editor, compose};
+use crate::editor::{ApplyOutcome, ConfirmMove, Editor, compose};
 use crate::encoding::{EncodingChoice, FileEncoding, WriteConvention};
 use crate::fill;
 use crate::formula;
+use crate::input::{Input, PendingEdit, RangeBlock};
 use crate::marks::{MarkTarget, Marks};
 #[cfg(test)]
 use crate::model::Selection;
@@ -30,7 +32,7 @@ use crate::model::{
     Formula, FrozenPanes, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Value, Workbook, Worksheet,
     col_name,
 };
-use crate::overlay::{Before, Outcome, Overlay};
+use crate::overlay::{Outcome, Overlay};
 use crate::prefix::{CountUse, NumericPrefix, PendingKey};
 use crate::save::{Prepared, SaveDisclosure, SavePlan, SaveRequest, Saved, WriteJob};
 use crate::selection::SelectionFootprint;
@@ -679,34 +681,6 @@ struct PasteRegion {
     blocks_across: usize,
 }
 
-/// 範圍編輯矩形（#109、ADR-0023）：正規化選取邊界，方向屬編輯器。
-///
-/// 只在 `mode == Insert` 期間為 `Some`；不進 undo 快照（與模式、選取 anchor
-/// 同組的既有規則）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RangeBlock {
-    /// 矩形最上列。
-    top: usize,
-    /// 矩形最左欄。
-    left: usize,
-    /// 矩形最下列。
-    bottom: usize,
-    /// 矩形最右欄。
-    right: usize,
-}
-
-impl RangeBlock {
-    /// 矩形列數。
-    fn rows(&self) -> usize {
-        self.bottom - self.top + 1
-    }
-
-    /// 矩形欄數。
-    fn cols(&self) -> usize {
-        self.right - self.left + 1
-    }
-}
-
 /// 單軸塊數：區域 >= 剪貼簿時須整除，較小時只貼一塊、擴張到剪貼簿尺寸。
 ///
 /// 零長剪貼簿不可貼（呼叫端已擋掉空剪貼簿），回 `None` 避免除以零。
@@ -987,8 +961,8 @@ pub struct AppState {
     cursor_row: usize,
     /// 游標欄。
     cursor_col: usize,
-    /// 模式。
-    mode: Mode,
+    /// 輸入狀態：模式、各模式攜帶的資料與全部轉移（ADR-0064）。
+    input: Input,
     /// Vim 開關。
     vim_enabled: bool,
     /// 滑鼠擷取期望狀態（config 初始、`:set mouse on|off` 改；`main` 每次
@@ -1014,32 +988,16 @@ pub struct AppState {
     prefix: NumericPrefix,
     /// 書籤（#195）：檢視狀態，不進快照、不寫檔；換文件清空。
     marks: Marks,
-    /// Visual 錨點（`mode == Visual` 時 `Some`，#14）。
-    anchor: Option<(usize, usize)>,
-    /// 進命令列前若在 Visual：已擴張的選取矩形（`:merge`／`:unmerge` 用；
-    /// 進命令列仍照既有契約退出 Visual，#170）。
-    cmdline_bounds: Option<MergeRect>,
     /// 內部剪貼簿（`y`/`d` 存，`p` 取，#14）。
     clipboard: Option<Clipboard>,
     /// 重複暫存器（`.` 重播上次變更；只記命令與重播上下文，ADR-0017）。
     repeat: Option<Repeat>,
-    /// Insert 編輯工作階段（`mode == Insert` 時 `Some`，其餘 `None`）。
-    editor: Option<Editor>,
-    /// 範圍編輯矩形（`Some` ⇒ `mode == Insert`；方向屬編輯器，#109）。
-    range_edit: Option<RangeBlock>,
-    /// 貼上工作階段尚有未確認內容（終端機貼上插入一般字元時設；確認、取消
-    /// 或手動進入 Insert 時清。供 `Esc` 在貼上後取消，#38）。
-    paste_unconfirmed: bool,
     /// 上次自動暫存到期判定的時間（session／換文件／`:w` 成功起算，#153）。
     last_autosave_tick: SystemTime,
     /// 上次已報告的自動暫存失敗原因（同原因不重複洗版；成功後清）。
     autosave_failure_reason: Option<String>,
     /// 未命名文件的自動暫存提示是否已顯示過（每份文件一次）。
     autosave_unnamed_prompted: bool,
-    /// 命令列 / 搜尋輸入緩衝（`mode == CommandLine|Search` 時有效）。
-    cmd_buffer: Vec<char>,
-    /// 命令列 / 搜尋文字游標（字元索引 `0..=len`）。
-    cmd_cursor: usize,
     /// 上次搜尋字串（`n`/`N` 走訪依據；命中集合由 [`SearchHitCache`] 快取）。
     search_query: Option<String>,
     /// 命中高亮是否可見（#202 檢視狀態：Esc 清除，會跳轉的搜尋動作恢復）。
@@ -1054,8 +1012,8 @@ pub struct AppState {
     content_revision: u64,
     /// 搜尋比對大小寫敏感（預設不敏感；session 狀態，`Alt+C`／`:set case` 切換，#122）。
     case_sensitive: bool,
-    /// 三個全螢幕覆蓋的唯一狀態：開啟種類、開啟前快照、偏移、游標與每幀
-    /// 幾何都由模組持有（`?`／`F1`／`:marks`；ADR-0051）。
+    /// 三個全螢幕覆蓋的唯一狀態：開啟種類、偏移、游標與每幀幾何都由模組
+    /// 持有（`?`／`F1`／`:marks`；ADR-0051、ADR-0064）。
     overlay: Overlay,
     /// 當機還原待決（`Some` 期間 modal 吃掉輸入、暫停自動暫存；#154）。
     recovery: Option<RecoveryPending>,
@@ -1076,7 +1034,7 @@ impl AppState {
             document: Document::install(Install::blank(None)),
             cursor_row: 0,
             cursor_col: 0,
-            mode: Mode::Normal,
+            input: Input::default(),
             vim_enabled: config.vim.enabled,
             mouse_enabled: config.mouse.enabled,
             wrap_enabled: false,
@@ -1088,18 +1046,11 @@ impl AppState {
             redo_stack: Vec::new(),
             prefix: NumericPrefix::default(),
             marks: Marks::default(),
-            anchor: None,
-            cmdline_bounds: None,
             clipboard: None,
             repeat: None,
-            editor: None,
-            range_edit: None,
-            paste_unconfirmed: false,
             last_autosave_tick: SystemTime::now(),
             autosave_failure_reason: None,
             autosave_unnamed_prompted: false,
-            cmd_buffer: Vec::new(),
-            cmd_cursor: 0,
             search_query: None,
             search_highlight: false,
             search_cache: SearchHitCache::default(),
@@ -1156,7 +1107,7 @@ impl AppState {
     /// 目前模式（測試查詢）。
     #[cfg(test)]
     pub fn mode(&self) -> Mode {
-        self.mode
+        self.input.mode()
     }
 
     /// 作用中工作表索引（測試查詢）。
@@ -1276,19 +1227,19 @@ impl AppState {
     /// Insert 編輯工作階段（測試查詢；非 Insert 回 `None`）。
     #[cfg(test)]
     pub fn editor(&self) -> Option<&Editor> {
-        self.editor.as_ref()
+        self.input.editor()
     }
 
     /// 命令列／搜尋緩衝文字（測試查詢）。
     #[cfg(test)]
     pub fn cmdline_text(&self) -> String {
-        self.cmd_buffer.iter().collect()
+        self.input.cmd_text()
     }
 
     /// 命令列／搜尋文字游標（測試查詢）。
     #[cfg(test)]
     pub fn cmdline_cursor(&self) -> usize {
-        self.cmd_cursor
+        self.input.cmd_cursor()
     }
 
     /// 內部剪貼簿（測試查詢）。
@@ -1742,7 +1693,7 @@ impl AppState {
     /// 貼上形式要記的目標尺寸：Visual 記選取、其餘記剪貼簿；沒有剪貼簿就
     /// 沒有形式（命令必定失敗，不記一個沒落地的尺寸）。
     fn paste_form_size(&self) -> Option<(usize, usize)> {
-        match self.mode {
+        match self.input.mode() {
             Mode::Visual => Some(self.selection_form_size()),
             _ => self.clipboard.as_ref().map(|clip| (clip.rows, clip.cols)),
         }
@@ -1804,7 +1755,7 @@ impl AppState {
             sheet: self.sheet(),
             row: self.cursor_row,
             col: self.cursor_col,
-            anchor: self.anchor,
+            anchor: self.input.anchor(),
         }
     }
 
@@ -1816,7 +1767,7 @@ impl AppState {
     /// 過區域——例如選取只碰到某區的錨點格，或一次擴張的邊界框角落才碰到
     /// 下一個區域。因此足跡永遠由完整區域組成（#171）。
     pub fn selection_footprint(&self) -> SelectionFootprint {
-        let raw = SelectionFootprint::raw(self.anchor, (self.cursor_row, self.cursor_col));
+        let raw = SelectionFootprint::raw(self.input.anchor(), (self.cursor_row, self.cursor_col));
         match self.workbook().sheets.get(self.sheet()) {
             Some(sheet) => raw.expand(sheet),
             None => raw,
@@ -1825,21 +1776,17 @@ impl AppState {
 
     /// 進入 Visual（錨點為當前格）。
     pub fn enter_visual(&mut self) {
-        self.anchor = Some((self.cursor_row, self.cursor_col));
-        self.mode = Mode::Visual;
+        self.input.enter_visual((self.cursor_row, self.cursor_col));
     }
 
     /// 退出 Visual 回 Normal（錨點復位，無殘留）。
     pub fn exit_visual(&mut self) {
-        self.anchor = None;
-        if self.mode == Mode::Visual {
-            self.mode = Mode::Normal;
-        }
+        self.input.leave_visual();
     }
 
     /// 是否為 Visual。
     pub fn is_visual(&self) -> bool {
-        self.mode == Mode::Visual && self.anchor.is_some()
+        self.input.is_visual()
     }
 
     /// 開啟一個全螢幕覆蓋（`?`／`F1`／`:help`／`:marks`／`:sheets` 共用）。
@@ -1849,11 +1796,6 @@ impl AppState {
     /// 模組（書籤清單的游標由此決定有沒有）。呼叫端負責先清待定前綴
     /// （`3` 位數與 `g`/`r`/`c` 前綴都不得穿過覆蓋，#134）。
     fn open_overlay(&mut self, kind: OverlayKind) -> bool {
-        let before = Before {
-            mode: self.mode,
-            cursor: (self.cursor_row, self.cursor_col),
-            anchor: self.anchor,
-        };
         // 清單游標只在清單非空時存在（空清單沒有游標，ADR-0045 §1）；其餘
         // 覆蓋沒有清單，這個數字不用。工作表清單的游標起點是作用中那張
         // （#206），書籤清單落在第一個。
@@ -1862,21 +1804,15 @@ impl AppState {
             OverlayKind::Sheets => (self.workbook().sheet_count(), Some(self.sheet())),
             OverlayKind::Help | OverlayKind::CheatSheet => (0, None),
         };
-        self.overlay.open(kind, before, list_len, initial_cursor)
+        self.overlay
+            .open(kind, self.input.mode(), list_len, initial_cursor)
     }
 
-    /// 關閉覆蓋並還原開啟前的模式、格游標與選取錨點（模組已先關閉自己）。
-    fn restore_overlay(&mut self, before: Before) {
-        self.mode = before.mode;
-        self.cursor_row = before.cursor.0;
-        self.cursor_col = before.cursor.1;
-        self.anchor = before.anchor;
-    }
-
-    /// 覆蓋開著時的按鍵：模組查自己的鍵表；關閉或啟動時交回開啟前快照。
+    /// 覆蓋開著時的按鍵：模組查自己的鍵表；啟動時交回列索引。
     ///
-    /// 清單的 `Enter` 由模組先關閉自己再回傳列索引，這裡還原快照後才跳轉
-    /// （ADR-0045 §5 先關後跳：跨表的狀態訊息不被覆蓋蓋住）。
+    /// 清單的 `Enter` 由模組先關閉自己再回傳列索引（ADR-0045 §5 先關後跳：
+    /// 跨表的狀態訊息不被覆蓋蓋住）。覆蓋開著時不改模式、游標或錨點，所以
+    /// 關閉不需要還原任何東西（ADR-0064）。
     fn handle_overlay_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         self.dispatch_overlay(|overlay| overlay.handle_key(code, mods));
     }
@@ -1892,13 +1828,12 @@ impl AppState {
         }
     }
 
-    /// 覆蓋交回的結果（鍵盤與清單點擊共用，ADR-0057）：關閉先還原快照，
-    /// 啟動再由種類解釋——書籤跳回、工作表切換，都在清單關閉之後（#206）。
+    /// 覆蓋交回的結果（鍵盤與清單點擊共用，ADR-0057）：啟動由種類解釋——
+    /// 書籤跳回、工作表切換，都在清單關閉之後（#206）。
     fn apply_overlay_outcome(&mut self, kind: Option<OverlayKind>, outcome: Outcome) {
         match outcome {
-            Outcome::Closed(before) => self.restore_overlay(before),
-            Outcome::Jump { index, before } => {
-                self.restore_overlay(before);
+            Outcome::Closed => {}
+            Outcome::Jump { index } => {
                 match kind {
                     Some(OverlayKind::Marks) => self.activate_mark(index),
                     Some(OverlayKind::Sheets) => {
@@ -1916,9 +1851,9 @@ impl AppState {
 
     /// 開啟按鍵綁定一覽（#21 全螢幕唯讀覆蓋；`?`／`:help` 共用）。
     ///
-    /// 僅 `Normal`/`Visual` 可開（Vim 開關無關）；開啟前的模式、游標與錨點
-    /// 由模組快照、關閉時還原；不改活頁簿、工作表、游標、錨點與未存檔
-    /// 旗標。#23：捲動偏移歸零由頂開始。
+    /// 僅 `Normal`/`Visual` 可開（Vim 開關無關）；開著時不改模式、活頁簿、
+    /// 工作表、游標、錨點與未存檔旗標，關閉也不需要還原（ADR-0064）。
+    /// #23：捲動偏移歸零由頂開始。
     pub fn open_help(&mut self) {
         self.open_overlay(OverlayKind::Help);
     }
@@ -2043,8 +1978,8 @@ impl AppState {
     /// 設定 Vim 開關（冪等；狀態列明示開/關）。
     pub fn set_vim(&mut self, enabled: bool) {
         self.vim_enabled = enabled;
-        if !enabled && self.mode == Mode::Visual {
-            self.exit_visual();
+        if !enabled {
+            self.input.leave_visual();
         }
         self.set_status(
             if enabled {
@@ -2141,8 +2076,7 @@ impl AppState {
             status::merge_clip_note(intersects_merge)
         ));
         // 複製後復位（錨點/模式無殘留，游標停留作用格）。
-        self.exit_visual();
-        self.mode = Mode::Normal;
+        self.input.reset_to_normal();
     }
 
     /// `d` 剪下：複製後清空來源，後復位。
@@ -2183,8 +2117,7 @@ impl AppState {
                 "已剪下 {rows}x{cols}{}",
                 status::merge_clip_note(intersects_merge)
             ));
-            state.exit_visual();
-            state.mode = Mode::Normal;
+            state.input.reset_to_normal();
             Ok(())
         });
         // 空剪下是 no-op：不覆寫剪貼簿（no-op 不應有副作用；#86 review）。
@@ -2442,8 +2375,7 @@ impl AppState {
             }
             // 沒有樣式可清：成功但不提交、不入歷史；`.` 仍可重播這個清除
             // 命令（交回空提交，入口依 `records_when_noop` 記錄；ADR-0056）。
-            self.exit_visual();
-            self.mode = Mode::Normal;
+            self.input.reset_to_normal();
             self.set_status(D::cleared_status(&a1));
             return Some(Commit::default());
         }
@@ -2460,8 +2392,7 @@ impl AppState {
                     .set(row, col, cell)
                     .map_err(|error| error.to_string())?;
             }
-            state.exit_visual();
-            state.mode = Mode::Normal;
+            state.input.reset_to_normal();
             state.set_status(status);
             Ok(())
         });
@@ -2538,8 +2469,7 @@ impl AppState {
     ) -> Option<(PasteRegion, Clipboard)> {
         let Some(clip) = self.clipboard.clone().filter(|clip| !clip.is_empty()) else {
             self.report_error("剪貼簿為空".to_string());
-            self.exit_visual();
-            self.mode = Mode::Normal;
+            self.input.reset_to_normal();
             return None;
         };
         let (rows, cols) = size.unwrap_or((clip.rows, clip.cols));
@@ -2551,7 +2481,7 @@ impl AppState {
             //
             // 措辭跟著有沒有選取：Visual `p` 有選取矩形，說「選取」；Normal
             // `p` 與 `.` 重播都沒有選取，說「區域」（重播不重新框選）。
-            let target = if self.mode == Mode::Visual {
+            let target = if self.input.mode() == Mode::Visual {
                 "選取"
             } else {
                 "區域"
@@ -2605,7 +2535,7 @@ impl AppState {
     /// ADR-0056），`.` 在當前格重播同一尺寸。
     pub fn paste(&mut self) -> Commit {
         // 目標區域：Visual 是正規化選取；Normal 的區域尺寸就是剪貼簿本身。
-        let (top, left, size) = match self.mode {
+        let (top, left, size) = match self.input.mode() {
             Mode::Visual => {
                 let (t, l, b, r) = self.selection_footprint().bounds();
                 (t, l, Some((b - t + 1, r - l + 1)))
@@ -2732,12 +2662,10 @@ impl AppState {
             .map_col(self.cursor_col)
             .unwrap_or(self.cursor_col)
             .min(MAX_COLS - 1);
-        if let Some((row, col)) = self.anchor {
-            self.anchor = Some((
-                shift.map_row(row).unwrap_or(row).min(MAX_ROWS - 1),
-                shift.map_col(col).unwrap_or(col).min(MAX_COLS - 1),
-            ));
-        }
+        self.input.remap_anchor(
+            |row| shift.map_row(row).unwrap_or(row).min(MAX_ROWS - 1),
+            |col| shift.map_col(col).unwrap_or(col).min(MAX_COLS - 1),
+        );
         // 結構平移後落點若被既有合併覆蓋，游標仍需停在錨點（#171）。
         self.snap_cursor_to_anchor();
         // 書籤跟著內容平移（#195）：只動 `shift.sheet` 那張表；目標正是
@@ -3089,8 +3017,8 @@ impl AppState {
     ///
     /// 只對游標列有意義：`viewport::derive` 也只把這份結果套在該列上。
     fn edit_row(&self) -> Option<crate::editor::EditRow> {
-        self.editor
-            .as_ref()
+        self.input
+            .editor()
             .map(|editor| editor.edit_row(self.cursor_col))
     }
 
@@ -3276,10 +3204,7 @@ impl AppState {
     /// 由快照還原（undo/redo 共用；退 Visual；視窗由下一幀推導跟隨）。
     fn restore(&mut self, snap: &Snapshot) {
         self.restore_workbook_and_cursor(snap);
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        }
-        self.mode = Mode::Normal;
+        self.input.reset_to_normal();
     }
 
     /// 只還原作用中工作表與游標（活頁簿已回到命令前時的 no-op 收尾）。
@@ -3355,10 +3280,7 @@ impl AppState {
             Some(e) => e,
             None => {
                 self.report_error("無可復原".to_string());
-                if self.mode == Mode::Visual {
-                    self.exit_visual();
-                }
-                self.mode = Mode::Normal;
+                self.input.reset_to_normal();
                 return;
             }
         };
@@ -3377,10 +3299,7 @@ impl AppState {
             Some(e) => e,
             None => {
                 self.report_error("無可重做".to_string());
-                if self.mode == Mode::Visual {
-                    self.exit_visual();
-                }
-                self.mode = Mode::Normal;
+                self.input.reset_to_normal();
                 return;
             }
         };
@@ -3593,10 +3512,7 @@ impl AppState {
             return;
         }
         self.document.select_sheet(index);
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        }
-        self.mode = Mode::Normal;
+        self.input.reset_to_normal();
         // 換表後同一列欄可能落在新表的合併區域內（#171）。
         self.snap_cursor_to_anchor();
         let name = self.workbook().sheets[self.sheet()].name.clone();
@@ -3806,38 +3722,31 @@ impl AppState {
             self.viewport,
             (self.cursor_row, self.cursor_col),
             self.wrap_enabled,
-            self.range_edit.is_some(),
+            self.input.range().is_some(),
         )
         .map_or(crate::editor::PaneLayout::plain(1), |pane| pane.layout())
     }
 
-    /// 進入 Insert 的共同收尾：設模式（目標欄由編輯器建立時清除；前綴由輸入接縫清），
-    /// 並恢復跟隨：任何入口都保證編輯格在視窗內，不依賴 `handle_key` 的副作用
-    /// （#133、ADR-0030）。
-    fn start_insert(&mut self) {
-        self.mode = Mode::Insert;
-        self.follow = true;
-    }
-
     /// 進入 Insert：取當前格可編輯文字為緩衝；`at_end` 決定文首/文尾。
+    ///
+    /// 任何入口都恢復跟隨，保證編輯格在視窗內，不依賴 `handle_key` 的副作用
+    /// （#133、ADR-0030）。
     pub fn enter_insert(&mut self, at_end: bool) {
         let text = self.workbook().sheets[self.sheet()]
             .get(self.cursor_row, self.cursor_col)
             .editable_text();
-        self.editor = Some(Editor::begin(&text, at_end));
-        self.paste_unconfirmed = false;
-        self.start_insert();
+        self.input.enter_insert(&text, at_end);
+        self.follow = true;
     }
 
     /// `s` 清空並編輯（#197）：以空編輯緩衝進入 Insert。
     ///
     /// 模型在確認前不動；`Esc` 確認停留才提交空內容（一筆 undo），`Enter`／
     /// `Tab` 提交緩衝文字並移動，`Ctrl-C` 取消則原內容保留。貼上專用的
-    /// [`Self::enter_insert_blank`] 語義不同，不共用。
+    /// `input::Input::enter_insert_blank` 語義不同，不共用。
     fn enter_insert_cleared(&mut self) {
-        self.editor = Some(Editor::begin("", false));
-        self.paste_unconfirmed = false;
-        self.start_insert();
+        self.input.enter_insert("", false);
+        self.follow = true;
     }
 
     /// 進入範圍編輯（Visual 的 `i`／`a`；#109、ADR-0023）。
@@ -3851,30 +3760,21 @@ impl AppState {
     fn enter_range_insert(&mut self, at_end: bool) {
         let (top, left, bottom, right) = self.selection_footprint().bounds();
         if top == bottom && left == right {
-            self.exit_visual();
             self.enter_insert(at_end);
             return;
         }
         let text = self.workbook().sheets[self.sheet()]
             .get(self.cursor_row, self.cursor_col)
             .editable_text();
-        let block = RangeBlock {
-            top,
-            left,
-            bottom,
-            right,
-        };
-        // `i`：插入段在前、錨定內容在後（After）；`a`：錨定內容在前（Before）。
-        let anchor_at = if at_end {
-            AnchorSide::Before
-        } else {
-            AnchorSide::After
-        };
-        let anchor_len = text.chars().count();
-        self.editor = Some(Editor::begin_anchored(&text, anchor_at, anchor_len));
-        self.range_edit = Some(block);
-        self.paste_unconfirmed = false;
-        self.start_insert();
+        let block = RangeBlock::new(top, left, bottom, right);
+        // 進入範圍編輯的狀態必在 Visual（呼叫端只從 Visual 的 `i`／`a` 進來），
+        // 錨點因此存在；防禦退路把單格當成錨點。
+        let anchor = self
+            .input
+            .anchor()
+            .unwrap_or((self.cursor_row, self.cursor_col));
+        self.input.enter_range_insert(block, anchor, &text, at_end);
+        self.follow = true;
         self.set_status(format!("範圍編輯 {}x{}", block.rows(), block.cols()));
     }
 
@@ -3885,13 +3785,20 @@ impl AppState {
     /// 落格成功才更新重複暫存器（含終端機貼上的分段落格；ADR-0017）。
     /// 範圍編輯（#109）改走 [`AppState::confirm_range_edit`]，單格路徑不變。
     pub fn confirm_edit(&mut self, drow: isize, dcol: isize) -> Commit {
-        self.paste_unconfirmed = false;
-        if self.range_edit.is_some() {
-            return self.confirm_range_edit(drow, dcol);
-        }
-        // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
-        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
-        let text = self.editor.as_ref().map(Editor::text).unwrap_or_default();
+        // 貼上工作階段在確認開始時結束（落格失敗也不回頭，與今日相同）；
+        // 失敗時編輯器、範圍與錨點保留。
+        self.input.clear_paste();
+        let Some(pending) = self.input.pending_edit() else {
+            return Commit::default();
+        };
+        let text = match pending {
+            PendingEdit::Single { text } => text,
+            PendingEdit::Range {
+                block,
+                inserted,
+                insert_before,
+            } => return self.confirm_range_edit(block, inserted, insert_before, drow, dcol),
+        };
         let cell = ModelCell::from_input(&text);
         let loses_precision = cell.loses_precision(&text);
         let row = self.cursor_row;
@@ -3931,8 +3838,7 @@ impl AppState {
         let same_formula = old.formula.is_some() && old.formula == cell.formula;
         // no-op 不入棧（仍需清緩衝回 Normal，游標可按鍵移動）。
         if !changed || same_formula {
-            self.mode = Mode::Normal;
-            self.editor = None;
+            self.input.finish_edit();
             if drow != 0 || dcol != 0 {
                 self.move_cursor(drow, dcol);
             }
@@ -3948,8 +3854,7 @@ impl AppState {
                 .set(row, col, cell)
                 .map_err(|e| e.to_string())?;
             // 先落格、成功才丟棄（失敗時編輯器與 Insert 原狀保留）。
-            state.mode = Mode::Normal;
-            state.editor = None;
+            state.input.finish_edit();
             if drow != 0 || dcol != 0 {
                 state.move_cursor(drow, dcol);
             }
@@ -4051,23 +3956,18 @@ impl AppState {
     /// `i`／`a` 的差別只在插入段接在該格錨定內容的哪一側；整區結果都與
     /// 錨定內容相同時不提交、不記錄重播，但仍正常退場並套用確認鍵移動。
     /// 落格失敗時活頁簿由接縫回滾，編輯器與矩形保留（與單格一致）。
-    fn confirm_range_edit(&mut self, drow: isize, dcol: isize) -> Commit {
-        let Some(block) = self.range_edit else {
-            return Commit::default();
-        };
+    fn confirm_range_edit(
+        &mut self,
+        block: RangeBlock,
+        inserted: String,
+        insert_before: bool,
+        drow: isize,
+        dcol: isize,
+    ) -> Commit {
         let (rows, cols) = (block.rows(), block.cols());
-        let Some(editor) = self.editor.as_ref() else {
-            return Commit::default();
-        };
-        let inserted = editor.inserted_text();
-        // 編輯器的錨定端 → 插入側：錨定在插入段之後＝ `i`。
-        let insert_before = editor.insert_before().unwrap_or(false);
         let (committed, applied) =
             self.apply_range_edit(block, &inserted, insert_before, |state| {
-                state.mode = Mode::Normal;
-                state.editor = None;
-                state.range_edit = None;
-                state.anchor = None;
+                state.input.finish_edit();
                 if drow != 0 || dcol != 0 {
                     state.move_cursor(drow, dcol);
                 }
@@ -4099,15 +3999,9 @@ impl AppState {
     /// 範圍編輯取消回 Visual 且保留選取（`anchor` 不動）；單格回 Normal 停留。
     /// 矩形一律清掉。
     pub fn cancel_edit(&mut self) {
-        self.paste_unconfirmed = false;
-        let was_range = self.range_edit.take().is_some();
-        self.editor = None;
-        self.mode = if was_range {
-            Mode::Visual
-        } else {
-            Mode::Normal
-        };
-        // 矩形一律清掉；前綴已由輸入接縫清，anchor 不動，選取因此保留。
+        let was_range = self.input.range().is_some();
+        self.input.cancel_edit();
+        // 矩形一律清掉；前綴已由輸入接縫清，錨點不動，選取因此保留。
         if was_range {
             // 進入訊息只屬於工作階段；取消後不留過期的「範圍編輯」。
             self.status_message = None;
@@ -4118,7 +4012,7 @@ impl AppState {
     fn handle_insert_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         // 貼上工作階段：未確認前裸 `Esc` 取消（#38／US4、US21）；一般 Insert
         // 的 `Esc` 仍走既有按鍵表的確認停留。
-        if code == KeyCode::Esc && mods.is_empty() && self.paste_unconfirmed {
+        if code == KeyCode::Esc && mods.is_empty() && self.input.paste_pending() {
             self.cancel_edit();
             return;
         }
@@ -4128,12 +4022,10 @@ impl AppState {
         // 垂直移動以編輯窗格的行為單位（ADR-0058 §11）：寬度與繪製共用同一份
         // 推導（`viewport::pane_columns`），欄位寬、凍結與換行設定都在裡面。
         let pane_layout = self.editor_pane_layout();
-        // Insert ⇔ `Some`（ADR-0014）；防禦 fallback 只為讓主迴圈不 panic。
-        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
-        let Some(editor) = self.editor.as_mut() else {
+        let Some(outcome) = self.input.apply_insert(action, pane_layout) else {
             return;
         };
-        match editor.apply(action, pane_layout) {
+        match outcome {
             ApplyOutcome::Edited => {}
             ApplyOutcome::Rejected(reason) => self.set_status(reason.message().to_string()),
             ApplyOutcome::Confirm(mv) => {
@@ -4148,26 +4040,9 @@ impl AppState {
         }
     }
 
-    /// 進入命令列 / 搜尋輸入（Visual 先退選取；緩衝清空）。
-    fn enter_cmd_input(&mut self, mode: Mode) {
-        debug_assert!(mode.is_cmd_input());
-        // `:` 從 Visual 進入時記下已擴張的選取（`:merge`／`:unmerge` 需要）；
-        // 輸入本身仍照既有契約退出 Visual（#170）。
-        self.cmdline_bounds = (mode == Mode::CommandLine && self.mode == Mode::Visual).then(|| {
-            let (top, left, bottom, right) = self.selection_footprint().bounds();
-            MergeRect::new(top, left, bottom, right)
-        });
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        }
-        self.mode = mode;
-        self.cmd_buffer.clear();
-        self.cmd_cursor = 0;
-    }
-
     /// 進入搜尋輸入（`/`）。
     pub fn enter_search(&mut self) {
-        self.enter_cmd_input(Mode::Search);
+        self.input.enter_search();
     }
 
     /// 當前工作表的值命中（列主序；空查詢回空）。
@@ -4270,9 +4145,7 @@ impl AppState {
     /// 執行搜尋（`Enter`）：首命中跳轉（含游標後繞回），無命中提示不跳。
     fn run_search(&mut self, query: &str) -> bool {
         let q = query.to_string();
-        self.cmd_buffer.clear();
-        self.cmd_cursor = 0;
-        self.mode = Mode::Normal;
+        self.input.finish_cmd();
         if q.is_empty() {
             // 空查詢沿用原語義：只關輸入列，不動已提交查詢（#162）。
             return false;
@@ -4351,9 +4224,7 @@ impl AppState {
 
     /// `n`/`N` 走訪（`dir = +1/-1`，含繞回；游標不在命中上則就近接續）。
     pub fn search_step(&mut self, dir: isize) {
-        if self.mode == Mode::Visual {
-            self.exit_visual();
-        }
+        self.input.leave_visual();
         let q = match &self.search_query {
             Some(q) => q.clone(),
             None => {
@@ -4401,15 +4272,18 @@ impl AppState {
 
     /// 進入命令列（`:`）。
     pub fn enter_command(&mut self) {
-        self.enter_cmd_input(Mode::CommandLine);
+        // `:` 從 Visual 進入時記下已擴張的選取（`:merge`／`:unmerge` 需要）；
+        // 輸入本身仍照既有契約退出 Visual（#170）。
+        let bounds = self.input.is_visual().then(|| {
+            let (top, left, bottom, right) = self.selection_footprint().bounds();
+            MergeRect::new(top, left, bottom, right)
+        });
+        self.input.enter_command(bounds);
     }
 
     /// 取消命令列 / 搜尋輸入（緩衝丟棄，回 Normal 停留）。
     fn cancel_cmdline(&mut self) {
-        self.cmd_buffer.clear();
-        self.cmd_cursor = 0;
-        self.cmdline_bounds = None;
-        self.mode = Mode::Normal;
+        self.input.finish_cmd();
     }
 
     /// 刪除目前存檔目標的暫存檔；刪不掉只寫 log，不翻轉已完成的動作（#153）。
@@ -4578,7 +4452,9 @@ impl AppState {
         // 被覆蓋（覆蓋格之上必有左上錨點），仍走吸附入口，讓「游標只停錨點」
         // 只有一個落點實作（#171）。
         self.move_cursor_to(0, 0);
-        self.mode = Mode::Normal;
+        // 輸入狀態一次重設：模式、編輯器、範圍編輯、錨點、貼上旗標與命令列
+        // 緩衝都屬於這份文件的工作階段（ADR-0064）。
+        self.input = Input::default();
         // 自動暫存從換文件起算；失敗與未命名提示屬於舊文件，一併重設（#153）。
         self.last_autosave_tick = SystemTime::now();
         self.autosave_failure_reason = None;
@@ -4587,12 +4463,7 @@ impl AppState {
         self.redo_stack.clear();
         // #195：書籤跟著文件存在；換文件即清空。
         self.marks = Marks::default();
-        self.editor = None;
-        self.range_edit = None;
-        self.anchor = None;
-        self.cmdline_bounds = None;
         self.repeat = None;
-        self.paste_unconfirmed = false;
         self.viewport = crate::ui::viewport::Viewport::default();
         self.mouse_geometry = crate::ui::viewport::HitGeometry::default();
         // 強制換文件＝明示丟棄：安裝成功後才清被丟棄文件的暫存檔；刪不掉
@@ -4849,10 +4720,8 @@ impl AppState {
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
     fn exec_command(&mut self, raw: &str) -> bool {
         let cmd = raw.trim().to_string();
-        let cmdline_bounds = self.cmdline_bounds.take();
-        self.cmd_buffer.clear();
-        self.cmd_cursor = 0;
-        self.mode = Mode::Normal;
+        let cmdline_bounds = self.input.take_cmd_bounds();
+        self.input.finish_cmd();
         if cmd.is_empty() {
             return false;
         }
@@ -5026,54 +4895,18 @@ impl AppState {
         }
     }
 
-    /// 在命令列／搜尋文字游標處插入一個字元並推進游標。
-    fn insert_cmd_char(&mut self, ch: char) {
-        self.cmd_buffer.insert(self.cmd_cursor, ch);
-        self.cmd_cursor += 1;
-    }
-
-    /// 命令列類輸入列共用的文字編輯：字元、Backspace、左右移動。
-    ///
-    /// `text`／`cursor` 是呼叫端的緩衝與文字游標；回傳 `false` 表示這個動作
-    /// 不是純編輯——`Confirm`／`Cancel`／`ToggleCase` 的效果因呼叫端而異，
-    /// 留在各自的 handler。
-    fn apply_text_edit(text: &mut Vec<char>, cursor: &mut usize, action: &CmdlineAction) -> bool {
-        match action {
-            CmdlineAction::Type(ch) => {
-                text.insert(*cursor, *ch);
-                *cursor += 1;
-            }
-            CmdlineAction::Backspace => {
-                if *cursor > 0 {
-                    *cursor -= 1;
-                    text.remove(*cursor);
-                }
-            }
-            CmdlineAction::MoveLeft => {
-                *cursor = cursor.saturating_sub(1);
-            }
-            CmdlineAction::MoveRight => {
-                *cursor = (*cursor + 1).min(text.len());
-            }
-            CmdlineAction::Confirm | CmdlineAction::Cancel | CmdlineAction::ToggleCase => {
-                return false;
-            }
-        }
-        true
-    }
-
     /// 命令列單鍵（`Enter` 執行回傳是否離開，其餘永不離開）。
     fn handle_cmdline_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         let Some(action) = translate_commandline(code, mods) else {
             return false;
         };
-        if Self::apply_text_edit(&mut self.cmd_buffer, &mut self.cmd_cursor, &action) {
+        if self.input.apply_cmdline_edit(&action) {
             return false;
         }
         match action {
             CmdlineAction::Confirm => {
-                let text: String = self.cmd_buffer.iter().collect();
-                if self.mode == Mode::Search {
+                let text = self.input.cmd_text();
+                if self.input.mode() == Mode::Search {
                     return self.run_search(&text);
                 }
                 return self.exec_command(&text);
@@ -5081,7 +4914,7 @@ impl AppState {
             CmdlineAction::Cancel => self.cancel_cmdline(),
             // `Alt+C`（#122）：只有搜尋輸入且 Vim 開啟才翻旗標；命令列忽略。
             // 只翻選項、不重算不移動游標，`Enter` 才以新模式執行。
-            CmdlineAction::ToggleCase if self.mode == Mode::Search && self.vim_enabled => {
+            CmdlineAction::ToggleCase if self.input.mode() == Mode::Search && self.vim_enabled => {
                 self.case_sensitive = !self.case_sensitive;
             }
             // 命令列輸入或 vim 關閉：忽略。
@@ -5097,7 +4930,7 @@ impl AppState {
 
     /// 分派翻譯後的 Normal/Visual 動作（#56：兩模式共用一張表）。
     ///
-    /// 不讀 `self.mode`；待定數字先由 [`NormalAction::count_use`] 分類、經
+    /// 不讀模式；待定數字先由 [`NormalAction::count_use`] 分類、經
     /// [`NumericPrefix::resolve`] 消費一次，arm 只讀 resolved `count`：
     /// `Move`／`WordNext`／`WordPrev` 重複 N 次、`GoBottom` 走
     /// [`AppState::go_absolute`]、`FirstG`／`FirstR`／`FirstC` 保留，其餘與
@@ -5239,12 +5072,12 @@ impl AppState {
             return false;
         }
         // Insert 內按鍵（含 Ctrl-C 取消）一律不離開。
-        if self.mode == Mode::Insert {
+        if self.input.mode() == Mode::Insert {
             self.handle_insert_key(code, mods);
             return false;
         }
         // 命令列 / 搜尋輸入（`Enter` 執行可離開，`Esc`/`Ctrl-C` 取消）。
-        if self.mode.is_cmd_input() {
+        if self.input.mode().is_cmd_input() {
             return self.handle_cmdline_key(code, mods);
         }
         // `?` 開啟一覽：僅 Normal/Visual（`Spec::open_in`），無 Ctrl/Alt 修飾
@@ -5256,7 +5089,7 @@ impl AppState {
         }
         // Ctrl-C：Normal 離開，Visual 退出選取（避免誤關）。
         if ctrl && !alt && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
-            if self.mode == Mode::Visual {
+            if self.input.mode() == Mode::Visual {
                 self.prefix.clear();
                 self.exit_visual();
                 return false;
@@ -5264,9 +5097,9 @@ impl AppState {
             return true;
         }
         // `Ctrl-Alt-O` 切換 Vim 開關（Normal/Visual，開關無關；#18）。
-        if (self.mode == Mode::Normal || self.mode == Mode::Visual)
+        if (self.input.mode() == Mode::Normal || self.input.mode() == Mode::Visual)
             && let Some(NormalAction::ToggleVim) =
-                translate_normal(self.mode, self.vim_enabled, code, mods)
+                translate_normal(self.input.mode(), self.vim_enabled, code, mods)
         {
             self.prefix.clear();
             self.toggle_vim();
@@ -5279,7 +5112,7 @@ impl AppState {
             if had_prefix {
                 return false;
             }
-            if self.mode == Mode::Visual {
+            if self.input.mode() == Mode::Visual {
                 self.exit_visual();
                 return false;
             }
@@ -5298,7 +5131,7 @@ impl AppState {
         // RowStart），只有 `1-9` 起累，之後 `0-9` 附加（十進位，飽和不溢位）。
         // 本攔截在前綴第二鍵之前且不碰第二鍵，故 `g29g` 兩種順序共存。
         if self.vim_enabled
-            && matches!(self.mode, Mode::Normal | Mode::Visual)
+            && matches!(self.input.mode(), Mode::Normal | Mode::Visual)
             && no_ctrl_alt
             && let KeyCode::Char(ch) = code
             && self.prefix.push_digit(ch)
@@ -5333,10 +5166,15 @@ impl AppState {
         }
         // Normal/Visual 一次翻譯、一張分派表（模式差異由 `translate_normal`
         // 擁有；分派不讀模式，#56）。
-        self.dispatch_normal_action(translate_normal(self.mode, self.vim_enabled, code, mods));
+        self.dispatch_normal_action(translate_normal(
+            self.input.mode(),
+            self.vim_enabled,
+            code,
+            mods,
+        ));
         // vim 關閉時 `Enter` 進編輯（文尾，原型已驗證做法；無修飾 Ctrl/Alt）。
         if !self.vim_enabled
-            && self.mode == Mode::Normal
+            && self.input.mode() == Mode::Normal
             && code == KeyCode::Enter
             && !mods.contains(KeyModifiers::CONTROL)
             && !mods.contains(KeyModifiers::ALT)
@@ -5491,7 +5329,7 @@ impl AppState {
             .as_mut()
             .and_then(|pending| pending.save_as.as_mut())
             .is_some_and(|input| {
-                Self::apply_text_edit(&mut input.text, &mut input.cursor, &action)
+                crate::input::apply_text_edit(&mut input.text, &mut input.cursor, &action)
             });
         if edited {
             return;
@@ -5600,13 +5438,13 @@ impl AppState {
         if self.overlay.is_open() {
             return;
         }
-        if self.mode == Mode::Insert {
+        if self.input.mode() == Mode::Insert {
             self.paste_into_insert(text);
             return;
         }
-        if self.mode.is_cmd_input() {
+        if self.input.mode().is_cmd_input() {
             for ch in text.chars().filter(|ch| is_paste_char(*ch)) {
-                self.insert_cmd_char(ch);
+                self.input.insert_cmd_char(ch);
             }
         }
     }
@@ -5647,11 +5485,11 @@ impl AppState {
             return;
         }
         // 命令列／搜尋輸入中所有滑鼠事件都不作用（US18）。
-        if self.mode.is_cmd_input() {
+        if self.input.mode().is_cmd_input() {
             return;
         }
         // 滾輪在 Insert 不作用（US17）：正在編輯的格不得被捲出畫面。
-        if is_wheel(event.kind) && self.mode == Mode::Insert {
+        if is_wheel(event.kind) && self.input.mode() == Mode::Insert {
             return;
         }
         match event.kind {
@@ -5691,15 +5529,15 @@ impl AppState {
             return;
         };
         // Insert 點同一格只是維持編輯（不提交、不移動），不結束前綴（#134）。
-        if self.mode == Mode::Insert && (row, col) == (self.cursor_row, self.cursor_col) {
+        if self.input.mode() == Mode::Insert && (row, col) == (self.cursor_row, self.cursor_col) {
             return;
         }
         // 點擊是絕對移動：前綴在此結束（#134；miss 與被忽略的事件不清）。
         self.prefix.clear();
-        if self.mode == Mode::Insert {
+        if self.input.mode() == Mode::Insert {
             // 先走一般提交路徑保留已輸入內容；提交失敗留在 Insert 不移格。
             self.confirm_edit(0, 0);
-            if self.mode == Mode::Insert {
+            if self.input.mode() == Mode::Insert {
                 return;
             }
             self.move_cursor_to(row, col);
@@ -5721,7 +5559,7 @@ impl AppState {
     /// 下拖進自己的區域會觸發整區跳過，反而離開使用者指著的區域。
     fn mouse_drag(&mut self, column: u16, row: u16) {
         // Insert 的滑鼠語意只有點擊（提交／同格忽略）；拖曳不切換模式。
-        if self.mode == Mode::Insert {
+        if self.input.mode() == Mode::Insert {
             return;
         }
         let Some((row, col)) =
@@ -5798,20 +5636,14 @@ impl AppState {
     fn paste_into_insert(&mut self, text: &str) {
         // 範圍編輯：整段只進插入段，換行照 `Ctrl+J` 的拒絕規則；不分段落格、
         // 不動格游標、不設「未確認貼上」（#109、ADR-0023）。
-        if self.range_edit.is_some() {
+        if self.input.range().is_some() {
             for ch in normalize_paste(text).chars() {
-                let rejection = self
-                    .editor
-                    .as_mut()
-                    .and_then(|editor| editor.insert(ch).err());
-                if let Some(reason) = rejection {
+                if let Some(Err(reason)) = self.input.insert_char(ch) {
                     self.set_status(reason.message().to_string());
                 }
             }
             return;
         }
-        // Insert ⇔ `Some`（ADR-0014）；防禦 `and_then` 只為讓主迴圈不 panic。
-        debug_assert!(self.editor.is_some(), "Insert 模式必擁有編輯器（ADR-0014）");
         let start_col = self.cursor_col;
         let normalized = normalize_paste(text);
         let mut chars = normalized.chars().peekable();
@@ -5828,14 +5660,10 @@ impl AppState {
                     is_first_segment = false;
                 }
                 _ => {
-                    let rejection = self
-                        .editor
-                        .as_mut()
-                        .and_then(|editor| editor.insert(ch).err());
-                    if let Some(reason) = rejection {
+                    if let Some(Err(reason)) = self.input.insert_char(ch) {
                         self.set_status(reason.message().to_string());
                     }
-                    self.paste_unconfirmed = true;
+                    self.input.note_pasted_char();
                 }
             }
         }
@@ -5855,11 +5683,11 @@ impl AppState {
             let target = self.workbook().sheets[self.sheet()]
                 .get(self.cursor_row, self.cursor_col)
                 .editable_text();
-            self.editor.as_ref().map(Editor::text).unwrap_or_default() != target
+            self.input.editor().map(Editor::text).unwrap_or_default() != target
         };
         if self
-            .editor
-            .as_ref()
+            .input
+            .editor()
             .is_some_and(|editor| !editor.text().is_empty())
             || pending_user_edit
         {
@@ -5868,23 +5696,20 @@ impl AppState {
             self.move_cursor(drow, dcol);
         }
         if has_following_content {
-            self.enter_insert_blank();
+            // 以空緩衝續進 Insert（不載入目標格既有文字，#41）；任何 Insert
+            // 入口都恢復跟隨（#133、ADR-0030）。
+            self.input.enter_insert_blank();
+            self.follow = true;
         } else {
             self.cancel_edit();
         }
-    }
-
-    /// 以空緩衝續進 Insert（貼上分段用；不載入目標格既有文字，#41）。
-    fn enter_insert_blank(&mut self) {
-        self.editor = Some(Editor::begin("", false));
-        self.start_insert();
     }
 
     /// 公式列文字（#83）：Normal／Visual 時為游標格的公式原文；該格值是
     /// 錯誤值時改顯示白話原因（#82）。其餘模式與非公式格為空。唯讀呈現，
     /// 不經編輯器、不改檔案內容。
     fn formula_line_text(&self) -> String {
-        if !matches!(self.mode, Mode::Normal | Mode::Visual) {
+        if !matches!(self.input.mode(), Mode::Normal | Mode::Visual) {
             return String::new();
         }
         let cell = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
@@ -5903,10 +5728,10 @@ impl AppState {
     /// 文字游標前的文字取函數清單／該函數簽名與說明／參照語法摘要；其餘
     /// 模式與非公式文字空白。每幀推導一次，`ui` 只排版與截斷。
     fn hint_line_text(&self) -> String {
-        if self.mode != Mode::Insert {
+        if self.input.mode() != Mode::Insert {
             return String::new();
         }
-        let Some(editor) = self.editor.as_ref() else {
+        let Some(editor) = self.input.editor() else {
             return String::new();
         };
         formula::hint(&editor.text(), &editor.text_before_cursor()).unwrap_or_default()
@@ -5966,8 +5791,8 @@ impl AppState {
             &slice,
             &self.workbook().sheets[self.sheet()],
         );
-        let cmd_buffer = if self.mode.is_cmd_input() {
-            Some(self.cmd_buffer.as_slice())
+        let cmd_buffer = if self.input.mode().is_cmd_input() {
+            self.input.cmd_buffer()
         } else {
             None
         };
@@ -6001,7 +5826,7 @@ impl AppState {
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             footprint: self.selection_footprint(),
-            mode: self.mode,
+            mode: self.input.mode(),
             vim_enabled: self.vim_enabled,
             status: self.status_message.as_deref(),
             file_name,
@@ -6010,12 +5835,13 @@ impl AppState {
             hint_line: self.hint_line_text(),
             slice: &slice,
             wrap: self.wrap_enabled,
-            editor: self.editor.as_ref(),
+            editor: self.input.editor(),
             range_edit: self
-                .range_edit
+                .input
+                .range()
                 .map(|block| (block.top, block.left, block.bottom, block.right)),
             cmd_buffer,
-            cmd_cursor: self.cmd_cursor,
+            cmd_cursor: self.input.cmd_cursor(),
             case_sensitive: self.case_sensitive,
             hits: self.visible_hits(),
             unsaved: self.is_dirty(),

@@ -1,5 +1,5 @@
-//! 全螢幕覆蓋協定：一次只開一個、開啟前快照、每幀幾何與夾取、每份規格
-//! 一張鍵表（兩份清單共用同一張）。
+//! 全螢幕覆蓋協定：一次只開一個、每幀幾何與夾取、每份規格一張鍵表
+//! （兩份清單共用同一張）。
 //!
 //! 四個覆蓋 —— 按鍵綁定一覽、公式速查、書籤清單、工作表清單 —— 的差異收
 //! 在四份 [`Spec`] 資料；狀態、開啟／關閉、捲動、游標、夾取與按鍵處理只有
@@ -14,19 +14,6 @@ use crate::vim::Mode;
 
 /// 覆蓋層滾輪一次的內容行數（`Line(±3)`；#107、ADR-0045 §2）。
 const WHEEL_STEP: isize = 3;
-
-/// 開啟前的互動狀態：關閉時原樣交回 `app` 還原。
-///
-/// 一覽與清單開著時不動這些欄位；速查在 Insert 開，關閉也只回 Insert。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Before {
-    /// 開啟前的模式。
-    pub mode: Mode,
-    /// 開啟前的格游標 `(row, col)`。
-    pub cursor: (usize, usize),
-    /// 開啟前的選取錨點（Visual 保留）。
-    pub anchor: Option<(usize, usize)>,
-}
 
 /// 每幀由 [`Overlay::layout`] 推導一次的幾何：之後按鍵與繪製都唯讀。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +78,7 @@ impl Mods {
 /// 一個覆蓋鍵能做的事（動作詞彙只有這一套；捲動與游標的差異由狀態決定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
-    /// 關閉覆蓋（模式、游標與錨點由開啟前快照還原）。
+    /// 關閉覆蓋（開著時不改模式、游標或錨點，所以沒有東西要還原）。
     Close,
     /// 垂直一步：有清單游標移動游標，否則捲動。
     Line(isize),
@@ -276,22 +263,21 @@ impl OverlayKind {
 /// 覆蓋按鍵處理完之後 `app` 要收尾的事（見 [`Overlay::handle_key`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// 覆蓋已關閉：還原這份開啟前快照。
-    Closed(Before),
-    /// 清單 `Enter`：覆蓋已關閉；先還原快照、再把第 `index` 列交給 `app`
-    /// 解釋（書籤＝跳回字母、工作表＝切換表；ADR-0045 §5 先關後跳）。
+    /// 覆蓋已關閉；`app` 沒有要收尾的事（開著時不會改模式、游標或錨點）。
+    Closed,
+    /// 清單 `Enter`：覆蓋已關閉；把第 `index` 列交給 `app` 解釋（書籤＝
+    /// 跳回字母、工作表＝切換表；ADR-0045 §5 先關後跳）。
     Jump {
         /// 被啟動的內容列索引（清單游標）。
         index: usize,
-        /// 開啟前快照。
-        before: Before,
     },
 }
 
 /// 一次只開一個的全螢幕覆蓋（ADR-0051 §1）。
 ///
-/// 擁有開啟狀態、開啟前快照、捲動與游標、每幀幾何與夾取；`app` 只問
-/// 「開著嗎、哪一個、目前偏移多少」。
+/// 擁有開啟狀態、捲動與游標、每幀幾何與夾取；`app` 只問「開著嗎、哪一個、
+/// 目前偏移多少」。覆蓋開著時不改模式、格游標或選取錨點，所以不擁有它們的
+/// 快照（ADR-0064）。
 #[derive(Debug, Default)]
 pub struct Overlay {
     /// 目前開著的覆蓋（`None` ＝ 一般畫面）。
@@ -308,8 +294,6 @@ pub struct Overlay {
     cursor: Option<usize>,
     /// `g` 待續（只有一覽的鍵表有 `g`；每個鍵都會消費它）。
     pending_g: bool,
-    /// 開啟前要還原的互動狀態（開著時必有）。
-    before: Option<Before>,
 }
 
 impl Overlay {
@@ -346,9 +330,8 @@ impl Overlay {
 
     /// 開啟一個覆蓋：回傳是否真的開了；已開著任何覆蓋時永不替換。
     ///
-    /// `before` 是開啟前的互動狀態（模式、格游標、選取錨點），關閉時由
-    /// [`Outcome`] 交回 `app` 還原。`list_len` 是清單項目數，只有
-    /// [`Spec::list_cursor`] 的規格用得到（其餘覆蓋傳 0）。
+    /// `mode` 只給 [`Spec::open_in`] 的開啟閘門用，不保存。`list_len` 是
+    /// 清單項目數，只有 [`Spec::list_cursor`] 的規格用得到（其餘覆蓋傳 0）。
     /// `initial_cursor` 是清單游標的起點：`None` 落在第一個（書籤清單），
     /// `Some(index)` 讓清單從指定的那一列開始（工作表清單＝作用中的表），
     /// 越界夾回尾端（ADR-0051 修訂）。成功一律由頂開始、清 `g` 待續、
@@ -356,7 +339,7 @@ impl Overlay {
     pub fn open(
         &mut self,
         kind: OverlayKind,
-        before: Before,
+        mode: Mode,
         list_len: usize,
         initial_cursor: Option<usize>,
     ) -> bool {
@@ -364,11 +347,10 @@ impl Overlay {
             return false;
         }
         let spec = kind.spec();
-        if !(spec.open_in)(before.mode) {
+        if !(spec.open_in)(mode) {
             return false;
         }
         self.kind = Some(kind);
-        self.before = Some(before);
         self.geometry = Geometry::default();
         // 清單在第一次 `layout` 之前就能移動游標，尾端夾取要先有長度。
         self.content_len = list_len;
@@ -473,7 +455,10 @@ impl Overlay {
     /// 執行動作；只有關閉與啟動要把結果交回 `app`。
     fn act(&mut self, action: Action) -> Option<Outcome> {
         match action {
-            Action::Close => self.close().map(Outcome::Closed),
+            Action::Close => {
+                self.close();
+                Some(Outcome::Closed)
+            }
             Action::Line(delta) => {
                 self.move_line(delta);
                 None
@@ -502,10 +487,10 @@ impl Overlay {
         }
     }
 
-    /// 關閉自己：清開啟狀態、偏移、游標與 `g` 待續，交回開啟前快照。
+    /// 關閉自己：清開啟狀態、偏移、游標與 `g` 待續。
     ///
     /// 這是唯一的關閉點（鍵表的關閉鍵與清單 `Enter` 都經 [`Self::act`]）。
-    fn close(&mut self) -> Option<Before> {
+    fn close(&mut self) {
         self.kind = None;
         self.geometry = Geometry::default();
         self.content_len = 0;
@@ -513,7 +498,6 @@ impl Overlay {
         self.h_offset = 0;
         self.cursor = None;
         self.pending_g = false;
-        self.before.take()
     }
 
     /// 清單 `Enter`：先關閉自己，再把被啟動的列索引交回 `app`。
@@ -521,8 +505,8 @@ impl Overlay {
     /// 空清單沒有游標，按 `Enter` 不動作、不關（ADR-0045 §1）。
     fn activate(&mut self) -> Option<Outcome> {
         let index = self.cursor?;
-        let before = self.close()?;
-        Some(Outcome::Jump { index, before })
+        self.close();
+        Some(Outcome::Jump { index })
     }
 
     /// 垂直一步：有清單游標移動游標，其餘捲動（唯一游標，ADR-0045 §2）。
@@ -616,20 +600,11 @@ mod tests {
     /// Ctrl＋Shift。
     const CTRL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
 
-    /// 開啟前的快照（測試只比對它有沒有原樣回來）。
-    fn before(mode: Mode) -> Before {
-        Before {
-            mode,
-            cursor: (3, 2),
-            anchor: None,
-        }
-    }
-
     /// 開著的覆蓋，內容 `content_len` 行。
     fn opened(kind: OverlayKind, content_len: usize) -> Overlay {
         let mut overlay = Overlay::default();
         assert!(
-            overlay.open(kind, before(Mode::Normal), content_len, None),
+            overlay.open(kind, Mode::Normal, content_len, None),
             "the {kind:?} overlay must open from Normal"
         );
         overlay
@@ -790,7 +765,7 @@ mod tests {
             OverlayKind::Sheets,
         ] {
             assert!(
-                !overlay.open(kind, before(Mode::Normal), 1, None),
+                !overlay.open(kind, Mode::Normal, 1, None),
                 "{kind:?} must not replace the open help overlay"
             );
         }
@@ -798,16 +773,16 @@ mod tests {
 
         // 開啟條件：一覽 Normal／Visual、速查命令列以外、清單恆可。
         let mut fresh = Overlay::default();
-        assert!(!fresh.open(OverlayKind::Help, before(Mode::Insert), 0, None));
-        assert!(fresh.open(OverlayKind::Help, before(Mode::Visual), 0, None));
+        assert!(!fresh.open(OverlayKind::Help, Mode::Insert, 0, None));
+        assert!(fresh.open(OverlayKind::Help, Mode::Visual, 0, None));
         let mut fresh = Overlay::default();
-        assert!(!fresh.open(OverlayKind::CheatSheet, before(Mode::CommandLine), 0, None));
-        assert!(!fresh.open(OverlayKind::CheatSheet, before(Mode::Search), 0, None));
-        assert!(fresh.open(OverlayKind::CheatSheet, before(Mode::Insert), 0, None));
+        assert!(!fresh.open(OverlayKind::CheatSheet, Mode::CommandLine, 0, None));
+        assert!(!fresh.open(OverlayKind::CheatSheet, Mode::Search, 0, None));
+        assert!(fresh.open(OverlayKind::CheatSheet, Mode::Insert, 0, None));
         let mut fresh = Overlay::default();
-        assert!(fresh.open(OverlayKind::Marks, before(Mode::Normal), 0, None));
+        assert!(fresh.open(OverlayKind::Marks, Mode::Normal, 0, None));
         let mut fresh = Overlay::default();
-        assert!(fresh.open(OverlayKind::Sheets, before(Mode::Normal), 0, None));
+        assert!(fresh.open(OverlayKind::Sheets, Mode::Normal, 0, None));
     }
 
     #[test]
@@ -821,10 +796,10 @@ mod tests {
         // 關閉後再開：游標回到第一個、偏移歸零。
         assert!(matches!(
             overlay.handle_key(KeyCode::Esc, NONE),
-            Some(Outcome::Closed(_))
+            Some(Outcome::Closed)
         ));
         assert_eq!(overlay.cursor(), None, "closing drops the list cursor");
-        assert!(overlay.open(OverlayKind::Marks, before(Mode::Normal), 3, None));
+        assert!(overlay.open(OverlayKind::Marks, Mode::Normal, 3, None));
         assert_eq!(overlay.cursor(), Some(0));
         assert_eq!(overlay.scroll(), 0);
 
@@ -892,13 +867,7 @@ mod tests {
         assert_eq!(marks.cursor(), Some(1));
         assert!(marks.is_open(), "moving the cursor keeps the list open");
         // 同一列再點一次：啟動。快照與 `Enter` 完全相同。
-        assert_eq!(
-            marks.handle_click(10, 2),
-            Some(Outcome::Jump {
-                index: 1,
-                before: before(Mode::Normal),
-            })
-        );
+        assert_eq!(marks.handle_click(10, 2), Some(Outcome::Jump { index: 1 }));
         assert!(!marks.is_open(), "activation closes the list first");
     }
 
@@ -1020,15 +989,15 @@ mod tests {
     }
 
     #[test]
-    fn close_and_activate_hand_the_snapshot_back_after_closing() {
-        // `Esc`：先關閉自己，再交回開啟前快照。
+    fn close_and_activate_report_the_outcome_after_closing() {
+        // `Esc`：先關閉自己，再交回「已關閉」。
         let mut overlay = laid_out_help();
         overlay.handle_key(KeyCode::Char('j'), NONE);
         let outcome = overlay.handle_key(KeyCode::Esc, NONE);
         assert_eq!(
             outcome,
-            Some(Outcome::Closed(before(Mode::Normal))),
-            "a close returns the snapshot of the open that is ending"
+            Some(Outcome::Closed),
+            "a close reports the closed outcome"
         );
         assert!(!overlay.is_open());
 
@@ -1037,13 +1006,7 @@ mod tests {
         marks.layout(Rect::new(0, 0, 80, 20), 3);
         marks.handle_key(KeyCode::Char('j'), NONE);
         let outcome = marks.handle_key(KeyCode::Enter, NONE);
-        assert_eq!(
-            outcome,
-            Some(Outcome::Jump {
-                index: 1,
-                before: before(Mode::Normal),
-            })
-        );
+        assert_eq!(outcome, Some(Outcome::Jump { index: 1 }));
         assert!(!marks.is_open(), "the module closes itself before jumping");
         assert_eq!(marks.cursor(), None, "closing drops the list cursor");
     }
@@ -1104,25 +1067,25 @@ mod tests {
     fn the_initial_cursor_is_spec_data_and_clamps() {
         // 工作表清單從作用中那張開始（#206）。
         let mut overlay = Overlay::default();
-        assert!(overlay.open(OverlayKind::Sheets, before(Mode::Normal), 3, Some(2)));
+        assert!(overlay.open(OverlayKind::Sheets, Mode::Normal, 3, Some(2)));
         assert_eq!(overlay.cursor(), Some(2));
 
         // 越界夾回尾端，不 panic。
         let mut overlay = Overlay::default();
-        assert!(overlay.open(OverlayKind::Sheets, before(Mode::Normal), 3, Some(99)));
+        assert!(overlay.open(OverlayKind::Sheets, Mode::Normal, 3, Some(99)));
         assert_eq!(overlay.cursor(), Some(2));
 
         // `None` 仍是第一個（書籤清單的既有行為）。
         let mut overlay = Overlay::default();
-        assert!(overlay.open(OverlayKind::Marks, before(Mode::Normal), 3, None));
+        assert!(overlay.open(OverlayKind::Marks, Mode::Normal, 3, None));
         assert_eq!(overlay.cursor(), Some(0));
 
         // 空清單沒有游標；沒有清單游標的規格忽略起點。
         let mut overlay = Overlay::default();
-        assert!(overlay.open(OverlayKind::Sheets, before(Mode::Normal), 0, Some(5)));
+        assert!(overlay.open(OverlayKind::Sheets, Mode::Normal, 0, Some(5)));
         assert_eq!(overlay.cursor(), None);
         let mut overlay = Overlay::default();
-        assert!(overlay.open(OverlayKind::Help, before(Mode::Normal), 0, Some(5)));
+        assert!(overlay.open(OverlayKind::Help, Mode::Normal, 0, Some(5)));
         assert_eq!(overlay.cursor(), None);
     }
 

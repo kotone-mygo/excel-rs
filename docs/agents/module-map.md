@@ -20,6 +20,7 @@ still standing; the paragraph above is why the ratchet exists.
 | `main.rs` | Process entry: argv → `cli::Startup` → terminal modes → poll loop. | `main`, `run`, `run_terminal`, `run_loop` |
 | `vim.rs` | Modes, key → command translation, the help directory. | `Mode`, `NormalAction`, `SecondKeyAction`, `InsertAction`, `CmdlineAction`, `translate_normal`, `translate_second_key`, `translate_commandline`, `help_entries` |
 | `prefix.rs` | Count and second-key prefix lifecycles. | `NumericPrefix`, `CountUse`, `PendingKey` |
+| `input.rs` | The one input state: which mode is active, each mode's carried data (editor + range edit, selection anchor, command-line buffer), and every mode transition (ADR-0064). | `Input`, `RangeBlock`, `PendingEdit`, `apply_text_edit` |
 | `cli.rs` | argv parsing and startup resolution. | `parse_args`, `resolve_startup`, `Invocation`, `Startup`, `UsageError` |
 | `config.rs` | Tolerant TOML config. | `Config`, `load`, `parse_tolerant`, `default_path` |
 
@@ -56,7 +57,7 @@ still standing; the paragraph above is why the ratchet exists.
 
 | Module | Job | Reach for |
 |---|---|---|
-| `overlay.rs` | Full-screen overlay protocol: one open at a time, prior-state snapshot, per-frame geometry and clamping, one key spec per overlay. | `Overlay`, `Spec`, `Row`, `Geometry`, `Before`, `Outcome`, `layout`, `handle_key`, `handle_wheel` |
+| `overlay.rs` | Full-screen overlay protocol: one open at a time, per-frame geometry and clamping, one key spec per overlay. Open overlays never touch the grid state, so no prior-state snapshot (ADR-0064). | `Overlay`, `Spec`, `Row`, `Geometry`, `Outcome`, `layout`, `handle_key`, `handle_wheel` |
 | `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_style`, `auto_foreground`, `split_areas`, `pane_geometry`, `pane_caret_text`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapped-line alignment, origin, hit test, the edit pane's one column fact (ADR-0062). | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `pane_columns`, `PaneColumns`, `align_line`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_lines_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: run planning (alignment direction, clip-not-shift), per-segment off-screen prefix and suffix, wrap truncation. Each cell carries the column its text was borrowed from (ADR-0059). | `RowDisplay`, `RowCell`, `Slot`, `place_runs`, `borrowed_from`, `frozen_row`, `spill_texts` |
@@ -72,7 +73,8 @@ still standing; the paragraph above is why the ratchet exists.
 
 ## Paths
 
-**A keystroke** — `main::run_loop` → `AppState::handle_key` → `vim::translate_normal`
+**A keystroke** — `main::run_loop` → `AppState::handle_key` (`input::Input::mode`
+answers the active mode) → `vim::translate_normal`
 (or `translate_second_key`, `translate_insert`, `translate_commandline` by mode) →
 the action dispatch → `AppState::commit` → `commit::stale_diff` → `formula::recalc`.
 
@@ -96,6 +98,7 @@ editing) → `ui::draw`.
 
 `app` dispatches everything below it. `overlay` → `ui`/`vim` (never `app`);
 `ui` → `model`/`vim`/`editor`/`text`;
+`input` → `editor`/`vim`/`model` (never `app`/`ui`);
 `editor` → `model`/`vim`/`text`; `text` → `model` (the `Align` value
 `align_offset` takes, plus `Cell` for the display projection);
 `document` → `model`/`commit`/`encoding`;
@@ -105,7 +108,7 @@ editing) → `ui::draw`.
 `model` → `std` only. Each edge is
 pinned by a named test to grep: `load_has_no_format_dependency`,
 `model_has_no_sibling_dependency`, `commit_has_no_sibling_dependency`,
-`editor_has_no_sibling_dependency`,
+`editor_has_no_sibling_dependency`, `input_has_no_sibling_dependency`,
 `fill_has_no_forbidden_sibling_dependency`,
 `structural_has_no_forbidden_sibling_dependency`,
 `marks_has_no_forbidden_sibling_dependency`,
@@ -120,6 +123,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 | A new input format | a `load::Source` impl beside the format, one row in `Format::reader` (the match has no `_` arm), `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` and `repeat_form` answer (both matches have no `_` arm), the dispatch and commit in `app.rs`, and one `record` call at the dispatcher tail for a repeatable change (ADR-0056) |
 | A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg`/`:align` → `exec_dimension` with a `StyleDimension`); a repeatable one calls `record` itself (ADR-0056) |
+| A new input mode | a private `State` variant carrying that mode's data plus its transitions in `input.rs`, a `Mode` label and its `Input::mode` projection, and a dispatch arm in `AppState::handle_key`; no new `AppState` field (ADR-0064) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
 | A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`／`preview`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`); a list with a cursor also answers `open`'s initial-cursor argument in `open_overlay` — no new `AppState` field |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |

@@ -58,6 +58,38 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   `repeat_word_motion`, `go_absolute`. A third copy of a consume pattern is
   the signal to extract, not duplicate.
 
+## Input state (`src/input.rs`)
+
+- One module owns the active mode and the data each mode carries (ADR-0064):
+  the editor and range edit for Insert, the selection anchor for Visual, the
+  buffer and selection bounds for the command line, and every transition
+  between them. `AppState` keeps one `input: Input` field; never add a
+  second `mode`, `editor`, `range_edit`, `anchor`, `cmd_buffer` or
+  `paste_unconfirmed` field, and never re-derive a mode from booleans.
+- The invariants are structural, not asserted: Insert is the only variant
+  with an editor, a range edit only exists inside Insert and carries the
+  original selection anchor there, and the command-line buffer only exists
+  inside `CmdLine`.
+  A new mode is a `State` variant with its payload, a `Mode` label in
+  `vim.rs`, the `Input::mode` projection, and a dispatch arm in
+  `handle_key` — not a new field beside the session.
+- The module never calls the commit seam. A confirm reads `pending_edit()`
+  before the seam (single text, or range block plus inserted text and
+  side), and only a successful or no-op commit calls `finish_edit()`; a
+  failed commit leaves the editor, range and anchor untouched (the paste
+  flag is cleared when the confirm begins, as before). Cancel is
+  `cancel_edit()`. A document install resets the whole session with
+  `Input::default()`.
+- Not owned: the grid cursor, the selection (derived from cursor + anchor),
+  `follow`, the numeric prefix, search query and highlight, the clipboard,
+  the repeat register, marks, status messages, the recovery modal and the
+  overlays. Those outlive a mode or belong to another owner; moving one in
+  would make the session a second `AppState`.
+- The module is a leaf below `app`: it may use `editor`/`vim`/`model`, and
+  must not mention `app` or `ui` (`input_has_no_sibling_dependency`).
+  Rendering still reads a `RenderState` projected by `app`; `ui` never
+  imports `input`.
+
 ## Structural changes (`src/structural.rs`)
 
 - Operations that move rows or columns, or rename a sheet, go through
@@ -298,8 +330,8 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 ## Overlay (`src/overlay.rs`)
 
 - One protocol owns every full-screen overlay (help, formula cheat sheet,
-  marks list, sheet list): open state, prior-interaction snapshot, offsets,
-  the list cursor, per-frame geometry and clamping, keys and the wheel. `AppState` keeps one
+  marks list, sheet list): open state, offsets, the list cursor, per-frame
+  geometry and clamping, keys and the wheel. `AppState` keeps one
   `overlay: Overlay` field; never re-derive "which overlay is open" from
   booleans, and never add a second `*_visible` flag.
 - An overlay's differences are data: one `Spec` (key rows plus `open_in`,
@@ -324,14 +356,16 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   grammars differ on purpose (`Bare` ignores Shift, `Plain` requires no
   modifier at all), and the module parity test pins every difference. Do not
   merge or "unify" rows; changing one is its own ticket.
-- `open` takes the prior snapshot, the list length and an optional initial
+- `open` takes the current mode (only for the `open_in` gate), the list length
+  and an optional initial
   cursor; only a spec with `list_cursor` gets a cursor and an empty list has
   none. The start index is per-open input, not `Spec` data (`None` = first
   row, `Some(i)` = that row, clamped by `open` itself) — a second setter is
   the thing to avoid. `handle_key` closes
-  the module first and hands the prior snapshot back (`Outcome::Closed` /
-  `Outcome::Jump`); `app` restores the snapshot and only then jumps, so a
-  cross-sheet status line is never covered (ADR-0045 §5).
+  the module first and hands the activated row back (`Outcome::Closed` /
+  `Outcome::Jump`); `app` jumps only after the close, so a cross-sheet status
+  line is never covered (ADR-0045 §5). Nothing is restored on close: an open
+  overlay never changes the mode, grid cursor or anchor (ADR-0064).
   Unmatched keys are swallowed and clear the pending `g`; no overlay closes on
   a key it does not own. The module owns the wheel step (3 lines); `app` only
   maps a wheel event to a direction.
