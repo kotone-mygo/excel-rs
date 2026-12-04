@@ -3,7 +3,8 @@
 Status: accepted（ADR-0058（2026-11-25）改寫本文的「paint 契約」：`Paint`／
 `PaintLine`／`CursorCell` 由 `Pane`／`PaneCursor` 取代（窗格寬＋窗格高，不再帶
 截斷頭），水平捲動窗與 `⏎` 佔位退場；擁有權、生命週期、鍵套用與 `EditRow` 的
-其餘契約不變。）
+其餘契約不變。ADR-0064（2026-12-04）把 `Option<Editor>` 的宿主由 `AppState`
+換成 `input::Input` 的 `Insert` variant；編輯器本身的契約不變。）
 
 Insert 模式編輯一格時，同一件事由兩個模組各描述一半。`AppState` 持有編輯緩衝的字元、文字游標與目標欄；渲染層持有硬行切分、行首行尾、垂直移動與格內水平捲動窗。`AppState` 每個 Insert 鍵要回頭呼叫 `ui` 的游標函式，渲染層每一幀又要從原始字元重新切硬行。同一份「編輯到哪裡」的推導一邊一半，只能靠註解保證一致。
 
@@ -53,3 +54,11 @@ Insert 模式編輯一格時，同一件事由兩個模組各描述一半。`App
 - ADR-0009 的顯示與編輯語意不變；ADR-0011 的 `EditScope` 由 `EditRow` 取代；ADR-0013 的提交接縫仍是落格、陳舊、重算與未存檔的唯一擁有者。
 - `Option<Editor>` 讓「Insert ⇔ `Some`」由建構與丟棄路徑保證；Normal 模式不再可能有殘留緩衝。欄位私有化與測試表面改造留待候選 #6。
 - `Home`／`End` 是否保留目標欄仍維持現況（清除）；要改成保留是另一個語意決策，不在本 ADR。
+
+## 後續（ADR-0064）
+
+2026-12-04：`Option<Editor>` 的宿主由 `AppState` 換成 `input::Input` 的
+`Insert` variant。「Insert ⇔ `Some`」改由 variant 的建構與丟棄保證，三處
+`debug_assert!` 退場；擁有範圍、`apply` 的四態、兩段式確認（接縫前讀文字、
+成功後丟棄）與其餘契約不變，「編輯器不知道模式」仍然成立。上方原決策保留為
+歷史記錄。
