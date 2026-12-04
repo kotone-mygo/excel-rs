@@ -14,11 +14,9 @@ use ratatui::layout::Rect;
 
 use crate::editor::EditRow;
 use crate::model::{Align, MAX_COLS, MAX_ROWS, MIN_COL_WIDTH, MergeRect, Worksheet};
-use crate::text::{align_line, split_at_display_width};
+use crate::text::{align_line, cell_text, hard_lines, split_at_display_width, wrap_line};
 
-use super::{
-    DIVIDER_W, GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W, cell_text, hard_line_slices,
-};
+use super::{DIVIDER_W, GRID_OVERHEAD_W, ROW_HEADER_W, TABLE_BORDER_W};
 
 /// 欄距：可見欄預算（[`col_draw_cost`]）與表格排版（`Table::column_spacing`）共用。
 pub const COLUMN_SPACING: u16 = 1;
@@ -1734,8 +1732,8 @@ fn cursor_row_visible(
 /// - 超長不截斷（截斷由 [`wrap_display_height`] + 呼叫端切片負責，無省略號）。
 pub fn wrap_cell_text(text: &str, col_width: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    for hard in hard_line_slices(text) {
-        lines.extend(crate::text::wrap_line(hard, col_width));
+    for hard in hard_lines(text) {
+        lines.extend(wrap_line(hard, col_width));
     }
     if lines.is_empty() {
         lines.push(String::new());

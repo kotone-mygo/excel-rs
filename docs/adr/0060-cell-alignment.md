@@ -14,6 +14,9 @@ Status: accepted（2026-11-26 定案，同日實作完成；2026-11-27 依 Excel
 （`src/ui.rs:745`），沒有任何水平空白。因此連數字都靠左，沒有 Excel 的 general
 （文字靠左、數字靠右）。`README.md` 的已知限制完全沒提對齊，這會是第一個。
 
+（ADR-0063（2026-12-04））`ui::cell_text` 已搬到 `text::cell_text`；上文的
+`src/ui.rs` 行號是當時的引用。
+
 三個先例互相拉扯：
 
 - **填色（ADR-0048）與字色（ADR-0049）是檔案內容**，掛在 `Cell` 上，所以
@@ -154,6 +157,8 @@ CSV 不寫對齊（§9）。自動暫存走同一個 writer，對齊自動進暫
 區域寬），與今日 `viewport::wrap_cell_text` 的寬度相同；多列合併的跨列顯示只
 影響垂直分配，不動。自動適寬（`g=`、`ui::autofit_width`）仍只看文字寬度，不因
 對齊改變——欄寬需求是「字要多寬」，不是「字擺在哪」。
+
+（ADR-0063（2026-12-04））`ui::autofit_width` 已搬到 `text::autofit_width`。
 
 **機制：對齊以「切片前的左側空白」表達，不用 ratatui 的 `Text::alignment`。**
 `ratatui::widgets::Cell` 沒有 alignment（只有 content／style／column_span）；

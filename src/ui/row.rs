@@ -13,11 +13,9 @@
 use std::ops::Range;
 
 use crate::model::{Align, MAX_COLS, MergeRect, Worksheet};
-use crate::text::{display_width, split_at_display_width};
+use crate::text::{align_offset, cell_text, display_width, split_at_display_width};
 
-use super::cell_text;
 use super::viewport::{Slice, painted_end};
-use crate::text::align_offset;
 
 /// 一欄最終要顯示的內容（ADR-0059）。
 ///

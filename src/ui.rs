@@ -23,9 +23,11 @@ use ratatui::{
 };
 
 use crate::editor::{Editor, compose};
-use crate::model::{Cell as ModelCell, CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name};
+use crate::model::{CellStyle, Fill, MergeRect, Workbook, Worksheet, col_name};
 use crate::selection::SelectionFootprint;
-use crate::text::{char_display_width, display_width, split_at_display_width};
+use crate::text::{
+    char_display_width, display_width, split_at_display_width, truncate_to_display_width,
+};
 use crate::vim::Mode;
 
 use self::pane::PaneSlices;
@@ -336,22 +338,6 @@ fn pane_caret_text(lines: &[String], line: usize, col: usize) -> ratatui::text::
         out.push(cursor_line(&before, cell, &after));
     }
     Text::from(out)
-}
-
-/// 字串版硬行切分（保留尾端空行），供折行與自動適寬共用。
-pub(crate) fn hard_line_slices(text: &str) -> Vec<&str> {
-    text.split('\n').collect()
-}
-
-/// 儲存格顯示文字（渲染層擁有；`model` 只存公式原文 + 值）。
-pub fn cell_text(cell: &ModelCell) -> String {
-    if let Some(f) = &cell.formula {
-        if crate::model::Formula::is_formula_str(f.as_str()) {
-            return cell.value.to_string();
-        }
-        return f.to_string();
-    }
-    cell.value.to_string()
 }
 
 /// 範圍編輯預覽文字（#110）：該格確認後會寫進去的原始文字，截斷到欄寬。
@@ -1483,32 +1469,6 @@ pub fn overlay_content_rect(area: Rect, header_rows: usize, reserved: bool) -> R
     }
 }
 
-/// 依顯示寬截斷並以 `…` 收尾（#196 預覽列用；寬字元不拆）。
-///
-/// 顯示寬仍只由 [`crate::text`] 定義；`max_width` 為 0 或放不下 `…` 時回
-/// 空字串，呼叫端只會得到不多於 `max_width` 的顯示寬。
-fn truncate_to_display_width(text: &str, max_width: usize) -> String {
-    if display_width(text) <= max_width {
-        return text.to_string();
-    }
-    let ellipsis = "…";
-    let ellipsis_width = display_width(ellipsis);
-    if max_width < ellipsis_width {
-        return String::new();
-    }
-    let (head, _) = split_at_display_width(text, max_width - ellipsis_width);
-    format!("{head}{ellipsis}")
-}
-
-/// 自動適寬量測（#49）：含格內換行時取最長硬行的顯示寬。
-pub fn autofit_width(text: &str) -> usize {
-    hard_line_slices(text)
-        .into_iter()
-        .map(display_width)
-        .max()
-        .unwrap_or(0)
-}
-
 /// 覆蓋最大捲動偏移（總行 - 可見，飽和 0；全螢幕覆蓋共用）。
 pub fn overlay_max_scroll(total_lines: usize, visible: usize) -> usize {
     total_lines.saturating_sub(visible)
@@ -1630,27 +1590,6 @@ mod tests {
         // 8 群 + 102 條 + 7 個群間空行；圖例與 footer 不計
         // （#199、#200、#202、#206、ADR-0060）。
         assert_eq!(help_total_lines(), 117);
-    }
-
-    #[test]
-    fn truncate_to_display_width_marks_truncation_with_an_ellipsis() {
-        assert_eq!(truncate_to_display_width("abc", 5), "abc");
-        assert_eq!(truncate_to_display_width("abcdef", 5), "abcd…");
-        assert_eq!(truncate_to_display_width("中中中", 5), "中中…");
-        assert_eq!(
-            truncate_to_display_width("中", 1),
-            "…",
-            "never split a wide char"
-        );
-        assert_eq!(truncate_to_display_width("abc", 0), "");
-    }
-
-    #[test]
-    fn autofit_width_uses_longest_hard_line() {
-        assert_eq!(autofit_width("abc\ndefgh"), 5);
-        assert_eq!(autofit_width("中\nab"), 2);
-        assert_eq!(autofit_width("abc"), 3);
-        assert_eq!(autofit_width(""), 0);
     }
 
     #[test]

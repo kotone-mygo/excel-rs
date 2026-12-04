@@ -29,7 +29,7 @@ still standing; the paragraph above is why the ratchet exists.
 |---|---|---|
 | `model.rs` | Workbook, worksheet, address, cell, style (fill, font colour, alignment), value, merge and selection primitives. `std` only. | `Workbook`, `Worksheet`, `Address`, `Cell`, `CellStyle`, `Fill`, `FontColour`, `Align`, `Value`, `MergeRect`, `MAX_MERGED_AREA`, `FrozenPanes`, `frozen`, `set_frozen`, `crosses_freeze` |
 | `formula.rs` | Formula parse, reference rewriting, dependency graph, recalc. | `parse`, `evaluate`, `recalc`, `RecalcStats`, `reference_sites`, `shift_refs`, `cheat_sheet_lines` |
-| `text.rs` | The one definition of display width (`ratatui::text::Span::raw(s).width()`) and line endings. | `display_width`, `char_display_width`, `split_at_display_width`, `align_offset`, `normalize_line_endings` |
+| `text.rs` | The one definition of display text (formula → cached value, stored non-formula text → raw, else value), its display width (`ratatui::text::Span::raw(s).width()`), hard lines, autofit measure, truncation and line endings. | `cell_text`, `hard_lines`, `autofit_width`, `truncate_to_display_width`, `display_width`, `char_display_width`, `split_at_display_width`, `align_offset`, `normalize_line_endings` |
 | `editor.rs` | Insert-mode buffer, text cursor, edit-pane wrapping over a caller-given width (ADR-0062), alignment padding, vertical window, caret. | `Editor`, `EditRow`, `Pane`, `PaneCursor`, `PaneLayout`, `compose`, `ApplyOutcome` |
 | `commit.rs` | Commit-seam arithmetic: file-content projection, stale diff, style diff. | `Commit`, `file_content`, `stale_diff`, `StaleDiff`, `merges_changed`, `styles_changed` |
 | `structural.rs` | Row/column insert and delete, sheet rename, as one workbook operation. | `apply`, `StructuralChange`, `StructuralShift`, `rename_sheet` |
@@ -57,7 +57,7 @@ still standing; the paragraph above is why the ratchet exists.
 | Module | Job | Reach for |
 |---|---|---|
 | `overlay.rs` | Full-screen overlay protocol: one open at a time, prior-state snapshot, per-frame geometry and clamping, one key spec per overlay. | `Overlay`, `Spec`, `Row`, `Geometry`, `Before`, `Outcome`, `layout`, `handle_key`, `handle_wheel` |
-| `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_text`, `cell_style`, `auto_foreground`, `split_areas`, `autofit_width`, `pane_geometry`, `pane_caret_text`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
+| `ui.rs` | Frame: grid window, status line, overlays, fill and font colour as the base style. | `draw`, `RenderState`, `OverlayKind`, `OverlayRender`, `cell_style`, `auto_foreground`, `split_areas`, `pane_geometry`, `pane_caret_text`, `help_total_lines`, `help_legend_rows`, `help_max_h_offset`, `overlay_content_lines`, `overlay_max_scroll` |
 | `ui/viewport.rs` | Per-frame geometry: frozen/scrollable budgets, row heights, wrapped-line alignment, origin, hit test, the edit pane's one column fact (ADR-0062). | `derive`, `Viewport`, `Slice`, `RowLayout`, `RowHeight`, `row_height`, `pane_columns`, `PaneColumns`, `align_line`, `scrolled_top`, `hit_test`, `hit_test_clamped`, `MeasurementSession`, `ColumnWindows`, `frozen_lines_budget`, `frozen_cols_budget` |
 | `ui/row.rs` | A visible row's final text: run planning (alignment direction, clip-not-shift), per-segment off-screen prefix and suffix, wrap truncation. Each cell carries the column its text was borrowed from (ADR-0059). | `RowDisplay`, `RowCell`, `Slot`, `place_runs`, `borrowed_from`, `frozen_row`, `spill_texts` |
 | `ui/pane.rs` | Edit pane → screen cells: per-column slices, which rows/columns the text reaches, caret slot (ADR-0058). | `PaneSlices`, `column_lines`, `reach`, `cursor` |
@@ -96,8 +96,9 @@ editing) → `ui::draw`.
 
 `app` dispatches everything below it. `overlay` → `ui`/`vim` (never `app`);
 `ui` → `model`/`vim`/`editor`/`text`;
-`editor` → `model`/`vim`/`text`; `text` → `model` (only the `Align` value
-`align_offset` takes); `document` → `model`/`commit`/`encoding`;
+`editor` → `model`/`vim`/`text`; `text` → `model` (the `Align` value
+`align_offset` takes, plus `Cell` for the display projection);
+`document` → `model`/`commit`/`encoding`;
 `commit` → `model`; `fill` → `model`/`formula`/`std`; `marks` → `std` only;
 `status` → `admission`/`document`/`encoding`/`fill`/`format`/`formula`/`load`/`model`/`save`
 (never `app`, `ui` or `io`); `load` → neither `io` nor a format module;

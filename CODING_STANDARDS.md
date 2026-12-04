@@ -237,7 +237,7 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   The selection style is not a second exception: it is the selection footprint
   (`SelectionFootprint::contains`, #187), which already covers every merged
   region the selection touches.
-- Row text is display text, not value text: keep `super::cell_text` as the one
+- Row text is display text, not value text: keep `text::cell_text` as the one
   mapper. The editing cursor cell is the one override: it composes to the empty
   string, because `draw` replaces it with the edit pane's slices
   (`ui::pane::PaneSlices`, ADR-0058); letting the model text through would spill

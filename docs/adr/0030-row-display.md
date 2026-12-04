@@ -14,6 +14,7 @@ Status: accepted（實作見 #132。ADR-0058（2026-11-25）修訂「輸出契�
 ## Decisions
 
 - **模組與依賴**：新增 `src/ui/row.rs`（`ui::row`），持有 `RowDisplay`、私有的 `spill_row_display` 與 `spill_scan_start`。依賴方向固定為 `ui::row → {model, editor::Paint, text, ui::viewport 的切片型別, super::cell_text}`，不依 `app`；`ui::draw` 是唯一呼叫端。`spill_scan_start` 從 `viewport` 搬進來（它只服務這一支掃描），`viewport::painted_end` 改 `pub(super)`，`RowDisplay::cols` 與量測、命中幾何共用同一個可見欄右緣。
+- （ADR-0063（2026-12-04））顯示文字的投影搬到 `text`：`ui::row` 改相依 `text::cell_text`，本節其餘依賴方向與輸出契約不變。
 - **介面**：`RowDisplay::new(sheet, &Slice, cursor, selection, Option<&Paint>)`、`cols() -> Range<usize>`、`row(offset) -> Vec<String>`。每幀只推導一次的輸入在 `new` 結算：可見欄範圍、使用範圍左緣（#118；只在原點不在最左時求值）與呼叫端給的編輯格 paint。`row(offset)` 以 `viewport.top + offset` 定位，折行列直接取切片文字。
 - **範圍**：模組擁有整列——離屏前綴掃描、溢出顯示、折行截斷／`\n` 串接、編輯格截斷頭。`draw` 的列迴圈不再有前綴、溢出呼叫、折行分支或樣式回溯。基準數字：列組裝迴圈 206 → 49 行，`draw` 本體 370 → 223 行。
 - **輸出契約**：`Vec<String>`，長度與順序對齊 `cols()`，就是每個可見欄最後要顯示的文字。編輯游標格回傳 `paint.head`（供溢出長度計算，繪製由 `draw` 以 `paint_text` 取代）；離屏前綴也以同一份截斷頭為編輯格來源（#133）。範圍編輯預覽由 `draw` 取代。不回傳來源／樣式 provenance。（ADR-0059 改寫：回傳 `Vec<RowCell>`，帶 `borrowed_from` 來源欄，供字色解析。）

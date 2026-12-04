@@ -1362,10 +1362,10 @@ impl AppState {
         self.workbook().sheets.get(sheet).map(|ws| ws.get(row, col))
     }
 
-    /// 作用中工作表格的顯示文字（測試查詢；與渲染層共用 [`crate::ui::cell_text`]）。
+    /// 作用中工作表格的顯示文字（測試查詢；與渲染層共用 [`crate::text::cell_text`]）。
     #[cfg(test)]
     pub fn cell_text(&self, row: usize, col: usize) -> String {
-        crate::ui::cell_text(&self.cell(row, col))
+        crate::text::cell_text(&self.cell(row, col))
     }
 
     /// 作用中工作表格的公式原文（測試查詢；非公式格回 `None`）。
@@ -2012,8 +2012,8 @@ impl AppState {
             };
             format!("{raw} → {value}")
         } else {
-            // 一般格的顯示文字只有一個定義：與 grid 共用 [`crate::ui::cell_text`]。
-            let text = crate::ui::cell_text(&cell);
+            // 一般格的顯示文字只有一個定義：與 grid 共用 [`crate::text::cell_text`]。
+            let text = crate::text::cell_text(&cell);
             if text.is_empty() {
                 "（空白）".to_string()
             } else {
@@ -2929,8 +2929,8 @@ impl AppState {
     /// 量測目標欄範圍的目標寬：每欄基礎寬，再加上只增不減的合併約束。
     ///
     /// 目標範圍先經 [`Worksheet::expand_columns_to_merges`] 擴張到相交合併的
-    /// 每一欄（以欄為界、與游標列無關）。基礎量測沿用 `ui::cell_text` +
-    /// `ui::autofit_width`（公式取結果、CJK 佔 2 欄、格內換行取最長硬行），
+    /// 每一欄（以欄為界、與游標列無關）。基礎量測沿用 `text::cell_text` +
+    /// `text::autofit_width`（公式取結果、CJK 佔 2 欄、格內換行取最長硬行），
     /// 但只看非合併格：錨點文字只透過合併約束參與，否則同一段文字會先撐寬
     /// 錨點欄、再被分配加寬。空欄回 `DEFAULT_COL_WIDTH`，其餘為
     /// `max(最長顯示寬, MIN_COL_WIDTH)`。
@@ -2948,7 +2948,7 @@ impl AppState {
                 continue;
             }
             let slot = &mut max_display_widths[col - left];
-            *slot = (*slot).max(crate::ui::autofit_width(&crate::ui::cell_text(cell)));
+            *slot = (*slot).max(crate::text::autofit_width(&crate::text::cell_text(cell)));
         }
         let mut widths: Vec<u16> = max_display_widths
             .into_iter()
@@ -2959,7 +2959,7 @@ impl AppState {
                 continue;
             }
             let anchor = sheet.get(merge.top, merge.left);
-            let required = crate::ui::autofit_width(&crate::ui::cell_text(&anchor));
+            let required = crate::text::autofit_width(&crate::text::cell_text(&anchor));
             if required == 0 {
                 continue;
             }
@@ -4189,7 +4189,7 @@ impl AppState {
             query.to_lowercase()
         };
         for ((row, col), cell) in ws.iter_cells() {
-            let text = crate::ui::cell_text(cell);
+            let text = crate::text::cell_text(cell);
             let text = if self.case_sensitive {
                 text
             } else {

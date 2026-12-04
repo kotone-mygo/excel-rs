@@ -1388,7 +1388,7 @@ fn colon_g_equals_empty_and_already_fitted_ranges_report_unchanged() {
 
 #[test]
 fn colon_g_equals_measures_formula_results_newlines_and_cjk() {
-    // #163 量測與按鍵 `g=` 共用 `ui::cell_text`／`ui::autofit_width`。
+    // #163 量測與按鍵 `g=` 共用 `text::cell_text`／`text::autofit_width`。
     use crate::model::{Cell, CellStyle, Value};
 
     let mut h = Harness::new(100, 20);
