@@ -12,7 +12,7 @@ use crate::test_support::{
 };
 use crate::vim::Mode;
 
-/// `:bg` 的預設黃色（與 `AppState::FILL_COLORS` 對齊：#FFEB9C）。
+/// `:bg` 的預設黃色（與 `command::FILL_COLORS` 對齊：#FFEB9C）。
 const YELLOW: u32 = 0xFFEB9C;
 /// `:bg` 的預設紅色（#FFC7CE）。
 const RED: u32 = 0xFFC7CE;

@@ -292,6 +292,18 @@ fn colon_sheetdelete_rejects_last_sheet_and_bad_arguments_without_mutation() {
 }
 
 #[test]
+fn syntax_errors_precede_sheet_existence_checks() {
+    // ADR-0065 §行為變更：序號的「不是數字」（語法）先於「不存在」（活頁簿
+    // 事實）。舊版逐 token 先驗存在性，雙重錯誤輸入的訊息因此不同；這裡釘住
+    // 新次序，免得以後當成回歸又改回去。
+    let mut h = Harness::new(80, 20);
+    assert!(!type_cmd(&mut h, "sheetdelete 2 extra"));
+    assert_eq!(h.state.status(), Some("用法：:sheetdelete <索引>"));
+    assert!(!type_cmd(&mut h, "sheetmove 9 x"));
+    assert_eq!(h.state.status(), Some("工作表編號必須是數字：x"));
+}
+
+#[test]
 fn colon_sheetmove_uses_one_based_positions_and_carries_active() {
     let mut h = Harness::new(80, 20);
     assert!(!type_cmd(&mut h, "sheetnew B"));

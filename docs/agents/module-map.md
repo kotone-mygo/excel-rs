@@ -21,6 +21,7 @@ still standing; the paragraph above is why the ratchet exists.
 | `vim.rs` | Modes, key → command translation, the help directory. | `Mode`, `NormalAction`, `SecondKeyAction`, `InsertAction`, `CmdlineAction`, `translate_normal`, `translate_second_key`, `translate_commandline`, `help_entries` |
 | `prefix.rs` | Count and second-key prefix lifecycles. | `NumericPrefix`, `CountUse`, `PendingKey` |
 | `input.rs` | The one input state: which mode is active, each mode's carried data (editor + range edit, selection anchor, command-line buffer), and every mode transition (ADR-0064). | `Input`, `RangeBlock`, `PendingEdit`, `apply_text_edit` |
+| `command.rs` | The colon-command language: the 26 spellings, their argument grammar, the value vocabularies (colour palettes, alignment words, `:set` names; encoding names via `encoding::FileEncoding`), usage copy and grammar errors (ADR-0065). | `parse`, `Request`, `CommandError`, `Setting`, `ColonCommand`, `parse_fill_spec`, `parse_font_spec`, `parse_align_spec` |
 | `cli.rs` | argv parsing and startup resolution. | `parse_args`, `resolve_startup`, `Invocation`, `Startup`, `UsageError` |
 | `config.rs` | Tolerant TOML config. | `Config`, `load`, `parse_tolerant`, `default_path` |
 
@@ -99,6 +100,7 @@ editing) → `ui::draw`.
 `app` dispatches everything below it. `overlay` → `ui`/`vim` (never `app`);
 `ui` → `model`/`vim`/`editor`/`text`;
 `input` → `editor`/`vim`/`model` (never `app`/`ui`);
+`command` → `encoding`/`format`/`model` (never `app`/`ui`);
 `editor` → `model`/`vim`/`text`; `text` → `model` (the `Align` value
 `align_offset` takes, plus `Cell` for the display projection);
 `document` → `model`/`commit`/`encoding`;
@@ -109,6 +111,7 @@ editing) → `ui::draw`.
 pinned by a named test to grep: `load_has_no_format_dependency`,
 `model_has_no_sibling_dependency`, `commit_has_no_sibling_dependency`,
 `editor_has_no_sibling_dependency`, `input_has_no_sibling_dependency`,
+`command_has_no_sibling_dependency`,
 `fill_has_no_forbidden_sibling_dependency`,
 `structural_has_no_forbidden_sibling_dependency`,
 `marks_has_no_forbidden_sibling_dependency`,
@@ -122,7 +125,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 |---|---|
 | A new input format | a `load::Source` impl beside the format, one row in `Format::reader` (the match has no `_` arm), `format::Format`, `MergeSupport` + `StyleSupport`, tests in `src/tests/open.rs` |
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` and `repeat_form` answer (both matches have no `_` arm), the dispatch and commit in `app.rs`, and one `record` call at the dispatcher tail for a repeatable change (ADR-0056) |
-| A `:` command | `vim::CmdlineAction` + `translate_commandline`, `AppState::exec_command` (e.g. `:bg`/`:fg`/`:align` → `exec_dimension` with a `StyleDimension`); a repeatable one calls `record` itself (ADR-0056) |
+| A `:` command | `command::ColonCommand` (a spelling plus its `spelling()` needle), its `request` arm, a `Request` variant, and an `AppState::exec_command` arm (e.g. `:bg`/`:fg`/`:align` → `exec_dimension` with a `StyleDimension`); usage copy goes in `command`, the help row in `vim::help_entries`; a repeatable one calls `record` itself (ADR-0056, ADR-0065) |
 | A new input mode | a private `State` variant carrying that mode's data plus its transitions in `input.rs`, a `Mode` label and its `Input::mode` projection, and a dispatch arm in `AppState::handle_key`; no new `AppState` field (ADR-0064) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
 | A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`／`preview`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`); a list with a cursor also answers `open`'s initial-cursor argument in `open_overlay` — no new `AppState` field |

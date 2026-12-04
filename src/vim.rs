@@ -584,176 +584,6 @@ pub fn translate_move(
     }
 }
 
-/// 命令列的動詞（`:` 後面第一個字，含 `!` 與 `g=` 這類拼法）。
-///
-/// `AppState::exec_command` 只認這些；`parse` 之外的 head 一律回「未知命令」。
-/// 新增動詞要同時回答兩件事，缺一不可：
-///
-/// - `exec_command` 的 `match` 是窮舉的，沒有 `_` 分支；
-/// - `ColonCommand::help_needle` 的 `match` 也是窮舉的，而
-///   `every_colon_command_is_documented` 會拿它去比對 `help_entries()`。
-///
-/// 也就是說「加一個命令」不可能只加在派送那一邊（#198 的 `:freeze`
-/// 一覽漏列就是這樣發生的）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColonCommand {
-    /// `:w [++enc=…] [路徑]`
-    Write,
-    /// `:wq [++enc=…] [路徑]`
-    WriteQuit,
-    /// `:e [++enc=…] [路徑]`
-    Open,
-    /// `:e! [++enc=…] [路徑]`
-    OpenForce,
-    /// `:new [路徑]`
-    New,
-    /// `:new! [路徑]`
-    NewForce,
-    /// `:q`
-    Quit,
-    /// `:q!`
-    QuitForce,
-    /// `:bg <色名|#RRGGBB|none>`
-    Background,
-    /// `:fg <色名|#RRGGBB|none>`
-    Foreground,
-    /// `:align <left|center|right|none>`
-    Align,
-    /// `:freeze [off]`
-    Freeze,
-    /// `:merge`
-    Merge,
-    /// `:unmerge`
-    Unmerge,
-    /// `:fill`
-    FillSeries,
-    /// `:help`
-    Help,
-    /// `:set <名稱> [值]`
-    Set,
-    /// `:sheetnew`
-    SheetNew,
-    /// `:sheetrename`
-    SheetRename,
-    /// `:sheetdelete`
-    SheetDelete,
-    /// `:sheetmove`
-    SheetMove,
-    /// `:sheets`
-    Sheets,
-    /// `:mark <a-z>`
-    Mark,
-    /// `:delmark <a-z>`
-    Delmark,
-    /// `:marks`
-    Marks,
-    /// `:g=`
-    Autofit,
-}
-
-impl ColonCommand {
-    /// 每個命令一次，順序即一覽 `命令區` 的閱讀順序（覆蓋測試遍歷它）。
-    #[cfg(test)]
-    pub(crate) const ALL: &'static [Self] = &[
-        Self::Write,
-        Self::Open,
-        Self::OpenForce,
-        Self::New,
-        Self::NewForce,
-        Self::Quit,
-        Self::QuitForce,
-        Self::WriteQuit,
-        Self::SheetNew,
-        Self::SheetRename,
-        Self::SheetDelete,
-        Self::SheetMove,
-        Self::Sheets,
-        Self::Mark,
-        Self::Delmark,
-        Self::Marks,
-        Self::Freeze,
-        Self::Background,
-        Self::Foreground,
-        Self::Align,
-        Self::Set,
-        Self::Help,
-        Self::Merge,
-        Self::Unmerge,
-        Self::FillSeries,
-        Self::Autofit,
-    ];
-
-    /// 命令列的第一個字 → 動詞；`None` 由呼叫端報「未知命令」。
-    pub(crate) fn parse(head: &str) -> Option<Self> {
-        Some(match head {
-            "w" => Self::Write,
-            "wq" => Self::WriteQuit,
-            "e" => Self::Open,
-            "e!" => Self::OpenForce,
-            "new" => Self::New,
-            "new!" => Self::NewForce,
-            "q" => Self::Quit,
-            "q!" => Self::QuitForce,
-            "bg" => Self::Background,
-            "fg" => Self::Foreground,
-            "align" => Self::Align,
-            "freeze" => Self::Freeze,
-            "merge" => Self::Merge,
-            "unmerge" => Self::Unmerge,
-            "fill" => Self::FillSeries,
-            "help" => Self::Help,
-            "set" => Self::Set,
-            "sheetnew" => Self::SheetNew,
-            "sheetrename" => Self::SheetRename,
-            "sheetdelete" => Self::SheetDelete,
-            "sheetmove" => Self::SheetMove,
-            "sheets" => Self::Sheets,
-            "mark" => Self::Mark,
-            "delmark" => Self::Delmark,
-            "marks" => Self::Marks,
-            "g=" => Self::Autofit,
-            _ => return None,
-        })
-    }
-
-    /// 這個命令在一覽裡被提到的字串（命令本身，不含參數）。
-    ///
-    /// 一覽只在少數列上佔一個 `key`（`:merge`／`:unmerge`／`:fill`／`:g=`
-    /// 併在對應按鍵的 `desc` 裡），所以覆蓋測試比對的是整份目錄的文字，
-    /// 不是只看 `key`：契約是「使用者在一覽裡看得到這個命令」。
-    #[cfg(test)]
-    fn help_needle(self) -> &'static str {
-        match self {
-            Self::Write => ":w",
-            Self::WriteQuit => ":wq",
-            Self::Open => ":e",
-            Self::OpenForce => ":e!",
-            Self::New => ":new",
-            Self::NewForce => ":new!",
-            Self::Quit => ":q",
-            Self::QuitForce => ":q!",
-            Self::Background => ":bg",
-            Self::Foreground => ":fg",
-            Self::Align => ":align",
-            Self::Freeze => ":freeze",
-            Self::Merge => ":merge",
-            Self::Unmerge => ":unmerge",
-            Self::FillSeries => ":fill",
-            Self::Help => ":help",
-            Self::Set => ":set",
-            Self::SheetNew => ":sheetnew",
-            Self::SheetRename => ":sheetrename",
-            Self::SheetDelete => ":sheetdelete",
-            Self::SheetMove => ":sheetmove",
-            Self::Sheets => ":sheets",
-            Self::Mark => ":mark",
-            Self::Delmark => ":delmark",
-            Self::Marks => ":marks",
-            Self::Autofit => ":g=",
-        }
-    }
-}
-
 /// 按鍵綁定一覽框標題（#199：`:help` 與 `?` 共用同一個全螢幕覆蓋）。
 ///
 /// 用語統一為 `Keybinding（按鍵綁定）`（見 GLOSSARY）；`快捷鍵` 僅口語別名。
@@ -2419,10 +2249,11 @@ mod tests {
 
     #[test]
     fn every_colon_command_is_documented() {
-        // #198 的回歸：`:freeze` 進了派送卻沒進一覽。命令的真相源是
-        // `ColonCommand`（`exec_command` 的 match 窮舉它，沒有 `_` 分支），
-        // 這裡再要求每個命令出現在一覽的文字裡——key 或 desc 都算，因為
-        // `:merge`／`:unmerge`／`:fill`／`:g=` 是併在按鍵列的描述裡。
+        // #198 的回歸：`:freeze` 進了派送卻沒進一覽。拼法的真相源是
+        // `command::ColonCommand`（`request` 與 `spelling` 的 match 窮舉它、
+        // 沒有 `_` 分支；`parse` 只認拼法字串），這裡再要求每個命令出現在
+        // 一覽的文字裡——key 或 desc 都算，因為 `:merge`／`:unmerge`／
+        // `:fill`／`:g=` 是併在按鍵列的描述裡。
         let mut directory = String::new();
         for entry in help_entries() {
             directory.push_str(entry.key);
@@ -2440,8 +2271,8 @@ mod tests {
                     .is_none_or(|next| !next.is_ascii_alphanumeric() && next != '!')
             })
         };
-        for command in ColonCommand::ALL {
-            let needle = command.help_needle();
+        for command in crate::command::ColonCommand::ALL {
+            let needle = command.spelling();
             assert!(
                 mentions(needle),
                 "help directory must mention {needle} ({command:?})"
@@ -2460,7 +2291,7 @@ mod tests {
                 continue; // 純 `:`（進入命令列）不是命令。
             }
             assert!(
-                ColonCommand::parse(&verb).is_some(),
+                crate::command::ColonCommand::parse(&verb).is_some(),
                 "help row {:?} names no known command",
                 entry.key
             );

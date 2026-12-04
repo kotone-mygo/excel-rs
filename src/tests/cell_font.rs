@@ -13,7 +13,7 @@ use crate::test_support::{
 };
 use crate::vim::Mode;
 
-/// `:fg` 的預設紅色（與 `AppState::FONT_COLORS` 對齊：#C00000）。
+/// `:fg` 的預設紅色（與 `command::FONT_COLORS` 對齊：#C00000）。
 const RED: u32 = 0xC00000;
 /// `:fg` 的預設綠色（#548235）。
 const GREEN: u32 = 0x548235;

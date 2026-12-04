@@ -16,11 +16,12 @@ use std::time::SystemTime;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::admission::{self, Admitted, Intent};
+use crate::command::{self, CommandError, Request, Setting};
 use crate::commit::{self, Commit};
 use crate::config::Config;
 use crate::document::{Document, Install, SourceDisclosure};
 use crate::editor::{ApplyOutcome, ConfirmMove, Editor, compose};
-use crate::encoding::{EncodingChoice, FileEncoding, WriteConvention};
+use crate::encoding::{EncodingChoice, WriteConvention};
 use crate::fill;
 use crate::formula;
 use crate::input::{Input, PendingEdit, RangeBlock};
@@ -40,8 +41,8 @@ use crate::status;
 use crate::structural::{self, Axis, StructuralChange, StructuralKind, StructuralShift};
 use crate::ui::OverlayKind;
 use crate::vim::{
-    CmdlineAction, ColonCommand, Mode, NormalAction, SecondKeyAction, translate_commandline,
-    translate_insert, translate_normal, translate_second_key,
+    CmdlineAction, Mode, NormalAction, SecondKeyAction, translate_commandline, translate_insert,
+    translate_normal, translate_second_key,
 };
 
 /// Undo 深度（沿 spec：100 步環形丟棄）。
@@ -96,51 +97,6 @@ fn save_disclosure_message(disclosure: SaveDisclosure) -> Option<String> {
         SaveDisclosure::Source(source) => Some(status::source_disclosure(source).to_string()),
         SaveDisclosure::Content(loss) => status::csv_loss(loss),
     }
-}
-
-/// `:w` 的用法列（#166）：`++enc=` 只作用於 CSV 寫出，路徑可省略。
-const WRITE_USAGE: &str = "用法：:w [++enc=<編碼>] [路徑]";
-
-/// `++enc=<名稱>` 選項前綴的共用解析（#138、#166）：沒有 `++` 時回
-/// `(None, 整段)`；否則回 `(Some(encoding), 選項後的路徑原文)`。
-///
-/// 路徑可以含空白（沿用既有行為），所以只有在 `++` 開頭時才把第一個空白前
-/// 的 token 當選項。缺名稱、`++` 開頭但不是 `++enc=`、重複的 `++` 選項都用
-/// 呼叫端的用法列；未知編碼有獨立的訊息。路徑必填與否、編碼是否適用，
-/// 留在各自的命令（`:e`／`:w`）判定。
-fn parse_enc_prefix<'a>(
-    rest: &'a str,
-    usage: &str,
-) -> Result<(Option<FileEncoding>, &'a str), String> {
-    if !rest.starts_with("++") {
-        return Ok((None, rest));
-    }
-    let (option, path) = match rest.split_once(char::is_whitespace) {
-        Some((option, path)) => (option, path.trim_start()),
-        None => (rest, ""),
-    };
-    let Some(name) = option.strip_prefix("++enc=") else {
-        return Err(usage.to_string());
-    };
-    if name.is_empty() {
-        return Err(usage.to_string());
-    }
-    let Some(encoding) = FileEncoding::parse(name) else {
-        return Err(format!("不支援的編碼：{name}"));
-    };
-    if path.starts_with("++") {
-        // 重複的 `++enc`（或第二個 `++` 選項）：一次命令只有一個編碼。
-        return Err(usage.to_string());
-    }
-    Ok((Some(encoding), path))
-}
-
-/// 解析 `:w`／`:wq` 的引數：`[++enc=<名稱>] [路徑]`（#166）；路徑可省略。
-///
-/// 編碼是否適用於目標（只限 CSV）由 [`SavePlan::prepare`] 判定。
-fn parse_write_args(rest: &str) -> Result<(Option<FileEncoding>, Option<&str>), String> {
-    let (encoding, path) = parse_enc_prefix(rest, WRITE_USAGE)?;
-    Ok((encoding, (!path.is_empty()).then_some(path)))
 }
 
 /// `exec_save` 的結果（#192）：`:wq` 只在 `Wrote` 離開。
@@ -265,40 +221,6 @@ fn normalize_paste(text: &str) -> String {
         .chars()
         .filter(|ch| matches!(ch, '\t' | '\n') || is_paste_char(*ch))
         .collect()
-}
-
-/// `:e` 的用法列（#138）：`++enc=` 只能放在路徑前面。
-const OPEN_USAGE: &str = "用法：:e [++enc=<編碼>] <路徑>";
-
-/// 解析 `:e` 的引數：`[++enc=<名稱>] <路徑>`（#138）；路徑必填。
-///
-/// `++` 選項的語法由 [`parse_enc_prefix`] 共用；缺路徑是用法錯誤，非 CSV
-/// 路徑不默默忽略編碼（存在與否都先看副檔名）。
-fn parse_open_args(rest: &str) -> Result<(EncodingChoice, &str), String> {
-    let (encoding, path) = parse_enc_prefix(rest, OPEN_USAGE)?;
-    if path.is_empty() {
-        return Err(OPEN_USAGE.to_string());
-    }
-    // 只有明確指定編碼時才檢查副檔名；非 CSV 不默默忽略選項。
-    if encoding.is_some() && !crate::format::Format::is_csv(Path::new(path)) {
-        return Err("編碼只適用於 CSV 檔".to_string());
-    }
-    Ok((
-        encoding.map_or(EncodingChoice::Auto, EncodingChoice::Explicit),
-        path,
-    ))
-}
-
-/// 解析書籤命令的單一字母引數（`:mark`／`:delmark`；#195）。
-///
-/// 參數必須是恰好一個小寫 `a`–`z`（前後空白寬容）；其餘回 `None`，由呼叫端
-/// 報用法。不做 `:mark a Sheet2!C5`（指定位址是獨立功能，ADR-0044 §6）。
-fn parse_mark_letter(rest: &str) -> Option<char> {
-    let mut chars = rest.trim().chars();
-    match (chars.next(), chars.next()) {
-        (Some(letter), None) if letter.is_ascii_lowercase() => Some(letter),
-        _ => None,
-    }
 }
 
 /// 書籤目標的顯示字樣 `{工作表}!{A1}`（文案屬 `app`；#195）。
@@ -529,8 +451,9 @@ trait StyleDimension: Sized {
     /// 狀態列與 commit 標籤用的名詞。
     const NOUN: &'static str;
 
-    /// 解析這個維度的規格；`Ok(None)` 代表清除。
-    fn parse(spec: &str) -> Result<Option<Self::Value>, String>;
+    /// 解析這個維度的規格；`Ok(None)` 代表清除。語法與色表在
+    /// [`crate::command`]（ADR-0065 §5），這裡只做型別轉換。
+    fn parse(spec: &str) -> Result<Option<Self::Value>, CommandError>;
 
     /// 這個格有沒有這個維度的明設值。
     fn has(cell: &ModelCell) -> bool;
@@ -560,8 +483,8 @@ impl StyleDimension for FillDim {
     type Value = u32;
     const NOUN: &'static str = "填色";
 
-    fn parse(spec: &str) -> Result<Option<u32>, String> {
-        AppState::parse_fill_spec(spec).map(|fill| fill.map(Fill::rgb))
+    fn parse(spec: &str) -> Result<Option<u32>, CommandError> {
+        crate::command::parse_fill_spec(spec).map(|fill| fill.map(Fill::rgb))
     }
 
     fn has(cell: &ModelCell) -> bool {
@@ -597,8 +520,8 @@ impl StyleDimension for FontDim {
     type Value = u32;
     const NOUN: &'static str = "字色";
 
-    fn parse(spec: &str) -> Result<Option<u32>, String> {
-        AppState::parse_font_spec(spec).map(|colour| colour.map(FontColour::rgb))
+    fn parse(spec: &str) -> Result<Option<u32>, CommandError> {
+        crate::command::parse_font_spec(spec).map(|colour| colour.map(FontColour::rgb))
     }
 
     fn has(cell: &ModelCell) -> bool {
@@ -634,8 +557,8 @@ impl StyleDimension for AlignDim {
     type Value = Align;
     const NOUN: &'static str = "對齊";
 
-    fn parse(spec: &str) -> Result<Option<Align>, String> {
-        AppState::parse_align_spec(spec)
+    fn parse(spec: &str) -> Result<Option<Align>, CommandError> {
+        crate::command::parse_align_spec(spec)
     }
 
     fn has(cell: &ModelCell) -> bool {
@@ -2190,118 +2113,34 @@ impl AppState {
     /// A1 時拒絕——那等於沒凍結；分割線會切開既有合併區域時也拒絕並指出該
     /// 區域。凍結是每張工作表各自的檢視狀態：一次提交、可 `u` 還原、不進
     /// 檔案內容。
-    fn exec_freeze(&mut self, rest: &str) {
+    fn exec_freeze(&mut self, off: bool) {
         let sheet = self.sheet();
-        match rest {
-            "" => {
-                let (rows, cols) = self.snap_position(self.cursor_row, self.cursor_col);
-                if rows == 0 && cols == 0 {
-                    self.report_error("游標在 A1 時不能凍結".to_string());
-                    return;
-                }
-                let frozen = FrozenPanes::new(rows, cols);
-                let message = status::frozen(frozen);
-                // 跨線合併由 `model` 拒絕（[`crate::model::ModelError::FreezeCut`]），
-                // 提交接縫還原快照並把區域顯示在狀態列。
-                self.commit("凍結窗格", Report::None, move |state| {
-                    state.document.workbook_mut().sheets[sheet]
-                        .set_frozen(frozen)
-                        .map_err(|error| error.to_string())?;
-                    state.set_status(message);
-                    Ok(())
-                });
-            }
-            "off" => {
-                self.commit("取消凍結", Report::None, move |state| {
-                    state.document.workbook_mut().sheets[sheet]
-                        .set_frozen(FrozenPanes::NONE)
-                        .map_err(|error| error.to_string())?;
-                    state.set_status("已取消凍結".to_string());
-                    Ok(())
-                });
-            }
-            _ => self.report_error("用法：:freeze | :freeze off".to_string()),
+        if off {
+            self.commit("取消凍結", Report::None, move |state| {
+                state.document.workbook_mut().sheets[sheet]
+                    .set_frozen(FrozenPanes::NONE)
+                    .map_err(|error| error.to_string())?;
+                state.set_status("已取消凍結".to_string());
+                Ok(())
+            });
+            return;
         }
-    }
-
-    /// `:bg` 的七個預設色名與 RGB（#200；語形不變，顏色可調）。
-    const FILL_COLORS: [(&'static str, u32); 7] = [
-        ("red", 0xFFC7CE),
-        ("orange", 0xFCE4D6),
-        ("yellow", 0xFFEB9C),
-        ("green", 0xC6EFCE),
-        ("blue", 0xBDD7EE),
-        ("purple", 0xD9D2E9),
-        ("gray", 0xD9D9D9),
-    ];
-
-    /// `:fg` 的九個預設色名與 RGB（#201、ADR-0049）。與 `:bg` 的粉彩分開：
-    /// 這一組深到白底讀得清楚；`none` 是清除，不是色名。
-    const FONT_COLORS: [(&'static str, u32); 9] = [
-        ("red", 0xC00000),
-        ("orange", 0xC55A11),
-        ("yellow", 0x9C6500),
-        ("green", 0x548235),
-        ("blue", 0x0070C0),
-        ("purple", 0x7030A0),
-        ("gray", 0x595959),
-        ("black", 0x000000),
-        ("white", 0xFFFFFF),
-    ];
-
-    /// 解析顏色規格（#200、#201）：色名（大小寫不敏感）、`#RRGGBB`（`#` 可
-    /// 省、恰六位十六進位）或 `none`。
-    ///
-    /// 回傳 `Ok(None)` 代表清除。色名表由呼叫端提供（`:bg` 與 `:fg` 各自一組）；
-    /// 錯誤句子共用，由呼叫端送上狀態列：`#` 起頭或看起來是十六進位但長度
-    /// 不對時說格式，其餘一律是未知色名。
-    fn parse_colour_spec(spec: &str, palette: &[(&str, u32)]) -> Result<Option<u32>, String> {
-        if spec.eq_ignore_ascii_case("none") {
-            return Ok(None);
+        let (rows, cols) = self.snap_position(self.cursor_row, self.cursor_col);
+        if rows == 0 && cols == 0 {
+            self.report_error("游標在 A1 時不能凍結".to_string());
+            return;
         }
-        if let Some((_, rgb)) = palette
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(spec))
-        {
-            return Ok(Some(*rgb));
-        }
-        let hex = spec.strip_prefix('#').unwrap_or(spec);
-        let is_hex = !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_hex && hex.len() == 6 {
-            let rgb = u32::from_str_radix(hex, 16).expect("the digits were validated");
-            return Ok(Some(rgb & 0x00FF_FFFF));
-        }
-        if spec.starts_with('#') || is_hex {
-            return Err("顏色要 #RRGGBB".to_string());
-        }
-        Err(format!("未知顏色：{spec}"))
-    }
-
-    /// 解析 `:bg` 的顏色規格（#200）：色名、`#RRGGBB` 或 `none`。
-    fn parse_fill_spec(spec: &str) -> Result<Option<Fill>, String> {
-        Self::parse_colour_spec(spec, &Self::FILL_COLORS).map(|rgb| rgb.map(Fill::from_rgb))
-    }
-
-    /// 解析 `:fg` 的顏色規格（#201）：色名、`#RRGGBB` 或 `none`。
-    fn parse_font_spec(spec: &str) -> Result<Option<FontColour>, String> {
-        Self::parse_colour_spec(spec, &Self::FONT_COLORS).map(|rgb| rgb.map(FontColour::from_rgb))
-    }
-
-    /// 解析 `:align` 的規格（ADR-0060）：`left`／`center`／`right`／`none`。
-    fn parse_align_spec(spec: &str) -> Result<Option<Align>, String> {
-        if spec.eq_ignore_ascii_case("none") {
-            return Ok(None);
-        }
-        let align = if spec.eq_ignore_ascii_case("left") {
-            Align::Left
-        } else if spec.eq_ignore_ascii_case("center") {
-            Align::Center
-        } else if spec.eq_ignore_ascii_case("right") {
-            Align::Right
-        } else {
-            return Err(format!("未知對齊：{spec}"));
-        };
-        Ok(Some(align))
+        let frozen = FrozenPanes::new(rows, cols);
+        let message = status::frozen(frozen);
+        // 跨線合併由 `model` 拒絕（[`crate::model::ModelError::FreezeCut`]），
+        // 提交接縫還原快照並把區域顯示在狀態列。
+        self.commit("凍結窗格", Report::None, move |state| {
+            state.document.workbook_mut().sheets[sheet]
+                .set_frozen(frozen)
+                .map_err(|error| error.to_string())?;
+            state.set_status(message);
+            Ok(())
+        });
     }
 
     /// 一個樣式命令的入口（`:bg`／`:fg`／`:align`）：裸命令只報告游標格，
@@ -2309,13 +2148,17 @@ impl AppState {
     ///
     /// `bounds` 是 `:` 從 Visual 進入時的命令列快照；`None` 時用
     /// [`AppState::selection_footprint`]。
-    fn run_style_command<D: StyleDimension>(&mut self, rest: &str, bounds: Option<MergeRect>) {
-        if rest.is_empty() {
+    fn run_style_command<D: StyleDimension>(
+        &mut self,
+        spec: Option<&str>,
+        bounds: Option<MergeRect>,
+    ) {
+        let Some(spec) = spec else {
             self.report_cursor_style::<D>();
             return;
-        }
-        if let Some(committed) = self.exec_dimension::<D>(rest, bounds) {
-            self.record(Some(D::repeat(rest)), committed);
+        };
+        if let Some(committed) = self.exec_dimension::<D>(spec, bounds) {
+            self.record(Some(D::repeat(spec)), committed);
         }
     }
 
@@ -2332,8 +2175,8 @@ impl AppState {
     ) -> Option<Commit> {
         let value = match D::parse(spec) {
             Ok(value) => value,
-            Err(message) => {
-                self.report_error(message);
+            Err(error) => {
+                self.report_error(error.message());
                 return None;
             }
         };
@@ -4589,115 +4432,57 @@ impl AppState {
         }
     }
 
-    /// `:set` 子命令（`vim on|off`、`mouse on|off`，空白寬容）。
-    fn exec_set(&mut self, rest: &str) {
-        match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["vim", "on"] => self.set_vim(true),
-            ["vim", "off"] => self.set_vim(false),
-            ["mouse", "on"] => self.set_mouse(true),
-            ["mouse", "off"] => self.set_mouse(false),
-            ["case", "on"] => self.set_case_sensitive(true),
-            ["case", "off"] => self.set_case_sensitive(false),
-            _ => {
-                self.report_error(
-                    "用法：:set vim on|off | :set mouse on|off | :set case on|off".to_string(),
-                );
-            }
+    /// `:set <名稱> on|off`：語法在 [`crate::command`]，這裡只套用（ADR-0065）。
+    fn exec_set(&mut self, setting: Setting, on: bool) {
+        match setting {
+            Setting::Vim => self.set_vim(on),
+            Setting::Mouse => self.set_mouse(on),
+            Setting::Case => self.set_case_sensitive(on),
         }
     }
 
-    /// `:sheetnew <名稱>`：新增工作表並切過去（名可含空格；不支援引號）。
-    fn exec_sheet_new(&mut self, rest: &str) {
-        let name = rest.trim();
-        if name.is_empty() {
-            self.report_error("用法：:sheetnew <名稱>".to_string());
-            return;
+    /// 檢查 1 基工作表序號存在；不存在就報錯回 `None`。
+    ///
+    /// 「是不是數字」是語法（[`crate::command`]）；「在不在」是活頁簿事實，
+    /// 留在這裡。
+    fn checked_sheet_ordinal(&mut self, ordinal: usize) -> Option<usize> {
+        if (1..=self.document.sheet_count()).contains(&ordinal) {
+            Some(ordinal)
+        } else {
+            self.report_error(format!("工作表 {ordinal} 不存在"));
+            None
         }
-        self.add_sheet(name);
-    }
-
-    /// 解析 1 基工作表序號並驗證範圍；錯誤走狀態列，回 `None`。
-    fn sheet_ordinal_arg(&mut self, token: &str) -> Option<usize> {
-        match token.parse::<usize>() {
-            Ok(n) if n >= 1 && n <= self.document.sheet_count() => Some(n),
-            Ok(n) => {
-                self.report_error(format!("工作表 {n} 不存在"));
-                None
-            }
-            Err(_) => {
-                self.report_error(format!("工作表編號必須是數字：{token}"));
-                None
-            }
-        }
-    }
-
-    /// 取出恰好 `N` 個 1 基工作表索引；數量不符或任一非法即報錯回 `None`。
-    fn sheet_ordinals<const N: usize>(&mut self, rest: &str, usage: &str) -> Option<[usize; N]> {
-        let mut tokens = rest.split_whitespace();
-        let mut ordinals = [0usize; N];
-        for slot in &mut ordinals {
-            let Some(token) = tokens.next() else {
-                self.report_error(usage.to_string());
-                return None;
-            };
-            *slot = self.sheet_ordinal_arg(token)?;
-        }
-        if tokens.next().is_some() {
-            self.report_error(usage.to_string());
-            return None;
-        }
-        Some(ordinals)
     }
 
     /// `:sheetrename <索引> <名稱>`：1 基索引；名稱可含空格。
-    fn exec_sheet_rename(&mut self, rest: &str) {
-        const USAGE: &str = "用法：:sheetrename <索引> <名稱>";
-        let Some((token, name)) = rest.split_once(char::is_whitespace) else {
-            self.report_error(USAGE.to_string());
-            return;
-        };
-        let name = name.trim();
-        if name.is_empty() {
-            self.report_error(USAGE.to_string());
-            return;
-        }
-        let Some(index) = self.sheet_ordinal_arg(token) else {
+    fn exec_sheet_rename(&mut self, index: usize, name: &str) {
+        let Some(index) = self.checked_sheet_ordinal(index) else {
             return;
         };
         self.rename_sheet(index - 1, name);
     }
 
     /// `:sheetdelete <索引>`：1 基索引；末表由 model 拒絕。
-    fn exec_sheet_delete(&mut self, rest: &str) {
-        let Some([index]) = self.sheet_ordinals(rest, "用法：:sheetdelete <索引>") else {
+    fn exec_sheet_delete(&mut self, index: usize) {
+        let Some(index) = self.checked_sheet_ordinal(index) else {
             return;
         };
         self.delete_sheet(index - 1);
     }
 
     /// `:sheetmove <起點> <終點>`：1 基位置；終點為移動後位置。
-    fn exec_sheet_move(&mut self, rest: &str) {
-        let Some([from, to]) = self.sheet_ordinals(rest, "用法：:sheetmove <起點> <終點>")
-        else {
+    fn exec_sheet_move(&mut self, from: usize, to: usize) {
+        let Some(from) = self.checked_sheet_ordinal(from) else {
+            return;
+        };
+        let Some(to) = self.checked_sheet_ordinal(to) else {
             return;
         };
         self.move_sheet(from - 1, to - 1);
     }
 
-    /// `:mark <a-z>`（#195）：在游標格設定；不經 Vim 開關。
-    fn exec_mark(&mut self, rest: &str) {
-        match parse_mark_letter(rest) {
-            Some(letter) => self.set_mark(letter),
-            None => self.report_error("用法：:mark <a-z>".to_string()),
-        }
-    }
-
     /// `:delmark <a-z>`（#195）：移除；未設定時報錯，不寫 log 以外狀態。
-    fn exec_delmark(&mut self, rest: &str) {
-        let Some(letter) = parse_mark_letter(rest) else {
-            self.report_error("用法：:delmark <a-z>".to_string());
-            return;
-        };
+    fn exec_delmark(&mut self, letter: char) {
         if self.marks.clear(letter) {
             self.set_status(format!("已刪除書籤 {letter}"));
         } else {
@@ -4705,127 +4490,101 @@ impl AppState {
         }
     }
 
-    /// 開一場唯讀清單（`:marks`／`:sheets`；#195／#206）；有參數是用法錯誤。
-    ///
-    /// 游標起點由 [`Self::open_overlay`] 依種類決定（書籤清單落在第一個、
-    /// 工作表清單落在作用中那張），這裡只決定開不開。
-    fn exec_list(&mut self, kind: OverlayKind, rest: &str, usage: &str) {
-        if rest.is_empty() {
-            self.open_overlay(kind);
-        } else {
-            self.report_error(usage.to_string());
-        }
-    }
-
     /// 執行命令列（回傳是否離開主迴圈；執行前一律回 Normal 清緩衝）。
+    ///
+    /// 語法全在 [`crate::command`]（ADR-0065）：這裡只留輸入工作階段的序言
+    /// （取 `Visual` 的矩形、收起命令列）與 22 個意圖的派送；dirty 檢查、
+    /// 存檔政策、重複記錄與狀態列仍由 `app` 決定。
     fn exec_command(&mut self, raw: &str) -> bool {
-        let cmd = raw.trim().to_string();
         let cmdline_bounds = self.input.take_cmd_bounds();
         self.input.finish_cmd();
-        if cmd.is_empty() {
-            return false;
-        }
-        let (head, rest) = match cmd.split_once(char::is_whitespace) {
-            Some((h, r)) => (h.to_string(), r.trim().to_string()),
-            None => (cmd.clone(), String::new()),
-        };
-        let Some(command) = ColonCommand::parse(&head) else {
-            self.report_error(format!("未知命令：{cmd}"));
-            return false;
-        };
-        match command {
-            ColonCommand::Open | ColonCommand::OpenForce => {
-                match parse_open_args(&rest) {
-                    Err(message) => self.report_error(message),
-                    Ok((encoding, path)) => {
-                        if command == ColonCommand::Open && self.is_dirty() {
-                            self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
-                        } else {
-                            self.admit_and_apply(
-                                Path::new(path),
-                                Intent::Open,
-                                encoding,
-                                Forced::from_bang(command == ColonCommand::OpenForce),
-                            );
-                        }
-                    }
-                }
-                false
+        let request = match command::parse(raw) {
+            Ok(Some(request)) => request,
+            Ok(None) => return false,
+            Err(error) => {
+                self.report_error(error.message());
+                return false;
             }
-            ColonCommand::New | ColonCommand::NewForce => {
-                if command == ColonCommand::New && self.is_dirty() {
-                    self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
-                } else if rest.is_empty() {
-                    self.new_untitled(Forced::from_bang(command == ColonCommand::NewForce));
+        };
+        match request {
+            Request::Open {
+                path,
+                encoding,
+                forced,
+            } => {
+                if !forced && self.is_dirty() {
+                    self.report_error("未存檔變更，先 :w 存檔或 :e! 強制開啟".to_string());
                 } else {
                     self.admit_and_apply(
-                        Path::new(&rest),
-                        Intent::New,
-                        EncodingChoice::Auto,
-                        Forced::from_bang(command == ColonCommand::NewForce),
+                        Path::new(path),
+                        Intent::Open,
+                        encoding,
+                        Forced::from_bang(forced),
                     );
                 }
                 false
             }
-            ColonCommand::Write | ColonCommand::WriteQuit => {
-                // #166：`[++enc=<編碼>] [路徑]`；省略路徑時寫回目前存檔目標。
-                let (encoding, path) = match parse_write_args(&rest) {
-                    Ok(parsed) => parsed,
-                    Err(message) => {
-                        self.report_error(message);
-                        return false;
-                    }
-                };
+            Request::New { path, forced } => {
+                if !forced && self.is_dirty() {
+                    self.report_error("未存檔變更，先 :w 存檔或 :new! 強制".to_string());
+                } else if let Some(path) = path {
+                    self.admit_and_apply(
+                        Path::new(path),
+                        Intent::New,
+                        EncodingChoice::Auto,
+                        Forced::from_bang(forced),
+                    );
+                } else {
+                    self.new_untitled(Forced::from_bang(forced));
+                }
+                false
+            }
+            Request::Write {
+                target,
+                encoding,
+                quit,
+            } => {
                 // #192：判定、揭露、寫出與拒絕全都收在 `exec_save`；`:wq`
                 // 只有在真的寫出（`Wrote`）後才離開。
                 let edge = self.exec_save(SaveRequest {
-                    target: path.map(PathBuf::from),
+                    target: target.map(PathBuf::from),
                     encoding,
                 });
-                command == ColonCommand::WriteQuit && edge == SaveEdge::Wrote
+                quit && edge == SaveEdge::Wrote
             }
-            ColonCommand::Background => {
-                // #200：裸命令只報告游標格樣式；帶參數才提交。`:` 從 Visual
-                // 進入時選取已退、矩形記在 `cmdline_bounds`。
-                self.run_style_command::<FillDim>(&rest, cmdline_bounds);
+            Request::Background { spec } => {
+                // #200：裸命令（`None`）只報告游標格樣式；帶參數才提交。
+                self.run_style_command::<FillDim>(spec, cmdline_bounds);
                 false
             }
-            ColonCommand::Foreground => {
+            Request::Foreground { spec } => {
                 // #201：同 `:bg`，字色規格另有九色色名表。
-                self.run_style_command::<FontDim>(&rest, cmdline_bounds);
+                self.run_style_command::<FontDim>(spec, cmdline_bounds);
                 false
             }
-            ColonCommand::Align => {
+            Request::Align { spec } => {
                 // ADR-0060：`left`／`center`／`right`／`none`。
-                self.run_style_command::<AlignDim>(&rest, cmdline_bounds);
+                self.run_style_command::<AlignDim>(spec, cmdline_bounds);
                 false
             }
-            ColonCommand::Freeze => {
-                self.exec_freeze(&rest);
+            Request::Freeze { off } => {
+                self.exec_freeze(off);
                 false
             }
-            ColonCommand::Merge | ColonCommand::Unmerge => {
-                if rest.is_empty() {
-                    if command == ColonCommand::Merge {
-                        self.exec_merge(cmdline_bounds);
-                    } else {
-                        self.exec_unmerge(cmdline_bounds);
-                    }
-                } else {
-                    self.report_error(format!("用法：:{head}（無參數）"));
-                }
+            Request::Merge => {
+                self.exec_merge(cmdline_bounds);
                 false
             }
-            ColonCommand::FillSeries => {
-                if rest.is_empty() {
-                    self.exec_fill(cmdline_bounds);
-                } else {
-                    self.report_error(format!("用法：:{head}（無參數）"));
-                }
+            Request::Unmerge => {
+                self.exec_unmerge(cmdline_bounds);
                 false
             }
-            ColonCommand::Quit => {
-                if self.is_dirty() {
+            Request::FillSeries => {
+                self.exec_fill(cmdline_bounds);
+                false
+            }
+            Request::Quit { force } => {
+                if !force && self.is_dirty() {
                     self.report_error("未存檔變更，先 :w 存檔或 :wq 存檔離開".to_string());
                     false
                 } else {
@@ -4833,63 +4592,51 @@ impl AppState {
                     true
                 }
             }
-            ColonCommand::QuitForce => {
-                self.clear_current_autosave();
-                true
-            }
             // #199：`:help` 是 `?` 的別名，開同一個全螢幕一覽、不產生
-            // 狀態列訊息；帶參數一律用法錯誤（`:help <關鍵字>` 留給未來）。
-            ColonCommand::Help => {
-                if rest.is_empty() {
-                    self.open_help();
-                } else {
-                    self.report_error("用法：:help".to_string());
-                }
+            // 狀態列訊息。
+            Request::Help => {
+                self.open_help();
                 false
             }
-            ColonCommand::Set => {
-                self.exec_set(&rest);
+            Request::Set { setting, on } => {
+                self.exec_set(setting, on);
                 false
             }
-            ColonCommand::SheetNew => {
-                self.exec_sheet_new(&rest);
+            Request::SheetNew { name } => {
+                self.add_sheet(name);
                 false
             }
-            ColonCommand::SheetRename => {
-                self.exec_sheet_rename(&rest);
+            Request::SheetRename { index, name } => {
+                self.exec_sheet_rename(index, name);
                 false
             }
-            ColonCommand::SheetDelete => {
-                self.exec_sheet_delete(&rest);
+            Request::SheetDelete { index } => {
+                self.exec_sheet_delete(index);
                 false
             }
-            ColonCommand::SheetMove => {
-                self.exec_sheet_move(&rest);
+            Request::SheetMove { from, to } => {
+                self.exec_sheet_move(from, to);
                 false
             }
-            // #206：`:sheets` 是唯讀導覽清單；帶參數一律用法錯誤。
-            ColonCommand::Sheets => {
-                self.exec_list(OverlayKind::Sheets, &rest, "用法：:sheets（無參數）");
+            // #206：`:sheets` 是唯讀導覽清單。
+            Request::Sheets => {
+                self.open_overlay(OverlayKind::Sheets);
                 false
             }
-            ColonCommand::Mark => {
-                self.exec_mark(&rest);
+            Request::Mark { letter } => {
+                self.set_mark(letter);
                 false
             }
-            ColonCommand::Delmark => {
-                self.exec_delmark(&rest);
+            Request::Delmark { letter } => {
+                self.exec_delmark(letter);
                 false
             }
-            ColonCommand::Marks => {
-                self.exec_list(OverlayKind::Marks, &rest, "用法：:marks（無參數）");
+            Request::Marks => {
+                self.open_overlay(OverlayKind::Marks);
                 false
             }
-            ColonCommand::Autofit => {
-                if rest.is_empty() {
-                    self.autofit_used_range();
-                } else {
-                    self.report_error("用法：:g=（無參數）".to_string());
-                }
+            Request::Autofit => {
+                self.autofit_used_range();
                 false
             }
         }

@@ -3,6 +3,7 @@
 mod admission;
 mod app;
 mod cli;
+mod command;
 mod commit;
 mod config;
 mod csv;

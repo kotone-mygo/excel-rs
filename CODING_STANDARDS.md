@@ -90,6 +90,31 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
   Rendering still reads a `RenderState` projected by `app`; `ui` never
   imports `input`.
 
+## Colon commands (`src/command.rs`)
+
+- The spellings, argument grammar, value vocabularies and usage copy of the
+  冒號命令 live only in `command` (ADR-0065). `AppState::exec_command` keeps
+  the input prologue (`take_cmd_bounds`, `finish_cmd`), calls
+  `command::parse`, and dispatches the 22 `Request` variants — no string
+  splitting, no per-arm argument checks, no usage literals.
+- Two layers, both matched without `_`: `ColonCommand` is the spelling table
+  (26 unit variants; `spelling()` is the needle the help-coverage test reads)
+  and `Request` is the intent (22 payload variants). `ColonCommand::parse`
+  and `ColonCommand::request` make a new spelling answer for its arguments
+  before it compiles; `exec_command` does the same for a new request.
+- `CommandError` is the only grammar error type; `message()` returns the
+  status-line sentence. It lives here, not in `status.rs`: usage copy is the
+  grammar's own fact. The one duplicate — `編碼只適用於 CSV 檔`, also produced
+  by `save` — is recorded in ADR-0065. `app` only calls `report_error`.
+- Value vocabularies are grammar; workbook facts are not. A sheet ordinal
+  arrives as `usize` and `app` answers whether it exists (`工作表 N 不存在`);
+  style values are parsed at execution by `StyleDimension::parse`, a one-line
+  delegate to `command::parse_*_spec`.
+- The module is a leaf below `app`: it may use `encoding`/`format`/`model`,
+  and must not mention `app` or `ui` (`command_has_no_sibling_dependency`).
+- The help directory stays in `vim::help_entries`; this module owns the
+  needle, not the prose (ADR-0047).
+
 ## Structural changes (`src/structural.rs`)
 
 - Operations that move rows or columns, or rename a sheet, go through

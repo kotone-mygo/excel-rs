@@ -38,7 +38,8 @@ ADR-0062／0063 是同一種「一份事實換一個擁有者」；ADR-0064 把�
 ### 1. `command` 是冒號命令語言的唯一擁有者
 
 新增 `src/command.rs`。它擁有：整行正規化與切詞、26 個拼法、每個拼法的參數
-語法、值詞彙（編碼名稱、色名表、對齊字）、usage 字串與錯誤事實。
+語法、值詞彙（色名表、對齊字、`:set` 名稱；編碼名稱的別名表屬 `encoding`，
+這裡只呼叫 `FileEncoding::parse`）、usage 字串與錯誤事實。
 
 不擁有：命令列緩衝與模式（`input`，ADR-0064）；執行、政策與副作用——dirty
 檢查、存檔政策、重複記錄、狀態列、log、recovery 啟動、autosave 清理（`app`）；
@@ -108,7 +109,8 @@ variant 才能列舉；單一 enum 會讓「每個命令都在一覽裡」的清
 「未知命令」時也發生。之後一次 `command::parse`，再 `match` 22 個 `Request`（無
 `_` arm）。每個 arm 只呼叫既有 helper（`exec_save`、`admit_and_apply`、
 `run_style_command`、`exec_freeze`、`exec_merge`、`exec_unmerge`、`exec_fill`、
-`exec_set`、`exec_sheet_*`、`exec_mark`／`exec_delmark`、`autofit_used_range`）；
+`exec_set`、`exec_sheet_rename`／`delete`／`move`、`exec_delmark`、`add_sheet`、
+`set_mark`、`open_overlay`、`autofit_used_range`）；
 政策與 `record` 呼叫原樣留 `app`（ADR-0056 §3 的記錄點不變）。
 
 `run_style_command` 改收 `Option<&str>`：`None` 是裸命令（報告），`Some` 是帶規格
@@ -124,15 +126,25 @@ variant 才能列舉；單一 enum 會讓「每個命令都在一覽裡」的清
 
 ### 8. 測試面
 
-`command` 的模組測試是表驅動：26 個拼法各自換成一個 `Request`、參數的正規化與
-切詞、空白行、未知命令、每個帶參數命令的 usage 逐字、編碼前綴、序號 token 數、
-四個值 parser、八個錯誤的 `message()`，以及依賴守門。既有行為測試一行不改：
-`src/tests/cmdline.rs` 與另外二十多個檔是 parity 契約。
+`command` 的模組測試是表驅動：26 個拼法各自換成一個 `Request`、拼法與
+`spelling()` 的往返、參數的正規化與切詞、空白行、未知命令、每個帶參數命令的
+usage 逐字、編碼前綴、序號 token 數、四個值 parser、八個錯誤的 `message()`，
+以及依賴守門。既有行為測試的斷言不改：`src/tests/cmdline.rs` 與另外二十多個檔
+是 parity 契約；只有 `cell_fill.rs`／`cell_font.rs` 的兩行註解改指
+`command::*_COLORS`，另加一條序號優先序測試（見〈行為變更〉）。
 
 ## 行為變更
 
-無。按鍵、畫面、狀態列、log、說明、檔案格式都不變；任何可見差異都是 bug。
-驗收：`./scripts/check.sh` 綠，`./scripts/check_pty.sh` 全套一字不改而過。
+一處例外：**雙重錯誤輸入的訊息優先序**。序號的「不是數字」（語法）現在先於
+「不存在」（活頁簿事實）：三張表時 `:sheetmove 9 x` 從 `工作表 9 不存在` 變成
+`工作表編號必須是數字：x`；一張表時 `:sheetdelete 2 extra` 從 `工作表 2 不存在`
+變成用法列。舊版在掃描 token 時逐個驗存在性，新版先答完語法（§4）再輪到事實。
+`src/tests/structure.rs::syntax_errors_precede_sheet_existence_checks` 釘住新
+次序；要恢復舊次序就得讓 `app` 解析序號 token，與 §4 的切分衝突。
+
+其餘無差異：按鍵、畫面、狀態列、log、說明、檔案格式都不變；任何其他可見差異
+都是 bug。驗收：`./scripts/check.sh` 綠，`./scripts/check_pty.sh` 全套一字不改
+而過。
 
 ## Considered Options
 
@@ -177,5 +189,25 @@ variant 才能列舉；單一 enum 會讓「每個命令都在一覽裡」的清
 - 三處已知不一致的修正（`:q` 的多餘參數、`:new ++enc=`、`:e`／`:w` 的 CSV
   檢查位置）。
 - `編碼只適用於 CSV 檔` 兩個字面合一。
+- 序號訊息優先序的舊次序（見〈行為變更〉）：要恢復得讓 `app` 解析 token，與
+  §4 的切分衝突。
 - Ex 範圍語法（`:` 前的數字，例如 `:1,5d`）。
 - `ALL` 的手維護弱點（與今天相同）。
+
+## 後記（落地，2026-12-04）
+
+- 新增 `src/command.rs`（`survey.py lines`：prod 766、test 369）：26 個拼法、
+  22 個意圖、8 個錯誤變體、`Setting` 與四個值 parser。
+- `app.rs` prod 5,886 → 5,633；`vim.rs` prod 1,511 → 1,341。`exec_command`
+  只剩序言與 22 臂派送；六個具名 parser、四個樣式值 parser、兩個色表與十餘處
+  usage 字面刪除；`StyleDimension::parse` 是 `command::parse_*_spec` 的一行
+  委派。
+- 生產行數淨增約 350：`survey.py lines` 把 doc 註解算進生產行，而
+  `command.rs` 的每個拼法、意圖與 payload 都帶說明；少掉的是 `app`／`vim` 裡
+  的 parser 與散落字面。
+- 測試：`command` 的 12 條模組測試（表驅動）＋`structure.rs` 的
+  `syntax_errors_precede_sheet_existence_checks`；既有 bin 與 CLI 測試全綠，
+  `every_colon_command_is_documented` 只改 import 與 `help_needle()`→
+  `spelling()`；`cell_fill.rs`／`cell_font.rs` 各改一行註解的常數名稱。
+- `./scripts/check.sh` 綠（fmt、clippy `-D warnings`、全部測試、scripts 自測）；
+  `./scripts/check_pty.sh` 全套一字不改而過。
