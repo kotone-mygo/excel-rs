@@ -22,6 +22,7 @@ mod ods;
 mod overlay;
 mod path;
 mod prefix;
+mod recovery;
 mod save;
 mod selection;
 mod status;
@@ -44,7 +45,8 @@ use std::time::{Duration, SystemTime};
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::app::{AppState, Forced};
+use crate::admission::Forced;
+use crate::app::AppState;
 
 /// 終端機模式生命週期（raw／替代螢幕／bracketed paste／滑鼠擷取）。
 ///

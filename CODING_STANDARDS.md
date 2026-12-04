@@ -115,6 +115,33 @@ Judgement calls for the reviewer. Mechanical checks (formatting, naming,
 - The help directory stays in `vim::help_entries`; this module owns the
   needle, not the prose (ADR-0047).
 
+## Crash recovery (`src/recovery.rs`)
+
+- The crash-recovery decision (ADR-0066) lives only in `recovery`: the facts
+  of the open it intercepted (the admitted plan, its encoding,
+  `io::RecoveryInfo`, `Forced`), which phase eats the keyboard (`Choosing` or
+  `Saving`), the save-as text and cursor, the last attempt's error line, and
+  every transition. `AppState` keeps one `recovery: Option<Pending>` field;
+  never add a second `save_as` or `recovery_error` beside it.
+- Commands in, facts out: `Pending::key` owns the swallow policy — only the
+  `r`/`d`/`s` character keys with neither Ctrl nor Alt choose, and while
+  `Saving` the keys follow `translate_commandline` so `r`/`d`/`s` are text.
+  It answers `Decision::{Recover, Discard, SaveAs(path)}`; `app` copies the
+  facts from `facts()`, runs the effect, clears the field on success and calls
+  `fail(reason)` on failure. The module never loads, writes, installs, logs or
+  formats a status sentence — doing so would drag `save`/`document`/`load`/
+  `status` into it.
+- The error line is cleared at every new attempt (`r`, `d`, `s`, `Enter`,
+  `Esc`) and kept through a plain edit; do not clear it at the effect sites.
+- The entry check (same save target, `io::check_recovery`) belongs to
+  `apply_admitted`: the module starts from a decision that a prompt is due.
+- The module may use `admission`/`encoding`/`input`/`io`/`vim` and must not
+  mention the sequencing modules (`app`, `ui`, `commit`, `save`, `document`,
+  `load`, `status`) — `recovery_has_no_forbidden_sibling_dependency`.
+- A new choice is a `Decision` variant, a `key` arm and one effect in `app`;
+  the sentence it shows belongs to `app`/`status`. Rendering still reads the
+  `RecoveryView` that `app` projects; `ui` never imports `recovery`.
+
 ## Structural changes (`src/structural.rs`)
 
 - Operations that move rows or columns, or rename a sheet, go through

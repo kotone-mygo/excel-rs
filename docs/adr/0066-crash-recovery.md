@@ -219,3 +219,19 @@ bug。驗收：`./scripts/check.sh` 綠，`./scripts/check_pty.sh` 全套一字�
 - 另存輸入列沒有貼上（modal 期間貼上一律吞掉，
   `the_modal_swallows_keys_mouse_and_paste_and_pauses_the_timer` 釘住）；這輪
   仍是凍結行為。
+
+## 後記（落地，2026-12-04）
+
+- 新增 `src/recovery.rs`（`survey.py lines`：prod 184、test 168）：`Pending`、
+  `Facts`、`Phase`、`SaveAs`、`Decision`、六個公開方法與 10 條模組測試（轉移、
+  吞鍵、錯誤行、預填命名、依賴守門）。
+- `app.rs` prod 5,633 → 5,511（−122）；`admission.rs` 136 → 156（`Forced`
+  搬入）。刪 `RecoveryPending`／`RecoverySaveAs`、`app::Forced`、
+  `begin_save_as`、`handle_save_as_key` 與五處 `error = None`；
+  `confirm_save_as` 改收模組 trim 過的 `PathBuf`。
+- 模組落在〈Consequences〉估計的下半（prod 184，估計 150–250）：吞鍵、預填與
+  錯誤行合計十幾行；搬走的是欄位與轉移，效果與投影原樣留在 `app`。
+- 測試：`src/tests/recovery.rs` 34 條一字不改；`document.rs` 的六條安裝入口、
+  `io` 的 `check_recovery_*`、`ui` 的 formatter 都不動。`./scripts/check.sh`
+  綠（1,671 條測試、71 條 scripts 自測）；`./scripts/check_pty.sh` 全套
+  32 個案例、678 個檢查一字不改而過。

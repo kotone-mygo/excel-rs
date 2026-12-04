@@ -22,6 +22,7 @@ still standing; the paragraph above is why the ratchet exists.
 | `prefix.rs` | Count and second-key prefix lifecycles. | `NumericPrefix`, `CountUse`, `PendingKey` |
 | `input.rs` | The one input state: which mode is active, each mode's carried data (editor + range edit, selection anchor, command-line buffer), and every mode transition (ADR-0064). | `Input`, `RangeBlock`, `PendingEdit`, `apply_text_edit` |
 | `command.rs` | The colon-command language: the 26 spellings, their argument grammar, the value vocabularies (colour palettes, alignment words, `:set` names; encoding names via `encoding::FileEncoding`), usage copy and grammar errors (ADR-0065). | `parse`, `Request`, `CommandError`, `Setting`, `ColonCommand`, `parse_fill_spec`, `parse_font_spec`, `parse_align_spec` |
+| `recovery.rs` | The crash-recovery decision: the pending open's facts, which phase eats the keyboard (三選 or the save-as row), the save-as text and the last error line, and every transition; loading, writing, installing, status and log stay in `app` (ADR-0066). | `Pending`, `Facts`, `Phase`, `SaveAs`, `Decision`, `key`, `fail` |
 | `cli.rs` | argv parsing and startup resolution. | `parse_args`, `resolve_startup`, `Invocation`, `Startup`, `UsageError` |
 | `config.rs` | Tolerant TOML config. | `Config`, `load`, `parse_tolerant`, `default_path` |
 
@@ -44,7 +45,7 @@ still standing; the paragraph above is why the ratchet exists.
 | Module | Job | Reach for |
 |---|---|---|
 | `document.rs` | The one document: identity, save target, write convention, saved baseline, disclosures. | `Document`, `Install`, `SourceDisclosure`, `WriteKind` |
-| `admission.rs` | Path + intent → executable plan or structured refusal. | `admit`, `admit_startup`, `Intent`, `Admitted`, `Refusal` |
+| `admission.rs` | Path + intent → executable plan or structured refusal; also the forced-swap flag (`Forced`). | `admit`, `admit_startup`, `Intent`, `Admitted`, `Forced`, `Refusal` |
 | `path.rs` | Effective file name and missing-parent questions. | `has_file_name`, `missing_parent` |
 | `format.rs` | Extension → format, expected container, format → reader, save-target boundary; leaf (`std` only). | `Format`, `Reader`, `Container`, `is_save_target`, `SAVE_TARGET_REASON` |
 | `save.rs` | One write-out: decide (`prepare`), then write (`WriteJob`). Refusal precedes disclosure. | `SavePlan`, `prepare`, `Prepared`, `SaveRefusal`, `SaveDisclosure`, `Loss`, `WriteJob`, `Written`, `Saved` |
@@ -87,9 +88,9 @@ the action dispatch → `AppState::commit` → `commit::stale_diff` → `formula
 `save::WriteJob::write` (`io::save_workbook_with`, then `io::clear_autosave_at`) →
 `Document::record_write` → `save::WriteJob::finish`.
 
-**Recovery** — `io::check_recovery` → `AppState`'s recovery modal → `r` is
-`io::load_workbook`, `d` is `apply_admitted_now`, `s` is `WriteJob` →
-`Install::saved_as`.
+**Recovery** — `io::check_recovery` → `recovery::Pending` (三選 and the save-as
+row live in the module) → `app`'s effects: `r` is `io::load_workbook`, `d` is
+`apply_admitted_now`, `s` is `WriteJob` → `Install::saved_as`.
 
 **A frame** — `AppState::render_frame` → `draw_to` → `ui::viewport::derive` (once
 per frame) → one `ui::row::RowDisplay` → `ui::pane::PaneSlices` (only while
@@ -101,6 +102,7 @@ editing) → `ui::draw`.
 `ui` → `model`/`vim`/`editor`/`text`;
 `input` → `editor`/`vim`/`model` (never `app`/`ui`);
 `command` → `encoding`/`format`/`model` (never `app`/`ui`);
+`recovery` → `admission`/`encoding`/`input`/`io`/`vim` (never `app`/`ui`/`commit`/`save`/`document`/`load`/`status`);
 `editor` → `model`/`vim`/`text`; `text` → `model` (the `Align` value
 `align_offset` takes, plus `Cell` for the display projection);
 `document` → `model`/`commit`/`encoding`;
@@ -112,6 +114,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 `model_has_no_sibling_dependency`, `commit_has_no_sibling_dependency`,
 `editor_has_no_sibling_dependency`, `input_has_no_sibling_dependency`,
 `command_has_no_sibling_dependency`,
+`recovery_has_no_forbidden_sibling_dependency`,
 `fill_has_no_forbidden_sibling_dependency`,
 `structural_has_no_forbidden_sibling_dependency`,
 `marks_has_no_forbidden_sibling_dependency`,
@@ -127,6 +130,7 @@ pinned by a named test to grep: `load_has_no_format_dependency`,
 | A normal-mode command | `vim::NormalAction` + `translate_normal`, a `count_use` and `repeat_form` answer (both matches have no `_` arm), the dispatch and commit in `app.rs`, and one `record` call at the dispatcher tail for a repeatable change (ADR-0056) |
 | A `:` command | `command::ColonCommand` (a spelling plus its `spelling()` needle), its `request` arm, a `Request` variant, and an `AppState::exec_command` arm (e.g. `:bg`/`:fg`/`:align` → `exec_dimension` with a `StyleDimension`); usage copy goes in `command`, the help row in `vim::help_entries`; a repeatable one calls `record` itself (ADR-0056, ADR-0065) |
 | A new input mode | a private `State` variant carrying that mode's data plus its transitions in `input.rs`, a `Mode` label and its `Input::mode` projection, and a dispatch arm in `AppState::handle_key`; no new `AppState` field (ADR-0064) |
+| A recovery choice | a `Decision` variant and a `Pending::key` arm in `recovery.rs`, plus the effect the decision names in `app.rs` (load/install, write, or status); the sentence it shows stays in `app`/`status` (ADR-0066) |
 | A status-line sentence | `status.rs`, with the fact type kept in its owner (`save.rs`, `load.rs`, `admission.rs`, `fill.rs`, `model.rs`) and the sentence test in `status.rs::tests`; a one-line message with no foreign fact stays at its call site (`CODING_STANDARDS.md` § Status messages) |
 | A new overlay | a `Spec` in `overlay.rs` (key rows + `open_in`／`h_limit`／`header_rows`／`list_cursor`／`preview`), an `OverlayKind` variant and its draw fn in `ui.rs`, its content lines and length in `draw_to`, and one open site (`?`／`F1`／`:`); a list with a cursor also answers `open`'s initial-cursor argument in `open_overlay` — no new `AppState` field |
 | What a row draws | `ui/row.rs`; wrapping, budgets and heights belong to `ui/viewport.rs`'s `derive` |

@@ -34,6 +34,26 @@ pub(crate) enum Admitted {
     New(PathBuf),
 }
 
+/// 換文件是否為強制變體（`:e!`／`:new!`，#155）。
+///
+/// 強制換文件等於明示丟棄：成功後才清被換掉那份文件的暫存檔；一般
+/// `:e`／`:new` 不動任何暫存檔。用兩個變體而非 `bool`，呼叫端就不會出現
+/// `apply_admitted(plan, encoding, false)` 這種讀不出語義的布林。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Forced {
+    /// `:e!`／`:new!`（強制換文件）。
+    Yes,
+    /// 一般 `:e`／`:new`。
+    No,
+}
+
+impl Forced {
+    /// 由命令的 `!` 變體判定。
+    pub(crate) fn from_bang(bang: bool) -> Self {
+        if bang { Self::Yes } else { Self::No }
+    }
+}
+
 impl Admitted {
     /// 計畫要處理的路徑（換文件與錯誤訊息都用它）。
     pub(crate) fn path(&self) -> &Path {
