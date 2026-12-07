@@ -1,6 +1,6 @@
 # 發佈通路：private、Linux-only、不上 crates.io
 
-Status: accepted（實作見 #148）
+Status: accepted（實作見 #148；2026-12-07 由 ADR-0068 修訂可見性：repo 於第一次 publish 時改為 public，`publish = false`、Linux-only 與 draft 流程不變）
 
 #148 問的是「可發佈的產物與安裝體驗是什麼」。這個 repo 的事實前提讓答案跟一般 Rust
 專案不同：repo 是 private、沒有任何 tag，`publish = false` 讓 `cargo publish`
