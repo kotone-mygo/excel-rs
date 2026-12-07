@@ -237,18 +237,22 @@ fn patched_merge_fixture(name: &str, patch: impl FnOnce(String) -> String) -> Pa
 
 #[test]
 fn colon_e_discloses_merge_load_degradation_in_order() {
-    // #174：無效（單格、出界）、重疊、單筆過大、總量超過與覆蓋值都只降級，
-    // 值照常載入；狀態列依固定順序逐類揭露。
+    // #174：無效（單格）、重疊、單筆過大、總量超過與覆蓋值都只降級，值照
+    // 常載入；狀態列依固定順序逐類揭露。出界的 ref（`XFE1`）另成一條測試：
+    // calamine 0.39 起在解析階段就讓整表合併讀取失敗（#161），不再留給這裡
+    // 逐筆分類。
     let path = patched_merge_fixture("degraded-merges.xlsx", |xml| {
         let extra = concat!(
             r#"<mergeCell ref="C1:C1"/>"#,
-            r#"<mergeCell ref="D1:XFE1"/>"#,
             r#"<mergeCell ref="B1:C1"/>"#,
             r#"<mergeCell ref="D2:CZ1001"/>"#,
             r#"<mergeCell ref="A2001:CV3000"/>"#,
         );
         let xml = xml.replace("</mergeCells>", &format!("{extra}</mergeCells>"));
-        assert!(xml.contains("XFE1"), "the merge block must exist to patch");
+        assert!(
+            xml.contains("</mergeCells>"),
+            "the merge block must exist to patch"
+        );
         // 模擬覆蓋格有值（writer 不會寫）：B1 在 A1:B1 內，套用後應被清掉。
         let xml = xml.replacen(
             r#"<c r="A1""#,
@@ -261,7 +265,7 @@ fn colon_e_discloses_merge_load_degradation_in_order() {
     let mut h = Harness::new(240, 20);
     assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
     let expected = format!(
-        "已開啟 {}（無效合併 2 筆；重疊合併 1 筆；合併面積超過上限 1 筆；合併總面積超過上限，略過 1 筆；合併覆蓋格值丟棄 1 格）",
+        "已開啟 {}（無效合併 1 筆；重疊合併 1 筆；合併面積超過上限 1 筆；合併總面積超過上限，略過 1 筆；合併覆蓋格值丟棄 1 格）",
         path.display()
     );
     assert_eq!(h.state.status(), Some(expected.as_str()));
@@ -272,6 +276,43 @@ fn colon_e_discloses_merge_load_degradation_in_order() {
     );
     use crate::model::Value;
     assert_eq!(h.state.value(0, 2), Value::Text("other".to_string()));
+    assert_eq!(
+        h.state.sheet_count(),
+        1,
+        "the sheet is not replaced with an empty one"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn colon_e_discloses_an_out_of_bounds_merge_as_a_read_failure() {
+    // #161：calamine 0.39 起把超出欄上限的 merge ref 當整張表的解析錯誤
+    // （上游 #696），發生在本機逐筆分類之前：該表合併全丟、計一次讀取失敗，
+    // 值照常載入並在狀態列揭露。
+    let path = patched_merge_fixture("out-of-grid-merge.xlsx", |xml| {
+        assert!(xml.contains("</mergeCells>"), "the merge block must exist");
+        xml.replace(
+            "</mergeCells>",
+            r#"<mergeCell ref="D1:XFE1"/></mergeCells>"#,
+        )
+    });
+    let mut h = Harness::new(240, 20);
+    assert!(!type_cmd(&mut h, &format!("e {}", path.display())));
+    let expected = format!("已開啟 {}（合併讀取失敗 1 張表）", path.display());
+    assert_eq!(h.state.status(), Some(expected.as_str()));
+    h.render();
+    assert!(
+        h.buffer_text().contains("title"),
+        "the sheet values still load"
+    );
+    use crate::model::Value;
+    assert_eq!(h.state.value(0, 0), Value::Text("title".to_string()));
+    assert_eq!(h.state.value(0, 2), Value::Text("other".to_string()));
+    assert_eq!(
+        h.state.merged_count(),
+        0,
+        "the whole sheet's merges are dropped"
+    );
     assert_eq!(
         h.state.sheet_count(),
         1,

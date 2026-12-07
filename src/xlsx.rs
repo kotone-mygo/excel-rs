@@ -266,11 +266,12 @@ fn font_colour_at(style: Option<&Style>, default: Option<FontColour>) -> Option<
 /// 呼叫 calamine 的合併讀取並轉成模型矩形。`Err(())` 代表「這張表沒有可
 /// 用的合併」：值已經載入、不讓單表失敗，由呼叫端計入摘要（#168、#174、D2）。
 ///
-/// `catch_unwind` 是為了這個 pin：`calamine` 的 xlsx `get_dimension`
-/// （`57011cf6`，見 `Cargo.toml`）對反向的 `ref="B2:A1"` 會做 `u32` 相減，
-/// debug 建置直接 panic、release 建置繞回巨大值；panic 發生在應用層有機會
-/// 驗證之前。因此把 panic 與 `XlsxError` 一併視為「合併不可用」，值仍照常
-/// 載入，該表的合併全部不套用並在載入摘要揭露（#174）。
+/// `catch_unwind` 是上游 panic 的防線：pin 時代 calamine 的 xlsx
+/// `get_dimension` 對反向的 `ref="B2:A1"` 會做 `u32` 相減，debug 建置直接
+/// panic、release 建置繞回巨大值；0.39 起上游把反向 ref 正規化（#695）。這條
+/// 呼叫仍在上游解析階段、應用層有機會驗證之前執行，所以 panic 與 `XlsxError`
+/// 一併視為「合併不可用」：值照常載入，該表的合併全部不套用並在載入摘要揭露
+/// （#174）。
 fn collect_merges(
     read: impl FnOnce() -> Result<Vec<Dimensions>, XlsxError>,
 ) -> Result<Vec<MergeRect>, ()> {
@@ -559,9 +560,12 @@ mod tests {
     }
 
     #[test]
-    fn reversed_xlsx_merge_ref_is_a_read_failure_not_a_crash() {
-        // #174／D2：反向 ref 在 calamine 的 `get_dimension` 內 u32 下溢 panic；
-        // `collect_merges` 接住後整表合併丟棄並計一次讀取失敗，值照常載入。
+    fn reversed_xlsx_merge_ref_is_normalised_and_applied() {
+        // #174／D2 的 guard 換了形狀（#161）：calamine 0.39 起把反向 ref 正規
+        // 化成 `A1:B2`，不再在 `get_dimension` 內 u32 下溢 panic。合併照常
+        // 套用、不算讀取失敗，正規化後被覆蓋的 A2 值由合併規則清掉；圈外的
+        // C3 不受影響。`collect_merges` 的 catch_unwind 仍留給上游未來再 panic
+        // 的形狀。
         let path = temp_path("reversed-merge.xlsx");
         let mut wb = Workbook::new();
         wb.sheets[0]
@@ -570,6 +574,9 @@ mod tests {
         wb.sheets[0]
             .set(1, 0, Cell::from_input("kept"))
             .expect("A2");
+        wb.sheets[0]
+            .set(2, 2, Cell::from_input("outside"))
+            .expect("C3");
         wb.sheets[0].apply_load_merges([MergeRect::new(0, 0, 0, 1)]);
         save_workbook(&wb, &path).expect("write xlsx fixture");
 
@@ -582,13 +589,35 @@ mod tests {
         );
 
         let mut source = XlsxSource::open(&path).expect("open xlsx source");
-        let loaded = assemble(&mut source).expect("the panic must be contained");
+        let loaded = assemble(&mut source).expect("a reversed ref must load");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.summary.merges.read_failures, 1);
+        assert_eq!(
+            loaded.summary.merges.read_failures, 0,
+            "normalising a reversed ref is not a read failure"
+        );
         let sheet = &loaded.workbook.sheets[0];
-        assert!(sheet.merges().is_empty());
+        let merges = sheet.merges();
+        assert_eq!(merges.len(), 1, "the reversed ref is kept, not dropped");
+        assert_eq!(
+            merges[0],
+            MergeRect::new(0, 0, 1, 1),
+            "`B2:A1` applies as the normalised `A1:B2`"
+        );
         assert_eq!(sheet.get(0, 0).value, Value::Text("title".to_string()));
-        assert_eq!(sheet.get(1, 0).value, Value::Text("kept".to_string()));
+        assert_eq!(
+            sheet.get(1, 0).value,
+            Value::Empty,
+            "A2 is a covered cell now, so its value is cleared"
+        );
+        assert_eq!(
+            sheet.get(2, 2).value,
+            Value::Text("outside".to_string()),
+            "a value outside the normalised merge still loads"
+        );
+        assert_eq!(
+            loaded.summary.merges.applies.covered_values, 1,
+            "the cleared covered value is counted"
+        );
     }
 
     #[test]

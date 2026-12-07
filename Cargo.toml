@@ -2,10 +2,10 @@
 name = "excel-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Terminal spreadsheet with Vim-style control (single binary)"
 license = "MIT"
-# private repo：不上 crates.io。git pin 也讓上架不可能（#161）；
+# private repo：不上 crates.io。上架等於公開原始碼，不可逆（ADR-0035）；
 # 這裡明確關掉，免得一次手滑把原始碼發佈出去就收不回來。
 publish = false
 repository = "https://github.com/kotone-mygo/excel-rs"
@@ -15,18 +15,17 @@ name = "excel-rs"
 path = "src/main.rs"
 
 [dependencies]
-# 離線快取：registry 版本已進 Cargo.lock 與 CARGO_HOME；calamine 是 git source
-# （見下），第一次建置要抓 GitHub，之後離線建置靠 CARGO_HOME 內的 git checkout。
+# 離線快取：所有依賴都在 Cargo.lock 與 CARGO_HOME 的 registry 快取（calamine
+# 已回到 crates.io，見下）。
 # #137／#138：CSV 檔案編碼（ADR-0032）。0.8.42 已由 calamine 帶進鎖定檔與
 # registry 快取；釘版避免離線環境解析到快取沒有的新版。
 encoding_rs = "=0.8.42"
 ratatui = "0.30.2"
 crossterm = "0.29"
-# #151／ADR-0034：pin master 到 0.39.0 發布。#776（xlsb）與 #779（xls）尚未
-# 發布，這個 rev 等於 0.38.0 ＋ 兩者；audit 範圍是 v0.38.0..57011cf6 的 4 個
-# commit，不追 master HEAD。0.39.0 發布後移除 git dep、改回 crates.io（#161）。
-# 用直接 git dep，不用 [patch.crates-io]：patch 被刪時會靜默退回 0.38.0。
-calamine = { git = "https://github.com/tafia/calamine", rev = "57011cf6b1430785d0c47e5ad6eb76081d7c0e22" }
+# #161／ADR-0034：master pin 已結束。0.39.0 含 #776／#779，但它的 cfb 0.16
+# 讀不進 SheetJS 產生的 xls（Malformed FAT）；0.40.0 的 cfb 0.17 修掉，所以
+# 直接跳到 0.40。MSRV 隨 cfb 由 1.88 升到 1.89。
+calamine = "0.40"
 rust_xlsxwriter = "0.99.1"
 chumsky = { version = "0.13", features = ["pratt"] }
 petgraph = "0.8"

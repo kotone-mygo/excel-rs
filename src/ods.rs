@@ -233,7 +233,7 @@ fn sheet_prefix(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::load::{Loaded, MergeSummary};
-    use crate::model::{MAX_SHEETS, Value};
+    use crate::model::{CellError, MAX_SHEETS, Value};
     use crate::test_support::committed_fixture;
     use std::path::PathBuf;
 
@@ -520,12 +520,12 @@ mod tests {
     }
 
     #[test]
-    fn ods_cached_error_cells_keep_displayed_text() {
-        // #160／ADR-0034：0.38 起 calamine 把 ODS 錯誤格的顯示文字當字串回，
-        // `calcext:value-type="error"` 在上游 public API 之前就丟掉。使用者看
-        // 到的是文字，所以模型收 `Value::Text`，不假造 `Value::Error`。
-        // A3 沒有 `calcext:value-type`，保留空字串；A4 的 string-value 是
-        // `cached`，不是 text:p 的 `#DIV/0!`。
+    fn ods_error_cells_load_with_their_error_type() {
+        // #161／ADR-0034（0.40 修訂）：calamine 0.40 起把
+        // `calcext:value-type="error"` 還原成 `Data::Error`，模型收
+        // `Value::Error`，不再把顯示文字當字串。A3 沒有該屬性，維持空字串；
+        // A4 的型別來自 string-value `cached`（不是已知錯誤字面值，所以落回
+        // 模型的 `#VALUE!`），不是 text:p 的 `#DIV/0!`。
         let Loaded {
             workbook: wb,
             summary,
@@ -535,10 +535,10 @@ mod tests {
         assert_eq!(summary.dropped_formulas, 0);
 
         let ws = &wb.sheets[0];
-        assert_eq!(ws.get(0, 0).value, Value::Text("#DIV/0!".to_string()));
-        assert_eq!(ws.get(1, 0).value, Value::Text("#DIV/0!".to_string()));
+        assert_eq!(ws.get(0, 0).value, Value::Error(CellError::Div0));
+        assert_eq!(ws.get(1, 0).value, Value::Error(CellError::Div0));
         assert_eq!(ws.get(2, 0).value, Value::Text(String::new()));
-        assert_eq!(ws.get(3, 0).value, Value::Text("cached".to_string()));
+        assert_eq!(ws.get(3, 0).value, Value::Error(CellError::Value));
         assert_eq!(
             ws.get(0, 0).formula.as_ref().map(|f| f.as_str()),
             Some("=1/0")

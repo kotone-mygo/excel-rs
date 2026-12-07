@@ -180,9 +180,12 @@ mod tests {
             Some("=CONCATENATE(\"a\",\"b\")"),
             "formula text gains the model's `=` prefix"
         );
+        // #161：fixture 的 token 串最後是 PtgGt（0x0D），MS-XLSB 定義為 `>`；
+        // 舊的 `>=` 是 calamine 0.36.1 的 transposed mapping（上游 #712 修掉），
+        // 不是 fixture 的原文。
         assert_eq!(
             datatypes.get(3, 0).formula.as_ref().map(|f| f.as_str()),
-            Some("=A1>=A2")
+            Some("=A1>A2")
         );
         assert_eq!(summary.dropped_formulas, 0);
     }
@@ -278,7 +281,7 @@ mod tests {
 
     #[test]
     fn xlsb_formula_recomputes_after_editing_a_dependency() {
-        // #127 Seam 1：A4 `=A1>=A2` 的快取值是 FALSE；把 A1 改成 3 後
+        // #127 Seam 1：A4 `=A1>A2` 的快取值是 FALSE；把 A1 改成 3 後
         // 走提交接縫的 recalc，A4 必須變 TRUE。
         use crate::model::Cell;
 
@@ -296,7 +299,7 @@ mod tests {
         assert_eq!(
             wb.sheets[0].get(3, 0).value,
             Value::Bool(true),
-            "=A1>=A2 must recompute against the edited A1"
+            "=A1>A2 must recompute against the edited A1"
         );
     }
 
