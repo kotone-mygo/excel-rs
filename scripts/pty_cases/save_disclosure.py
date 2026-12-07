@@ -4,7 +4,9 @@ The app seam tests pin the state machine; this pins what a real terminal draws
 for a styled, merged workbook: the first `:w` shows the source-capability
 disclosure (the rebuild variant) on the status line and leaves the file
 untouched, the second `:w` saves, and the rebuilt file keeps the merge, its
-anchor text, the value and the formula (#169). The fixture is generated in
+anchor text, the value, the formula, the fill and the font colour (#169,
+#200, #201). A `:w <path>` copy repeats the same two-step disclosure and the
+copy on disk carries the same content. The fixture is generated in
 `startup_arguments()` so no binary file is committed.
 
     ./scripts/cargo.sh build
@@ -23,13 +25,33 @@ BOOK = ""
 DISCLOSURE = "存檔保留值、公式、合併、填色、字色與對齊；其餘樣式不留。再 :w 確認"
 MERGE = '<mergeCell ref="A1:D1"/>'
 
-_STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+# fixture 明設的樣式，不是 `:fg`／`:bg` 的預設色盤：字色 #FF0000、填色 #FFFF00。
+FONT_RGB = (255, 0, 0)
+FILL_RGB = (255, 255, 0)
+
+
+def _argb(rgb):
+    """(r, g, b) → 8-digit ARGB，xlsx 的顏色表示。"""
+    red, green, blue = rgb
+    return f"FF{red:02X}{green:02X}{blue:02X}"
+
+
+def _sgr(prefix, rgb):
+    """(r, g, b) → SGR 參數，例如 38;2;255;0;0。"""
+    red, green, blue = rgb
+    return f"{prefix};2;{red};{green};{blue}"
+
+
+FONT_FG = _sgr(38, FONT_RGB)
+FILL_BG = _sgr(48, FILL_RGB)
+
+_STYLES = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<fonts count="1"><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>
-<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills>
+<fonts count="2"><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="{_argb(FONT_RGB)}"/><name val="Calibri"/></font></fonts>
+<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="{_argb(FILL_RGB)}"/></patternFill></fill></fills>
 <borders count="1"><border/></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="1" borderId="0" xfId="0" applyFill="1"/></cellXfs>
+<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="1" borderId="0" xfId="0" applyFill="1" applyFont="1"/></cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>
 """
@@ -53,14 +75,30 @@ def startup_arguments():
     return [BOOK]
 
 
-def _sheet_part(path):
+def _part(path, name):
     with zipfile.ZipFile(path) as archive:
-        return archive.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        return archive.read(name).decode("utf-8")
+
+
+def _all_xml(path):
+    with zipfile.ZipFile(path) as archive:
+        return "\n".join(
+            archive.read(name).decode("utf-8", "replace")
+            for name in archive.namelist()
+            if name.endswith(".xml")
+        )
 
 
 def _bytes(path):
     with open(path, "rb") as fixture:
         return fixture.read()
+
+
+def _w_path(session, path):
+    """Run one `:w <path>` command; the save-as target is typed literally."""
+    session.keys(":", "w", " ")
+    session.type(path)
+    session.keys("Enter")
 
 
 def case(s, check):
@@ -73,7 +111,7 @@ def case(s, check):
     check("the formula is evaluated", screen.cell("C", 2) == "84", screen)
     check(
         "the fixture really has a merged range",
-        "mergeCell" in _sheet_part(BOOK),
+        "mergeCell" in _part(BOOK, "xl/worksheets/sheet1.xml"),
         screen,
     )
 
@@ -88,32 +126,47 @@ def case(s, check):
     screen = s.screen()
     check("the second :w saves", "已存檔" in screen.status(), screen)
     check("the saved file is a readable xlsx", support.is_readable_xlsx(BOOK), screen)
-    saved = _sheet_part(BOOK)
+    saved = _part(BOOK, "xl/worksheets/sheet1.xml")
     check("the rebuilt file keeps the merged range", MERGE in saved, screen)
-    with zipfile.ZipFile(BOOK) as archive:
-        shared = "\n".join(
-            archive.read(name).decode("utf-8", "replace")
-            for name in archive.namelist()
-            if name.endswith(".xml")
-        )
-    check("the saved file keeps the title", "合併標題" in shared, screen)
-    check("the saved file keeps the formula", "<f>B2*2</f>" in shared, screen)
+    check("the saved file keeps the title", "合併標題" in _all_xml(BOOK), screen)
+    check("the saved file keeps the formula", "<f>B2*2</f>" in _all_xml(BOOK), screen)
     check("the saved file keeps the value", "<v>42</v>" in saved, screen)
+    styles = _part(BOOK, "xl/styles.xml")
+    check("the saved file keeps the fill", _argb(FILL_RGB) in styles, screen)
+    check("the saved file keeps the font colour", _argb(FONT_RGB) in styles, screen)
 
-    s.keys(":", "q", "Enter")
+    s.keys(":q", "Enter")
     check(":q leaves after the save", s.wait_gone(), s.screen())
 
     screen = s.start()
     check("the rebuilt file reopens", "已開啟" in screen.status(), screen)
-    check("the reopened merge survives", MERGE in _sheet_part(BOOK), screen)
+    check("the reopened merge survives", MERGE in _part(BOOK, "xl/worksheets/sheet1.xml"), screen)
     check("the reopened title survives", screen.cell("A", 1) == "合併標題", screen)
     check("the reopened number survives", screen.cell("B", 2) == "42", screen)
     check("the reopened formula survives", screen.cell("C", 2) == "84", screen)
+    styled = s.styled_screen()
+    style = styled.cell_style("A", 1)
+    check("the reopened fill paints", style.bg == FILL_BG, styled)
+    check("the reopened font colour paints", style.fg == FONT_FG, styled)
     check("the reopened file does not disclose until :w", DISCLOSURE not in screen.status(), screen)
 
-    s.keys(":", "w", "Enter")
+    copy = support.new_file("excel-rs-pty-copy-", ".xlsx")
+    copy_before = _bytes(copy)
+    _w_path(s, copy)
     screen = s.screen()
-    check("the first :w of the reopened file discloses", DISCLOSURE in screen.status(), screen)
+    check("the first :w as a copy shows the disclosure", DISCLOSURE in screen.status(), screen)
+    check("the copy disclosure does not write", _bytes(copy) == copy_before, screen)
 
-    s.keys(":", "q", "!", "Enter")
-    check(":q! leaves the process", s.wait_gone(), s.screen())
+    _w_path(s, copy)
+    screen = s.screen()
+    check("the second :w writes the copy", os.path.exists(copy), screen)
+    check("the saved copy is a readable xlsx", support.is_readable_xlsx(copy), screen)
+    copy_sheet = _part(copy, "xl/worksheets/sheet1.xml")
+    check("the saved copy keeps the merged range", MERGE in copy_sheet, screen)
+    check("the saved copy keeps the title", "合併標題" in _all_xml(copy), screen)
+    copy_styles = _part(copy, "xl/styles.xml")
+    check("the saved copy keeps the fill", _argb(FILL_RGB) in copy_styles, screen)
+    check("the saved copy keeps the font colour", _argb(FONT_RGB) in copy_styles, screen)
+
+    s.keys(":q", "Enter")
+    check(":q leaves after the copy", s.wait_gone(), s.screen())
