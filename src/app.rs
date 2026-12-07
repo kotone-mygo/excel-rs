@@ -725,11 +725,17 @@ impl UnsupportedReveal {
 /// 一次提交的回報範圍：這次提交要不要對它寫的格說話，以及怎麼說（ADR-0054）。
 ///
 /// `None`：只報命令自己的狀態與重算揭露（結構調整、貼上、樣式、工作表命令）。
-/// `Single`：單格編輯——落格錯誤用指名句，成功則不出聲。
+/// `Single`：單格編輯——落格錯誤用指名句，成功則不出聲；`skipped` 是這次
+/// 重播保留原文的公式數，非零時在錯誤句後接尾註（ADR-0067）。
 /// `Range`：範圍編輯——錯誤併成「已套用 N 格（…）」，沒有可報的事也有一行。
 enum Report {
     None,
-    Single(Address),
+    Single {
+        /// 這次提交改變的格；同時是重算揭露的排除格。
+        addr: Address,
+        /// 這次提交保留原文的公式數（只有重播會非零）；`0` 表示沒有尾註。
+        skipped: usize,
+    },
     Range {
         /// 這次提交實際改變的格；同時是重算揭露的排除集。
         cells: Vec<Address>,
@@ -743,7 +749,7 @@ impl Report {
     fn cells(&self) -> &[Address] {
         match self {
             Self::None => &[],
-            Self::Single(addr) => std::slice::from_ref(addr),
+            Self::Single { addr, .. } => std::slice::from_ref(addr),
             Self::Range { cells, .. } => cells,
         }
     }
@@ -2387,7 +2393,6 @@ impl AppState {
                         let rewritten = formula::shift_refs(cell_formula.as_str(), drow, dcol);
                         if rewritten.unparsable {
                             skipped += 1;
-                            continue;
                         }
                         *cell_formula = Formula::new(rewritten.text);
                     }
@@ -2938,7 +2943,7 @@ impl AppState {
             Status,
             Error,
         }
-        let (base, sink) = match report {
+        let (base, sink, skipped) = match report {
             Report::None => {
                 // 命令自己已設的新狀態才是 base；沒揭露就不動狀態列。
                 let command_reported = self.status_message.as_ref() != status_before.as_ref();
@@ -2947,23 +2952,25 @@ impl AppState {
                 } else {
                     None
                 };
-                (base, Sink::Status)
+                (base, Sink::Status, 0)
             }
-            Report::Single(addr) => {
+            Report::Single { addr, skipped } => {
                 // 壞公式可見性：錯誤值一律狀態列一行 + log 檔（重算已由接縫
                 // 完成）。這格由本模式自行回報，不重複進揭露的計數；同一輪
                 // 其它格有揭露時接在同一行。
                 let cell = self.workbook().sheets[addr.sheet].get(addr.row, addr.col);
-                let base = match &cell.value {
+                let error = match &cell.value {
                     Value::Error(error) => Some(status::landed_error(error, &cell)),
                     _ => None,
                 };
-                let sink = if base.is_some() {
+                // 尾註不是錯誤：只有落格值本身是錯誤才走 `report_error`。
+                let sink = if error.is_some() {
                     Sink::Error
                 } else {
                     Sink::Status
                 };
-                (base, sink)
+                // 尾註只上狀態列、不進 log（ADR-0067 §3）：base 只留落格錯誤。
+                (error, sink, skipped)
             }
             Report::Range { cells, precision } => {
                 let landed = report_landed(self.workbook(), &cells);
@@ -2973,7 +2980,7 @@ impl AppState {
                     landed.unsupported.as_deref(),
                     precision,
                 );
-                (Some(base), Sink::Status)
+                (Some(base), Sink::Status, 0)
             }
         };
         let line = match (base, disclosure) {
@@ -2984,8 +2991,9 @@ impl AppState {
             (None, None) => return,
         };
         match sink {
-            Sink::Status => self.set_status(line),
-            Sink::Error => self.report_error(line),
+            Sink::Status => self.set_status(status::with_skipped_note(&line, skipped)),
+            // 落格錯誤的 log 沒有尾註；狀態列有（ADR-0067 §3）。
+            Sink::Error => self.report_with(status::with_skipped_note(&line, skipped), line),
         }
     }
 
@@ -3052,8 +3060,13 @@ impl AppState {
 
     /// 使用者可見錯誤一律狀態列一行 + 寫 log 檔（#19）。
     fn report_error(&mut self, msg: String) {
-        self.status_message = Some(msg.clone());
-        append_log_line(&format!("ERROR {msg}"));
+        self.report_with(msg.clone(), msg);
+    }
+
+    /// 狀態列與 log 各一句：落格錯誤的尾註只上狀態列（ADR-0067 §3）。
+    fn report_with(&mut self, status_line: String, logged: String) {
+        self.status_message = Some(status_line);
+        append_log_line(&format!("ERROR {logged}"));
     }
 
     /// 一般狀態（成功/提示，不寫 log）。
@@ -3062,13 +3075,14 @@ impl AppState {
     }
 
     /// 成功狀態共用路徑：結構調整、貼上與工作表改名都走這裡；`skipped > 0`
-    /// 時在狀態列加尾註並寫 log。
+    /// 時在狀態列加尾註並寫 log。尾註片語與重播共用 [`status::skipped_note`]
+    /// （ADR-0067）。
     fn set_skipped_status(&mut self, base: &str, skipped: usize) {
         if skipped == 0 {
             self.set_status(base.to_string());
             return;
         }
-        self.set_status(format!("{base}（{skipped} 條公式無法解析，未改寫）"));
+        self.set_status(status::with_skipped_note(base, skipped));
         append_log_line(&format!("WARN {base}：{skipped} 條公式無法解析，原文保留"));
     }
 
@@ -3262,9 +3276,12 @@ impl AppState {
         let delta_col = target_col as isize - edit.col as isize;
         let base = ModelCell::from_input(&edit.text);
         let trimmed = edit.text.trim();
+        let mut skipped = 0;
         let shifted = if base.formula.is_some() {
             let rewritten = formula::shift_refs(trimmed, delta_row, delta_col);
             if rewritten.unparsable {
+                // 重播寫回記錄的原文（含前後空白），不換成位移用的 trimmed。
+                skipped += 1;
                 edit.text.clone()
             } else {
                 rewritten.text
@@ -3273,7 +3290,7 @@ impl AppState {
             edit.text.clone()
         };
         let cell = ModelCell::from_input(&shifted);
-        self.commit_cell(cell, edit.drow, edit.dcol);
+        self.commit_cell(cell, edit.drow, edit.dcol, skipped);
     }
 
     /// 重播範圍編輯：以當前格為矩形左上、記錄的尺寸與插入段，逐格套用、
@@ -3606,7 +3623,7 @@ impl AppState {
         let loses_precision = cell.loses_precision(&text);
         let row = self.cursor_row;
         let col = self.cursor_col;
-        let committed = self.commit_cell(cell, drow, dcol);
+        let committed = self.commit_cell(cell, drow, dcol, 0);
         if committed.pushed && loses_precision {
             let stored = self.workbook().sheets[self.sheet()].get(row, col).value;
             self.set_status(format!("精度損失：已存 {stored}（原 {text}）"));
@@ -3626,11 +3643,17 @@ impl AppState {
 
     /// 落格共用路徑（`confirm_edit` 與重播）：no-op 檢查、提交、確認鍵移動與
     /// Insert 收尾；落格錯誤的狀態列與 log 由接縫依 [`Report::Single`] 回報
-    /// （ADR-0054）。
+    /// （ADR-0054）。`skipped` 只有重播會給（ADR-0067），Insert 傳 0。
     ///
     /// 無變更（同值或同公式原文）不推歷史，但仍清編輯器並套用移動；重播
     /// 路徑本來就在 Normal，收尾為 no-op。失敗時活頁簿不變、編輯器保留。
-    fn commit_cell(&mut self, mut cell: ModelCell, drow: isize, dcol: isize) -> Commit {
+    fn commit_cell(
+        &mut self,
+        mut cell: ModelCell,
+        drow: isize,
+        dcol: isize,
+        skipped: usize,
+    ) -> Commit {
         let old = self.workbook().sheets[self.sheet()].get(self.cursor_row, self.cursor_col);
         // #200／#201／ADR-0060：樣式不是編輯器的輸入；重建既有格時整組帶上
         // 原樣式，`s` 清空內容或輸入新值都不會把填色、字色或對齊洗掉。
@@ -3652,17 +3675,21 @@ impl AppState {
         let sheet = self.sheet();
         let row = self.cursor_row;
         let col = self.cursor_col;
-        self.commit(format!("編輯 {a1}"), Report::Single(addr), move |state| {
-            state.document.workbook_mut().sheets[sheet]
-                .set(row, col, cell)
-                .map_err(|e| e.to_string())?;
-            // 先落格、成功才丟棄（失敗時編輯器與 Insert 原狀保留）。
-            state.input.finish_edit();
-            if drow != 0 || dcol != 0 {
-                state.move_cursor(drow, dcol);
-            }
-            Ok(())
-        })
+        self.commit(
+            format!("編輯 {a1}"),
+            Report::Single { addr, skipped },
+            move |state| {
+                state.document.workbook_mut().sheets[sheet]
+                    .set(row, col, cell)
+                    .map_err(|e| e.to_string())?;
+                // 先落格、成功才丟棄（失敗時編輯器與 Insert 原狀保留）。
+                state.input.finish_edit();
+                if drow != 0 || dcol != 0 {
+                    state.move_cursor(drow, dcol);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// 範圍編輯的逐格結果（確認與重播共用）：真會改變的格與精度損失格數。

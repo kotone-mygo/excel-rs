@@ -271,7 +271,7 @@ fn rewrite_formulas(
         };
         let text = formula.as_str();
         // 一道 gate：文法無法解析就原文照回、計數（ADR-0067）。
-        let rewritten = formula::rewrite_refs(text, |text, sites| rewrite(text, sites));
+        let rewritten = formula::rewrite_refs(text, &rewrite);
         if rewritten.unparsable {
             skipped += 1;
             continue;

@@ -170,15 +170,10 @@ pub(crate) fn plan(
                 if rewritten.unparsable {
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
                     skipped += 1;
-                    Cell {
-                        style: seed_style,
-                        ..Cell::from_input(text)
-                    }
-                } else {
-                    Cell {
-                        style: seed_style,
-                        ..Cell::from_input(&rewritten.text)
-                    }
+                }
+                Cell {
+                    style: seed_style,
+                    ..Cell::from_input(&rewritten.text)
                 }
             }
         };

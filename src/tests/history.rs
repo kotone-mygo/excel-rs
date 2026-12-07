@@ -790,6 +790,40 @@ fn dot_repeats_edit_formula_with_shifted_references() {
 }
 
 #[test]
+fn dot_reports_the_unparsable_formula_it_kept() {
+    // ADR-0067：重播保留原文時，落格錯誤後接上與另外三條路徑相同的尾註。
+    let log = LogSandbox::new();
+    let mut h = Harness::new(120, 20);
+    h.press(KeyCode::Char('i'));
+    type_str(&mut h, "=SUMIF(A:A,A1,B:B)");
+    h.press(KeyCode::Enter);
+    assert_eq!(
+        h.state.formula_text(0, 0).as_deref(),
+        Some("=SUMIF(A:A,A1,B:B)")
+    );
+    h.press(KeyCode::Char('.'));
+    assert_eq!(
+        h.state.formula_text(1, 0).as_deref(),
+        Some("=SUMIF(A:A,A1,B:B)"),
+        "語法外公式原文不得被改寫"
+    );
+    assert_eq!(
+        h.state.status(),
+        Some("公式錯誤 #VALUE!（1 條公式無法解析，未改寫）")
+    );
+    // 尾註只上狀態列（ADR-0067 §3）：log 仍是落格錯誤那一行。
+    let log_text = std::fs::read_to_string(log.path()).unwrap_or_default();
+    assert!(
+        log_text.contains("ERROR") && log_text.contains("公式錯誤 #VALUE!"),
+        "落格錯誤須進 log：\n{log_text}"
+    );
+    assert!(
+        !log_text.contains("無法解析"),
+        "尾註不得進 log：\n{log_text}"
+    );
+}
+
+#[test]
 fn dot_without_history_reports_status() {
     // #86：沒有可重播的變更時狀態列報錯、不動游標、不入歷史。
     let mut h = Harness::new(80, 20);

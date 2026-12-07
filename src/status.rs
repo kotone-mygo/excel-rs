@@ -460,6 +460,22 @@ pub(crate) fn with_disclosure(base: &str, disclosure: &str) -> String {
     format!("{base}；{disclosure}")
 }
 
+/// 無法解析公式的尾註：貼上、填滿、結構調整與重播共用同一個片語
+/// （ADR-0067）。重播把它接在落格錯誤之後，其餘三條接在命令自己的狀態之後。
+pub(crate) fn skipped_note(skipped: usize) -> String {
+    format!("（{skipped} 條公式無法解析，未改寫）")
+}
+
+/// 把無法解析公式的尾註接在基句之後；`skipped == 0` 時原樣回傳。
+///
+/// 基句與尾註的先後是狀態句的一部分，所以由本模組決定（ADR-0067 §2）。
+pub(crate) fn with_skipped_note(base: &str, skipped: usize) -> String {
+    if skipped == 0 {
+        return base.to_string();
+    }
+    format!("{base}{}", skipped_note(skipped))
+}
+
 /// 範圍編輯的狀態列一句（#109、#157）：`已套用 N 格（錯誤、精度損失）`。
 ///
 /// `n` 是實際改變的格數；`errors` 是落格錯誤的格數；`unsupported` 在錯誤格
@@ -1088,6 +1104,13 @@ mod tests {
             59,
         ));
 
+        // 無法解析公式的尾註（ADR-0067）：接在基句後面，數字取模型上界。
+        cases.push((
+            "skipped formula note".to_string(),
+            skipped_note(MAX_ROWS),
+            34,
+        ));
+
         let mut widest = 0;
         for (name, sentence, limit) in &cases {
             let width = crate::text::display_width(sentence);
@@ -1099,7 +1122,7 @@ mod tests {
         }
         assert_eq!(
             cases.len(),
-            35,
+            36,
             "every fixed sentence shape is in the table"
         );
         assert_eq!(widest, 66, "the widest fixed sentence stays at 66 columns");
@@ -1193,6 +1216,18 @@ mod tests {
         assert!(
             !src.contains(&io),
             "status.rs must not depend on the io module"
+        );
+    }
+
+    #[test]
+    fn skipped_note_names_the_count_and_the_policy() {
+        // 貼上、填滿、結構調整與重播共用同一個片語（ADR-0067）。
+        assert_eq!(skipped_note(1), "（1 條公式無法解析，未改寫）");
+        assert_eq!(skipped_note(3), "（3 條公式無法解析，未改寫）");
+        assert_eq!(with_skipped_note("已貼上 3 格", 0), "已貼上 3 格");
+        assert_eq!(
+            with_skipped_note("已貼上 3 格", 2),
+            "已貼上 3 格（2 條公式無法解析，未改寫）"
         );
     }
 }
