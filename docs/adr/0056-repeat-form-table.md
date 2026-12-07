@@ -47,7 +47,7 @@ Status: accepted（2026-11-24 定案；由 `/grill-with-docs` 的八題問答收
    發生在入口，不能塞進命令本體或提交接縫。
 
 `NormalAction`（`src/vim.rs:47`）是 `Copy` 的鍵義，翻譯層純、不累積狀態
-（`.scratch/28-numeric-prefix/exploration.md`）；`Repeat` 的 payload 卻是動態
+（`docs/notes/28-numeric-prefix.md`）；`Repeat` 的 payload 卻是動態
 的：整格編輯文字（`EditRepeat`）、色碼字串、選取尺寸。兩者合併會把編輯器與
 選取拉進翻譯層。
 

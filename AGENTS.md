@@ -20,7 +20,7 @@ for, never a decision to recommend.
 Touching the prefix lifecycle: `NumericPrefix` in `src/prefix.rs`
 (`resolve`; `clear` only from the input seams), and `count_use` on the
 action enums in `src/vim.rs`. Design rationale:
-`.scratch/28-numeric-prefix/exploration.md` and #134.
+`docs/notes/28-numeric-prefix.md` and #134.
 
 ## Navigation
 

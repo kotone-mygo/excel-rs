@@ -1,28 +1,34 @@
 # #28 vim numeric prefix — exploration
 
-Recovered from the explore subagent session log (`ses_ec294c68`, which could
-not write files). Written against branch `integration/28-numeric-prefix` @
-`fd3b3f4`; line numbers below refer to that revision and may have shifted.
-The implemented seam is now `discard_count()` / `take_repeat()` /
-`go_absolute()` / `repeat_word_motion()` in `src/app.rs` (see `dbfa74c`).
+> 2026-12-07 從 `.scratch/28-numeric-prefix/exploration.md` 移入 `docs/notes/`
+> （repo 公開前）。本文寫於 `fd3b3f4`，行號可能已漂移；現行實作見
+> `src/prefix.rs` 與 `CODING_STANDARDS.md` § Numeric prefix（ADR-0064 明確不
+> 接手它）。
+
+Recovered from an exploration session log. Written against branch
+`integration/28-numeric-prefix` @ `fd3b3f4`; line numbers below refer to that
+revision and may have shifted. The seam as implemented then was
+`discard_count()` / `take_repeat()` / `go_absolute()` /
+`repeat_word_motion()` in `src/app.rs` (see `dbfa74c`); it has since moved into
+`src/prefix.rs`.
 
 ## 1. Files/functions to touch for numeric buffer
-- `/home/av_user/my_dev/excel-rs/src/app.rs:89-158` `AppState` — add `pending_count: Option<usize>` (or `u32`)
+- `src/app.rs` `AppState` — add `pending_count: Option<usize>` (or `u32`)
   next to `pending_g:115`, `pending_r:117`, `pending_c:119`; init at `179-181`.
-- `/home/av_user/my_dev/excel-rs/src/app.rs:467-471` `clear_pending()` — extend to clear numeric; called by
+- `src/app.rs` `clear_pending()` — extend to clear numeric; called by
   every op (`move_cursor:356`, `go_top:368`, `go_bottom:375`, `row_start:382`, `row_end:389`,
   `word_forward:398`, `word_backward:416`, `half_page_*:449,458`, sheets/clipboard/struct/undo/search).
-- `/home/av_user/my_dev/excel-rs/src/app.rs:1660-2070` `handle_key` — intercept digits **before**
+- `src/app.rs` `handle_key` — intercept digits **before**
   pending-second-key block (`1758-1819`) + in both `Visual:1822-1941` and `Normal:1943-2057` dispatches.
   Add helpers: `push_digit(d)`, `take_count() -> Option<usize>`, `go_to_row_1based(n)` (new; keep col),
   `move_cursor_repeat(dr,dc,n)`, `word_forward/backward_repeat(n)`.
-- `/home/av_user/my_dev/excel-rs/src/vim.rs:261-347` `translate_normal` — stays pure/stateless; do NOT
+- `src/vim.rs` `translate_normal` — stays pure/stateless; do NOT
   accumulate there. Note `Char('0'):326 → RowStart`, `Char('1'-'9')` currently `None:345` (fallthrough).
   Optional pure helper `is_digit_key(code,mods)` only.
-- `/home/av_user/my_dev/excel-rs/src/ui.rs:43-78` `RenderState` + `550-559` status + `app.rs:2073-2106`
+- `src/ui.rs` `RenderState` + `550-559` status + `app.rs:2073-2106`
   `draw_to` — add `pending_prefix: Option<...>` plumbed to status line.
-- `/home/av_user/my_dev/excel-rs/src/vim.rs:420-863` `help_entries()` — update `desc` for `hjkl/gg/G/w/b`.
-- Bounds: `/home/av_user/my_dev/excel-rs/src/model.rs:10` `MAX_ROWS=10_000`, `:12` `MAX_COLS=256`.
+- `src/vim.rs` `help_entries()` — update `desc` for `hjkl/gg/G/w/b`.
+- Bounds: `src/model.rs` `MAX_ROWS=10_000`, `:12` `MAX_COLS=256`.
 
 ## 2. `pending_g/r/c` today + numeric coexistence (`g29g` order)
 - Set: `FirstG→pending_g=true:1833-1835(Visual)/1948-1950(Normal)`; `FirstR:1837/1952`,
@@ -57,7 +63,7 @@ The implemented seam is now `discard_count()` / `take_repeat()` /
   digits must be inert there (no accumulation).
 
 ## 5. Harness seam (only seam for #28 tests)
-- `/home/av_user/my_dev/excel-rs/src/app.rs:2109-2190`: `Harness{state, terminal:TestBackend}`,
+- `src/app.rs`: `Harness{state, terminal:TestBackend}`,
   `Harness::new(80,20):2119`, `press:2134`, `press_with_mods:2129`, `keys:2139`, `render:2146`,
   `buffer_text:2163`, `cursor_a1:220-222`, `selected_bounds:484`, `pipe_columns:2176`.
 - Example (`2201-2230`, `2241-2253`):
