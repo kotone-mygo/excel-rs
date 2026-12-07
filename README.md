@@ -33,11 +33,11 @@ cd excel-rs
   `--offline` 離線重建。
 - `./scripts/cargo.sh` 只是 `scripts/env.sh` ＋ `cargo`：當 `CARGO_HOME` 或 `CARGO_TARGET_DIR`
   不可寫時，它會自動退回 repo 內的 `.cargo-home/` 與 `target/`。
-- 團隊成員若有 repo 權限，也可以用 `cargo install --git https://github.com/kotone-mygo/excel-rs --locked`
-  直接裝到 `~/.cargo/bin`。
+- 也可以直接用 `cargo install --git https://github.com/kotone-mygo/excel-rs --locked`
+  裝到 `~/.cargo/bin`。
 
-> **`cargo install excel-rs` 目前不可用**：repo 是 private、`publish = false`，沒有上架 crates.io
-> （ADR-0035）；請用上面的 `cargo install --git`。
+> **`cargo install excel-rs` 目前不可用**：還沒上架 crates.io（`publish = false`，
+> ADR-0035／0068）；請用上面的 `cargo install --git`。
 
 ## 啟動
 

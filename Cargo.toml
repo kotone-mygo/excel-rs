@@ -5,8 +5,8 @@ edition = "2024"
 rust-version = "1.89"
 description = "Terminal spreadsheet with Vim-style control (single binary)"
 license = "MIT"
-# private repo：不上 crates.io。上架等於公開原始碼，不可逆（ADR-0035）；
-# 這裡明確關掉，免得一次手滑把原始碼發佈出去就收不回來。
+# 不上 crates.io（ADR-0035／0068）：`publish` 保持 false，免得一次手滑把原始碼
+# 發到 registry；公開 repo 與上架是兩件事。
 publish = false
 repository = "https://github.com/kotone-mygo/excel-rs"
 
