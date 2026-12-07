@@ -384,20 +384,37 @@ fn a_failed_write_does_not_clear_the_content_disclosure() {
 }
 
 #[test]
-fn release_runbook_quotes_every_source_disclosure_verbatim() {
-    // 手動驗收照著跑本找句子；#200／#201 換掉四句之後本子還留著舊文案，
-    // 驗收會去找一段永遠不會出現的字。這裡釘住逐字引用。
+fn source_disclosures_are_quoted_where_verified() {
+    // 驗收要找的句子必須逐字出現在真的會用它的人面前：手動項目在 runbook，
+    // pty 項目在各自的 case 常數。換文案時兩邊一起改，驗收才不會去找一段
+    // 永遠不會出現的字（#200／#201）。
     let runbook = include_str!("../../docs/release.md");
-    for sentence in [
-        crate::status::SAVE_KEEP_MERGES_AND_STYLES,
-        crate::status::SAVE_PARTIAL_MERGES,
-        crate::status::SAVE_KEEP_MERGES_NO_STYLES,
-        crate::status::SAVE_DROP_MERGES_AND_STYLES,
-    ] {
-        assert!(
-            runbook.contains(sentence),
-            "docs/release.md must quote {sentence:?} verbatim"
-        );
+    let save_case = include_str!("../../scripts/pty_cases/save_disclosure.py");
+    let degraded_case = include_str!("../../scripts/pty_cases/save_disclosure_degraded.py");
+    let checks = [
+        (
+            "docs/release.md",
+            runbook,
+            crate::status::SAVE_KEEP_MERGES_NO_STYLES,
+        ),
+        (
+            "docs/release.md",
+            runbook,
+            crate::status::SAVE_DROP_MERGES_AND_STYLES,
+        ),
+        (
+            "save_disclosure.py",
+            save_case,
+            crate::status::SAVE_KEEP_MERGES_AND_STYLES,
+        ),
+        (
+            "save_disclosure_degraded.py",
+            degraded_case,
+            crate::status::SAVE_PARTIAL_MERGES,
+        ),
+    ];
+    for (label, text, sentence) in checks {
+        assert!(text.contains(sentence), "{label} must quote {sentence:?}");
     }
 }
 
