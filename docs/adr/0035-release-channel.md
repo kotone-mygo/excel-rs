@@ -3,16 +3,16 @@
 Status: accepted（實作見 #148）
 
 #148 問的是「可發佈的產物與安裝體驗是什麼」。這個 repo 的事實前提讓答案跟一般 Rust
-專案不同：repo 是 private、沒有任何 tag、calamine 是 git pin（`rev = "57011cf6…"`），
-而 git 依賴讓 `cargo publish` 根本不可能（退出條件是 #161）。於是「可發佈」不是
-「上架給世界」，而是「某個 commit 被標上版本號，產物能被自己與團隊重現安裝」。
+專案不同：repo 是 private、沒有任何 tag，`publish = false` 讓 `cargo publish`
+根本不可能（#161 換回 crates.io 0.40.0 後，git pin 已不再是理由）。於是「可發佈」
+不是「上架給世界」，而是「某個 commit 被標上版本號，產物能被自己與團隊重現安裝」。
 
 ## Decisions
 
 - **維持 private，明確關閉 crates.io（`publish = false`）。** 上架等於公開原始碼，
   且不可逆（crates.io 的版本不能刪）；在沒有外部讀者的前提下，上架的收益是零。
-  `publish = false` 是防止一次手滑的欄位，不是對現狀的描述——現狀是 git pin 讓它
-  連失敗都輪不到。
+  `publish = false` 是防止一次手滑的欄位；git pin 已隨 #161 移除，這個欄位現在
+  是唯一的防線。
 - **首發 `v0.1.0`，tag 對齊 `Cargo.toml`。** 0.x 期間 breaking 走 minor（0.1→0.2），
   於 release notes 標示；不維護 `CHANGELOG.md`。理由：release notes 由 GitHub 以 commit
   自動生成，加三行人工摘要就夠；手工維護的 changelog 在 0.x 只會變成第二份會過期的
@@ -42,7 +42,7 @@ Status: accepted（實作見 #148）
 
 ## 不採用
 
-- **上 crates.io**：git pin 讓它現在做不到；做了等於公開原始碼，與 private 的決定衝突，
+- **上 crates.io**：`publish = false` 讓它現在做不到；做了等於公開原始碼，與 private 的決定衝突，
   而且不可逆。
 - **三平台 build matrix**：只有 Linux 被驗過；沒驗過的產物是負債。
 - **Windows binary 標「未驗證」**：標籤不會阻止下載，只會轉移責任。
@@ -53,13 +53,13 @@ Status: accepted（實作見 #148）
 
 ## Consequences
 
-- 手動 `cargo publish` 會被 `publish = false` 擋下；真要上架得先改這份 ADR、移除 git pin
-  （#161）並拿掉這個欄位。
+- 手動 `cargo publish` 會被 `publish = false` 擋下；真要上架得先改這份 ADR 並
+  拿掉這個欄位。
 - `main` 的 CI 不變；tag push 多一條 release workflow，跑 fmt／clippy／test 與 `--locked`
   建置。
 - 每次加平台或改通路，都是這份 ADR 的修訂，且必須先有「在那個平台真的跑過」的證據。
 - README 的已知限制清單是 #150 的輸出之一；本 ADR 只決定「放哪裡、寫多深」。
-- 乾淨環境首次建置需要網路（calamine git pin）；這是 `--locked` 也解不掉的成本，等 #161。
+- 乾淨環境首次建置需要網路（crates.io registry）；這是 `--locked` 也解不掉的成本。
 - 發佈後的維護節奏（版本、triage）不在本 ADR，屬 #150。
 
 ## 非範圍
@@ -72,4 +72,5 @@ SBOM、容器映像、CHANGELOG 檔、效能基準、發佈門檻與 known issue
 - #150 發佈門檻與 known issues：決策見
   [ADR-0036](0036-release-gate-and-known-limitations.md)；首發 gate 是
   「已揭露的破壞性行為」而非零 known issues，存檔警告由 #165 實作。
-- #161 calamine 0.39.0：移除 master pin；之後才輪得到「要不要上 crates.io」這個新問題。
+- #161 calamine 移除 master pin（已完成，0.40.0）；「要不要上 crates.io」仍是新
+  問題，private 的決定不變。

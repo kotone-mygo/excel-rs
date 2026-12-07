@@ -18,8 +18,8 @@ spec 見 #200。）
 - 揭露機制（ADR-0041／0042）用「讀取器宣告能力、文件記事實、畫面層組句」，
   來源能力不從副檔名推導。
 
-讀寫兩端不對稱：寫出是 `rust_xlsxwriter` 0.99.1，填色寫得出去；讀入是 pin 住的
-calamine `57011cf`，`Xlsx::worksheet_style` 讀得到填色但**只有 xlsx**，而且是
+讀寫兩端不對稱：寫出是 `rust_xlsxwriter` 0.99.1，填色寫得出去；讀入是
+calamine 0.40，`Xlsx::worksheet_style` 讀得到填色但**只有 xlsx**，而且是
 每張表的第二趟完整掃描（`xlsx/mod.rs:2777`）。
 
 ## Decisions

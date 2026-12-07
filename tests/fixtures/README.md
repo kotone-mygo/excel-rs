@@ -169,8 +169,8 @@ Fixtures live in `ods/`. Nothing here is generated in CI.
   identical.
 - **Generation command** — none. Copied byte-for-byte from
   `https://raw.githubusercontent.com/tafia/calamine/v0.36.1/tests/<name>`.
-- **Version** — calamine `v0.36.1`, the tag the bytes were copied from;
-  `Cargo.toml` now pins master `57011cf6` (ADR-0034).
+- **Version** — calamine `v0.36.1`, the tag the bytes were copied from; the
+  dependency is now crates.io 0.40.0 (ADR-0034, #161).
 - **SHA-256** —
   `issues.ods` `35b60d34e30e80b9931b5001ae9d8ff6ce0ac719983af8197a00ee59e01f07df`,
   `date.ods` `d65f3198bc73f2fad356e1b097215fc2f9a833fb802638217e5adc27fbba0466`,
@@ -197,8 +197,10 @@ tier (`檔案有密碼保護，無法開啟`, #125).
   `c3a39fbd323c5df6f71e4eaa9deb030e7477034953875fa78dbdb6874881420a`.
 - What the tests pin: four `of:=1/0` cells. A1/A2 keep the displayed
   `#DIV/0!` text, A3 keeps the empty `office:string-value`, and A4 keeps
-  `cached` rather than its `<text:p>`; calamine 0.38.0 maps all four to
-  `Value::Text`, so the test does not assert `Value::Error` (ADR-0034).
+  `cached` rather than its `<text:p>`. From calamine 0.40 they arrive typed:
+  A1/A2 are `Value::Error(Div0)`, A4 is `Value::Error(Value)` because
+  `cached` is not a known error literal; the test asserts those values
+  (ADR-0034, #161).
 
 ### `formulas.ods`
 

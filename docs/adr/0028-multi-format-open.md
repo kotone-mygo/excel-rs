@@ -59,8 +59,9 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
   成功才建 `Cell { formula: Some(..), value }`，快取值照留。模型不變式是
   「有 `Formula` 就能算」，但目前守門只驗 parse，未知函數的漏洞見
   Consequences（US16–US18）。開檔不重算，重算只發生在提交接縫；xls／xlsb
-  的 shared formula 依 calamine 0.36.1 現況不展開——錨點保留真公式、被填滿
-  的依賴格是值，我們不補做（US19）。
+  的 shared formula 自 calamine 0.39 起會展開成逐格原文（#161），本專案仍不
+  自行補做（US19）——0.36.1 時代「錨點保留真公式、被填滿的依賴格是值」已不
+  適用。
 
 - **錯誤分級三級**：密碼保護 → `檔案有密碼保護，無法開啟`；檔首容器與副檔名
   預期不符 → `內容不是 <格式>（副檔名與內容不符？）`；其餘 → 通用
@@ -196,9 +197,10 @@ LibreOffice 或 Google Sheets 匯出的 `.ods`、含巨集的 `.xlsm`——打�
   升級」——預設 `CARGO_HOME` 唯讀屬實，但 `scripts/env.sh` 現在會在不可寫時
   fallback 到 repo 的 `.cargo-home`，0.37／0.38 可取得。
 - 「升級 calamine 是具名的 follow-up，不是遺漏」——已升；且因為 0.38.0 未含
-  #776／#779，改 pin master `57011cf6` 到 0.39.0（ADR-0034）。
-- 同段「≥ Z 欄」應為「≥ AA 欄」（0.37.0 修）；ODS 錯誤格在 0.38.0 起顯示文字，
-  仍不是 `Value::Error`。
+  #776／#779，改 pin master `57011cf6` 到 0.39.0（ADR-0034）。0.39.0 的 cfb
+  0.16 讀不進 xls，2026-12-07 直接換回 crates.io 0.40.0（#161）。
+- 同段「≥ Z 欄」應為「≥ AA 欄」（0.37.0 修）；ODS 錯誤格在 0.40.0 起是
+  `Value::Error`（#161）。
 
 原決策保留為歷史記錄；副檔名分派、唯讀邊界、非 xlsx 的 parse 守門與 xlsx 的
 不解析例外都不變。fixtures、公式回歸測試與 `CARGO_HOME` fallback 的實作見

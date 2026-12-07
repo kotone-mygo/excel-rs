@@ -105,7 +105,7 @@ triage。
 ## 後續
 
 - #165 存檔重建警告：實作＋README；落地後重打 `v0.1.0`。
-- #161 calamine 0.39.0：移除 master pin。
+- #161 calamine 0.39.0：移除 master pin（已完成，換回 crates.io 0.40.0）。
 - ADR-0038 合併儲存格：合併納入檔案內容與 xlsx 存檔保留；本 ADR 的非範圍與
   警告敘述由它修訂，gate 的四條與結論不變。
 - #164 延後清單；#144 map 收尾。

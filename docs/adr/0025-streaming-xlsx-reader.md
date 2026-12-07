@@ -4,7 +4,7 @@ Status: accepted（實作見 #113）
 
 ADR-0024 把位址空間升到 Excel 全格之後，xlsx 讀取仍走 calamine 的 dense
 `Range`：`worksheet_range`／`worksheet_formula` 會依非空格的 bounding box 配置
-dense buffer（`Range::from_sparse`，`calamine-57011cf6/src/lib.rs:1032-1066`）。成本
+dense buffer（`Range::from_sparse`，calamine 0.40 的 `src/lib.rs`）。成本
 與「有幾格有值」無關，而與「最遠兩格的矩形面積」成正比：50,000 × 300 的稀疏檔
 是 1,500 萬格（實測峰值約 469 MiB），A1 與 XFD1048576 各一格則是 172 億格，
 開檔直接 abort。ADR-0024 只能用存檔警告與文件揭露承擔這個限制。

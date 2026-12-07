@@ -56,7 +56,7 @@ jobs:
       - name: build
         run: |
           set -eu
-          # --locked 讓 git pin 與 registry 版本都照 Cargo.lock；strip 只在
+          # --locked 讓 registry 版本照 Cargo.lock；strip 只在
           # 這裡做，本機 --release 保留符號方便 backtrace。
           cargo build --release --locked \
             --config 'profile.release.strip="symbols"'

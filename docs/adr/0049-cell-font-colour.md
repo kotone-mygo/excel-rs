@@ -11,7 +11,7 @@ spec 見 #201；同日實作完成。）
 
 讀寫兩端都已經有現成的接縫：
 
-- 讀入：pin 住的 calamine `57011cf`（0.38.0）的 `Style` 有 `font: Option<Font>`，
+- 讀入：calamine 0.40 的 `Style` 有 `font: Option<Font>`，
   `Font` 有 `color: Option<Color>`；`worksheet_style` 在 `read_styles` 已經解析
   `<fonts>` 與每個 xf 的 `fontId`，填色用的那一趟掃描就帶著字型顏色，不需要第三趟。
 - 寫出：`rust_xlsxwriter` 0.99.1 的 `Format::set_font_color` 與填色、numFmt、wrap 可

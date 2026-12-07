@@ -11,8 +11,8 @@ spec 與實作見 #198。）
 可用的兩個先例互相拉扯。欄寬、列高存在 `Worksheet`、進 `Snapshot`（可 undo），
 但被 `commit::file_content` 與 `stale_diff` 排除、不影響未存檔變更
 （`file_content_ignores_view_state`）；書籤存在 `AppState`、不進 undo、不寫檔。
-檔案面：Excel 把凍結寫在 sheet 的 `sheetViews/pane`，是檔案內容；本專案 pin 的
-calamine（`57011cf`）沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.1 則有
+檔案面：Excel 把凍結寫在 sheet 的 `sheetViews/pane`，是檔案內容；本專案使用的
+calamine 0.40 沒有任何 pane／sheetView API，rust_xlsxwriter 0.99.1 則有
 `set_freeze_panes`——寫得出去，讀不回來。
 
 畫面面：現行假設單一連續矩形——一個 ratatui `Table`、一個 `hit_test`、溢位前綴

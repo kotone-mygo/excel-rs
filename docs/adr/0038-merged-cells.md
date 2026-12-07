@@ -15,7 +15,9 @@ excel-rs 原本沒有合併概念：`Worksheet` 只有 `cells`／`col_widths`／
 全新寫出、只寫值與公式。ADR-0036 把樣式／合併／隱藏狀態／圖表往返列為非範圍，
 #165 的第一次 `:w` 警告與 README 也把「合併不保留」寫成現狀。
 
-這個 pin 的 calamine 對 xlsx 與 xls 都有 merged-region API；xlsb／ods 沒有。
+pin 時代的 calamine 對 xlsx 與 xls 都有 merged-region API；xlsb／ods 沒有
+（2026-12-07，#161：calamine 0.39 起 xlsb 也有 `merge_cells_by_sheet_name`／
+`_by_sheet_id`；本 ADR 的「xlsb 不讀合併」在接入前仍然成立）。
 rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每個覆蓋格
 寫一個 blank，單格與重疊會回錯。要回答的不是「畫不畫得出來」，而是：合併區域
 是不是檔案內容、內容只存在哪一格、哪些格式讀得到、存檔怎麼寫，以及它與游標／
@@ -40,8 +42,8 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
 ### 2. 讀取：xlsx 與 xls，失敗與超限都降級
 
 - 讀取 **xlsx 與 xls** 的合併區域。xlsx 走 `merge_cells_by_sheet_name`
-  （重讀該表 XML，可能回 XML 錯誤）；xls 走同一組 API（開檔已解析）。xlsb／
-  ods 沒有合併 API，維持不讀，README 揭露。
+  （重讀該表 XML，可能回 XML 錯誤）；xls 走同一組 API（開檔已解析）。xlsb 的
+  API 0.39 起才有、尚未接上，ods 沒有；兩者維持不讀，README 揭露。
 - 來源只回原始合併矩形（`SheetLoad` 攜帶），套用政策留在 `assemble`
   （ADR-0029 的分工）：先驗證在格內、`top <= bottom`、`left <= right`、
   面積 > 1、與已套用的區域不重疊，再套用；套用時清空覆蓋格內容。
@@ -241,10 +243,11 @@ rust_xlsxwriter 0.99.1 只有 `merge_range`（字串＋`Format`），會替每�
   合併不套用，狀態列以「合併讀取失敗 N 張表」「無效合併 N 筆」「重疊合併
   N 筆」「合併面積超過上限 N 筆」「合併總面積超過上限，略過 N 筆」「合併
   覆蓋格值丟棄 N 格」揭露；重疊保留檔案順序中先出現者。
-- **D2 pin**：calamine `57011cf` 的 xlsx `get_dimension` 對反向的 `ref`
-  會 `u32` 下溢（debug 建置 panic）；xlsx 的合併讀取以 `catch_unwind`
-  包住，panic 或 XML 錯誤都視為該表合併不可用、計入「合併讀取失敗」，
-  值仍照常載入。README 的〈已知限制〉同步列出這組降級通知。
+- **D2 的 panic 防線**：pin 時代 calamine 的 xlsx `get_dimension` 對反向的
+  `ref` 會 `u32` 下溢（debug 建置 panic）；0.39 起上游把它正規化（#695）。
+  xlsx 的合併讀取仍以 `catch_unwind` 包住：上游未來再 panic 的形狀、或 XML
+  錯誤，都視為該表合併不可用、計入「合併讀取失敗」，值仍照常載入。README 的
+  〈已知限制〉同步列出這組降級通知。
 
 ## 修訂（#176，2026-11-16）
 

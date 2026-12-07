@@ -38,7 +38,7 @@ Status: accepted（2026-11-26 定案，同日實作完成；2026-11-27 依 Excel
 
 讀寫兩端今天都已具備，只差接線：
 
-- **讀**：pin 住的 calamine `57011cf` 的 `Style.alignment: Option<Alignment>`，
+- **讀**：calamine 0.40 的 `Style.alignment: Option<Alignment>`，
   `horizontal` 是 `HorizontalAlignment { General, Left, Center, CenterContinuous,
   Right, Justify, Distributed, Fill }`。填色／字色的第二趟掃描
   （`xlsx::apply_styles`，`src/xlsx.rs:166`）本來就帶著它；`StyleRange` 只收

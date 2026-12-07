@@ -19,7 +19,7 @@ install -m 755 excel-rs-v0.1.0-x86_64-unknown-linux-gnu/excel-rs ~/.local/bin/
 
 ### 方式二：從原始碼建置
 
-需求：Rust 1.88 以上（edition 2024）。
+需求：Rust 1.89 以上（edition 2024）。
 
 ```sh
 git clone https://github.com/kotone-mygo/excel-rs.git
@@ -28,7 +28,7 @@ cd excel-rs
 ./target/release/excel-rs
 ```
 
-- 第一次建置需要網路：calamine 目前是 git pin（見 ADR-0034），會從 GitHub 抓指定 revision。
+- 第一次建置需要網路：依賴從 crates.io 取得（calamine 0.40，見 ADR-0034）。
   之後 `./scripts/cargo.sh build --release --locked` 可重現同一份相依；相依已在快取時可再加
   `--offline` 離線重建。
 - `./scripts/cargo.sh` 只是 `scripts/env.sh` ＋ `cargo`：當 `CARGO_HOME` 或 `CARGO_TARGET_DIR`
@@ -36,8 +36,8 @@ cd excel-rs
 - 團隊成員若有 repo 權限，也可以用 `cargo install --git https://github.com/kotone-mygo/excel-rs --locked`
   直接裝到 `~/.cargo/bin`。
 
-> **`cargo install excel-rs` 目前不可用**：尚未上架 crates.io（等上游 calamine 0.39.0 釋出後移除 git pin，
-> 見 [#161](https://github.com/kotone-mygo/excel-rs/issues/161)）。
+> **`cargo install excel-rs` 目前不可用**：repo 是 private、`publish = false`，沒有上架 crates.io
+> （ADR-0035）；請用上面的 `cargo install --git`。
 
 ## 啟動
 
@@ -156,9 +156,7 @@ log 檔：`$XDG_DATA_HOME/excel-rs/excel-rs.log`（否則 `~/.local/share/excel-
 - **巨集不執行**：`.xlsm`／`.xltm`／`.xlam` 只讀內容，不跑 VBA。
 - **公式只內建 16 個函數**；其餘函數保留原文、重算顯示 `#NAME?`，
   存檔時要求開啟端全量重算（ADR-0033）。完整清單按 `F1`（公式速查）。
-- **xls／xlsb 的共用公式（shared formula）不展開**：錨點格保留公式原文，
-  其餘被填滿的格只有值（ADR-0028）。
-- xls 的定義名會被翻成絕對位址；ODS 的錯誤格讀成文字。
+- xls 的定義名稱不展開：含定義名稱的公式保留名稱原文，重算顯示 `#NAME?`。
 - **密碼保護的檔案明確拒絕開啟**。
 - 自動暫存與存檔都是同步寫入，大檔案會停頓；同一檔案開多個實例時最後寫入者贏。
 - **未命名文件不自動暫存**（沒有存檔目標就沒有檔案身分）。
@@ -174,7 +172,7 @@ log 檔：`$XDG_DATA_HOME/excel-rs/excel-rs.log`（否則 `~/.local/share/excel-
 ```
 
 - pre-commit 掛鉤：`git config core.hooksPath .githooks`（新 clone 若沒掛上就沒有 fmt／clippy 保護）。
-- MSRV 1.88、edition 2024；`Cargo.lock` 有進版控。
+- MSRV 1.89、edition 2024；`Cargo.lock` 有進版控。
 - 決策記錄在 `docs/adr/`，領域詞彙在 `GLOSSARY.md`，開發慣例在 `AGENTS.md` 與 `CODING_STANDARDS.md`。
 - 發佈流程：推 `v*` tag 會跑 `.github/workflows/release.yml`，先檢查版本與測試，再產出
   Linux x86_64 的 tar.gz 與 `SHA256SUMS`，建立 **draft** Release 供人工檢查後發佈。
