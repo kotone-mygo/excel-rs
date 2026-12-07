@@ -151,19 +151,48 @@ pub fn splice_refs(
     out
 }
 
+/// 一次參照改寫的結果（[`rewrite_refs`]）：要落格的文字，以及它是不是因為
+/// 文法無法解析而原樣照回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewrite {
+    /// 要落格的文字：改寫結果，或無法解析時照回的原文。
+    pub text: String,
+    /// 文法無法解析；`text` 是原文，呼叫端保留它並計數。
+    pub unparsable: bool,
+}
+
+/// 依 `rewrite` 改寫公式的參照站點；文法無法解析時原文照回並標
+/// [`Rewrite::unparsable`]，不呼叫 `rewrite`。
+///
+/// 「保留原文」的政策只有這一個入口：貼上、填滿、結構調整與重播都由它拿到
+/// 要落格的文字，不再各自處理 `None`（ADR-0067）。
+pub fn rewrite_refs(formula: &str, rewrite: impl Fn(&str, &[ReferenceSite]) -> String) -> Rewrite {
+    match reference_sites(formula) {
+        Some(sites) => Rewrite {
+            text: rewrite(formula, &sites),
+            unparsable: false,
+        },
+        None => Rewrite {
+            text: formula.to_string(),
+            unparsable: true,
+        },
+    }
+}
+
 /// 貼上位移：相對分量跟 `drow`／`dcol` 走，`$` 分量不動。
 ///
 /// 站點內只置換兩端文字，表前綴、冒號與空白原樣保留；任一端越界時整段
-/// 參照換成裸 `#REF!`（不保留表前綴，與結構調整一致）。回 `None` 表示文法
-/// 無法解析，呼叫端保留原文並計數。
-pub fn shift_refs(formula: &str, drow: isize, dcol: isize) -> Option<String> {
-    let sites = reference_sites(formula)?;
-    if drow == 0 && dcol == 0 {
-        return Some(formula.to_string());
-    }
-    Some(splice_refs(formula, &sites, |site| {
-        Some(shift_site_text(formula, site, drow, dcol))
-    }))
+/// 參照換成裸 `#REF!`（不保留表前綴，與結構調整一致）。文法無法解析時
+/// [`Rewrite::unparsable`] 為真、`text` 是原文（ADR-0067）。
+pub fn shift_refs(formula: &str, drow: isize, dcol: isize) -> Rewrite {
+    rewrite_refs(formula, |formula, sites| {
+        if drow == 0 && dcol == 0 {
+            return formula.to_string();
+        }
+        splice_refs(formula, sites, |site| {
+            Some(shift_site_text(formula, site, drow, dcol))
+        })
+    })
 }
 
 /// 站點內替換兩端 A1 文字；其餘 byte 原樣保留。
@@ -3923,7 +3952,9 @@ mod tests {
     }
 
     fn shifted(formula: &str, drow: isize, dcol: isize) -> String {
-        shift_refs(formula, drow, dcol).expect("formula parses")
+        let rewritten = shift_refs(formula, drow, dcol);
+        assert!(!rewritten.unparsable, "formula parses");
+        rewritten.text
     }
 
     #[test]
@@ -4122,14 +4153,40 @@ mod tests {
     }
 
     #[test]
-    fn shift_refs_reports_none_when_the_grammar_cannot_parse() {
-        assert_eq!(shift_refs("=A1B+A1", 1, 0), None);
-        assert_eq!(shift_refs("=SUMIF(A:A,A1,B:B)", 1, 0), None);
-        assert_eq!(
-            shift_refs("=SUMIF(A:A,A1,B:B)", 0, 0),
-            None,
+    fn shift_refs_keeps_the_text_when_the_grammar_cannot_parse() {
+        let kept = shift_refs("=A1B+A1", 1, 0);
+        assert!(kept.unparsable);
+        assert_eq!(kept.text, "=A1B+A1", "原文照回，不局部改寫");
+        let kept = shift_refs("=SUMIF(A:A,A1,B:B)", 1, 0);
+        assert!(kept.unparsable);
+        assert_eq!(kept.text, "=SUMIF(A:A,A1,B:B)");
+        assert!(
+            shift_refs("=SUMIF(A:A,A1,B:B)", 0, 0).unparsable,
             "零位移也要先判定可解析，語法外公式由呼叫端計數"
         );
+    }
+
+    #[test]
+    fn rewrite_refs_does_not_rewrite_an_unparsable_formula() {
+        // gate 只在可解析時呼叫 closure：呼叫端因此不可能改寫看不懂的原文。
+        let called = std::cell::Cell::new(false);
+        let kept = rewrite_refs("=A1B", |text, sites| {
+            called.set(true);
+            assert_eq!(text, "=A1B");
+            assert!(sites.is_empty());
+            String::new()
+        });
+        assert!(kept.unparsable);
+        assert_eq!(kept.text, "=A1B");
+        assert!(!called.get(), "不可解析時不得呼叫 closure");
+
+        // 可解析但沒有參照：closure 照跑，原文可原樣回。
+        let rewritten = rewrite_refs("=1+1", |text, sites| {
+            assert!(sites.is_empty());
+            text.to_string()
+        });
+        assert!(!rewritten.unparsable);
+        assert_eq!(rewritten.text, "=1+1");
     }
 
     #[test]
@@ -4206,10 +4263,9 @@ mod tests {
             "=SUM(B2:C3)+$C$3+VLOOKUP(E5,Sheet2!F6:G7,2,FALSE)"
         );
         // 同一個位移經 shift_refs 產生同一段文字。
-        assert_eq!(
-            shift_refs(formula, 1, 1).as_deref(),
-            Some(rewritten.as_str())
-        );
+        let shifted_here = shift_refs(formula, 1, 1);
+        assert!(!shifted_here.unparsable);
+        assert_eq!(shifted_here.text, rewritten);
         // Oracle：改寫後重新解析，座標等於手算的位移結果。
         let mut coords = Vec::new();
         reference_coords(&parse(&rewritten).expect("改寫後仍可解析"), &mut coords);

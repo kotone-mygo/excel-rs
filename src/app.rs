@@ -2384,12 +2384,12 @@ impl AppState {
                             continue;
                         };
                         // 文法無法解析者保留原文（不局部改寫），與結構調整同一套判定。
-                        let Some(shifted) = formula::shift_refs(cell_formula.as_str(), drow, dcol)
-                        else {
+                        let rewritten = formula::shift_refs(cell_formula.as_str(), drow, dcol);
+                        if rewritten.unparsable {
                             skipped += 1;
                             continue;
-                        };
-                        *cell_formula = Formula::new(shifted);
+                        }
+                        *cell_formula = Formula::new(rewritten.text);
                     }
                     match state.document.workbook_mut().sheets[sheet]
                         .paste_clipboard(dr, dc, &block)
@@ -3263,7 +3263,12 @@ impl AppState {
         let base = ModelCell::from_input(&edit.text);
         let trimmed = edit.text.trim();
         let shifted = if base.formula.is_some() {
-            formula::shift_refs(trimmed, delta_row, delta_col).unwrap_or_else(|| edit.text.clone())
+            let rewritten = formula::shift_refs(trimmed, delta_row, delta_col);
+            if rewritten.unparsable {
+                edit.text.clone()
+            } else {
+                rewritten.text
+            }
         } else {
             edit.text.clone()
         };

@@ -166,18 +166,18 @@ pub(crate) fn plan(
                     .unwrap_or_default();
                 let shift = (index - index % seed_count) as isize;
                 let (drow, dcol) = axis.delta(shift);
-                match formula::shift_refs(text, drow, dcol) {
-                    Some(shifted) => Cell {
-                        style: seed_style,
-                        ..Cell::from_input(&shifted)
-                    },
+                let rewritten = formula::shift_refs(text, drow, dcol);
+                if rewritten.unparsable {
                     // 文法無法解析：原文保留、計數，與貼上同一套退路。
-                    None => {
-                        skipped += 1;
-                        Cell {
-                            style: seed_style,
-                            ..Cell::from_input(text)
-                        }
+                    skipped += 1;
+                    Cell {
+                        style: seed_style,
+                        ..Cell::from_input(text)
+                    }
+                } else {
+                    Cell {
+                        style: seed_style,
+                        ..Cell::from_input(&rewritten.text)
                     }
                 }
             }

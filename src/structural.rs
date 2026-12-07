@@ -256,7 +256,7 @@ fn rewrite_sheet(
 /// 語法外公式原文與快取值都留給 recalc，只計數；改寫結果與原文相同時不寫回。
 fn rewrite_formulas(
     worksheet: &mut Worksheet,
-    mut rewrite: impl FnMut(&str, &[ReferenceSite]) -> String,
+    rewrite: impl Fn(&str, &[ReferenceSite]) -> String,
 ) -> usize {
     let keys: Vec<(usize, usize)> = worksheet
         .iter_cells()
@@ -270,13 +270,14 @@ fn rewrite_formulas(
             continue;
         };
         let text = formula.as_str();
-        let Some(sites) = formula::reference_sites(text) else {
+        // 一道 gate：文法無法解析就原文照回、計數（ADR-0067）。
+        let rewritten = formula::rewrite_refs(text, |text, sites| rewrite(text, sites));
+        if rewritten.unparsable {
             skipped += 1;
             continue;
-        };
-        let rewritten = rewrite(text, &sites);
-        if rewritten != text {
-            cell.formula = Some(Formula::new(rewritten));
+        }
+        if rewritten.text != text {
+            cell.formula = Some(Formula::new(rewritten.text));
             worksheet.set(row, col, cell).expect("既有格的座標必在界內");
         }
     }
