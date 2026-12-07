@@ -2,7 +2,8 @@
 
 Status: accepted（2026-11-24 定案；由 `/grill-with-docs` 的兩輪問答收斂；對
 2026-11-23 架構檢視候選 4「One owner for the after-commit phase」的回答。
-同日落地，未開票；落地的事實見 §修訂。）
+同日落地，未開票；落地的事實見 §修訂。`Report::Single` 的 `skipped` 尾註由
+ADR-0067 修訂，見 §後續。）
 
 ## 背景
 
@@ -193,3 +194,12 @@ no-op 不是提交，三處留在呼叫端：`confirm_range_edit` 的 `已套用
   入歷史」不符；使用者可見的 log 順序不變。
 - `UnsupportedReveal::detect` 的參數 `reported_by_caller` 改為 `excluded`：
   回報者已從呼叫端換成接縫（§1）；`GLOSSARY.md` 的〈重算揭露〉同步改詞。
+
+## 後續（ADR-0067）
+
+2026-12-07：`Report::Single` 由 `Single(Address)` 變成
+`Single { addr, skipped }`；`skipped > 0` 時接縫在落格錯誤後接上
+`status::skipped_note`（ADR-0067 §2、§3）。§1 的 `Report` 形狀與 §Decisions
+表的 `Single` 一列以本節為準；§2 的「唯一的寫者」不變——狀態句由接縫組、由接
+縫寫，呼叫端只給一個數字。尾註只上狀態列：`ERROR` log 仍是落格錯誤那一行（落
+格錯誤的 log 與狀態列在 `report_with` 分成兩句）。

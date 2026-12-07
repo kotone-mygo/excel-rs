@@ -1,6 +1,7 @@
 # 重複：重播命令，不重播效果
 
-Status: accepted（重播語意不變；記錄點與 `Repeat` 的形狀由 ADR-0056 修訂）
+Status: accepted（重播語意不變；記錄點與 `Repeat` 的形狀由 ADR-0056 修訂；無
+法解析公式的揭露由 ADR-0067 定案，原文保留不變）
 
 Vim 的 `.` 重播 last change：不是重播座標或差異，而是重播 `[count]operator motion`
 （或 insert 命令＋字面文字），在新游標位置重新求值（`repeat.txt` `single-repeat`）。
