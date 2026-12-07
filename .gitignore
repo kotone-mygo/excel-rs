@@ -31,3 +31,11 @@ rustc-ice-*.txt
 
 # Python bytecode from the PTY acceptance cases
 __pycache__/
+
+# Local-only work directories: per-spec scratch notes, worktrees and agent
+# session data. They were only in .git/info/exclude, which a clone does not
+# get; keep the shared rule here so a fresh checkout stays clean.
+.scratch/
+.claude/
+.playwright-mcp/
+.worktrees/
